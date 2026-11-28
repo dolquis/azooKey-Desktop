@@ -112,7 +112,9 @@ class ChildProcess {
 
   bool Resume() { return thread_ != nullptr && ResumeThread(thread_) != DWORD(-1); }
   DWORD pid() const { return pid_; }
-  DWORD Wait() const { return WaitForSingleObject(process_, kProcessTimeoutMs); }
+  DWORD Wait(DWORD timeout_ms = kProcessTimeoutMs) const {
+    return WaitForSingleObject(process_, timeout_ms);
+  }
   DWORD ExitCode() const {
     DWORD code = STILL_ACTIVE;
     return GetExitCodeProcess(process_, &code) ? code : STILL_ACTIVE;
@@ -651,14 +653,17 @@ INSTANTIATE_TEST_SUITE_P(
 TEST_F(HostProcessTest, ConcurrentIpcAndOfflineUserDictAddsPreserveAllEntries) {
   ASSERT_TRUE(StartHost()) << "Host failed to listen (exit=" << host_.ExitCode() << ")";
   constexpr int kPairs = 8;
+  // OpenCppCoverage serializes the startup of all 16 children. Those delays
+  // accumulate in the first child's wait before its CLI timeouts apply.
+  constexpr DWORD kConcurrentCliWaitMs = 60000;
   // An IPC add queues behind every other writer of the dictionary lock. The
   // CLI waits for the busy pipe, the handshake and the Host's save bound
   // (DEV-1568); the process wait must cover all three so that a slow Host
   // shows up as the CLI's own error instead of a killed CLI.
   const azookey::host::UserDictCliRunOptions cli_defaults;
-  ASSERT_GT(kProcessTimeoutMs, cli_defaults.busy_connect_timeout_ms +
-                                   cli_defaults.handshake_timeout_ms +
-                                   cli_defaults.command_timeout_ms);
+  ASSERT_GT(kConcurrentCliWaitMs,
+            cli_defaults.busy_connect_timeout_ms + cli_defaults.handshake_timeout_ms +
+                cli_defaults.command_timeout_ms);
   std::vector<std::unique_ptr<ChildProcess>> children;
   for (int i = 0; i < kPairs; ++i) {
     for (const bool offline : {false, true}) {
@@ -687,7 +692,7 @@ TEST_F(HostProcessTest, ConcurrentIpcAndOfflineUserDictAddsPreserveAllEntries) {
     const auto log = directory_.root / ("cli-" + std::to_string(i) + ".log");
     const bool ipc = i % 2 == 0;
     const char* route = ipc ? "ipc" : "offline";
-    ASSERT_EQ(child->Wait(), WAIT_OBJECT_0)
+    ASSERT_EQ(child->Wait(kConcurrentCliWaitMs), WAIT_OBJECT_0)
         << "CLI timed out: index=" << i << " via=" << route << " pid=" << child->pid() << '\n'
         << ReadLog(log);
     succeeded[i] = child->ExitCode() == 0U;

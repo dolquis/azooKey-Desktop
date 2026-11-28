@@ -440,7 +440,19 @@ TEST_F(RerankerTraceStoreTest, FailedForgetRetriesExactPairsWithoutRecording) {
 
 TEST_F(RerankerTraceStoreTest, CorruptSnapshotIsQuarantinedDuringForgetAndRetry) {
   SwitchableTraceCrypto crypto;
-  RerankerTraceStore store(path_, crypto, options_);
+  // The long intervals defer periodic work. Synchronize the startup flush too
+  // so it cannot retry the tombstone while the test replaces the file.
+  std::promise<void> startup_flush_entered;
+  auto startup = startup_flush_entered.get_future();
+  auto options = options_;
+  options.wall_clock_ms = [this, &startup_flush_entered, signalled = false]() mutable {
+    if (!std::exchange(signalled, true)) startup_flush_entered.set_value();
+    return now_.load();
+  };
+  RerankerTraceStore store(path_, crypto, options);
+  ASSERT_EQ(startup.wait_for(5s), std::future_status::ready);
+  store.WaitForPublication();
+  ASSERT_TRUE(store.Stats().snapshot_ready);
   store.SetRecording(true, true);
   ASSERT_TRUE(store.Enqueue(Exposure("forgotten", "synthetic-chosen")));
   ASSERT_TRUE(store.Enqueue(Exposure("retained", "synthetic-keep")));

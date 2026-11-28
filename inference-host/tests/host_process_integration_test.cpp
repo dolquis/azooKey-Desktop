@@ -661,9 +661,9 @@ TEST_F(HostProcessTest, ConcurrentIpcAndOfflineUserDictAddsPreserveAllEntries) {
   // (DEV-1568); the process wait must cover all three so that a slow Host
   // shows up as the CLI's own error instead of a killed CLI.
   const azookey::host::UserDictCliRunOptions cli_defaults;
-  ASSERT_GT(kConcurrentCliWaitMs,
-            cli_defaults.busy_connect_timeout_ms + cli_defaults.handshake_timeout_ms +
-                cli_defaults.command_timeout_ms);
+  ASSERT_GT(kConcurrentCliWaitMs, cli_defaults.busy_connect_timeout_ms +
+                                      cli_defaults.handshake_timeout_ms +
+                                      cli_defaults.command_timeout_ms);
   std::vector<std::unique_ptr<ChildProcess>> children;
   for (int i = 0; i < kPairs; ++i) {
     for (const bool offline : {false, true}) {

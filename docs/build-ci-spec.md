@@ -93,6 +93,9 @@ cmake --preset windows-release && cmake --build --preset windows-release && ctes
   clang-cl に非対応の `/sdl` `/Qspectre` は渡さない。
 - `azookey_project_warnings` — 警告レベル（MSVC `/W4`、非 MSVC
   `-Wall -Wextra -Wpedantic`）。各実体 target が `PRIVATE` でリンク。
+  MSVC の `/W4` は `/WX` を伴わず、新しい警告が出ても CI は失敗しない。
+  新しいコードでは、外側のクラススコープにあるメンバーを隠す宣言（C4458）と
+  縮小変換（C4244）を増やさない。
 - `azookey_binary_hardening` — `azookey_tsf_tip.dll` と
   `azookey_inference_host.exe` だけが `PRIVATE` でリンクする。MSVC linker に
   `/GUARD:CF` `/DYNAMICBASE` `/NXCOMPAT` を渡し、x64 では加えて
@@ -379,6 +382,10 @@ OFF のまま）。
   build 対象の PR、`main` push、手動 dispatch で実行し、結果を `runtime-llama.log` として
   build log artifact に残す。同梱契約は `sideload-packaging-spec.md` §4.1 が正典であり、
   Release workflow の MSI 生成前の検査も維持する。
+  配布する TIP・Host・設定アプリに組み込むコードでは、`std::atomic<T>` の `wait`、
+  `notify_one`、`notify_all`、および `std::latch`、`std::barrier`、`std::counting_semaphore` を使わない。
+  これらを使うと、MSI の app-local 同梱契約に含まれない `msvcp140_atomic_wait.dll` を
+  バイナリが import する。手元では配布バイナリに `dumpbin /dependents` を実行して import を確認する。
 - Agent 指示予算 — root `AGENTS.md` の UTF-8 byte size は 12 KiB を目標、
   16 KiB を上限とする。目標超過は GitHub Actions annotation で可視化し、
   上限超過は非 0 終了で PR を停止する。機械利用時の `--json` は単一行を保つ。

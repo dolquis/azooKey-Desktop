@@ -29,6 +29,8 @@ README の preset と `docs/debugging.md` の切り分け手順に従って buil
 2. 実行経路（ネイティブ Windows、WSL からの `powershell.exe` 経由、Windows ホスト実行経路）は `docs/handoff/agent-tooling-setup.md` に従う。`CreateProcessAsUserW failed: 5` が出たら、ツール不在と断定する前に最小 probe を適切な経路で再確認する。
 3. 出力はファイルへ落とし、判定に必要な行だけ `rg` で抽出する。ログの先頭だけで判定せず、末尾の失敗も確認する。
 4. 環境起因の失敗が疑われるときは `just doctor --fix-hints` を先に実行し、repo 設定、ホスト前提、環境変数、Windows 固有権限を分けて報告する。
+5. OpenCppCoverage などの計測ツールで試験を実行するときは、`build/` 配下の対象ビルドディレクトリを作業ディレクトリ（cwd）にする。worktree のルートを cwd にすると、残ったプロセスがルートを使用し続け、worktree を削除できなくなる。
+   計測後は、計測ツールと、そこから起動した試験のプロセスが残っていないか確認する。残っていれば停止せず、それぞれの PID とプロセス名を親へ返す。
 
 ## 返す形
 

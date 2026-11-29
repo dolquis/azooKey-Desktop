@@ -24,6 +24,9 @@ description: tsf-tip/ 配下のC++、COM/TSFインターフェース、EditSessi
 3. **COM境界からC++例外を漏らさない**。失敗は契約に合う`HRESULT`へ変換する。
 4. **`IUnknown`のidentityと参照カウントを守る**。
    - `QueryInterface`成功時は`AddRef`する。所有・borrow・transferを呼び出しごとに確認する。
+   - 試験で本番コードに渡す偽の COM オブジェクトはヒープに置き、参照カウントで寿命を管理する。
+     スタックに置くと、試験側のスコープを抜けても本番コードの `ComPtr` などに参照が残ることがある。
+     その参照を後から `Release` すると、寿命の切れたオブジェクトに触れてアクセス違反を起こしうる。
    - out pointerは契約に従って検証・初期化し、既存実装とテストが使う`E_POINTER`または
      `E_INVALIDARG`を一律に置換しない。
 5. **CLSID、Profile GUID、既存UIElement GUIDを変更しない**。categoryは実装済み能力と同期する。

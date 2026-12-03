@@ -8,15 +8,15 @@
 
 ## 採否
 
-- 監査項目のうち共有コアが持つもの（共有コア 0.11、DEV-1869）は、§13 から除いた。
-- 「親 Done への巻き込み一括 Done 検出」の 2 項目め（未完了のまま維持すると書いた直後の無記録 Done）は、共有コアにも repo の Delta にも項目を置かない。共有コア §11 の「Done なのに検証ノート欠落」と、`dolquis/agent-ops` の `scripts/linear-audit.py` の check 14 で拾う。
-- 管制塔改善パイロットの 1・4・5 は共有コア §12・§3.2・§11 が持つ。
+- 監査項目のうち共有コアが持つもの（共有コア 0.11、DEV-1869）は、§13 から除いた。spec-first の 4 項目、保留理由の失効、Linear と main の突合は共有コア §11 が持つ。アーカイブ衛生は共有コア §3.2-9 と `dolquis/agent-ops` の `scripts/linear-audit.py` の check 11、`agent:codex-impl` と人間ゲートの同居は共有コア §9 と check 12、「親 Done への巻き込み一括 Done 検出」の 1・3・4 項目めは check 13・14 が持つ。check 14 が見るのは親子の組で、親子でない関連 Issue の一括 Done は対象にしない。
+- 「親 Done への巻き込み一括 Done 検出」の 2 項目め（未完了のまま維持すると書いた直後の無記録 Done）は、共有コアにも repo の Delta にも項目を置かない。共有コア §11 の「Done なのに検証ノート欠落」と check 14 で拾う。
+- 管制塔改善パイロットの 1・4 は共有コア §12・§3.2 が持つ。5 は、tracking が Codex の Candidate Queue に現れた場合の点検を共有コア §11 が持つ。`type:tracking` への `agent:codex-*` の付与そのものを禁じる規則は残らない。
 - パイロットの 2（Project Status の判定基準）、3（Milestone 運用）、6（マージ済み In Review の滞留監査）、7（対応表の状態列廃止）は、repo の規則として残さない。2 の停止理由と再開条件は共有コア §3.2-7 が持つ。3 は起票時の Milestone 設定が守られていなかった。6 は `Merged` の状態と `linear-audit.py` の check 1・2 が代替する（24 時間という目標値は引き継がない）。7 は本 repo に対応表の文書が無い。
-- パイロットの 8（Maintenance exception）は、§13「Issue の無い PR（保守の例外）」として残す。
-
-本文中の `§` は、特記が無ければ移設元の `docs/linear-conventions.md` の節を指す。
+- パイロットの 8（Maintenance exception）は、§13「Issue の無い PR（保守の例外）」として残し、ブランチ名規約と PR テンプレートの欄との関係を加える。
 
 ## 移設した原文
+
+本文中の `§` は、移設元の `docs/linear-conventions.md` の節を指す。
 
 ### 週次監査の repo 固有追加項目（spec-first 分業の担保）
 

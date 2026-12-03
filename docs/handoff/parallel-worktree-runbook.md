@@ -18,7 +18,7 @@ Claude Code Remote の `create_session` で立てた子セッションは別の�
 - FetchContent の取得物。リポジトリは `FETCHCONTENT_BASE_DIR` を設定していないので、`-DAZOOKEY_FETCH_GOOGLETEST=ON` などの取得は build ディレクトリごとにダウンロードし直す。テストを登録させるには、GoogleTest が入っていない環境ではこのフラグが要る（README「ビルド & テスト」）。
 - テストが使う名前付きパイプと ETW セッション。名前にプロセス ID または時刻値を含むため、並行実行で衝突しない。
 - COM 登録スモーク（`tsf-tip/tests/com_smoke_test.cpp`）。環境変数 `AZOOKEY_RUN_REGISTRATION_SMOKE` と昇格の両方がそろわないと SKIP するので、通常の並行 CTest では登録に触れない。
-- Serena。`.serena/project.yml` が `.claude/worktrees` を除外しており、worktree ごとに別 project として扱う。
+- Serena。`.serena/project.yml` は追跡せず手元に置く。手元の `ignored_paths` に `.claude/worktrees` を入れると、worktree ごとに別 project として扱える。追跡していた版は、追跡を外した commit（件名 `chore: .serena/project.yml を追跡から外す`）の親から `git show <その commit>^:.serena/project.yml` で取り出せる。
 
 ## worktree をまたいで共有されるもの
 

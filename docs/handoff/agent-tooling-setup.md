@@ -91,7 +91,7 @@ Context-Mode、CodeGraph、Serena はホスト側の登録と呼出可否を確�
 
 index 不在、ツール不在、対象不一致の場合は、限定した `rg`、実ファイル、関連検証へ戻る。
 index は自動作成せず、作成はユーザー判断とする。別 checkout の index を対象ソースの代用にしない。
-Serena の診断は C++ の build / test / lint の代替にしない。
+Serena の診断は C++ の build / test / lint の代替にしない。`.serena/project.yml` は追跡せず、各 checkout の手元に置く（Serena が開くたびに書き換えるため）。
 一度取得した正確なソースは再利用し、鮮度警告、編集、未解決の疑問がある範囲を再取得する。
 
 ## 長い出力の扱い

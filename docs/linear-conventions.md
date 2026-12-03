@@ -447,6 +447,8 @@ Health は Linear の health フィールドで設定し、本文に重ねて書
 
 週次監査の項目は共有コア §11 が持つ。本節から除いた repo 固有の監査項目の理由と事故の記録、管制塔改善パイロットの経緯は [`decisions/2026-12-03-linear-audit-delta-history.md`](decisions/2026-12-03-linear-audit-delta-history.md) にある。
 
+`type:tracking` に `agent:codex-*` を付けない。
+
 ### 関連 Issue の塊と PR
 
 関連する Linear Issue は、1 branch / 1 Draft PR の塊にまとめてよい。まとめる目安は、同じファイルや同じ契約に触れ、別々の PR にすると衝突や中間状態が生じることである。

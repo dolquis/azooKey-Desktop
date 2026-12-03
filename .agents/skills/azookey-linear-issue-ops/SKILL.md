@@ -58,7 +58,7 @@ LINEAR_API_KEY=<非空文字列> python3 <path>/scripts/linear-audit.py --team D
 `SSL_CERT_FILE` で指す。
 
 `CONFIRMED` を先に処置する。`REVIEW` はヒューリスティックで過検出を前提とするため、採否を
-判断して棄却する場合は理由を当該 Issue に残す。そのうえで §11 と §13 の全項目を順に確認する。機械判定が持たない項目はこちらにしかない。
+判断して棄却する場合は理由を当該 Issue に残す。そのうえで §11 の全項目を順に確認する。機械判定が持たない項目はこちらにしかない。
 結果は Project の Status Update に追記する。
 
 ## 必須ガードレール

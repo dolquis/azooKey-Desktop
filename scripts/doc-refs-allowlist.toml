@@ -134,12 +134,6 @@ files = ["docs/linear-conventions.md"]
 # --- historical / external ---------------------------------------------------
 
 [[allow]]
-ref = ".github/workflows/quality.yml"
-kind = "historical"
-reason = "linear-conventions §13 の、洗い出しの時点でこの workflow が無かったという記録"
-files = ["docs/linear-conventions.md"]
-
-[[allow]]
 ref = "core/InputState.cpp"
 kind = "historical"
 reason = "karukan 比較レポートは調査時点のスナップショットで、当時の新設予定のファイル名を残している"

@@ -737,8 +737,9 @@ host CLI の `--typo-store` で上書きできる。§5-1）と同じディレ�
 - v1 の退避の論理パスに `typo_corrections.tsv.bak` は使わない。M34 の平文移行が残す平文の退避と同名で、
   `WriteProtectedText` がこれを残った退避（orphan backup）とみなして保存を止めるためである。
 - M34 の平文移行が残す `typo_corrections.tsv.bak`（平文）と、移行が中断して残った旧平文 `typo_corrections.tsv`
-  （以下「M34 の残り」。`docs/learning-data-management-spec.md` §4.6）は、本節の移行と忘却の対象に入れず、
-  全削除でだけ消す（下記の「学習の削除」）。
+  （以下「M34 の残り」。`docs/learning-data-management-spec.md` §4.6）の中身は、本節の移行と忘却で書き換えない。
+  旧平文は、v1 のストアを書くときに M34 の規則（`docs/sideload-packaging-spec.md` §9.3）で消えうる。`.bak` を消すのは
+  全削除だけである（下記の「学習の削除」）。
 - 各ファイルの状態は、論理パスを `ReadProtectedText` に渡した結果で決める。`Encrypted` と `Plaintext` は
   「ある」、`Missing` は「無い」、`Error` は「読めない」とする。ただし v1 のストアについて、
   `typo_corrections.tsv.enc` も平文の `typo_corrections.tsv` も無く、M34 の平文の退避 `typo_corrections.tsv.bak`
@@ -940,8 +941,9 @@ M34 の残りだけである。
 - v2 の破損時の複写を全削除の範囲に入れるのは、複写が `typo_events` を含む DB 全体を持ち、残すと全削除の後も
   学習が残るためである。忘却は複写に及ばない。暗号化した複写から 1 組だけを除くことはしない。
 - M34 の残りの旧平文を v1 のストアより先に消すのは、v1 のストア（`.enc`）が無く旧平文だけが残ると、次の起動で
-  `ReadProtectedText` が旧平文を v1 のストアとして読み、v1 からの移行で消した学習が戻るためである。`.bak` を
-  v1 のストアより先に消すのは、`.enc` の無い `.bak`（M34 が保存を止める残った退避）を作らないためである。
+  `ReadProtectedText` が旧平文を v1 のストアとして読み、判定 7（v2 が無ければ判定 1 の移行）で旧平文の組を v2 に
+  取り込んで、消した学習が戻るためである。`.bak` を v1 のストアより先に消すのは、途中で失敗したときに、`.enc` の無い
+  `.bak`（平文の入力の履歴だけが残り、M34 が残った退避とみなして保存を止める状態）を作らないためである。
   旧平文を `.bak` より先に消す理由は `docs/learning-data-management-spec.md` §4.6 のとおりである。
 
 #### バックアップと export
@@ -1201,11 +1203,11 @@ privacy 対応 TIP は handshake に `secure_flag` を広告し、毎 `QueryCand
 `secure` と `learning_allowed` を載せる。学習ゲートは広告済みでも欠落・型不正を拒否する。
 
 v2 のストアは、呼び出し側が secure の間に学習を止める入口を持つ。止めている間は、読みの組の観測と
-パターンのイベントを拒む。保存、忘却、全削除、import は止めず、通常どおり成功・失敗を返す（import は保存して
-`ok` を返す）。拒んだ観測はメモリに入らないので、止めている間に保存するのは、止める前に観測して未保存のままの内容、
-import した内容、忘却と全削除の結果だけであり、secure の間の入力はディスクに書かない。保存の契機
-（`docs/learning-data-management-spec.md` §11 の flush、モデルロード境界、終了時）も止めないので、止めたまま Host が
-終了しても止める前の内容は失われない。
+パターンのイベントを拒む。保存、忘却、全削除、import は止めず、通常どおり成功・失敗を返す（import は保存できれば
+`status = success` を返す。`docs/learning-data-management-spec.md` §4.5）。拒んだ観測はメモリに入らないので、
+secure の間の観測はディスクに書かない。保存の契機（同 §11 の flush、モデルロード境界、終了時）も止めないので、
+止める前に観測して未保存のままの内容と、止めている間に import した内容は、止めたまま Host が終了しても
+同 §11.1 の終了経路の区分どおりに保存する。
 Host の学習ゲートに重ねる最後の段で、ゲートの代わりにはしない。起動時の読み込み（§12.8 の移行を含む）と
 import の merge は学習ではないので止めない。
 Host はこの入口を、公開した `privacy_mode_secure`（解析できない `settings.json` で fail-closed に立つものを含む）に

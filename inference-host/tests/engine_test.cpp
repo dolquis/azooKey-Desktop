@@ -5334,6 +5334,40 @@ TEST(EngineTypoCorrectionTest, TheResultKeepsTheConversionsDecodeStatsOverTheRec
   std::remove(model_path.c_str());
 }
 
+// Section 12.16 (DEV-2235): a reconversion Zenzai answers with its fallback's candidates (here
+// zenzai-degraded, the mock generating nothing for ちゅうたん) is a failed one, so the frame stays
+// as it is instead of the fallback's 注単 showing under the correction's mark.
+TEST(EngineTypoCorrectionTest, AReconversionZenzaiAnswersWithItsFallbackLeavesTheFrame) {
+  if (ProbeOnlyGgufUnsupportedWithRealLlama()) {
+    GTEST_SKIP() << "The minimal GGUF fixture is probe-only; real llama.cpp "
+                    "loads require a full model fixture.";
+  }
+  azookey::host::EngineConfig cfg;
+  cfg.typo_correction_mode = "rank";
+  TypoHypothesisEngine f(cfg, {{"てんき", "天気"}, {"ちゅうたん", "注単"}});
+  azookey::learning::UserWord chutan;
+  chutan.word = "中短";
+  chutan.ruby = "ちゅうたん";
+  ASSERT_TRUE(f.engine->AddUserWord(chutan));
+  const std::string model_path = TempPath("azookey_typo_reconversion_fallback_zenzai.gguf");
+  std::remove(model_path.c_str());
+  WriteMinimalGguf(model_path);
+  azookey::host::ModelLoadOptions options;
+  options.path = model_path;
+  EnableMockZenzaiCandidatesForTests(options);
+  ASSERT_TRUE(f.engine->LoadModelWithResult(options).ok);
+
+  const auto result = f.engine->QueryCandidatesEx("ちゅうだん", "", kNowBase, nullptr);
+  EXPECT_TRUE(std::any_of(result.candidates.begin(), result.candidates.end(),
+                          [](const azookey::core::Candidate& c) {
+                            return c.debug_info == "typo-correction" && c.surface == "中短";
+                          }));
+  EXPECT_TRUE(std::none_of(
+      result.candidates.begin(), result.candidates.end(),
+      [](const azookey::core::Candidate& c) { return c.surface == "注単"; }));
+  std::remove(model_path.c_str());
+}
+
 // ---- M36-A: new word mining ----
 
 TEST(EngineAutoWordMiningTest, RepeatedCommitsOfAnUnknownWordAccumulateAsPending) {

@@ -2853,6 +2853,16 @@ InferenceEngine::CandidatesResult InferenceEngine::QueryCandidatesExImpl(
             again = again_converter->Convert(
                 reading, BuildContext(reading, limited_context, cancel, again_deadline,
                                       effective_max_candidates, live));
+            // Zenzai answering with its fallback's candidates (zenzai-degraded,
+            // zenzai-deadline-fallback) is a failed reconversion: the frame stays as it is rather
+            // than show a fallback candidate under the correction's mark.
+            if (const auto* zenzai =
+                    dynamic_cast<const ZenzaiModelConverter*>(again_converter.get())) {
+              const auto error = zenzai->last_error();
+              if (zenzai->last_fell_back_at_deadline() ||
+                  (error && error->rfind("zenzai-degraded:", 0) == 0))
+                again.clear();
+            }
           } catch (...) {
             // A failed conversion leaves the frame as it is rather than fail the query.
             again.clear();

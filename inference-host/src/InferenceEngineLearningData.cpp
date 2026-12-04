@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <exception>
 #include <filesystem>
 #include <mutex>
 #include <optional>
@@ -105,19 +106,18 @@ InferenceEngine::ForgetOutcome InferenceEngine::ForgetLearningEntry(LearningData
       return ForgetOutcome::NotFound;
     }
     case LearningDataStore::Typo: {
-      // The store writes its file itself and leaves what it publishes as it
-      // was when that fails. The write runs under typo_store_mutex_ without
-      // state_mutex_; a query that looks up a reading pair takes
-      // typo_store_mutex_ and waits for it, as it waits for an observation's
-      // save. learning_history_mutex_ keeps typo_store_ in place.
-      std::lock_guard typo_lock(typo_store_mutex_);
+      std::unique_lock typo_lock(typo_store_mutex_);
       if (!typo_store_) return ForgetOutcome::NotFound;
-      const auto result =
-          entry->channel == kTypoPatternChannel
-              ? typo_store_->ForgetPattern(entry->reading, entry->surface, stores.now_epoch_sec)
-              : typo_store_->ForgetReadingPair(entry->reading, entry->surface,
-                                               stores.now_epoch_sec);
-      InvalidateTypoPatternIndexLocked();
+      // The v1 fallback uses the synchronous store API under the typo lock.
+      const auto result = [&] {
+        if (typo_store_->mode() == learning::TypoLearningMode::V2) {
+          return DeleteTypoV2(std::move(typo_lock), &*entry, stores.now_epoch_sec);
+        }
+        if (entry->channel == kTypoPatternChannel) {
+          return typo_store_->ForgetPattern(entry->reading, entry->surface, stores.now_epoch_sec);
+        }
+        return typo_store_->ForgetReadingPair(entry->reading, entry->surface, stores.now_epoch_sec);
+      }();
       switch (result) {
         case learning::TypoForgetResult::Removed:
           return ForgetOutcome::Forgotten;
@@ -183,6 +183,46 @@ InferenceEngine::ForgetOutcome InferenceEngine::ForgetLearningEntry(LearningData
   indexed_user_dict_ = nullptr;
   RefreshDictionaryLocked();
   return saved ? ForgetOutcome::Forgotten : ForgetOutcome::SaveFailed;
+}
+
+learning::TypoForgetResult InferenceEngine::DeleteTypoV2(std::unique_lock<std::mutex> typo_lock,
+                                                         const LearningDataEntry* entry,
+                                                         uint64_t now_epoch_sec) {
+  // learning_history_mutex_ keeps the store attached and serializes the
+  // deletion with observations and import through publication.
+  auto* const store = typo_store_;
+  auto deletion = [&] {
+    if (!entry) return store->PrepareResetAll(now_epoch_sec);
+    if (entry->channel == kTypoPatternChannel) {
+      return store->PrepareForgetPattern(entry->reading, entry->surface, now_epoch_sec);
+    }
+    return store->PrepareForgetReadingPair(entry->reading, entry->surface, now_epoch_sec);
+  }();
+  if (!deletion) return learning::TypoForgetResult::Failed;
+
+  const bool save_pending = typo_unsaved_observations_ > 0;
+  typo_deletion_writing_ = true;
+  typo_lock.unlock();
+  std::exception_ptr write_error;
+  try {
+    store->WriteDeletion(*deletion, save_pending);
+  } catch (...) {
+    write_error = std::current_exception();
+  }
+  typo_lock.lock();
+
+  const auto result = store->PublishDeletion(std::move(*deletion));
+  if (result.database_written) {
+    InvalidateTypoPatternIndexLocked();
+    typo_unsaved_observations_ = 0;
+    last_successful_typo_save_steady_ = std::chrono::steady_clock::now();
+  }
+  typo_deletion_writing_ = false;
+  const bool pending = typo_unsaved_observations_ > 0;
+  typo_lock.unlock();
+  if (pending) ScheduleTypoFlush();
+  if (write_error) std::rethrow_exception(write_error);
+  return result.outcome;
 }
 
 InferenceEngine::ForgetOutcome InferenceEngine::ForgetLearningPair(const std::string& reading,
@@ -346,10 +386,13 @@ InferenceEngine::ResetOutcome InferenceEngine::ResetLearningStore(LearningDataSt
     case LearningDataStore::Learning:
       break;  // Handled above, including the converter history reset.
     case LearningDataStore::Typo: {
-      // As in the forget above. ResetAll refuses a store that failed to load,
-      // and changes nothing then; suspended writes do not stop it.
-      std::lock_guard typo_lock(typo_store_mutex_);
+      std::unique_lock typo_lock(typo_store_mutex_);
       if (!typo_store_) return ResetOutcome::Unavailable;
+      if (typo_store_->mode() == learning::TypoLearningMode::V2) {
+        const auto result = DeleteTypoV2(std::move(typo_lock), nullptr, WallClockEpochSec());
+        return result == learning::TypoForgetResult::Removed ? ResetOutcome::Reset
+                                                             : ResetOutcome::SaveFailed;
+      }
       const bool reset = typo_store_->ResetAll(WallClockEpochSec());
       InvalidateTypoPatternIndexLocked();
       if (!reset) return ResetOutcome::SaveFailed;

@@ -862,12 +862,16 @@ class InferenceEngine {
   void LearningFlushWorker();
   // The typo store's share of the flush rules. The Locked one expects
   // typo_store_mutex_ held; FlushTypoStore takes it. Neither takes
-  // state_mutex_. True when nothing is left unsaved.
+  // state_mutex_. A deferred save also returns true.
   bool SaveTypoStoreLocked();
   bool FlushTypoStore();
+  // With learning_history_mutex_ held, takes ownership of typo_lock and
+  // releases it during the V2 write. A null entry selects a full reset.
+  learning::TypoForgetResult DeleteTypoV2(std::unique_lock<std::mutex> typo_lock,
+                                          const LearningDataEntry* entry, uint64_t now_epoch_sec);
   // Whether unsaved observations wait for a save that can still succeed:
-  // none while writes are suspended or the store is blocked. Expects
-  // typo_store_mutex_ held.
+  // none while a deletion writes, writes are suspended, or the store is
+  // blocked. Expects typo_store_mutex_ held.
   bool TypoSavePendingLocked() const;
   // DEV-2149 decision 7: the M55 pattern index of `store`, rebuilt from its Patterns() after an
   // invalidation or for another store. Whatever may change the store's patterns invalidates it
@@ -947,6 +951,9 @@ class InferenceEngine {
   uint64_t typo_last_observation_epoch_sec_{0};
   std::optional<std::chrono::steady_clock::time_point> last_successful_typo_save_steady_;
   bool typo_writes_suspended_{false};
+  // Guarded by typo_store_mutex_. Flush must leave the published DB on disk
+  // alone while a V2 deletion writes its replacement.
+  bool typo_deletion_writing_{false};
   // Guarded by typo_store_mutex_; a query copies the pointer and reads the index after letting
   // the lock go.
   std::shared_ptr<const TypoPatternIndex> typo_pattern_index_;

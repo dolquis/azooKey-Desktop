@@ -4262,6 +4262,108 @@ TEST(EngineTypoCorrectionTest, TheFlushWorkerSavesObservationsAfterTheInterval) 
   EXPECT_EQ(SavedTypoPairs(typo_path), 2u);
 }
 
+namespace {
+
+enum class TypoDeletion { Forget, Reset };
+
+void ExpectTypoDeletionAllowsLookup(TypoDeletion operation, bool fail_save) {
+  using azookey::host::InferenceEngine;
+  using azookey::host::LearningDataStore;
+  using namespace std::chrono_literals;
+
+  constexpr auto kStore = LearningDataStore::Typo;
+  constexpr auto kWrong = "こんちには";
+  constexpr auto kCorrect = "こんにちは";
+  constexpr auto kPendingWrong = "ありがおう";
+  constexpr auto kPendingCorrect = "ありがとう";
+  ScopedTempDirectory temp;
+  BlockingLearningSaveCrypto crypto;
+  azookey::learning::LearningStore store(temp.File("learning.tsv"),
+                                         &azookey::learning::test::Crypto());
+  const auto typo_path = temp.File("typo.tsv");
+  azookey::learning::TypoLearningStore typo(typo_path, &crypto);
+  const auto now = WallClockEpochSecForTest();
+  ASSERT_EQ(typo.Load(now).mode, azookey::learning::TypoLearningMode::V2);
+
+  azookey::host::EngineConfig cfg;
+  cfg.typo_correction_mode = "suggest";
+  cfg.typo_min_count = 1;
+  cfg.learning_flush_every_n = 100;
+  cfg.learning_flush_interval_sec = 3600;
+  auto engine =
+      MakeEngineWithConverter(MakeConverterWithDictionary({{kCorrect, "今日は"}}), store, cfg);
+  engine->SetTypoStore(&typo);
+  ASSERT_TRUE(engine->ObserveTypo(kWrong, kCorrect, now));
+  ASSERT_TRUE(engine->ObserveTypo(kPendingWrong, kPendingCorrect, now));
+  azookey::learning::TypoLearningStore reloaded(typo_path, &crypto);
+  ASSERT_EQ(reloaded.Load(now).mode, azookey::learning::TypoLearningMode::V2);
+  ASSERT_EQ(reloaded.ReadingPairs().size(), 1u);
+  const auto page = engine->ListLearningEntries(kStore, kWrong, 0, 10);
+  ASSERT_EQ(page.entries.size(), 1u);
+  const auto lookup = [&] {
+    auto result = engine->QueryCandidatesEx(kWrong, "", now, nullptr);
+    return HasCandidateMarked(result.candidates, "typo-correction");
+  };
+  ASSERT_TRUE(lookup());
+
+  crypto.Arm(fail_save);
+  auto deletion = std::async(std::launch::async, [&] {
+    if (operation == TypoDeletion::Reset) {
+      return engine->ResetLearningStore(kStore) == (fail_save
+                                                        ? InferenceEngine::ResetOutcome::SaveFailed
+                                                        : InferenceEngine::ResetOutcome::Reset);
+    }
+    return engine->ForgetLearningEntry(kStore, page.entries.front().id) ==
+           (fail_save ? InferenceEngine::ForgetOutcome::SaveFailed
+                      : InferenceEngine::ForgetOutcome::Forgotten);
+  });
+  if (!crypto.WaitUntilEntered(5s)) {
+    crypto.Release();
+    deletion.wait();
+    FAIL() << "Typo deletion did not reach the persistence barrier";
+  }
+  auto query = std::async(std::launch::async, lookup);
+  const auto query_ready = query.wait_for(2s);
+  auto load = std::async(std::launch::async, [&] { return engine->LoadModelWithResult(); });
+  const auto load_ready = load.wait_for(2s);
+  crypto.Release();
+
+  EXPECT_EQ(query_ready, std::future_status::ready);
+  EXPECT_TRUE(query.get()) << "Lookup during deletion should see the published pair";
+  EXPECT_EQ(load_ready, std::future_status::ready);
+  EXPECT_TRUE(load.get().ok);
+  EXPECT_TRUE(deletion.get());
+  EXPECT_EQ(lookup(), fail_save);
+  ASSERT_EQ(reloaded.Load(now).mode, azookey::learning::TypoLearningMode::V2);
+  EXPECT_EQ(reloaded.LookupReadingPair(kWrong, 1, now).has_value(), fail_save);
+  EXPECT_EQ(reloaded.LookupReadingPair(kPendingWrong, 1, now).has_value(),
+            !fail_save && operation == TypoDeletion::Forget);
+  if (fail_save) {
+    // The model boundary did not save the old DB. A later flush still can.
+    EXPECT_TRUE(engine->FlushLearningStore());
+    ASSERT_EQ(reloaded.Load(now).mode, azookey::learning::TypoLearningMode::V2);
+    EXPECT_EQ(reloaded.ReadingPairs().size(), 2u);
+  }
+}
+
+}  // namespace
+
+TEST(EngineTypoCorrectionTest, ForgetAllowsLookupAndModelLoadDuringSave) {
+  ExpectTypoDeletionAllowsLookup(TypoDeletion::Forget, false);
+}
+
+TEST(EngineTypoCorrectionTest, FailedForgetKeepsThePublishedReadingPair) {
+  ExpectTypoDeletionAllowsLookup(TypoDeletion::Forget, true);
+}
+
+TEST(EngineTypoCorrectionTest, ResetAllowsLookupAndModelLoadDuringSave) {
+  ExpectTypoDeletionAllowsLookup(TypoDeletion::Reset, false);
+}
+
+TEST(EngineTypoCorrectionTest, FailedResetKeepsThePublishedReadingPair) {
+  ExpectTypoDeletionAllowsLookup(TypoDeletion::Reset, true);
+}
+
 // typo-correction-learning-spec section 12.12.2: while writes are suspended
 // the store neither learns nor saves what it learned, and what was observed
 // before waits for the lift. Forgetting and resetting record no input and

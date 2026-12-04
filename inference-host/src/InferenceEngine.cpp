@@ -3455,6 +3455,9 @@ bool InferenceEngine::FlushLearningStore() {
 }
 
 bool InferenceEngine::SaveTypoStoreLocked() {
+  // The detached deletion snapshot includes the pending observations. Writing
+  // the published DB here could overwrite that snapshot before publication.
+  if (typo_deletion_writing_) return true;
   // While writes are suspended the observations wait in memory for the
   // suspension to lift (typo-correction-learning-spec section 12.12.2); the
   // refused write is not a failure.
@@ -3504,8 +3507,8 @@ bool InferenceEngine::FlushTypoStore() {
 }
 
 bool InferenceEngine::TypoSavePendingLocked() const {
-  return typo_store_ && typo_unsaved_observations_ > 0 && !typo_writes_suspended_ &&
-         !typo_store_->save_blocked();
+  return !typo_deletion_writing_ && typo_store_ && typo_unsaved_observations_ > 0 &&
+         !typo_writes_suspended_ && !typo_store_->save_blocked();
 }
 
 void InferenceEngine::ScheduleTypoFlush() {

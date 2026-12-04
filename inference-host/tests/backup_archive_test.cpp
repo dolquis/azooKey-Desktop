@@ -22,6 +22,7 @@
 #define NOMINMAX
 #endif
 #include <Windows.h>
+#include <winioctl.h>
 #else
 #include <sys/stat.h>
 #endif
@@ -193,6 +194,54 @@ bool MakeJunction(const fs::path& link, const fs::path& target) {
   const std::wstring command =
       L"cmd.exe /c mklink /J \"" + link.native() + L"\" \"" + target.native() + L"\" >nul 2>&1";
   return _wsystem(command.c_str()) == 0 && fs::is_directory(link);
+}
+
+// Makes an existing empty directory a junction to `target`, as another process
+// could while the export holds it open. The Win32 error, or ERROR_SUCCESS.
+DWORD SetJunction(const fs::path& directory, const fs::path& target) {
+  struct MountPointBuffer {
+    DWORD ReparseTag;
+    WORD ReparseDataLength;
+    WORD Reserved;
+    WORD SubstituteNameOffset;
+    WORD SubstituteNameLength;
+    WORD PrintNameOffset;
+    WORD PrintNameLength;
+    WCHAR PathBuffer[1];
+  };
+  const HANDLE handle = CreateFileW(
+      directory.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+      nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+  if (handle == INVALID_HANDLE_VALUE) return GetLastError();
+  const std::wstring substitute = L"\\??\\" + target.native();
+  const auto substitute_bytes = static_cast<WORD>(substitute.size() * sizeof(wchar_t));
+  // The substitute name and an empty print name, each followed by a null.
+  const auto data_bytes = static_cast<WORD>(8 + substitute_bytes + 2 * sizeof(wchar_t));
+  std::vector<unsigned char> buffer(8 + data_bytes, 0);
+  auto* mount_point = reinterpret_cast<MountPointBuffer*>(buffer.data());
+  mount_point->ReparseTag = IO_REPARSE_TAG_MOUNT_POINT;
+  mount_point->ReparseDataLength = data_bytes;
+  mount_point->SubstituteNameLength = substitute_bytes;
+  mount_point->PrintNameOffset = static_cast<WORD>(substitute_bytes + sizeof(wchar_t));
+  std::copy(substitute.begin(), substitute.end(), mount_point->PathBuffer);
+  DWORD returned = 0;
+  const bool set =
+      DeviceIoControl(handle, FSCTL_SET_REPARSE_POINT, buffer.data(),
+                      static_cast<DWORD>(buffer.size()), nullptr, 0, &returned, nullptr);
+  const DWORD result = set ? ERROR_SUCCESS : GetLastError();
+  CloseHandle(handle);
+  return result;
+}
+
+bool WriteWithHooks(const fs::path& destination, const azookey::host::detail::ExportHooks& hooks,
+                    BackupError* error) {
+  return azookey::host::detail::WriteBackupArchiveWithHooks(
+      destination, SampleItems(), true, UserKey(), SampleMeta(), nullptr, nullptr, error, hooks);
+}
+
+size_t CountEntries(const fs::path& directory) {
+  return static_cast<size_t>(
+      std::distance(fs::directory_iterator(directory), fs::directory_iterator()));
 }
 #endif
 
@@ -427,8 +476,8 @@ TEST(BackupArchiveTest, RejectsAColonOrAReservedNameInAnyComponent) {
                 BackupError::InvalidPath);
       EXPECT_EQ(ReadError(dir.path() / reserved / "backup.zip"), BackupError::InvalidPath);
       EXPECT_FALSE(azookey::host::IsAcceptableUserDataSourcePath(dir.path() / reserved / "d.txt"));
-      EXPECT_FALSE(azookey::host::IsAcceptableUserDataSourcePath(dir.path() /
-                                                                 fs::path(name + u8" .txt")));
+      EXPECT_FALSE(
+          azookey::host::IsAcceptableUserDataSourcePath(dir.path() / fs::path(name + u8" .txt")));
     }
   }
   // A superscript digit elsewhere, or after another name, is no device.
@@ -501,8 +550,8 @@ TEST(BackupArchiveTest, LocalDriveFinalPathHasADriveLetter) {
   }
 }
 
-// The export writes under the final path without "\\?\" only where dropping
-// it names the same place (learning-data-management-spec section 5).
+// The export refuses a parent directory whose final path names another place
+// without "\\?\" (learning-data-management-spec section 5).
 TEST(BackupArchiveTest, AFinalPathLosesItsPrefixOnlyWhereItStillNamesTheSamePlace) {
   const auto written = [](const wchar_t* final_path) -> std::wstring {
     const auto path = azookey::host::detail::DrivePathOfFinalPath(final_path);
@@ -657,6 +706,107 @@ TEST(BackupArchiveTest, AShareThatCannotBeReachedIsRefusedAsANetworkLocation) {
   EXPECT_TRUE(out.empty());
   EXPECT_EQ(WriteError(remote / "written.zip", SampleItems()), BackupError::InvalidPath);
   fs::remove(remote, ec);  // The link.
+}
+
+TEST(BackupArchiveTest, AFinalPathJoinsANameWithOneSeparator) {
+  const struct {
+    const wchar_t* directory;
+    const wchar_t* joined;
+  } cases[] = {
+      {L"\\\\?\\C:\\a", L"\\\\?\\C:\\a\\b.zip"},
+      {L"\\\\?\\C:\\a\\b c", L"\\\\?\\C:\\a\\b c\\b.zip"},
+      // The root of a drive ends in a separator already.
+      {L"\\\\?\\C:\\", L"\\\\?\\C:\\b.zip"},
+      {L"\\\\?\\z:\\", L"\\\\?\\z:\\b.zip"},
+  };
+  for (const auto& c : cases) {
+    EXPECT_EQ(azookey::host::detail::JoinFinalPath(c.directory, L"b.zip"), c.joined)
+        << fs::path(c.directory).string();
+  }
+}
+
+// An empty parent directory made a junction after it is checked is found
+// before anything is written, and nothing is left where the junction leads
+// (learning-data-management-spec section 5).
+TEST(BackupArchiveTest, AJunctionPutOnTheParentAfterItIsCheckedIsRefused) {
+  TempDir dir;
+  const auto parent = dir.path() / "parent";
+  const auto elsewhere = dir.path() / "elsewhere";
+  fs::create_directories(parent);
+  fs::create_directories(elsewhere);
+  DWORD junction_error = ERROR_SUCCESS;
+  azookey::host::detail::ExportHooks hooks;
+  hooks.before_temporary_file = [&] { junction_error = SetJunction(parent, elsewhere); };
+  bool reached_the_write = false;
+  hooks.after_temporary_file_check = [&] { reached_the_write = true; };
+  BackupError error = BackupError::None;
+  const bool written = WriteWithHooks(parent / "backup.zip", hooks, &error);
+  if (junction_error != ERROR_SUCCESS) {
+    GTEST_SKIP() << "could not make the parent a junction here: error " << junction_error;
+  }
+  EXPECT_FALSE(written);
+  EXPECT_EQ(error, BackupError::InvalidPath) << BackupErrorCode(error);
+  EXPECT_FALSE(reached_the_write);  // Refused before the archive is written.
+  EXPECT_EQ(CountEntries(elsewhere), 0u);
+  fs::remove(parent);  // The junction, not its target.
+}
+
+// Once the temporary file is in the parent directory, the parent can neither
+// be made a junction nor be renamed, and the archive is committed there
+// (learning-data-management-spec section 5).
+TEST(BackupArchiveTest, AParentHoldingTheTemporaryFileCannotBeRedirected) {
+  TempDir dir;
+  const auto parent = dir.path() / "parent";
+  const auto elsewhere = dir.path() / "elsewhere";
+  fs::create_directories(parent);
+  fs::create_directories(elsewhere);
+  DWORD junction_error = ERROR_SUCCESS;
+  bool renamed = true;
+  azookey::host::detail::ExportHooks hooks;
+  hooks.after_temporary_file_check = [&] {
+    junction_error = SetJunction(parent, elsewhere);
+    renamed = MoveFileExW(parent.c_str(), (dir.path() / "moved").c_str(), 0) != 0;
+  };
+  BackupError error = BackupError::Io;
+  ASSERT_TRUE(WriteWithHooks(parent / "backup.zip", hooks, &error)) << BackupErrorCode(error);
+  EXPECT_NE(junction_error, static_cast<DWORD>(ERROR_SUCCESS));
+  EXPECT_FALSE(renamed);
+  EXPECT_TRUE(fs::is_regular_file(fs::symlink_status(parent / "backup.zip")));
+  EXPECT_EQ(CountEntries(parent), 1u);  // No temporary file is left beside it.
+  EXPECT_EQ(CountEntries(elsewhere), 0u);
+}
+
+// A parent directory whose final path is longer than MAX_PATH is written
+// under its "\\?\" form (learning-data-management-spec section 5).
+TEST(BackupArchiveTest, AParentBeyondMaxPathIsWrittenUnderItsFinalPath) {
+  TempDir dir;
+  const fs::path root = L"\\\\?\\" + fs::absolute(dir.path()).native();
+  const fs::path top = root / std::wstring(40, L'd');
+  fs::path deep = top;
+  while (deep.native().size() < MAX_PATH + 40) deep /= std::wstring(40, L'd');
+  std::error_code ec;
+  fs::create_directories(deep, ec);
+  ASSERT_FALSE(ec) << ec.message();
+  const auto junction = dir.path() / "short";
+  fs::create_directory(junction);
+  const DWORD junction_error = SetJunction(junction, deep.native().substr(4));
+  if (junction_error != ERROR_SUCCESS) {
+    fs::remove_all(top, ec);
+    GTEST_SKIP() << "could not make a junction here: error " << junction_error;
+  }
+
+  BackupError error = BackupError::Io;
+  uint64_t size = 0;
+  EXPECT_TRUE(WriteBackupArchive(junction / "backup.zip", SampleItems(), true, UserKey(),
+                                 SampleMeta(), nullptr, &size, &error))
+      << BackupErrorCode(error);
+  EXPECT_EQ(fs::file_size(deep / "backup.zip", ec), size);
+  EXPECT_EQ(CountEntries(deep), 1u);
+  const auto items = ReadBackupArchive(junction / "backup.zip", UserKey(), nullptr, &error);
+  EXPECT_TRUE(items.has_value()) << BackupErrorCode(error);
+  EXPECT_EQ(WriteError(junction / "backup.zip", SampleItems()), BackupError::DestinationExists);
+  fs::remove(junction);  // The junction, not its target.
+  fs::remove_all(top, ec);
 }
 #else
 // A FIFO is refused without blocking on the open.

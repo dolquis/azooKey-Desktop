@@ -1432,6 +1432,9 @@ M48 §6 の `promptPrefixByApp` と同じ段階的廃止ポリシー。
 - M55 の受け入れでは `typo_correction_top5_accuracy` の目標を 40% とする（roadmap M55）。M55 は合格基準 v1
   （`conversion-quality-benchmark-spec.md` §9）の 85% の例外で、85% は M53〜M57 完了時点の目標として残す。残りは別
   Issue（Zenzai の NLL による読みの仮説の順位付け、学習済みストアでの評価）で扱う。
-- 受け入れ構成（`conversion-quality-benchmark-spec.md` §7）の DEV-2150 の採取では、変換し直しの 1 回分が遅延に乗る。
-  typo の p50 / p95 は 32.4 / 67.9 ms（`off` で 10.8 / 22.4 ms）、clean の p50 / p95 は 25.1 / 54.5 ms（`off` で
-  13.4 / 48.9 ms）で、合格基準 v1 の `latency_p95_ms` 50 ms 以下を超える。M55 ではこれを受け入れ、短縮は別 Issue で扱う。
+- 変換し直しは第一候補だけを読むので、Zenzai には 1 候補（単一の beam）を求め、要求の instruction profile を元の変換と
+  同じく渡す。受け入れ構成（`conversion-quality-benchmark-spec.md` §7）の `rank` での DEV-2234 の採取（2 回）では、
+  変換し直しの 1 回分が遅延に乗り、typo の p50 / p95 は 25.0 / 40.7〜42.1 ms、clean の p50 / p95 は 22.1 / 54.1〜54.6 ms
+  だった。変換し直しをしない同じ build では、typo が 13.3〜13.5 / 25.3〜28.4 ms、clean が 15.4〜15.6 / 50.5〜50.7 ms、
+  4 候補を求めた変換し直しでは typo の p95 が 70.6〜73.2 ms だった。typo は合格基準 v1 の `latency_p95_ms` 50 ms 以下に
+  収まる。clean の p95 は、変換し直しをしなくても 50 ms を超えた。

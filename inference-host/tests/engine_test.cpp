@@ -5246,13 +5246,22 @@ TEST(EngineTypoCorrectionTest, TheStrongestTypedWordOfTheFirstSurfaceHoldsTheLea
 }
 
 namespace {
-// Converts the readings of its table and answers any other reading with nothing.
+// What a conversion of a reading asked for.
+struct SeenConversion {
+  uint32_t max_candidates{};
+  std::string instruction_profile;
+};
+
+// Converts the readings of its table and answers any other reading with nothing. `seen`, when
+// given, keeps what the last conversion of each reading asked for.
 class ReadingTableConverter final : public azookey::core::IConverter {
  public:
-  explicit ReadingTableConverter(std::map<std::string, std::string> table)
-      : table_(std::move(table)) {}
-  std::vector<azookey::core::Candidate> Convert(const std::string& kana,
-                                                const azookey::core::ConversionContext&) override {
+  explicit ReadingTableConverter(std::map<std::string, std::string> table,
+                                 std::map<std::string, SeenConversion>* seen = nullptr)
+      : table_(std::move(table)), seen_(seen) {}
+  std::vector<azookey::core::Candidate> Convert(
+      const std::string& kana, const azookey::core::ConversionContext& context) override {
+    if (seen_) (*seen_)[kana] = {context.max_candidates, context.instruction_profile};
     const auto at = table_.find(kana);
     if (at == table_.end()) return {};
     return {{at->second, kana, 1.0, azookey::core::CandidateSource::SystemDictionary, "dict"}};
@@ -5271,6 +5280,7 @@ class ReadingTableConverter final : public azookey::core::IConverter {
 
  private:
   std::map<std::string, std::string> table_;
+  std::map<std::string, SeenConversion>* seen_;
 };
 }  // namespace
 
@@ -5296,6 +5306,27 @@ TEST(EngineTypoCorrectionTest, WithoutAConversionCandidateTheFrontWordIsConverte
   EXPECT_EQ(added.debug_info, "typo-correction");
   EXPECT_EQ(result.candidates[2].debug_info, "typo-correction");
   EXPECT_NE(result.candidates[2].reading, head.reading);
+}
+
+// Section 12.16 (DEV-2234): the reconversion reads only the first candidate, so it asks for one,
+// under the request's instruction profile as the conversion of the typed reading.
+TEST(EngineTypoCorrectionTest, TheReconversionAsksForOneCandidateUnderTheRequestsProfile) {
+  azookey::host::EngineConfig cfg;
+  cfg.typo_correction_mode = "rank";
+  std::map<std::string, SeenConversion> seen;
+  TypoHypothesisEngine f(cfg, std::make_unique<ReadingTableConverter>(
+                                  std::map<std::string, std::string>{{"でんき", "電機製品"},
+                                                                     {"てんぎ", "天儀式"}},
+                                  &seen));
+  f.engine->SetBenchInstructionProfile("formal");
+  const auto result = f.engine->QueryCandidatesEx("てんき", "", kNowBase, nullptr);
+  ASSERT_GE(result.candidates.size(), 2u);
+  const auto& reconverted = result.candidates[0].reading;
+  ASSERT_EQ(seen.count(reconverted), 1u);
+  EXPECT_EQ(seen[reconverted].max_candidates, 1u);
+  EXPECT_EQ(seen[reconverted].instruction_profile, "formal");
+  ASSERT_EQ(seen.count("てんき"), 1u);
+  EXPECT_EQ(seen["てんき"].instruction_profile, "formal");
 }
 
 // Section 12.16 (DEV-2235): the result's decode statistics are the conversion's of the reading

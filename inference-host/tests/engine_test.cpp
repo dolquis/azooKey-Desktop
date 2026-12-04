@@ -4713,6 +4713,36 @@ TEST(TypoCorrectionPolicyTest, PlacementFollowsTheModeAndSkipsShownSurfaces) {
   EXPECT_EQ(surfaces(none), (std::vector<std::string>{"伝記", "電気", "転機"}));
 }
 
+// Section 12.16 (DEV-2235): the placement names the frame's first word, the word the
+// reconversion reads. It follows the first candidate and a lead, and without a first candidate
+// it is the front (after a lead). A lead alone, or no word placed, makes no frame.
+TEST(TypoCorrectionPolicyTest, PlacementReturnsWhereTheFrameStarts) {
+  using azookey::host::TypoCorrectionMode;
+  azookey::host::TypoHypothesisEvidence general;
+  general.reading_similarity = 2.0 / 3.0;
+  auto strong = general;
+  strong.confidence = 0.92;
+  strong.pattern = azookey::host::TypoPatternHistory{3, 0};
+  const std::vector<azookey::host::TypoHypothesisWord> words = {
+      {{"電気", "でんき", 1.0}, general}, {{"伝記", "でんき", 1.0}, strong}};
+  const std::vector<azookey::core::Candidate> converted = {{"天気", "てんき", 3.0}};
+  const azookey::host::TypoGuards guards;
+  const auto place = [&](std::vector<azookey::core::Candidate> candidates, TypoCorrectionMode mode,
+                         size_t max_words, bool suggestions_only = false) {
+    return azookey::host::PlaceTypoHypothesisWords(candidates, words, mode, 0.0, guards, max_words,
+                                                   suggestions_only);
+  };
+  EXPECT_EQ(place(converted, TypoCorrectionMode::Rank, 2), std::optional<size_t>(1));
+  EXPECT_EQ(place(converted, TypoCorrectionMode::Aggressive, 2), std::optional<size_t>(2));
+  EXPECT_EQ(place({}, TypoCorrectionMode::Rank, 2), std::optional<size_t>(0));
+  EXPECT_EQ(place({}, TypoCorrectionMode::Aggressive, 2), std::optional<size_t>(1));
+  // 伝記 leads and fills the one place: no frame.
+  EXPECT_EQ(place({}, TypoCorrectionMode::Aggressive, 1), std::nullopt);
+  EXPECT_EQ(place(converted, TypoCorrectionMode::Suggest, 2), std::nullopt);
+  EXPECT_EQ(place({}, TypoCorrectionMode::Aggressive, 2, true), std::nullopt);
+  EXPECT_EQ(place(converted, TypoCorrectionMode::Aggressive, 2, true), std::optional<size_t>(1));
+}
+
 TEST(TypoCorrectionPolicyTest, SuggestionsOnlyRequiresAnAnchorAndLabelsEveryWord) {
   const azookey::host::TypoGuards guards;
   azookey::host::TypoHypothesisEvidence strong;
@@ -4747,10 +4777,13 @@ struct TypoHypothesisEngine {
       const azookey::host::EngineConfig& cfg,
       const std::vector<std::pair<std::string, std::string>>& converter_words = {{"てんき",
                                                                                   "天気"}})
+      : TypoHypothesisEngine(cfg, MakeConverterWithDictionary(converter_words)) {}
+  TypoHypothesisEngine(const azookey::host::EngineConfig& cfg,
+                       std::unique_ptr<azookey::core::IConverter> converter)
       : store(temp.File("learning.tsv"), &azookey::learning::test::Crypto()),
         typo(temp.File("typo.tsv"), &azookey::learning::test::Crypto()),
         dictionary(temp.File("user.json"), &azookey::learning::test::Crypto()),
-        engine(MakeEngineWithConverter(MakeConverterWithDictionary(converter_words), store, cfg)) {
+        engine(MakeEngineWithConverter(std::move(converter), store, cfg)) {
     EXPECT_EQ(typo.Load(kNowBase).mode, azookey::learning::TypoLearningMode::V2);
     EXPECT_TRUE(dictionary.Load());
     engine->SetUserDictionary(&dictionary);
@@ -5210,6 +5243,59 @@ TEST(EngineTypoCorrectionTest, TheStrongestTypedWordOfTheFirstSurfaceHoldsTheLea
   const auto result = f.engine->QueryCandidatesEx("てんき", "", kNowBase, nullptr);
   ASSERT_FALSE(result.candidates.empty());
   EXPECT_EQ(result.candidates.front().surface, "天気");
+}
+
+namespace {
+// Converts the readings of its table and answers any other reading with nothing.
+class ReadingTableConverter final : public azookey::core::IConverter {
+ public:
+  explicit ReadingTableConverter(std::map<std::string, std::string> table)
+      : table_(std::move(table)) {}
+  std::vector<azookey::core::Candidate> Convert(const std::string& kana,
+                                                const azookey::core::ConversionContext&) override {
+    const auto at = table_.find(kana);
+    if (at == table_.end()) return {};
+    return {{at->second, kana, 1.0, azookey::core::CandidateSource::SystemDictionary, "dict"}};
+  }
+  std::vector<azookey::core::Candidate> PredictNext(
+      const std::string&, const azookey::core::ConversionContext&) override {
+    return {};
+  }
+  std::vector<azookey::core::Candidate> Correct(const std::string&,
+                                                const azookey::core::CorrectionHint&,
+                                                const azookey::core::ConversionContext&) override {
+    return {};
+  }
+  void Commit(const azookey::core::Candidate&, const azookey::core::ConversionContext&) override {}
+  void Learn(const std::string&, const std::string&) override {}
+
+ private:
+  std::map<std::string, std::string> table_;
+};
+}  // namespace
+
+// Section 12.16 (DEV-2235): without a candidate of the conversion the frame starts at the front,
+// and its first word there is the one converted again.
+TEST(EngineTypoCorrectionTest, WithoutAConversionCandidateTheFrontWordIsConvertedAgain) {
+  azookey::host::EngineConfig cfg;
+  const std::map<std::string, std::string> table = {{"でんき", "電機製品"}, {"てんぎ", "天儀式"}};
+  cfg.typo_correction_mode = "off";
+  {
+    TypoHypothesisEngine f(cfg, std::make_unique<ReadingTableConverter>(table));
+    ASSERT_TRUE(f.engine->QueryCandidatesEx("てんき", "", kNowBase, nullptr).candidates.empty());
+  }
+  cfg.typo_correction_mode = "rank";
+  TypoHypothesisEngine f(cfg, std::make_unique<ReadingTableConverter>(table));
+  const auto result = f.engine->QueryCandidatesEx("てんき", "", kNowBase, nullptr);
+  ASSERT_EQ(result.candidates.size(), 3u);
+  const auto& added = result.candidates[0];
+  const auto& head = result.candidates[1];
+  EXPECT_EQ(head.surface, head.reading == "でんき" ? "電気" : "転義");
+  EXPECT_EQ(added.surface, head.reading == "でんき" ? "電機製品" : "天儀式");
+  EXPECT_EQ(added.reading, head.reading);
+  EXPECT_EQ(added.debug_info, "typo-correction");
+  EXPECT_EQ(result.candidates[2].debug_info, "typo-correction");
+  EXPECT_NE(result.candidates[2].reading, head.reading);
 }
 
 // ---- M36-A: new word mining ----

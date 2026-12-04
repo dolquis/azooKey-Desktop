@@ -113,13 +113,14 @@ bool TypoHypothesisMayLead(const TypoHypothesisEvidence& evidence, double top1_s
          NetReject(evidence) == 0 && top1_strength < kTypoStrongTop1;
 }
 
-void PlaceTypoHypothesisWords(std::vector<core::Candidate>& candidates,
-                              std::vector<TypoHypothesisWord> words, TypoCorrectionMode mode,
-                              double top1_strength, const TypoGuards& guards, size_t max_words,
-                              bool suggestions_only) {
+std::optional<size_t> PlaceTypoHypothesisWords(std::vector<core::Candidate>& candidates,
+                                               std::vector<TypoHypothesisWord> words,
+                                               TypoCorrectionMode mode, double top1_strength,
+                                               const TypoGuards& guards, size_t max_words,
+                                               bool suggestions_only) {
   if (max_words == 0 || words.empty() || (suggestions_only && candidates.empty()) ||
       (mode != TypoCorrectionMode::Rank && mode != TypoCorrectionMode::Aggressive))
-    return;
+    return std::nullopt;
   std::vector<std::pair<double, size_t>> order;
   order.reserve(words.size());
   for (size_t i = 0; i < words.size(); ++i)
@@ -156,8 +157,10 @@ void PlaceTypoHypothesisWords(std::vector<core::Candidate>& candidates,
   const size_t at = (std::min)(candidates.size(), static_cast<size_t>(lead ? 2 : 1));
   if (at > 0)
     for (auto& word : frame) word.score = candidates[at - 1].score;
+  const bool placed = !frame.empty();
   candidates.insert(candidates.begin() + static_cast<std::ptrdiff_t>(at),
                     std::make_move_iterator(frame.begin()), std::make_move_iterator(frame.end()));
+  return placed ? std::optional<size_t>(at) : std::nullopt;
 }
 
 std::optional<TypoPatternPair> AbstractCorrectionEdits(

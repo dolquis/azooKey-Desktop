@@ -93,11 +93,14 @@ struct TypoHypothesisWord {
 // goes first instead, unlabelled. `suggestions_only` labels every word and requires a first
 // candidate to place the frame after. A surface already in `candidates` is skipped. A placed word
 // takes the score of the candidate it follows (the lead, that of the one it displaces), so a list
-// in score order stays in score order.
-void PlaceTypoHypothesisWords(std::vector<core::Candidate>& candidates,
-                              std::vector<TypoHypothesisWord> words, TypoCorrectionMode mode,
-                              double top1_strength, const TypoGuards& guards, size_t max_words,
-                              bool suggestions_only = false);
+// in score order stays in score order. Returns the index of the frame's first word (the first
+// placed word that is not the lead), or nullopt when no such word was placed. Without a first
+// candidate the frame starts at the front (after the lead, if any).
+std::optional<size_t> PlaceTypoHypothesisWords(std::vector<core::Candidate>& candidates,
+                                               std::vector<TypoHypothesisWord> words,
+                                               TypoCorrectionMode mode, double top1_strength,
+                                               const TypoGuards& guards, size_t max_words,
+                                               bool suggestions_only = false);
 
 // The section 12.12.1 observed_pattern and intended_pattern of a hypothesis's edits; nullopt when
 // learning::AbstractTypoEdits refuses them.

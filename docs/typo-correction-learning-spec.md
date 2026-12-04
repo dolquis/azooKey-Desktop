@@ -429,7 +429,7 @@ Host の注入点は、§12.8 の `typo_patterns` を `typo_type` と 2 つの�
 
 observed の読みが `LEN_MIN`（§12.16）以下のとき、読みか `raw_keys` が 64 コードポイントを超えるとき（§6）、
 どちらかが §12.12.1 の文字集合の外の文字を含むときは、仮説を作らない。
-仮説は打った読み全体に対して作り、文節ごとには作らない。長い入力の扱いと見直す条件は §12.16 の
+仮説は要求の読み全体（`QueryBatchConversion` では chunk の読み全体。§12.7）に対して作る。長い入力の扱いと見直す条件は §12.16 の
 `HYP_MAX_READING` / `HYP_MAX_KEYS` の注記にある。
 
 #### 12.4.2 Keyboard Adjacency Model
@@ -633,7 +633,8 @@ v1 の `auto_replace` モードは v2 の `aggressive` 相当として読み替�
 
 `rank` と `aggressive` は、仮説の語（§12.4.4）を、§12.10 の `typo_score` の順（`QueryCandidates` で Zenzai の NLL による
 並べ替えが有効なときはその順。`docs/neural-reranker-nll-spec.md` §B13）に第一候補の直後へ最大 `maxReadingHypotheses` 件置く。
-`aggressive` で §12.11 の全ガードを満たす語は、その前の第一候補に置く。
+`aggressive` で §12.11 の全ガードを満たす語（`typo_score` の順で最初のもの。NLL による並べ替えの前に選ぶ）は、その前の
+第一候補に置く。
 このときも `corrected_reading`（§5-3）は返さず、候補の reading を仮説の読みとする。TIP の preedit は打った読みのまま残る。
 warm-up を満たし confidence が `minConfidenceForRanking` 以上の個人パターンの語は通常候補として示し、それ以外の語には
 「もしかして: <読み>」を付ける。v1 の読みの組の候補（§5-2）は、`suggest` と `rank` でこれらより前の先頭に置き、
@@ -1064,9 +1065,9 @@ confidence = clamp(raw_conf, min_confidence, max_confidence)
   記録したときはそのパターンを持ち、ほかに要求の `observation_id` を持つ。
 - 同じ接続の確定の観測のたびに作り直す。下の条件 1 を欠く観測では空にする。作り直す前の記録（1 つ前の記録）は、`undo` の
   照合にだけ、さらに次の確定の観測まで残す。確定の取り消しの後の選び直し（`docs/commit-undo-spec.md` §7）では、TIP が選び
-  直した確定の観測を `undo` より先に送るためである。時間では失効させない。TIP の忘却と即 Backspace の `undo` は、直前の
-  確定だけを指す（`docs/legacy-parity-spec.md` §7.2）。
-- 次の 2 つで使い、使った語は記録から除く。
+  直した確定の観測を `undo` より先に送るためである。時間では失効させない。TIP の忘却（`docs/legacy-parity-spec.md` §7.2）と
+  即 Backspace の `undo`（`docs/user-learning-enhancement-spec.md` §4.1）は、直前の確定だけを指す。
+- 次の 2 つで使う。照合は直近の記録から先に行う。
   - `CommitCorrection` の `undo` で、`rejected_surface` が記録（直近か 1 つ前）の語の表層と、`reading` が語の打った読みと
     一致するとき。`reconvert` で、`target_observation_id` が直近の記録の `observation_id` と、`rejected_surface` が語の
     表層と一致するとき。`reconvert` は直前の確定に限らずどの文字列にも掛けられ、`target_observation_id` は露出トレースが
@@ -1076,9 +1077,13 @@ confidence = clamp(raw_conf, min_confidence, max_confidence)
     照合した語に採用を記録していれば R2 を 1 件記録する。ただし 1 つ前の記録と照合し、それを置き換えた確定の観測が
     同じパターンに R1 を記録していたときは記録しない（1 回の選び直しで拒否は 1 件）。どちらでも、`correction_reject` は
     補正後の読みの行に入れる（下記）。
+    照合した語は記録から除かず、照合済みの印を付けて、以後の `CommitCorrection` では照合しない。忘却の照合には残す。
+    即 Backspace の `undo` の後も、TIP は直前の確定の組を保持し、その組で忘却を送るためである（`docs/legacy-parity-spec.md`
+    §7.2）。
   - 同じ接続の `ForgetLearningEntry`（読みと表層を指す形）が直近の記録の語の打った読みと表層に一致するとき。Host は
-    補正後の読みと表層の `LearningStore` の行を忘れる。TIP は打った読みで忘却を送るので、読み替えないと補正後の読みの行が
-    残る。露出トレースの削除（`docs/learning-data-management-spec.md` §4.2）は送られた組のまま照らす。typo ストアの
+    補正後の読みと表層で、`LearningStore` の行、M7 ファイルの行、変換器の確定履歴を忘れる（`docs/learning-data-management-spec.md`
+    §4.2 の組の忘却が消すもののうち、露出トレースを除いたもの）。TIP は打った読みで忘却を送るので、読み替えないと補正後の
+    読みの行と確定履歴が残る。露出トレースの削除は送られた組のまま照らす。照合した語は記録から除く。typo ストアの
     パターンの採用は残す（パターンは語の学習ではなく、消すのは §12.8 の忘却である）。
 
 控えと記録の扱い:
@@ -1092,6 +1097,9 @@ confidence = clamp(raw_conf, min_confidence, max_confidence)
   観測を送らないので、記録を置き換える契機だけでは打った読みがメモリに残り続けるためである。
 - 控えに無い確定（失効した、あふれた、控えを作れなかった）は、補正の語の確定として扱わない。記録せず、通常の学習は
   打った読みで入れる（既知の制約）。
+- TIP が `target_observation_id` を付けるのは、露出トレース（`reranker.exposureTraceEnabled`。既定は無効、
+  `docs/neural-reranker-spec.md` §8）が有効で、描画した候補窓から選んだ、文節に分かれない確定だけである。既定の設定では
+  `reconvert` を照合しないので、R2 は `undo` で取り消したときだけ記録する（既知の制約）。
 - 照合は `observation_id` の重複の判定（`docs/user-learning-enhancement-spec.md` §4.1）の後に行い、再送された観測では
   記録しない。
 
@@ -1505,7 +1513,7 @@ M48 §6 の `promptPrefixByApp` と同じ段階的廃止ポリシー。
 | `personal_cost_reduction`（§12.4.1） | 0.5 | `0 <= personal_cost_reduction <= 1` | top5 accuracy（rank） |
 | `HYP_MAX_READING` / `HYP_MAX_KEYS`（§12.4） | 10 / 20 | `HYP_MAX_READING > LEN_MIN`。読みがこのコードポイント数を、または `raw_keys` がこのキー数を超えると、`rank` / `aggressive` でも仮説を作らず v1 の読みの組だけを引く。設定キーではない | 候補表示の p95 と top5 accuracy（rank） |
 | `HYP_NLL_ENABLED`（§12.7、`docs/neural-reranker-nll-spec.md` §B13） | 無効 | 設定キーではなく、`reranker.nllRerankEnabled` に連動させない。計測で目標に届いたときだけ有効にする | top5 accuracy（rank）、FP 率（rank）、overcorrection 率（aggressive）、候補表示の p95 |
-| `HYP_NLL_TOP_N`（同） | 3（提案） | `1 <= HYP_NLL_TOP_N <= 16`（`nllTopK` と同じ範囲） | top5 accuracy（rank）、候補表示の p95 |
+| `HYP_NLL_TOP_N`（同） | 8（提案） | `1 <= HYP_NLL_TOP_N <= 16`（`nllTopK` と同じ範囲）。既定の `maxReadingHypotheses` より大きくとる | top5 accuracy（rank）、候補表示の p95 |
 | `HYP_NLL_BUDGET_MS`（同） | 30（提案） | 5〜60（`nllBudgetMs` と同じ範囲）。超えたら全か無かで `typo_score` の順に戻す | 候補表示の p95 |
 
 - **受け入れ判定に用いる指標**: `typo_correction_top5_accuracy`（rank）/

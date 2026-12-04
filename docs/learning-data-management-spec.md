@@ -341,7 +341,7 @@ counts のキーは archive の item 名（§5.1）である。
     いずれも `BackupErrorCode` の名前で、`bad_item` と `store_unavailable` を含む。
 - `ForgetLearningEntry` は、`id` か、`reading` と `surface` の組のどちらか一方を受ける。
   組の形は TIP の Ctrl+Shift+Backspace（`legacy-parity-spec.md` §7.2）が使い、`store` は `learning`（かなのチャネル）に限る。
-  補正の語の確定を打った読みで指す組は、Host が補正後の読みの組に読み替える（`docs/typo-correction-learning-spec.md` §12.9.1）。
+  補正の語の確定を打った読みで指す組は、Host が露出トレースを除いて補正後の読みの組に読み替える（`docs/typo-correction-learning-spec.md` §12.9.1）。
   一致する項目が無いときは `ok = true`、`removed = false` を返す。
 - export の応答は `manifest` の代わりに `encrypted` と `items`（`name`、`file`、`count`、`sha256`）を返す。
 - Host は Handshake の capabilities に `learning_data_management` を載せる。ユーザー辞書の品詞とテキスト形式の辞書の

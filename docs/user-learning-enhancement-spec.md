@@ -313,7 +313,9 @@ Host は `CommitObservation` と同じ判定（Handshake の `secure_flag`、要
 照合した訂正）では、`rejected_surface` の `correction_reject` を、要求の `reading` によらず補正後の読みの行に記録する。
 補正の語の確定は §4 の表のとおり補正後の読みの行にあるためである。この行は `typo_accept` と `correction_reject` で
 `accept_count` と `reject_count` が 1 ずつ増えるので、§6.2 の `net_reject` は確定の前と変わらない。weight は確定で
-`+0.25`、取り消しで `-alpha`（0 で止める）動くので、取り消しの後は確定の前より下がる。
+`+0.25`、取り消しで `-alpha`（0 で止める）動くので、alpha が 0.25 より大きいとき（既定の 0.8 を含む）、取り消しの後の
+weight は確定の前を上回らない。確定で新しく作られた行は weight 0 になり、拒否と受け入れの回数が等しいので §3.1.1 の
+GC の除外に当たらず、GC で消える。
 
 ### 4.2 訂正の学習の呼び出し元
 

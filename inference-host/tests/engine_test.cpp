@@ -4723,8 +4723,8 @@ TEST(TypoCorrectionPolicyTest, PlacementReturnsWhereTheFrameStarts) {
   auto strong = general;
   strong.confidence = 0.92;
   strong.pattern = azookey::host::TypoPatternHistory{3, 0};
-  const std::vector<azookey::host::TypoHypothesisWord> words = {
-      {{"電気", "でんき", 1.0}, general}, {{"伝記", "でんき", 1.0}, strong}};
+  const std::vector<azookey::host::TypoHypothesisWord> words = {{{"電気", "でんき", 1.0}, general},
+                                                                {{"伝記", "でんき", 1.0}, strong}};
   const std::vector<azookey::core::Candidate> converted = {{"天気", "てんき", 3.0}};
   const azookey::host::TypoGuards guards;
   const auto place = [&](std::vector<azookey::core::Candidate> candidates, TypoCorrectionMode mode,
@@ -5314,10 +5314,10 @@ TEST(EngineTypoCorrectionTest, TheReconversionAsksForOneCandidateUnderTheRequest
   azookey::host::EngineConfig cfg;
   cfg.typo_correction_mode = "rank";
   std::map<std::string, SeenConversion> seen;
-  TypoHypothesisEngine f(cfg, std::make_unique<ReadingTableConverter>(
-                                  std::map<std::string, std::string>{{"でんき", "電機製品"},
-                                                                     {"てんぎ", "天儀式"}},
-                                  &seen));
+  TypoHypothesisEngine f(
+      cfg,
+      std::make_unique<ReadingTableConverter>(
+          std::map<std::string, std::string>{{"でんき", "電機製品"}, {"てんぎ", "天儀式"}}, &seen));
   f.engine->SetBenchInstructionProfile("formal");
   const auto result = f.engine->QueryCandidatesEx("てんき", "", kNowBase, nullptr);
   ASSERT_GE(result.candidates.size(), 2u);
@@ -5393,9 +5393,8 @@ TEST(EngineTypoCorrectionTest, AReconversionZenzaiAnswersWithItsFallbackLeavesTh
                           [](const azookey::core::Candidate& c) {
                             return c.debug_info == "typo-correction" && c.surface == "中短";
                           }));
-  EXPECT_TRUE(std::none_of(
-      result.candidates.begin(), result.candidates.end(),
-      [](const azookey::core::Candidate& c) { return c.surface == "注単"; }));
+  EXPECT_TRUE(std::none_of(result.candidates.begin(), result.candidates.end(),
+                           [](const azookey::core::Candidate& c) { return c.surface == "注単"; }));
   std::remove(model_path.c_str());
 }
 

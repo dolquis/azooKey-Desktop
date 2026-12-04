@@ -2791,8 +2791,7 @@ InferenceEngine::CandidatesResult InferenceEngine::QueryCandidatesExImpl(
       if (!result.empty())
         for (size_t i = 0; i < typed_words.size(); ++i)
           if (typed_words[i] == result.front().surface)
-            top1_strength =
-                (std::max)(top1_strength, TypoDictionaryHitScore(typed_word_scores[i]));
+            top1_strength = (std::max)(top1_strength, TypoDictionaryHitScore(typed_word_scores[i]));
       std::vector<TypoHypothesisWord> words;
       {
         std::lock_guard<std::mutex> lock(state_mutex_);

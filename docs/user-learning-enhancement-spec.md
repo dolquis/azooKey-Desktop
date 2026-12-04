@@ -226,9 +226,16 @@ Host は以下のイベントを `LearningStore::ObserveEvent` で記録する�
 | 即 Backspace（確定の直後に Backspace で消す） | 直前候補の `correction_reject` | `-alpha`（0 で止める） | `reject_count += 1` |
 | 確定の取り消し（Ctrl+Backspace）の後の選び直し（M69、`docs/commit-undo-spec.md` §7） | 取り消した確定の観測の表層の `correction_reject` | `-alpha`（0 で止める） | `reject_count += 1` |
 | 再変換（`recommit`） | 変更前の `correction_reject` と変更後の `correction_accept` | `-alpha` / `+alpha` | `reject_count` / `commit_count` と `accept_count` |
-| typo 補正候補の採用（M55） | `typo_accept` | `+0.25` | `commit_count` と `accept_count` |
-| typo 補正候補の拒否（M55） | `typo_reject` | `-0.45`（0 で止める） | `reject_count += 1` |
+| typo 補正候補の採用（M55。補正の語の確定） | 補正後の読みの行に `typo_accept`（`commit` の代わり） | `+0.25` | `commit_count` と `accept_count` |
+| typo 補正候補の拒否（M55） | `typo_reject`（M55 の経路は記録しない。下記） | `-0.45`（0 で止める） | `reject_count += 1` |
 | アプリ別確定 | 上記の各 event を `app_name` の行に記録 | — | — |
+
+補正の語の確定（`docs/typo-correction-learning-spec.md` §12.9.1 で補正の語の控えと照合できた確定。文節の確定では文節ごと）は、
+打った読み（要求または文節の `reading`）ではなく補正後の読み（`chosen` の読み）の行に `typo_accept` を記録し、変換器の
+確定履歴と新語の候補にも補正後の読みで渡す。これは同節の記録の条件 1 だけを求め、条件 2〜4（typo の学習の設定とストアの状態）によらない。
+補正の拒否（同 §12.9.1 の R1・R2）は語の否定ではないので `typo_reject` を記録せず、typo の学習ストアのパターンにだけ
+記録する。TIP の忘却（`ForgetLearningEntry` の読みと表層を指す形）が補正の語の確定を打った読みで指すときは、Host が
+同 §12.9.1 の記録で補正後の読みの行に読み替える。
 
 ユーザー辞書登録は `LearningStore` に記録しない。登録語は辞書層の優先度（M9）で
 候補の最上位に出る。どの event も `last_updated_epoch_sec`、`event_type`、
@@ -302,6 +309,14 @@ Host は `CommitObservation` と同じ判定（Handshake の `secure_flag`、要
 - `reconvert`: `selected_surface` の `correction_accept` と `rejected_surface` の
   `correction_reject` を記録し、`selected_surface` を確定として変換器へ渡す。
 
+補正の語の確定を取り消した訂正（`docs/typo-correction-learning-spec.md` §12.9.1 の補正後の読みで学習した確定の記録と
+照合した訂正）では、`rejected_surface` の `correction_reject` を、要求の `reading` によらず補正後の読みの行に記録する。
+補正の語の確定は §4 の表のとおり補正後の読みの行にあるためである。この行は `typo_accept` と `correction_reject` で
+`accept_count` と `reject_count` が 1 ずつ増えるので、§6.2 の `net_reject` は確定の前と変わらない。weight は確定で
+`+0.25`、取り消しで `-alpha`（0 で止める）動くので、alpha が 0.25 より大きいとき（既定の 0.8 を含む）、取り消しの後の
+weight は確定の前を上回らない。確定で新しく作られた行は weight 0 になり、拒否と受け入れの回数が等しいので §3.1.1 の
+GC の除外に当たらず、GC で消える。
+
 ### 4.2 訂正の学習の呼び出し元
 
 訂正は、`CommitCorrection`（§4.1）が `correction_accept` / `correction_reject` として記録する。反映は §6.2 の
@@ -374,7 +389,8 @@ half_life への対応は `HalfLifeDaysForCategoryMask` が持ち、M53 の obso
 | それ以外（`general` と不明） | 30 日 |
 
 `event_type` が `typo_accept` / `typo_reject` の行は打ち間違えパターンとして扱い、
-category の half_life と 60 日の長い方を使う。一時的な話題語（14 日）に対応する
+category の half_life と 60 日の長い方を使う。M55 の `typo_accept` の行は、補正の語を補正後の読みで確定した語の行
+である（§4）。打ち間違えの癖で入力した語として、同じく長い方を使う。一時的な話題語（14 日）に対応する
 category は現在の M53 の表に無く、値だけを予約する。
 
 本番の減衰は M52 の校正が済むまで M7 の `exp(-0.15 × days)` のままとする

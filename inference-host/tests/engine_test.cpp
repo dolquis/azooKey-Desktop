@@ -5188,6 +5188,30 @@ TEST(EngineTypoCorrectionTest, TheTypedWordsScoreGradesActivationAndTheLead) {
   }
 }
 
+// Section 12.10 (DEV-2235): s1_strength is the strongest of the typed reading's words that write
+// the first candidate. A weak user word listed before a strong mined word of the same surface
+// does not let a confident pattern lead.
+TEST(EngineTypoCorrectionTest, TheStrongestTypedWordOfTheFirstSurfaceHoldsTheLead) {
+  ScopedTempDirectory auto_temp;
+  azookey::learning::AutoWordStore auto_words(auto_temp.File("auto_words.tsv"),
+                                              &azookey::learning::test::Crypto());
+  ASSERT_TRUE(auto_words.Observe("天気", "てんき", kNowBase, 1, true));
+  azookey::host::EngineConfig cfg;
+  cfg.typo_correction_mode = "aggressive";
+  cfg.auto_word_default_score = 1.5;
+  TypoHypothesisEngine f(cfg);
+  f.engine->SetAutoWordStore(&auto_words);
+  azookey::learning::UserWord tenki;
+  tenki.word = "天気";
+  tenki.ruby = "てんき";
+  tenki.value = 0.3;
+  ASSERT_TRUE(f.engine->AddUserWord(tenki));
+  LearnDenki(f, 8);
+  const auto result = f.engine->QueryCandidatesEx("てんき", "", kNowBase, nullptr);
+  ASSERT_FALSE(result.candidates.empty());
+  EXPECT_EQ(result.candidates.front().surface, "天気");
+}
+
 // ---- M36-A: new word mining ----
 
 TEST(EngineAutoWordMiningTest, RepeatedCommitsOfAnUnknownWordAccumulateAsPending) {

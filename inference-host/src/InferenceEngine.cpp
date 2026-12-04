@@ -2780,13 +2780,14 @@ InferenceEngine::CandidatesResult InferenceEngine::QueryCandidatesExImpl(
         options.personalized = &*lookup;
       }
       const auto hypotheses = correction::GenerateReadingHypotheses({kana, raw_keys}, options);
+      // The strongest of the typed reading's words that share the first candidate's surface (a
+      // dictionary word, the user's and a mined one may all write it).
       double top1_strength = 0.0;
-      if (!result.empty()) {
-        const auto at = std::find(typed_words.begin(), typed_words.end(), result.front().surface);
-        if (at != typed_words.end())
-          top1_strength = TypoDictionaryHitScore(
-              typed_word_scores[static_cast<size_t>(at - typed_words.begin())]);
-      }
+      if (!result.empty())
+        for (size_t i = 0; i < typed_words.size(); ++i)
+          if (typed_words[i] == result.front().surface)
+            top1_strength =
+                (std::max)(top1_strength, TypoDictionaryHitScore(typed_word_scores[i]));
       std::vector<TypoHypothesisWord> words;
       {
         std::lock_guard<std::mutex> lock(state_mutex_);

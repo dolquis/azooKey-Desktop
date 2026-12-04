@@ -133,6 +133,9 @@ jobs:
       - name: Test the skill impact gate
         run: python3 scripts/tests/test_check_skill_impact.py
 
+      - name: Test ModernBERT model script
+        run: python3 scripts/tests/test_modernbert_model.py
+
   docs-impact:
     name: docs-impact
     # PR 本文を読むので pull_request だけで走らせる。Dependabot の PR は本文がテンプレートに

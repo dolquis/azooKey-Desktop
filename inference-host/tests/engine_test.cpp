@@ -5298,6 +5298,42 @@ TEST(EngineTypoCorrectionTest, WithoutAConversionCandidateTheFrontWordIsConverte
   EXPECT_NE(result.candidates[2].reading, head.reading);
 }
 
+// Section 12.16 (DEV-2235): the result's decode statistics are the conversion's of the reading
+// itself (here the mock's deadline cut-off of ちゅうだん), not those of the frame's reconversion
+// of ちゅうたん, which replace the engine's last decode statistics.
+TEST(EngineTypoCorrectionTest, TheResultKeepsTheConversionsDecodeStatsOverTheReconversions) {
+  if (ProbeOnlyGgufUnsupportedWithRealLlama()) {
+    GTEST_SKIP() << "The minimal GGUF fixture is probe-only; real llama.cpp "
+                    "loads require a full model fixture.";
+  }
+  azookey::host::EngineConfig cfg;
+  cfg.typo_correction_mode = "rank";
+  TypoHypothesisEngine f(cfg);
+  azookey::learning::UserWord chutan;
+  chutan.word = "中短";
+  chutan.ruby = "ちゅうたん";
+  ASSERT_TRUE(f.engine->AddUserWord(chutan));
+  const std::string model_path = TempPath("azookey_typo_reconversion_stats_zenzai.gguf");
+  std::remove(model_path.c_str());
+  WriteMinimalGguf(model_path);
+  azookey::host::ModelLoadOptions options;
+  options.path = model_path;
+  EnableMockZenzaiCandidatesForTests(options);
+  ASSERT_TRUE(f.engine->LoadModelWithResult(options).ok);
+
+  const auto result = f.engine->QueryCandidatesEx("ちゅうだん", "", kNowBase, nullptr);
+  EXPECT_TRUE(std::any_of(result.candidates.begin(), result.candidates.end(),
+                          [](const azookey::core::Candidate& c) {
+                            return c.debug_info == "typo-correction" && c.reading == "ちゅうたん";
+                          }));
+  EXPECT_TRUE(result.model_deadline_exceeded);
+  ASSERT_TRUE(result.model_decode_stats.has_value());
+  EXPECT_TRUE(result.model_decode_stats->deadline_exceeded);
+  const auto reconverted = f.engine->last_zenzai_decode_stats();
+  EXPECT_FALSE(reconverted.has_value() && reconverted->deadline_exceeded);
+  std::remove(model_path.c_str());
+}
+
 // ---- M36-A: new word mining ----
 
 TEST(EngineAutoWordMiningTest, RepeatedCommitsOfAnUnknownWordAccumulateAsPending) {

@@ -546,6 +546,11 @@ class InferenceEngine {
     // MixedConversionOptions::deadline): its candidates are best-so-far or the
     // fallback's (M63-B section 10 leaves such a conversion out).
     bool model_deadline_exceeded{false};
+    // The Zenzai decode statistics of the conversion of the reading itself, taken before a later
+    // conversion of the same request (the typo-correction-learning-spec section 12.16
+    // reconversion, the M35 suggestion) replaces the converter's last ones. nullopt without the
+    // model converter or when the converter kept none.
+    std::optional<ZenzaiDecodeStats> model_decode_stats;
     std::vector<ExposureFeature> exposure_features;
   };
 

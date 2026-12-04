@@ -206,19 +206,22 @@ struct FirstClauseSample {
 };
 
 // One line per query, so latency quantiles can exclude deadline cut-offs
-// (docs/zenzai-inference-spec.md section 8.1) and unfinished generations can be counted. Taken
-// right after the query, before another request replaces the engine's last decode stats.
+// (docs/zenzai-inference-spec.md section 8.1) and unfinished generations can be counted. The
+// decode stats are those of the conversion of the input itself, not of a reconversion the same
+// query ran (typo-correction-learning-spec section 12.16). Taken right after the query, before
+// another request replaces the engine's last error.
 azookey::ipc::json::Object DecodeStatsLine(
     uint64_t call, const std::string& input, const std::string& context, double latency_ms,
     azookey::host::InferenceEngine& engine,
-    const std::vector<azookey::core::Candidate>& candidates) {
+    const azookey::host::InferenceEngine::CandidatesResult& result) {
   namespace j = azookey::ipc::json;
+  const auto& candidates = result.candidates;
   j::Object line;
   line.emplace("call", j::Value(call));
   line.emplace("input", j::Value(input));
   line.emplace("left_context", j::Value(context));
   line.emplace("latency_ms", j::Value(latency_ms));
-  const auto stats = engine.last_zenzai_decode_stats();
+  const auto& stats = result.model_decode_stats;
   line.emplace("deadline_exceeded", stats ? j::Value(stats->deadline_exceeded) : j::Value());
   line.emplace("beam_tokens", stats ? j::Value(stats->beam_tokens) : j::Value());
   const auto error = engine.effective_last_error();
@@ -838,8 +841,8 @@ int main(int argc, char** argv) {
                   .count();
           std::optional<azookey::ipc::json::Object> stats_line;
           if (decode_stats.is_open())
-            stats_line = DecodeStatsLine(++decode_stats_call, input, context, latency_ms, engine,
-                                         result.candidates);
+            stats_line =
+                DecodeStatsLine(++decode_stats_call, input, context, latency_ms, engine, result);
           if (probe) {
             ++probe_queries;
             if (const auto end = probe->FirstSegmentEnd(input)) {

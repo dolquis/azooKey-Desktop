@@ -2512,6 +2512,11 @@ InferenceEngine::CandidatesResult InferenceEngine::QueryCandidatesExImpl(
       }
       converted = convert(fallback_converter, false, std::nullopt);
     }
+    // Still under converter_call_mutex_: the conversion's own statistics, before the section
+    // 12.16 reconversion or the M35 suggestion converts again (benchmark --decode-stats).
+    if (using_model_converter)
+      if (const auto* zenzai = dynamic_cast<const ZenzaiModelConverter*>(converter.get()))
+        out.model_decode_stats = zenzai->last_decode_stats();
   }
   // Enabled NLL retains ownership through merge so another request cannot replace
   // the conversion's runtime error or KV state before its scoring step.

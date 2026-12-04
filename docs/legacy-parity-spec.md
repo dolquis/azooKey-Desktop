@@ -1468,7 +1468,8 @@ public:
   Host は複数の TIP から確定を受けるため、「直近」は TIP ごとに決まる。
   そこで TIP は、直近の確定が学習観測を送った確定であるときだけ、その `(reading, surface)` の組を保持する。
   Ctrl+Shift+Backspace では、その組を `ForgetLearningEntry`（`learning-data-management-spec.md` §4.2）で
-  Host へ送り、組を捨てる。
+  Host へ送り、組を捨てる。補正の語の確定の組は、Host が露出トレースを除いて補正後の読みの組に読み替えて忘れる
+  （`docs/typo-correction-learning-spec.md` §12.9.1）。
   確定（候補・読み・Unicode 入力・カッコ挿入・再変換）のたびに保持した組を捨て、学習観測を送ったときだけ
   保持し直す。確定の取り消し（`docs/commit-undo-spec.md` §7）でも、保持した組を捨てる。したがって学習観測を送らなかった確定（`learning_allowed` が false の確定を含む）の後は
   忘却の対象が無く、それより前の組へは遡らない。対象が無いとき Ctrl+Shift+Backspace はアプリへ渡す。

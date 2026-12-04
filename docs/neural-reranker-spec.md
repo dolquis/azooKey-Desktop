@@ -23,7 +23,7 @@ canonical_for: ["Tiny Neural Reranker"]
 | トラック | 章 | 対象 | スコア源 | 前提 |
 |---|---|---|---|---|
 | **Track A: Tiny Neural Reranker**（M56） | §1〜§14 | 全ソースの候補 | ONNX MLP + 手作り特徴量 | M52 + M53 + M54 + M55 |
-| **Track B: NllScorer 型ニューラルリランク**（DEV-413。`docs/neural-reranker-nll-spec.md`） | §B1〜§B12（別文書） | 辞書由来候補のみ | ロード済み Zenzai の系列 NLL | M8（Zenzai 配線）のみ |
+| **Track B: NllScorer 型ニューラルリランク**（DEV-413。`docs/neural-reranker-nll-spec.md`） | §B1〜§B13（別文書） | 辞書由来候補のみ（§B13 は M55 の打ち間違えの仮説の語） | ロード済み Zenzai の系列 NLL | M8（Zenzai 配線）のみ（§B13 は M55 も） |
 
 - 章番号は分離する。他ドキュメントからの既存参照（`neural-reranker-spec` §4 /
   §7 / §9 等）はすべて Track A を指す。Track B は `docs/neural-reranker-nll-spec.md` の

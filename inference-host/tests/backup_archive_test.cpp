@@ -751,6 +751,43 @@ TEST(BackupArchiveTest, AJunctionPutOnTheParentAfterItIsCheckedIsRefused) {
   fs::remove(parent);  // The junction, not its target.
 }
 
+// A parent made a junction to a directory that does not exist is refused as
+// a junction too, not reported as a failure to write.
+TEST(BackupArchiveTest, AJunctionPutOnTheParentToNowhereIsRefused) {
+  TempDir dir;
+  const auto parent = dir.path() / "parent";
+  fs::create_directories(parent);
+  DWORD junction_error = ERROR_SUCCESS;
+  azookey::host::detail::ExportHooks hooks;
+  hooks.before_temporary_file = [&] {
+    junction_error = SetJunction(parent, dir.path() / "missing");
+  };
+  BackupError error = BackupError::None;
+  const bool written = WriteWithHooks(parent / "backup.zip", hooks, &error);
+  if (junction_error != ERROR_SUCCESS) {
+    GTEST_SKIP() << "could not make the parent a junction here: error " << junction_error;
+  }
+  EXPECT_FALSE(written);
+  EXPECT_EQ(error, BackupError::InvalidPath) << BackupErrorCode(error);
+  EXPECT_FALSE(fs::exists(dir.path() / "missing"));
+  fs::remove(parent);  // The junction.
+}
+
+// A destination created by another process after the check is not replaced
+// by the commit, and the temporary file is removed
+// (learning-data-management-spec section 5).
+TEST(BackupArchiveTest, ADestinationCreatedAfterTheCheckIsNotReplaced) {
+  TempDir dir;
+  const auto destination = dir.path() / "backup.zip";
+  azookey::host::detail::ExportHooks hooks;
+  hooks.after_temporary_file_check = [&] { WriteBytes(destination, "theirs"); };
+  BackupError error = BackupError::None;
+  EXPECT_FALSE(WriteWithHooks(destination, hooks, &error));
+  EXPECT_EQ(error, BackupError::DestinationExists) << BackupErrorCode(error);
+  EXPECT_EQ(ReadBytes(destination), "theirs");
+  EXPECT_EQ(CountEntries(dir.path()), 1u);  // No temporary file is left.
+}
+
 // Once the temporary file is in the parent directory, the parent can neither
 // be made a junction nor be renamed, and the archive is committed there
 // (learning-data-management-spec section 5).
@@ -769,7 +806,7 @@ TEST(BackupArchiveTest, AParentHoldingTheTemporaryFileCannotBeRedirected) {
   };
   BackupError error = BackupError::Io;
   ASSERT_TRUE(WriteWithHooks(parent / "backup.zip", hooks, &error)) << BackupErrorCode(error);
-  EXPECT_NE(junction_error, static_cast<DWORD>(ERROR_SUCCESS));
+  EXPECT_EQ(junction_error, static_cast<DWORD>(ERROR_DIR_NOT_EMPTY));
   EXPECT_FALSE(renamed);
   EXPECT_TRUE(fs::is_regular_file(fs::symlink_status(parent / "backup.zip")));
   EXPECT_EQ(CountEntries(parent), 1u);  // No temporary file is left beside it.

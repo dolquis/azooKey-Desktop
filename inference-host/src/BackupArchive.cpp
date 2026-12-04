@@ -618,7 +618,14 @@ bool CommitWithoutReplacing(const Destination& resolved, const std::string& arch
   if (hooks && hooks->before_temporary_file) hooks->before_temporary_file();
   FileHandle file(CreateFileW(temporary.c_str(), GENERIC_WRITE | DELETE, FILE_SHARE_READ, nullptr,
                               CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
-  if (!file.valid()) return Fail(error, BackupError::Io);
+  if (!file.valid()) {
+    // A parent made a junction to where nothing can be created is refused
+    // like a parent made a junction to anywhere else.
+    BY_HANDLE_FILE_INFORMATION parent{};
+    const bool redirected = GetFileInformationByHandle(resolved.parent.get(), &parent) &&
+                            (parent.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+    return Fail(error, redirected ? BackupError::InvalidPath : BackupError::Io);
+  }
   // Deletes the file on every way out but success; runs before `file` closes.
   struct Discard {
     HANDLE file;

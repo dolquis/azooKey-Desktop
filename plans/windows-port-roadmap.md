@@ -2651,7 +2651,8 @@ Host の分割器（spec §6）が、生ローマ字の上の混合ラティス�
     `correction_accept` が app 行と `context_hash` 付きで記録される。privacy で拒否された訂正と
     再送は記録しない
   - `event_type` 列が拡張可能な enum で、`commit` / `correction_accept` / `correction_reject` を
-    記録できる。`typo_accept` / `typo_reject` は同じ列の enum 値として予約し、M55 が記録する
+    記録できる。`typo_accept` / `typo_reject` は同じ列の enum 値として予約する。M55 が記録するのは
+    `typo_accept` だけである（spec §4）
   - 索引構造（spec §14。M15 と共有）:
     - 読みの前方一致で学習履歴を引け、結果が spec §14.5 の順序で返る
     - 前方一致の走査が `lower_bound` の範囲に限られる（`visited_readings ≤ P + 1` で確認）

@@ -23,6 +23,7 @@ canonical_for: ["NllScorer 型ニューラルリランク"]
 | §B1〜§B5 | Track B（M 番号なし。前提は M8） |
 | §B6 | Track B と Track A の接点（スコア統合） |
 | §B7〜§B12 | Track B（M 番号なし。前提は M8） |
+| §B13 | Track B の評価を M55 の補正エンジンが使う経路（前提は M8 と M55） |
 
 対応課題: DEV-413（実装）/ DEV-556（本章の設計確定）
 参考実装（**設計思想のみ**。逐語移植しない）: karukan
@@ -38,8 +39,9 @@ canonical_for: ["NllScorer 型ニューラルリランク"]
 - **入力**: 1 リクエスト内で確定した (左文脈, 読み) と、マージ済み候補列。
 - **出力**: 対象候補への加算スコア（§B6）。候補の追加・削除・表層の書き換えは
   行わない。
+- M55 の補正エンジンが同じ評価で打ち間違えの仮説を並べ替える使い方は §B13 が定める。本節の目的と §B5 の対象には入れない。
 - **前提**: M8（Zenzai 配線、`docs/zenzai-inference-spec.md`）のみ。M52 ベンチ・
-  M53〜M55 を前提にしない（Track A と独立に着手できる）。
+  M53〜M55 を前提にしない（Track A と独立に着手できる）。§B13 だけは M55 も前提にする。
 - **実装配置**: `inference-host/` 内で完結する。`ipc/` と `tsf-tip/` は変更しない
   （§B4.4）。
 - **適用経路は `QueryCandidates` のみ**。`QueryPredictions`（次語予測）と
@@ -454,7 +456,8 @@ Track B が単独で成立するための形式である。
 - 既定は **OFF**（`nllRerankEnabled=false`）。
 - **既定 OFF のとき、prefix decode を含め Zenzai への追加呼び出しを一切行わない。**
   候補列・score・`debug_info`・ログ出力・レイテンシは Track B 導入前と等価であること
-  （回帰テストで固定する。§B11）。
+  （回帰テストで固定する。§B11）。§B13 の仮説の並べ替えは本フラグに連動せず、§B13 の内部の値で決まるので、
+  この保証は `HYP_NLL_ENABLED`（§B13）が無効のときに成り立つ。
 - 範囲: `nllTopK` 1〜16、`nllWeight` 0.0〜1.0、`nllBudgetMs` 5〜60、
   `nllFailureThreshold` 1〜10。範囲外は clamp（Track A §8 と同じ扱い）。
 - `SettingsStore` から `EngineConfig::nll` へ適用する。欠落・型不正は既定値を使う。
@@ -502,7 +505,7 @@ decode 経路そのもの（§B3）は llama 有りビルドの test に置く�
 - all-or-nothing（§B7）: 途中で予算超過させたとき、部分的な減点が残らない。
 - circuit breaker: 連続 3 失敗で無効化され、モデル再ロードで復帰する。
 - **既定 OFF の回帰ゲート**: `nllRerankEnabled=false` で候補列が Track B 導入前と
-  完全一致する（§B9）。
+  完全一致する（§B9。`HYP_NLL_ENABLED` を無効にして測る。§B13）。
 
 **integration（real model。pin モデルを要する `gate:human-required` 相当）**
 
@@ -563,3 +566,40 @@ decode 経路そのもの（§B3）は llama 有りビルドの test に置く�
   `docs/observability-spec.md` §7 に従う。
 - CPU / Vulkan の Release 測定の条件と結果は
   [`decisions/2026-09-08-nll-release-measurement.md`](decisions/2026-09-08-nll-release-measurement.md) にある。
+
+## B13. 打ち間違えの仮説の順位付け（M55 からの利用）
+
+M55 の補正エンジン（`docs/typo-correction-learning-spec.md` §12.4）は、仮説の語を同 §12.10 の `typo_score` の順に並べる。
+本節は、その並びを §B2 の NLL で並べ替える使い方の枠を定める。§B1〜§B12 の辞書の候補への加点とは別の経路で、
+評価の算出（§B2・§B3）と、予算を超えたときの全か無かの打ち切り（§B7）だけを共有する。採否、定式化、N、予算は、
+試作の計測で決める。下の値は提案である。
+
+- 差し込む位置: 仮説ごとに辞書を引いて語を得た後（`docs/typo-correction-learning-spec.md` §12.4.4）、v2 枠に置く前
+  （同 §12.7）。枠の先頭の語の変換し直し（同 §12.16）より前に置くので、並べ替えた後の先頭の読みを変換し直す。
+- 対象の要求: `live` でない `QueryCandidates` だけとする。`QueryBatchConversion` の各 chunk の仮説の語（同 §12.7）は
+  `typo_score` の順のまま置く。chunk ごとに評価すると、遅延が chunk の数に比例して延びるためである。
+- 対象の語: 仮説の語から候補列に既にある表層の語（同 §12.7 で置かない語）を除き、`typo_score` の順に並べた上位 N 個。
+  `maxReadingHypotheses` で切る前に数える。並べ替えるのはこの N 個の中だけとし、N の外の語の順は変えない。
+  N は `HYP_NLL_TOP_N`（同 §12.16。提案は 3）とする。
+- 定式化: 次の 2 案を試作で比べる。
+  - 打った読みのプロンプト（§B2.1 の `[IN]` に打った読み）で各語を採点する。主の変換と prefix（§B3）を共有できる。
+  - 仮説ごとに、その仮説の読みのプロンプトで語を採点する。prefix を共有できないので、N に比例して遅延が延びる。
+- 予算と縮退: 予算は `HYP_NLL_BUDGET_MS`（同 §12.16。提案は 30 ms）とする。予算を超えたとき、推論に失敗したとき、
+  すべての語の値が非有限のとき（§B2.4）は、`typo_score` の順のまま置く（§B7 と同じ全か無か）。cancel は §B7 のとおり
+  中断として扱う。連続した失敗で止めるか（§B8 の breaker と共有するか）は試作で決める。
+- ゲート: 次のどれかに当たるときは並べ替えない。
+  - live の要求（§B1。仮説の経路も live では仮説を作らない）
+  - secure（§B10）。secure の要求と Host の secure では仮説を作らない（`docs/typo-correction-learning-spec.md` §12.12.2）
+    が、§B8 の `secure_mode` と同じ判定でも止める
+  - Zenzai が読み込まれていない、または active な変換器が Zenzai でない（§B8 の `model_not_loaded`）
+  - `HYP_NLL_ENABLED`（同 §12.16）が無効
+- 有効化: `reranker.nllRerankEnabled`（§B9）に連動させない。設定キーを足さず、`EngineConfig` の内部の値とする。
+  既定は無効とし、計測で下の目標に届いたときだけ有効にする。
+- 受け入れの測り方: M52 ベンチの受け入れ構成（`docs/conversion-quality-benchmark-spec.md` §7）の `rank` で、typo の
+  `typo_correction_top5_accuracy`、clean の top5、FP 率、`aggressive` の overcorrection 率、候補表示の p95 を、無効のときと
+  比べる。あわせて、意図した読みの語が上の対象の語（上位 N 個）に入る率を採る。並べ替えで上がる top5 の上限はこの率で
+  決まる。目標の提案は、typo の top5 が 5 ポイント以上上がり、clean の top5 と FP 率が悪化せず、p95 の増分が 30 ms 以内で
+  あること。overcorrection 率は記録し、目標には入れない。ベンチで切り替える手段と、baseline の互換キー（同 §14.1）への
+  入れ方は試作で決める。
+- 学習データを書かず、ログに読みと表層を出さない（§B10）。ログに出す event とフィールドは
+  `docs/observability-spec.md` §7.2 に足す。

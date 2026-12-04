@@ -429,6 +429,8 @@ Host の注入点は、§12.8 の `typo_patterns` を `typo_type` と 2 つの�
 
 observed の読みが `LEN_MIN`（§12.16）以下のとき、読みか `raw_keys` が 64 コードポイントを超えるとき（§6）、
 どちらかが §12.12.1 の文字集合の外の文字を含むときは、仮説を作らない。
+仮説は要求の読み全体（`QueryBatchConversion` では chunk の読み全体。§12.7）に対して作る。長い入力の扱いと見直す条件は §12.16 の
+`HYP_MAX_READING` / `HYP_MAX_KEYS` の注記にある。
 
 #### 12.4.2 Keyboard Adjacency Model
 
@@ -629,14 +631,17 @@ v1 の `auto_replace` モードは v2 の `aggressive` 相当として読み替�
 3 高尚
 ```
 
-`rank` と `aggressive` は、仮説の語（§12.4.4）を、§12.10 の `typo_score` の順に第一候補の直後へ最大
-`maxReadingHypotheses` 件置く。`aggressive` で §12.11 の全ガードを満たす語は、その前の第一候補に置く。
+`rank` と `aggressive` は、仮説の語（§12.4.4）を、§12.10 の `typo_score` の順（`QueryCandidates` で Zenzai の NLL による
+並べ替えが有効なときはその順。`docs/neural-reranker-nll-spec.md` §B13）に第一候補の直後へ最大 `maxReadingHypotheses` 件置く。
+`aggressive` で §12.11 の全ガードを満たす語（`typo_score` の順で最初のもの。NLL による並べ替えの前に選ぶ）は、その前の
+第一候補に置く。
 このときも `corrected_reading`（§5-3）は返さず、候補の reading を仮説の読みとする。TIP の preedit は打った読みのまま残る。
 warm-up を満たし confidence が `minConfidenceForRanking` 以上の個人パターンの語は通常候補として示し、それ以外の語には
 「もしかして: <読み>」を付ける。v1 の読みの組の候補（§5-2）は、`suggest` と `rank` でこれらより前の先頭に置き、
 それと同じ表層の仮説の語は置かない。
 M48 の `code` プロファイルでは、§12.11 のとおり仮説の語を「もしかして」枠にのみ置く。
-`rank` と `aggressive` では、secure でない `QueryBatchConversion` の各 chunk にも同じ規則で仮説の語を置く。
+`rank` と `aggressive` では、secure でない `QueryBatchConversion` の各 chunk にも同じ規則で仮説の語を置く（NLL による
+並べ替えはせず、`typo_score` の順に置く）。
 一括変換の要求は `raw_keys` を持たないので、仮説は読みの経路（§12.4.1）だけから作る。
 `alt_readings` でもう一つの読みと比べる `QueryCandidates`（`docs/legacy-parity-spec.md` §5.4）では、打った読みに
 仮説の語を置かない。切り替えても後ろに残す打った読みの上位の候補を、その読みの語に保つためである。v1 の読みの組は使う。
@@ -1030,6 +1035,106 @@ confidence = clamp(raw_conf, min_confidence, max_confidence)
 - `accept_weight` / `reject_weight` / `B_rec` / `B_app` は初期値であり M52 で
   校正する（§12.16）。`reject_weight > accept_weight` の不変条件は固定する。
 
+#### 12.9.1 採用と拒否の記録
+
+`accept_count` / `reject_count` と `typo_events`（§12.8）は、Host が確定の観測から次のとおり記録する。
+記録の形は §12.8 のスキーマのままとし、IPC と TIP は変えない。
+
+記録するもの:
+
+- 採用（`typo_accept`）: 確定した語（`CommitObservation` の `chosen`、`CommitSegmentsObservation` の文節ごとの `chosen`）の
+  表層と読みが、同じ接続が同じ打った読み（要求または文節の `reading`）で受けた補正の語（下記の控え）の 1 つと一致する
+  とき、その語の仮説のパターンに 1 件記録する。`shown` は問わない。文節の確定では、TIP が確定した語を `shown` から
+  除いて送るためである（`docs/romaji-batch-conversion-spec.md` §6.4.4）。採用は 1 回の確定（文節の確定では 1 文節）につき
+  1 件までとする。
+- 拒否（`typo_reject`）は次の 2 つだけとする。
+  - R1: `aggressive` で第一候補に置いた補正の語が `shown` にあり、別の語を確定したとき。その語のパターンに 1 件記録する。
+  - R2: 採用を記録した確定を、`CommitCorrection`（`docs/user-learning-enhancement-spec.md` §4.1 の `undo` と `reconvert`）で
+    取り消したとき。採用を記録したパターンに 1 件記録する。
+- 表示しただけで選ばれなかった補正の語（`rank` の枠と「もしかして」の枠）は記録しない。表示のたびに拒否を記録すると、
+  拒否の重みが採用より強いので、よく当たる汎用のパターンが表示の回数だけ下がるためである。
+- v1 の読みの組の候補（§5-2）は本節の対象にしない。読みの組は `ObserveTypo` が学習する。
+
+補正の語の控え:
+
+- Host は、§12.7 の v2 枠の語（§12.16 の変換し直しで足した語を含む）を置いた応答について、接続と打った読みごとに、
+  各語の表層、仮説の読み、§12.12.1 のパターン、`typo_type`、第一候補に置いたかを控える。控えを作るのは、`live` でない
+  `QueryCandidates` の応答と、`QueryBatchConversion` の文節ごとの候補（文節の読みを打った読みとする）だけである。
+  パターンを作れない仮説の語は控えない。
+- 同じ接続と打った読みの控えは、上の要求の後の応答で置き換え、補正の語の無い応答では消す。取り消した要求と、ほかの要求
+  （`live` の要求と live 変換を含む）では変えない。
+- 控えは、要求で判る学習の条件を満たすときだけ作る。`QueryCandidates` では `secure == false` と
+  `learning_allowed == true`、`learning_allowed` を持たない `QueryBatchConversion` では `secure == false` を求め、
+  どちらも Host の privacy と学習の許可、SafeMode が学習を許すことを求める。secure の要求は補正しない（§12.12.2）。
+- 控えは接続ごとに最大 64 件、5 分で失効させ（露出トレースの控えと同じ値）、あふれたら古いものから捨てる。
+  `typoCorrection.learnPersonalPatterns`（§12.14）によらず作る。
+
+補正後の読みで学習した確定の記録:
+
+- Host は接続ごとに、その接続の直近の確定の観測について、控えと照合した語（下の「通常の学習との関係」で補正後の読みで
+  学習した語）と、R1 を記録したときはそのパターンを持つ（以下「記録」）。語ごとに打った読み、補正後の読み、表層、採用を
+  記録したときはそのパターンを持ち、ほかに要求の `observation_id` を持つ。
+- 同じ接続の確定の観測のたびに作り直す。下の条件 1 を欠く観測では空にする。作り直す前の記録（1 つ前の記録）は、`undo` の
+  照合にだけ、さらに次の確定の観測まで残す。確定の取り消しの後の選び直し（`docs/commit-undo-spec.md` §7）では、TIP が選び
+  直した確定の観測を `undo` より先に送るためである。時間では失効させない。TIP の忘却（`docs/legacy-parity-spec.md` §7.2）と
+  即 Backspace の `undo`（`docs/user-learning-enhancement-spec.md` §4.1）は、直前の確定だけを指す。
+- 次の 2 つで使う。照合は直近の記録から先に行う。
+  - `CommitCorrection` の `undo` で、`rejected_surface` が記録（直近か 1 つ前）の語の表層と、`reading` が語の打った読みと
+    一致するとき。`reconvert` で、`target_observation_id` が直近の記録の `observation_id` と、`rejected_surface` が語の
+    表層と一致するとき。`reconvert` は直前の確定に限らずどの文字列にも掛けられ、`target_observation_id` は露出トレースが
+    許されたときにしか届かないので、それが無い `reconvert` は照合せず、`correction_reject` を要求の `reading`
+    （逆変換の読み）の行に記録する（`docs/user-learning-enhancement-spec.md` §4.1 のまま）。
+    `undo` に `target_observation_id` があるときは、記録の `observation_id` と一致することも求める。
+    照合した語に採用を記録していれば R2 を 1 件記録する。ただし 1 つ前の記録と照合し、それを置き換えた確定の観測が
+    同じパターンに R1 を記録していたときは記録しない（1 回の選び直しで拒否は 1 件）。どちらでも、`correction_reject` は
+    補正後の読みの行に入れる（下記）。
+    照合した語は記録から除かず、照合済みの印を付けて、以後の `CommitCorrection` では照合しない。忘却の照合には残す。
+    即 Backspace の `undo` の後も、TIP は直前の確定の組を保持し、その組で忘却を送るためである（`docs/legacy-parity-spec.md`
+    §7.2）。
+  - 同じ接続の `ForgetLearningEntry`（読みと表層を指す形）が直近の記録の語の打った読みと表層に一致するとき。Host は
+    補正後の読みと表層で、`LearningStore` の行、M7 ファイルの行、変換器の確定履歴を忘れる（`docs/learning-data-management-spec.md`
+    §4.2 の組の忘却が消すもののうち、露出トレースを除いたもの）。TIP は打った読みで忘却を送るので、読み替えないと補正後の
+    読みの行と確定履歴が残る。露出トレースの削除は送られた組のまま照らす。照合した語は記録から除く。typo ストアの
+    パターンの採用は残す（パターンは語の学習ではなく、消すのは §12.8 の忘却である）。
+
+控えと記録の扱い:
+
+- どちらも打った読みを持つので、メモリだけに置き、ディスクとログに出さない。ログには記録した件数と event の種別だけを
+  出す。
+- 次のときに、どちらも消す。Host の `privacy_mode_secure` が立つとき、Host の学習の許可が外れるとき（privacy の学習の
+  許可と SafeMode）、同じ接続から secure か学習不可の要求（`QueryCandidates` の `secure == true` か
+  `learning_allowed == false`、`QueryBatchConversion` の `secure == true`）を受けたとき、接続が閉じたとき、ストアを
+  差し替えるとき、§12.8 の忘却と全削除、`docs/learning-data-management-spec.md` §4.6 の全削除。TIP は学習不可の確定では
+  観測を送らないので、記録を置き換える契機だけでは打った読みがメモリに残り続けるためである。
+- 控えに無い確定（失効した、あふれた、控えを作れなかった）は、補正の語の確定として扱わない。記録せず、通常の学習は
+  打った読みで入れる（既知の制約）。
+- TIP が `target_observation_id` を付けるのは、露出トレース（`reranker.exposureTraceEnabled`。既定は無効、
+  `docs/neural-reranker-spec.md` §8）が有効で、描画した候補窓から選んだ、文節に分かれない確定だけである。既定の設定では
+  `reconvert` を照合しないので、R2 は `undo` で取り消したときだけ記録する（既知の制約）。
+- 照合は `observation_id` の重複の判定（`docs/user-learning-enhancement-spec.md` §4.1）の後に行い、再送された観測では
+  記録しない。
+
+記録の条件（どれかを欠けば、採用も拒否も記録しない）:
+
+1. 確定の学習ゲートを通る（§12.12.2。受理済み接続の `secure_flag`、要求の `secure == false` と `learning_allowed == true`、
+   Host の privacy と学習の許可、SafeMode）。
+2. `typoCorrection.learnPersonalPatterns` が true である。
+3. ストアが記録を受け付ける（§12.12.2 の入口で止めていない）。
+4. 実効の補正モードが `off` でない。
+
+`typo_events` の行には、`observed_reading` に打った読み、`corrected_reading` に仮説の読み、`selected_surface` に補正の語の
+表層（R1 では選ばれなかった補正の語の表層）を入れる。`app_name` と `left_context_hash` は §12.12 に従う。
+`last_used_at` と `confidence` の更新は §12.9 のとおりである。
+
+通常の学習との関係: 控えと照合した確定は、通常の学習（`docs/user-learning-enhancement-spec.md` §4 の `LearningStore`
+の `typo_accept`、変換器の確定履歴、新語の候補）にも、打った読みではなく補正後の読み（`chosen` の読み）で入れる。打った
+読みで入れると、例えば「てんき」で「電気」を確定したとき、てんき→電気 が通常の学習として強く結び付き、§12.8 の忘却と
+全削除でも消えないためである。この扱いは条件 1 だけを求め、条件 2〜4 によらない。
+R1 と R2 は語の否定ではないので、`LearningStore` に `typo_reject` を入れない。
+
+記録はこのスキーマのままなので、M52 ベンチ（§12.16）は、評価行の `raw_keys` と意図した読みから仮説のパターンを作り、
+`RecordPatternEvent` で採用を入れた学習済みのストアを合成して固定できる。運用で記録したストアを写す必要はない。
+
 ### 12.10 スコアリング
 
 補正候補のスコアは、`[0, 1]` 値域の因子の積から `overcorrection_penalty`
@@ -1340,7 +1445,7 @@ v2 は nested `typoCorrection.*` に集約する。型・既定・範囲の正�
 |---|---|---|---|
 | `typoCorrection.enabled` | `true` | false は `mode` によらず補正も学習もしない（実効値 `off`） | 既定 |
 | `typoCorrection.mode` | `suggest` | §12.6 の 4 モード。あれば root の `typoCorrectionMode` より優先する | 未設定と同じ（下の migration） |
-| `typoCorrection.learnPersonalPatterns` | `true` | false は `ObserveTypo` の蓄積だけを止め、学習済みの補正は使い続ける | 既定 |
+| `typoCorrection.learnPersonalPatterns` | `true` | false は `ObserveTypo` の蓄積と §12.9.1 の採用と拒否の記録だけを止め、学習済みの補正は使い続ける | 既定 |
 | `typoCorrection.keyboardLayout` | `auto` | §12.4.2 の配列。値は `auto` だけ | 既定 |
 | `typoCorrection.maxReadingHypotheses` | `3` | 1 つの読みから作る §12.2 の補正 hypothesis の上限（1〜8）。§12.4.4 の辞書の制約の後に数える | 既定 |
 | `typoCorrection.minConfidenceForRanking` | `0.70` | §12.5・§12.11 のしきい値（0〜1） | 既定。2 つの大小が逆（等しいを含む）なら両方を既定 |
@@ -1378,8 +1483,8 @@ v1 の 3 モードで示し（`rank` は `suggest`、`aggressive` は `auto_repl
 モードを変えない保存は `typoCorrection` をそのまま残すので、ペインの外で設定した `rank` は消えない。
 「辞書」ペインは、モードのほかに `typoCorrection.learnPersonalPatterns`（スイッチ）を編集する。これは
 `typoCorrection` の中に書き、既にファイルにあるか既定と違うときだけ書き、ほかの下位キーはそのまま残す。
-`learnPersonalPatterns` は Host の `ObserveTypo` の蓄積を今すぐ変える（`SettingsStore` が `typo_learning` を決め、
-`HandleObserveTypo` が止める）。
+`learnPersonalPatterns` は Host の `ObserveTypo` の蓄積と §12.9.1 の記録を今すぐ変える（`SettingsStore` が
+`typo_learning` を決め、`HandleObserveTypo` と §12.9.1 の記録の条件 2 が止める）。
 `typoCorrection.enabled` はペインに専用のスイッチを持たず、false は `off` として示す。`rank` / `aggressive`、
 `maxReadingHypotheses`、`minConfidenceForRanking` / `minConfidenceForTopCandidate` は、ペインに出さず、保存で残す。
 v1 root key は M55 を含むリリースから 3 マイナーバージョンの間は読み込み、
@@ -1420,6 +1525,9 @@ M48 §6 の `promptPrefixByApp` と同じ段階的廃止ポリシー。
 | `D_FULL`（§12.5/§12.10） | 1.4 | `D_FULL > 0`。頻度が最大の Sudachi の語の辞書スコア（頻度 + 層の優先度 + 完全一致の加点 + カテゴリの補正 − 1。カテゴリの補正が 1 の語で 1.0 + 0.30 + 0.10 + 1 − 1）に合わせ、その語で `dict_best` と `s1_strength` が 1 になる | top5 accuracy（rank）、overcorrection 率（aggressive） |
 | `personal_cost_reduction`（§12.4.1） | 0.5 | `0 <= personal_cost_reduction <= 1` | top5 accuracy（rank） |
 | `HYP_MAX_READING` / `HYP_MAX_KEYS`（§12.4） | 10 / 20 | `HYP_MAX_READING > LEN_MIN`。読みがこのコードポイント数を、または `raw_keys` がこのキー数を超えると、`rank` / `aggressive` でも仮説を作らず v1 の読みの組だけを引く。設定キーではない | 候補表示の p95 と top5 accuracy（rank） |
+| `HYP_NLL_ENABLED`（§12.7、`docs/neural-reranker-nll-spec.md` §B13） | 無効 | 設定キーではなく、`reranker.nllRerankEnabled` に連動させない。計測で目標に届いたときだけ有効にする | top5 accuracy（rank）、FP 率（rank）、overcorrection 率（aggressive）、候補表示の p95 |
+| `HYP_NLL_TOP_N`（同） | 8（提案） | `1 <= HYP_NLL_TOP_N <= 16`（`nllTopK` と同じ範囲）。既定の `maxReadingHypotheses` より大きくとる | top5 accuracy（rank）、候補表示の p95 |
+| `HYP_NLL_BUDGET_MS`（同） | 30（提案） | 5〜60（`nllBudgetMs` と同じ範囲）。超えたら全か無かで `typo_score` の順に戻す | 候補表示の p95 |
 
 - **受け入れ判定に用いる指標**: `typo_correction_top5_accuracy`（rank）/
   `typo_false_positive_rate`（rank）/ `typo_overcorrection_rate`（aggressive）。
@@ -1430,10 +1538,16 @@ M48 §6 の `promptPrefixByApp` と同じ段階的廃止ポリシー。
 - M52 ベンチは空の学習ストアで採るので、学習済みのパターンにだけ効く定数はベンチで校正できない。
   該当するのは `accept_weight` / `reject_weight` / `B_rec` / `B_app` / `P_reject`、
   `minConfidenceForTopCandidate`、warm-up の `typo_min_count`（§12.11）。これらは表の既定を使う。
-  運用での校正は、`typo_accept` / `typo_reject` を記録する経路（DEV-2197）ができてから行う。
+  運用での校正は、`typo_accept` / `typo_reject` を記録する経路（§12.9.1）で行う。
   空のストアには v1 の組も個人パターンも無く、`rank` で補正の候補が第一候補にならないので、`rank` の
   `typo_false_positive_rate` は変換の候補が 0 件の読みを除いて 0 となる。FP 率を指標とする定数（`S_WEAK`、`G_GAP`、`LEN_MIN`、
   `minConfidenceForRanking`）も、ベンチの FP 率では校正できない。
+- **長い入力（既知の制約）**: 仮説は打った読み全体に対して作り（§12.4.1）、`HYP_MAX_READING` / `HYP_MAX_KEYS` を超える
+  入力では作らない。文節単位の仮説（打鍵と読みを文節の区切りで対応付け、文節ごとに仮説と辞書の引き（§12.4.4）を行う形）は
+  持たず、上限も引き上げない。上限の近くでは仮説の生成と最大 256 回の辞書の引きが候補表示の遅延を延ばし、その間、変換の
+  状態のロックを持つためである。また、上限を超える長さでは `FuzzyMatch` の 256 件から意図した読みが漏れやすくなる（§12.4.6）。
+  Zenzai の NLL による並べ替え（`docs/neural-reranker-nll-spec.md` §B13）と、学習済みのストアでの評価の結果が出て、上限を
+  超える長さの行を M52 の評価データに足し、長い入力での効果を測れるようになったときに見直す。
 - `rank` / `aggressive` では、v2 枠（§12.7）を置いたあと、枠の先頭の語の読みを 1 回だけ変換し直し、その第一候補を
   枠の先頭に足す。足すのは、その候補がまだ候補に無く（枠の先頭の語そのものを含む）、かなだけで書かれていないときだけとする。
   足した候補は先頭の語と同じ「もしかして: <読み>」の表示を持ち、枠は `maxReadingHypotheses` 語に保つ（あふれた

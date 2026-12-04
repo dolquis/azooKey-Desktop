@@ -232,7 +232,10 @@ Host から取り除く IPC は置かない。理由は次のとおり。
 - 選び直したときは、上の `undo` が取り消した観測の組の weight を観測 1 回分戻す（その確定で新しく作られた組なら
   0 になる）。その組の `reject_count` は 1 増える。確定の観測は `accept_count` を増やさないので、その確定で新しく
   作られた組は拒否の回数が受け入れの回数を上回り、weight 0 のまま GC の対象にならずに残る
-  （`docs/user-learning-enhancement-spec.md` §3.1.1）。ほかの文節の組と変換器の学習バケットは残る。
+  （`docs/user-learning-enhancement-spec.md` §3.1.1）。補正の語の確定（`docs/typo-correction-learning-spec.md` §12.9.1）は
+  例外で、補正後の読みの組に `typo_accept`（`+0.25`、`accept_count` も増やす）を記録するので、`undo` の後は拒否と受け入れの
+  回数が等しく、weight は確定の前を上回らない。その確定で新しく作られた組は weight 0 になり、GC の除外に当たらないので
+  GC で消える（`docs/user-learning-enhancement-spec.md` §4.1）。ほかの文節の組と変換器の学習バケットは残る。
   選び直し以外で終えたときに残るのは、確定した候補を観測 1 回分強めた学習である。
 - 選び直し以外で終えたとき、取り消した確定だけで作られた組は、時間減衰で `learning_min_weight` を下回ると GC で
   消える（`docs/user-learning-enhancement-spec.md` §3.1.1。本番の減衰は同 §14.4 の M7 の式で、観測 1 回分の組は

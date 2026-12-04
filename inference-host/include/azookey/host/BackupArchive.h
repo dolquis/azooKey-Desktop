@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -95,9 +96,28 @@ namespace detail {
 // Exposed for tests; not an IPC API.
 // The error a Win32 error from opening a named file or directory reports.
 BackupError SourceOpenFailure(unsigned long win32_error);
-// The "X:\..." path the export writes under for a local final path, or
-// nullopt when dropping "\\?\" would change what it names.
+// The "X:\..." path a local final path names without "\\?\", or nullopt when
+// dropping "\\?\" would change what it names. The export refuses a parent
+// directory whose final path gives nullopt.
 std::optional<std::filesystem::path> DrivePathOfFinalPath(std::wstring_view final_path);
+// A final path of a directory ("\\?\X:\a", or "\\?\X:\" for the root of a
+// drive) joined with a name in it, in the form GetFinalPathNameByHandleW gives.
+std::wstring JoinFinalPath(std::wstring_view directory, std::wstring_view name);
+
+// Called at two points of WriteBackupArchiveWithHooks.
+struct ExportHooks {
+  // After the destination is checked, before the temporary file is created.
+  std::function<void()> before_temporary_file;
+  // After the final path of the temporary file is checked, before it is
+  // written.
+  std::function<void()> after_temporary_file_check;
+};
+// WriteBackupArchive with hooks.
+bool WriteBackupArchiveWithHooks(const std::filesystem::path& destination,
+                                 const std::vector<BackupItem>& items, bool encrypt,
+                                 const learning::ByteCrypto& crypto, const BackupManifest& meta,
+                                 BackupManifest* written, uint64_t* file_size, BackupError* error,
+                                 const ExportHooks& hooks);
 }  // namespace detail
 #endif
 

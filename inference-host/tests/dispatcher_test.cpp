@@ -46,6 +46,7 @@
 #include "azookey/host/PunctuationInserter.h"
 #include "azookey/host/RequestScheduler.h"
 #include "azookey/host/SettingsStore.h"
+#include "azookey/host/TypoCorrectionPolicy.h"
 #include "azookey/host/UpdateFetchService.h"
 #include "azookey/ipc/HandshakeToken.h"
 #include "azookey/ipc/Json.h"
@@ -1306,6 +1307,98 @@ TEST_F(DispatcherTest, SecureCandidateLiveAndBatchRequestsNeverCallTinyReranker)
   ASSERT_TRUE(dispatcher.Dispatch(MakeReq(9016, ipc::MessageType::QueryCandidates,
                                           ipc::BuildQueryCandidatesRequest(candidates))));
   EXPECT_EQ(forwards->load(), 3);
+}
+
+TEST_F(DispatcherTest, SecureCandidateAndBatchRequestsSkipNll) {
+  if (ProbeOnlyGgufUnsupportedWithRealLlama()) {
+    GTEST_SKIP() << "The mock Zenzai converter requires the probe-only build.";
+  }
+  const auto settings_path = temp_directory.File("nll_privacy_settings.json");
+  const auto log_path = temp_directory.File("nll_privacy.jsonl");
+  azookey::host::SettingsStore nll_settings(settings_path);
+  const auto load_privacy = [&](const char* settings_json) {
+    std::ofstream(settings_path, std::ios::binary | std::ios::trunc) << settings_json;
+    ASSERT_EQ(nll_settings.Load().status, azookey::host::SettingsLoadStatus::Loaded);
+  };
+  load_privacy(R"({"privacy":{"mode":"normal"}})");
+
+  azookey::logging::RuntimeLoggerOptions log_options;
+  log_options.enabled = true;
+  log_options.component = "host";
+  log_options.output_path = log_path;
+  azookey::logging::RuntimeLogger logger(log_options);
+  azookey::host::EngineConfig engine_config;
+  engine_config.nll.enabled = true;
+  azookey::host::InferenceEngine nll_engine(std::make_unique<azookey::core::SimpleConverter>(),
+                                            nullptr, engine_config, &logger);
+  azookey::host::Dispatcher target(&nll_engine, &scheduler, nullptr, DefaultDispatcherConfig(),
+                                   &nll_settings);
+  azookey::host::ModelLoadOptions model_options;
+  model_options.path = temp_directory.File("nll_privacy.gguf");
+  WriteMinimalGguf(model_options.path);
+  EnableMockZenzaiCandidatesForTests(model_options);
+  ASSERT_TRUE(nll_engine.LoadModelWithResult(model_options).ok);
+
+  int calls = 0;
+  nll_engine.SetNllRerankForTests([&](std::vector<azookey::core::Candidate>&) {
+    ++calls;
+    return azookey::host::NllOutcome{"no_target"};
+  });
+  uint64_t request_id = 0;
+  const auto query = [&](bool secure) {
+    ipc::QueryCandidatesRequest candidates;
+    candidates.reading = "にほんご";
+    candidates.secure = secure;
+    const auto response = target.Dispatch(MakeReq(++request_id, ipc::MessageType::QueryCandidates,
+                                                  ipc::BuildQueryCandidatesRequest(candidates)));
+    ASSERT_TRUE(response);
+    const auto parsed = ipc::ParseQueryCandidatesResponse(response->payload_json);
+    ASSERT_TRUE(parsed);
+    EXPECT_FALSE(parsed->candidates.empty());
+  };
+  const auto batch = [&](bool secure) {
+    ipc::QueryBatchConversionRequest request;
+    request.reading = "にほんご";
+    request.secure = secure;
+    const auto response =
+        target.Dispatch(MakeReq(++request_id, ipc::MessageType::QueryBatchConversion,
+                                ipc::BuildQueryBatchConversionRequest(request)));
+    ASSERT_TRUE(response);
+    const auto parsed = ipc::ParseQueryBatchConversionResponse(response->payload_json);
+    ASSERT_TRUE(parsed);
+    ASSERT_EQ(parsed->segments.size(), 1u);
+    EXPECT_FALSE(parsed->segments.front().candidates.empty());
+  };
+
+  query(false);
+  batch(false);
+  EXPECT_EQ(calls, 2);
+  query(true);
+  batch(true);
+  EXPECT_EQ(calls, 2);
+  load_privacy(R"({"privacy":{"mode":"secure"}})");
+  query(false);
+  batch(false);
+  EXPECT_EQ(calls, 2);
+  load_privacy(R"({"privacy":{"mode":"normal"}})");
+  query(false);
+  EXPECT_EQ(calls, 3);
+
+  std::ifstream log(log_path);
+  ASSERT_TRUE(log.is_open());
+  int skips = 0;
+  for (std::string line; std::getline(log, line);) {
+    if (line.find("\"event\":\"nll_rerank\"") == std::string::npos ||
+        line.find("\"reason\":\"secure_mode\"") == std::string::npos)
+      continue;
+    ++skips;
+    EXPECT_NE(line.find("\"nll_targets\":0"), std::string::npos);
+    EXPECT_NE(line.find("\"nll_applied\":0"), std::string::npos);
+    EXPECT_EQ(line.find("\"reading\""), std::string::npos);
+    EXPECT_EQ(line.find("\"surface\""), std::string::npos);
+    EXPECT_EQ(line.find("にほんご"), std::string::npos);
+  }
+  EXPECT_EQ(skips, 4);
 }
 
 // DEV-1689 (M60 spec sections 4.1 and 6.2): the romaji is the user's input, so
@@ -6342,6 +6435,86 @@ TEST_F(DispatcherTest, RankHypothesesFollowTheRequestsRawKeysAndSettings) {
   std::remove(settings_path.c_str());
 }
 
+TEST_F(DispatcherTest, CodeProfileKeepsStrongTypoHypothesesInTheSuggestionFrame) {
+  azookey::learning::TypoLearningStore typo(temp_directory.File("code_profile_typo.tsv"),
+                                            &azookey::learning::test::Crypto());
+  const auto now = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(
+                                             std::chrono::system_clock::now().time_since_epoch())
+                                             .count());
+  ASSERT_EQ(typo.Load(now).mode, azookey::learning::TypoLearningMode::V2);
+  const auto hypotheses = azookey::correction::GenerateReadingHypotheses({"てんき", ""});
+  const auto hypothesis = std::find_if(hypotheses.begin(), hypotheses.end(), [](const auto& h) {
+    return h.reading == "でんき" && h.typo_type.has_value();
+  });
+  ASSERT_NE(hypothesis, hypotheses.end());
+  const auto patterns = azookey::host::AbstractCorrectionEdits(hypothesis->edits);
+  ASSERT_TRUE(patterns);
+  azookey::learning::TypoPatternEvent event;
+  event.observed_pattern = patterns->observed;
+  event.intended_pattern = patterns->intended;
+  event.typo_type = azookey::correction::TypoTypeName(*hypothesis->typo_type);
+  event.observed_reading = "てんき";
+  event.corrected_reading = "でんき";
+  event.selected_surface = "電気";
+  event.now_epoch_sec = now;
+  for (int i = 0; i < 8; ++i) ASSERT_TRUE(typo.RecordPatternEvent(event));
+
+  azookey::host::InferenceEngine profile_engine(std::make_unique<azookey::core::SimpleConverter>(),
+                                                nullptr, {});
+  profile_engine.SetTypoStore(&typo);
+  profile_engine.SetUserDictionary(&user_dict);
+  azookey::learning::UserWord word;
+  word.word = event.selected_surface;
+  word.ruby = event.corrected_reading;
+  ASSERT_TRUE(profile_engine.AddUserWord(word));
+
+  const auto settings_path = temp_directory.File("code_profile_typo.json");
+  azookey::host::SettingsStore profile_settings(settings_path);
+  azookey::host::Dispatcher target(&profile_engine, &scheduler, &user_dict,
+                                   DefaultDispatcherConfig(), &profile_settings);
+  uint64_t id = 0;
+  for (const std::string_view mode : {"rank", "aggressive", "suggest"}) {
+    SCOPED_TRACE(mode);
+    std::ofstream(settings_path, std::ios::binary | std::ios::trunc)
+        << R"({"privacy":{"mode":"normal"},"typoCorrection":{"mode":")" << mode
+        << R"("},"profilesByApp":{"a.exe":{"profileName":"Code"},"b.exe":{"profileName":"code"},)"
+           R"("c.exe":{"profileName":"CODE"},"d.exe":{"profileName":"Coder"},)"
+           R"("e.exe":{"profileName":"Default"}}})";
+    const auto updated = target.Dispatch(MakeReq(++id, ipc::MessageType::UpdateConfig, "{}"));
+    ASSERT_TRUE(updated);
+    ASSERT_EQ(profile_engine.config().typo_correction_mode, mode);
+    for (const auto& [app, code] : {std::pair{"a.exe", true},
+                                    {"b.exe", true},
+                                    {"c.exe", true},
+                                    {"d.exe", false},
+                                    {"e.exe", false}}) {
+      SCOPED_TRACE(app);
+      ipc::QueryCandidatesRequest request;
+      request.reading = event.observed_reading;
+      request.secure = false;
+      request.app = ipc::AppIdentity{app, ""};
+      const auto response = target.Dispatch(MakeReq(++id, ipc::MessageType::QueryCandidates,
+                                                    ipc::BuildQueryCandidatesRequest(request)));
+      ASSERT_TRUE(response);
+      const auto parsed = ipc::ParseQueryCandidatesResponse(response->payload_json);
+      ASSERT_TRUE(parsed);
+      ASSERT_FALSE(parsed->candidates.empty());
+      EXPECT_TRUE(parsed->corrected_reading.empty());
+      const auto& candidates = parsed->candidates;
+      const auto word_at = std::find_if(candidates.begin(), candidates.end(), [&](const auto& c) {
+        return c.surface == event.selected_surface && c.reading == event.corrected_reading;
+      });
+      if (mode == "suggest") {
+        EXPECT_EQ(word_at, candidates.end());
+        continue;
+      }
+      ASSERT_NE(word_at, candidates.end());
+      EXPECT_EQ(word_at == candidates.begin(), mode == "aggressive" && !code);
+      EXPECT_EQ(word_at->description, code ? "もしかして: でんき" : "");
+    }
+  }
+}
+
 // Section 12.12.2 (DEV-2149): QueryLiveConversion and QueryBatchConversion follow the same rule as
 // QueryCandidates: a secure request, and any request while privacy_mode_secure is on, is converted
 // as typed.
@@ -9148,6 +9321,53 @@ TEST(AmbiguousReadingDispatchTest, SecureRequestsAreNotCompared) {
   EXPECT_TRUE(secure.corrected_reading.empty());
   ASSERT_EQ(secure.candidates.size(), 1u);
   EXPECT_EQ(secure.candidates.front().surface, "model:ないぶげんにん");
+}
+
+TEST_F(DispatcherTest, HostSecurePrivacySkipsNllForAlternativeReadings) {
+  const auto settings_path = temp_directory.File("nll_alternative_privacy.json");
+  azookey::host::SettingsStore nll_settings(settings_path);
+  const auto load_privacy = [&](const char* settings_json) {
+    std::ofstream(settings_path, std::ios::binary | std::ios::trunc) << settings_json;
+    ASSERT_EQ(nll_settings.Load().status, azookey::host::SettingsLoadStatus::Loaded);
+  };
+  load_privacy(R"({"privacy":{"mode":"normal"}})");
+
+  const auto log_path = temp_directory.File("nll_alternative_privacy.jsonl");
+  azookey::logging::RuntimeLoggerOptions log_options;
+  log_options.enabled = true;
+  log_options.component = "host";
+  log_options.output_path = log_path;
+  azookey::logging::RuntimeLogger logger(log_options);
+  azookey::host::EngineConfig engine_config;
+  engine_config.nll.enabled = true;
+  azookey::host::InferenceEngine nll_engine(std::make_unique<ScoredReadingConverter>(), nullptr,
+                                            engine_config, &logger);
+  azookey::host::Dispatcher target(&nll_engine, &scheduler, nullptr, DefaultDispatcherConfig(),
+                                   &nll_settings);
+  int nll_entries = 0;
+  nll_engine.SetNllContextObserverForTests(
+      [&](const azookey::core::ConversionContext&) { ++nll_entries; });
+
+  (void)DispatchAmbiguous(target, AmbiguousQuery(1, "げんにん", {"げんいん"}));
+  ASSERT_EQ(nll_entries, 2);
+  load_privacy(R"({"privacy":{"mode":"secure"}})");
+  const auto secure_request = AmbiguousQuery(2, "げんにん", {"げんいん"});
+  (void)DispatchAmbiguous(target, secure_request);
+  EXPECT_EQ(nll_entries, 2);
+
+  std::ifstream log(log_path);
+  ASSERT_TRUE(log.is_open());
+  int skips = 0;
+  for (std::string line; std::getline(log, line);) {
+    const auto record = ipc::json::Parse(line);
+    ASSERT_TRUE(record);
+    if (record->GetString("event") != "nll_rerank" ||
+        record->GetUInt("request_id") != secure_request.request_id)
+      continue;
+    EXPECT_EQ(record->GetString("reason"), "secure_mode");
+    if (record->GetString("reason") == "secure_mode") ++skips;
+  }
+  EXPECT_EQ(skips, 2);
 }
 
 // A typed conversion that ran out of time leaves no time for a second one: the

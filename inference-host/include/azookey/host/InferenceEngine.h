@@ -98,6 +98,10 @@ struct MixedConversionOptions {
   // v1 pairs still apply. QueryAmbiguousCandidatesEx sets it false for the typed reading.
   bool typo_hypotheses{true};
   bool secure{};
+  // Host privacy_mode_secure or a parent conversion's secure flag for NLL.
+  bool nll_privacy_secure{};
+  // M48 code profile keeps M55 hypothesis words in the labelled suggestion frame.
+  bool typo_hypotheses_suggestions_only{};
 };
 
 struct InferenceTelemetry {

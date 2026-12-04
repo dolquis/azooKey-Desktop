@@ -215,13 +215,14 @@ ipc::CandidateField ToField(const core::Candidate& c) {
 
 // docs/app-profile-spec.md section 3: an absent or unresolved app gets no
 // profile and no tag boost at all, not even the "default" profile's.
-TagBoosts ResolveTagBoosts(const EngineConfig& config, const std::optional<ipc::AppIdentity>& app) {
+ipc::json::Object ResolveAppProfile(const EngineConfig& config,
+                                    const std::optional<ipc::AppIdentity>& app) {
   if (!config.app_profiles || !app || app->process_name.empty()) return {};
   core::ForegroundApp foreground;
   foreground.process_name = app->process_name;
   foreground.window_class = app->window_class;
   foreground.resolved = true;
-  return TagBoostsFromProfile(config.app_profiles->Resolve(foreground));
+  return config.app_profiles->Resolve(foreground);
 }
 
 std::optional<BackendKind> ParseBackend(const std::string& backend) {
@@ -1275,13 +1276,18 @@ std::optional<ipc::Envelope> Dispatcher::HandleQueryCandidates(const ipc::Envelo
   const auto engine_config = engine_->config();
   const auto rewriters = engine_config.rewriters;
   std::optional<uint64_t> exposure_generation;
-  if (!parsed->live && parsed->emoji_trigger.empty() && parsed->remaining_reading.empty()) {
+  bool nll_privacy_secure = false;
+  if (!parsed->live && parsed->emoji_trigger.empty()) {
     const auto privacy =
         settings_store_ ? std::optional{settings_store_->LockPrivacyPolicy()} : std::nullopt;
-    exposure_generation = engine_->BeginExposureCapture(
-        (!privacy || privacy->exposure_trace_enabled) &&
-            LearningAllowed(parsed->secure, parsed->learning_allowed, HostLearningBlocked(privacy)),
-        parsed->secure || (privacy && privacy->policy.secure));
+    nll_privacy_secure = privacy && privacy->privacy_mode_secure;
+    if (parsed->remaining_reading.empty()) {
+      exposure_generation = engine_->BeginExposureCapture(
+          (!privacy || privacy->exposure_trace_enabled) &&
+              LearningAllowed(parsed->secure, parsed->learning_allowed,
+                              HostLearningBlocked(privacy)),
+          parsed->secure || (privacy && privacy->policy.secure));
+    }
   }
   std::vector<core::Candidate> candidates;
   std::vector<InferenceEngine::ExposureFeature> exposure_features;
@@ -1316,7 +1322,9 @@ std::optional<ipc::Envelope> Dispatcher::HandleQueryCandidates(const ipc::Envelo
                      : (rewriters.symbol_enabled ? 4u : 0u) + (rewriters.emoji_enabled ? 4u : 0u);
     const auto ordinary_limit = parsed->max_candidates;
     const size_t merged_limit = ordinary_limit == 0 ? 0 : size_t{ordinary_limit} + reserve;
-    const auto tag_boosts = ResolveTagBoosts(engine_config, parsed->app);
+    const ipc::json::Value profile(ResolveAppProfile(engine_config, parsed->app));
+    const auto tag_boosts = TagBoostsFromProfile(profile.AsObject());
+    const auto profile_name = profile.GetString("profileName");
     // M63 (mixed-english-auto-conversion-spec sections 8 and 9.4): the candidate
     // window only, and never for a secure request (DEV-1689).
     const bool mixed_english = !parsed->live && !parsed->secure && parsed->english_candidates &&
@@ -1332,6 +1340,7 @@ std::optional<ipc::Envelope> Dispatcher::HandleQueryCandidates(const ipc::Envelo
     MixedConversionOptions as_typed;
     as_typed.typo_correction = false;
     as_typed.secure = parsed->secure;
+    as_typed.nll_privacy_secure = nll_privacy_secure;
     as_typed.capture_exposure_features = exposure_generation.has_value();
     // DEV-1734: the candidate window also weighs the other reading of an
     // ambiguous "nn" + vowel. Per-key queries, a secure request (which the Host
@@ -1356,7 +1365,10 @@ std::optional<ipc::Envelope> Dispatcher::HandleQueryCandidates(const ipc::Envelo
     MixedConversionOptions plain;
     plain.typo_correction = !parsed->secure;
     plain.secure = parsed->secure;
+    plain.nll_privacy_secure = nll_privacy_secure;
     plain.capture_exposure_features = exposure_generation.has_value();
+    plain.typo_hypotheses_suggestions_only =
+        profile_name && core::EqualAsciiAppName(*profile_name, "code");
     if (!parsed->secure) plain.raw_keys = parsed->raw_keys;
     const auto* conversion = first_segment          ? &first_segment_options
                              : IsInlineSplit(split) ? &as_typed
@@ -2309,6 +2321,8 @@ std::optional<ipc::Envelope> Dispatcher::HandleQueryBatchConversion(const ipc::E
     MixedConversionOptions as_requested;
     as_requested.typo_correction = !parsed->secure;
     as_requested.secure = parsed->secure;
+    as_requested.nll_privacy_secure =
+        settings_store_ && settings_store_->LockPrivacyPolicy().privacy_mode_secure;
     for (const auto& reading : chunks) {
       if (cancel->load(std::memory_order_acquire)) break;
       auto candidates =

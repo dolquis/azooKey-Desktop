@@ -194,7 +194,7 @@ schema fragment（`properties.profilesByApp` への追加）。プロファイ�
 
 | キー | 型 | 既定 | 意味 |
 |---|---|---|---|
-| `profileName` | string | "" | UI 表示名 |
+| `profileName` | string | "" | UI 表示名。解決後の値が ASCII の大文字小文字を無視して `code` に一致するプロファイルでは、M55 の仮説の語の配置が変わる（`docs/typo-correction-learning-spec.md` §12.11） |
 | `predictionEnabled` | bool | true | 予測候補ウィンドウを出すか |
 | `sentenceCompletion` | bool | false | 文末補完を出すか |
 | `learningEnabled` | bool | true | このアプリで学習するか |

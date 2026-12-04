@@ -635,6 +635,7 @@ v1 の `auto_replace` モードは v2 の `aggressive` 相当として読み替�
 warm-up を満たし confidence が `minConfidenceForRanking` 以上の個人パターンの語は通常候補として示し、それ以外の語には
 「もしかして: <読み>」を付ける。v1 の読みの組の候補（§5-2）は、`suggest` と `rank` でこれらより前の先頭に置き、
 それと同じ表層の仮説の語は置かない。
+M48 の `code` プロファイルでは、§12.11 のとおり仮説の語を「もしかして」枠にのみ置く。
 `rank` と `aggressive` では、secure でない `QueryBatchConversion` の各 chunk にも同じ規則で仮説の語を置く。
 一括変換の要求は `raw_keys` を持たないので、仮説は読みの経路（§12.4.1）だけから作る。
 `alt_readings` でもう一つの読みと比べる `QueryCandidates`（`docs/legacy-parity-spec.md` §5.4）では、打った読みに
@@ -1082,7 +1083,7 @@ overcorrection_penalty =
 | ユーザーが過去に拒否（`net_reject >= 1`） | `overcorrection_penalty` で強く減点（§12.10）し top 化不可 |
 | 入力が短すぎる（`Utf8CharLength(reading) <= LEN_MIN`、既定 2 = 2 文字以下） | 補正しない（§12.5 で生成前に遮断） |
 | M46 で secure と判定された入力 | 補正・学習ともに無効（§12.12.1 のゲートで遮断） |
-| コード入力中（M48 profile = code） | 英字・ローマ字補正を控えめにする（発動ゲートに `code` 抑制を加味） |
+| 解決済みの M48 `profileName` が ASCII の大文字小文字を無視して `code` に一致 | `rank` / `aggressive` の仮説の語は「もしかして」枠にのみ置く。最終フィルターの後に枠の前へ置ける通常候補がなければ、枠を作らない。発動ゲートは共通とする |
 
 - **`typo_score` と昇格ゲートの役割分離**: `typo_score`（§12.10）は候補の
   **順位付け**にのみ使い、昇格可否のしきい値判定には使わない。`typo_score` は
@@ -1102,6 +1103,7 @@ overcorrection_penalty =
   が強ければ 2 位以下）、`aggressive` = 全ガード通過時のみ第一候補化。これは
   M52 で `--typo-mode rank`（FP 率）と `--typo-mode aggressive`（overcorrection
   率）を別管理する受け入れ基準（§12.15）と対応する。
+  M48 の `code` プロファイルでは、§12.11 のガードに従い仮説の語を「もしかして」枠にのみ置く。
 
 ### 12.12 プライバシー（v2）
 

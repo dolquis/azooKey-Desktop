@@ -467,8 +467,9 @@ Track B が単独で成立するための形式である。
   `docs/privacy-and-secure-input-spec.md` §5 は secure 中の候補生成を
   「内蔵変換 + 既存辞書のみ」に限定しており、LLM を追加で走らせる本層はその契約に
   反する。ユーザー設定 OFF の `disabled` とは区別して記録し、プライバシー監査で
-  識別できるようにする。判定の責務は M46 の
-  `privacy-and-secure-input-spec.md` §5.1.1 に従い、本層の消費側で適用する。
+  識別できるようにする。Host は M46 の `privacy-and-secure-input-spec.md` §5.1.1 に従い、
+  要求の `secure` または Host 設定の `privacy_mode_secure` が有効なら、
+  NLL の呼び出し前に停止する。このスキップは breaker の失敗に数えない。
 - NllScorer は**学習データを書かない**。`LearningStore` にも Track A の露出トレース
   （Track A §6.1）にも寄与しない。読み取り専用の評価層である。
 - ログに `reading` / `surface` を出さない。`debug_info` に載せるのは数値のみで、

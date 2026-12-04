@@ -51,11 +51,29 @@ bool Fail(BackupError* error, BackupError value) {
 }
 
 // Windows maps these names to devices in every directory, extension or not
-// ("NUL.zip" is the null device).
+// ("NUL.zip" is the null device). COM and LPT take a superscript digit too
+// ("COM¹", U+00B9, U+00B2, U+00B3).
 bool IsReservedDeviceName(const fs::path& filename) {
+  constexpr char kSuperscriptDigit = '\x01';  // Stands for one of the three in `base`.
+  const auto& name = filename.native();
   std::string base;
-  for (const auto ch : filename.native()) {
-    if (ch == '.') break;
+  for (size_t i = 0; i < name.size() && name[i] != '.'; ++i) {
+#ifdef _WIN32
+    const auto ch = static_cast<uint32_t>(name[i]);
+    if (ch == 0xB9 || ch == 0xB2 || ch == 0xB3) {
+      base.push_back(kSuperscriptDigit);
+      continue;
+    }
+#else
+    // The same three in UTF-8: 0xC2 then 0xB9, 0xB2 or 0xB3.
+    const auto ch = static_cast<unsigned char>(name[i]);
+    const auto next = i + 1 < name.size() ? static_cast<unsigned char>(name[i + 1]) : 0;
+    if (ch == 0xC2 && (next == 0xB9 || next == 0xB2 || next == 0xB3)) {
+      base.push_back(kSuperscriptDigit);
+      ++i;
+      continue;
+    }
+#endif
     if (ch > 0x7F) return false;
     base.push_back(static_cast<char>(ch >= 'a' && ch <= 'z' ? ch - 'a' + 'A' : ch));
   }
@@ -64,7 +82,7 @@ bool IsReservedDeviceName(const fs::path& filename) {
     if (base == reserved) return true;
   }
   return base.size() == 4 && (base.starts_with("COM") || base.starts_with("LPT")) &&
-         base[3] >= '0' && base[3] <= '9';
+         ((base[3] >= '0' && base[3] <= '9') || base[3] == kSuperscriptDigit);
 }
 
 // Absolute, no "." or ".." component, no UNC or device namespace, and no
@@ -462,10 +480,11 @@ bool DecodeItem(std::string_view stored, bool encrypted, const learning::ByteCry
 }
 
 #ifdef _WIN32
-// A local final path in the "X:\..." form a path is given in, for
-// WriteTextFileAtomically and MoveFileExW. nullopt when dropping "\\?\" would
-// change what it names: Win32 drops a trailing '.' or ' ' of a component and
-// maps a reserved device name, which a "\\?\" path keeps.
+// A local final path in the "X:\..." form a path is given in. nullopt when
+// dropping "\\?\" would change what it names: Win32 drops a trailing '.' or
+// ' ' of a component and maps a reserved device name, which a "\\?\" path
+// keeps. The export writes under the "\\?\" form, and refuses a parent
+// directory that a path in the "X:\..." form could not name.
 std::optional<fs::path> DrivePathOf(std::wstring_view final_path) {
   if (!IsLocalDriveFinalPath(final_path)) return std::nullopt;
   fs::path path(final_path.substr(4));
@@ -478,26 +497,70 @@ std::optional<fs::path> DrivePathOf(std::wstring_view final_path) {
   }
   return path;
 }
+
+std::wstring JoinFinalPath(std::wstring_view directory, std::wstring_view name) {
+  std::wstring joined(directory);
+  if (!joined.empty() && joined.back() != L'\\') joined += L'\\';
+  joined += name;
+  return joined;
+}
+
+// Marks a file opened with DELETE to be deleted when its last handle closes.
+void DeleteOnClose(HANDLE file) {
+  FILE_DISPOSITION_INFO info{};
+  info.DeleteFile = TRUE;
+  SetFileInformationByHandle(file, FileDispositionInfo, &info, sizeof(info));
+}
+
+bool WriteAll(HANDLE file, std::string_view bytes) {
+  while (!bytes.empty()) {
+    const auto chunk = static_cast<DWORD>(std::min<size_t>(bytes.size(), 1u << 30));
+    DWORD written = 0;
+    if (!WriteFile(file, bytes.data(), chunk, &written, nullptr) || written == 0) return false;
+    bytes.remove_prefix(written);
+  }
+  return true;
+}
+
+// Renames an open file to `target`, an absolute "\\?\" path, failing with
+// ERROR_ALREADY_EXISTS when the target exists. A RootDirectory handle with a
+// relative name is refused with ERROR_INVALID_PARAMETER, so the name is
+// absolute.
+DWORD RenameWithoutReplacing(HANDLE file, const std::wstring& target) {
+  std::vector<unsigned char> buffer(sizeof(FILE_RENAME_INFO) + target.size() * sizeof(wchar_t));
+  auto* info = reinterpret_cast<FILE_RENAME_INFO*>(buffer.data());
+  info->ReplaceIfExists = FALSE;
+  info->RootDirectory = nullptr;
+  info->FileNameLength = static_cast<DWORD>(target.size() * sizeof(wchar_t));
+  std::copy(target.begin(), target.end(), info->FileName);
+  return SetFileInformationByHandle(file, FileRenameInfo, info, static_cast<DWORD>(buffer.size()))
+             ? ERROR_SUCCESS
+             : GetLastError();
+}
+
+using Hooks = detail::ExportHooks;
+#else
+struct Hooks {};
 #endif
 
 // Where WriteArchive writes. On Windows the parent directory stays open until
-// the archive is committed.
+// the archive is committed, and `path` is the "\\?\" form under its final path.
 struct Destination {
   fs::path path;
 #ifdef _WIN32
   FileHandle parent{INVALID_HANDLE_VALUE};
+  std::wstring final_parent;
 #endif
 };
 
-// Rejects anything that WriteTextFileAtomically would silently accept: it
-// creates missing parent directories and replaces an existing target.
+// Rejects a missing parent directory and an existing destination before the
+// archive is built; the commit refuses an existing destination again.
 // On Windows the archive is written under the final path of the parent
 // directory, which must be on a local drive: a junction or link among the
 // directories cannot lead to a network share. The parent is held open without
-// sharing delete, so it cannot be renamed or deleted until the commit. The
-// archive is still written and committed by path, not through this handle,
-// and the parent shares write: an empty parent can be made a junction after
-// this check, and the archive then goes where the junction leads.
+// sharing delete, so neither it nor a directory above it can be renamed or
+// deleted until the commit. It shares write, so an empty parent can still be
+// made a junction after this check; CommitWithoutReplacing finds that out.
 bool CheckDestination(const fs::path& destination, Destination& resolved, BackupError* error) {
   if (!IsAcceptableArchivePath(destination)) return Fail(error, BackupError::InvalidPath);
   std::error_code ec;
@@ -520,10 +583,10 @@ bool CheckDestination(const fs::path& destination, Destination& resolved, Backup
       GetFileType(resolved.parent.get()) != FILE_TYPE_DISK) {
     return Fail(error, BackupError::InvalidPath);
   }
-  const auto final_parent = FinalPathOf(resolved.parent.get());
-  const auto parent = final_parent ? DrivePathOf(*final_parent) : std::nullopt;
-  if (!parent) return Fail(error, BackupError::InvalidPath);
-  resolved.path = *parent / destination.filename();
+  auto final_parent = FinalPathOf(resolved.parent.get());
+  if (!final_parent || !DrivePathOf(*final_parent)) return Fail(error, BackupError::InvalidPath);
+  resolved.final_parent = std::move(*final_parent);
+  resolved.path = JoinFinalPath(resolved.final_parent, destination.filename().native());
 #else
   if (!fs::is_directory(destination.parent_path(), ec)) {
     return Fail(error, BackupError::InvalidPath);
@@ -539,31 +602,85 @@ bool CheckDestination(const fs::path& destination, Destination& resolved, Backup
 // Writes a sibling temporary file, then moves it into place with an operation
 // that fails when the destination already exists, so a file created after
 // CheckDestination is never replaced.
-bool CommitWithoutReplacing(const fs::path& destination, const std::string& archive,
+#ifdef _WIN32
+// The temporary file is created under the final path of the parent and
+// written, committed and checked through its handle. Its own final path is
+// checked before anything is written: a junction put on the empty parent
+// after CheckDestination is found there, and the file is deleted. Once it
+// exists, the parent is not empty and cannot be made a junction, and the file
+// cannot be deleted by others (it does not share delete).
+bool CommitWithoutReplacing(const Destination& resolved, const std::string& archive,
+                            const Hooks* hooks, BackupError* error) {
+  const std::wstring target = resolved.path.native();
+  const std::wstring temporary =
+      target + L".tmp-" +
+      std::to_wstring(std::chrono::steady_clock::now().time_since_epoch().count());
+  if (hooks && hooks->before_temporary_file) hooks->before_temporary_file();
+  FileHandle file(CreateFileW(temporary.c_str(), GENERIC_WRITE | DELETE, FILE_SHARE_READ, nullptr,
+                              CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
+  if (!file.valid()) {
+    // A parent made a link (a junction, a symbolic link) to where nothing can
+    // be created is refused like a parent made a link to anywhere else. Other
+    // reparse points (a cloud folder) are directories, and a failure there is Io.
+    FILE_ATTRIBUTE_TAG_INFO tag{};
+    const bool redirected = GetFileInformationByHandleEx(resolved.parent.get(),
+                                                         FileAttributeTagInfo, &tag, sizeof(tag)) &&
+                            (tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 &&
+                            IsReparseTagNameSurrogate(tag.ReparseTag);
+    return Fail(error, redirected ? BackupError::InvalidPath : BackupError::Io);
+  }
+  // Deletes the file on every way out but success; runs before `file` closes.
+  struct Discard {
+    HANDLE file;
+    bool keep = false;
+    ~Discard() {
+      if (!keep) DeleteOnClose(file);
+    }
+  } discard{file.get()};
+
+  const auto created = FinalPathOf(file.get());
+  if (!created) return Fail(error, BackupError::Io);
+  if (*created != temporary) return Fail(error, BackupError::InvalidPath);
+  if (hooks && hooks->after_temporary_file_check) hooks->after_temporary_file_check();
+  if (!WriteAll(file.get(), archive) || !FlushFileBuffers(file.get())) {
+    return Fail(error, BackupError::Io);
+  }
+  const DWORD rename_error = RenameWithoutReplacing(file.get(), target);
+  if (rename_error != ERROR_SUCCESS) {
+    const bool exists = rename_error == ERROR_ALREADY_EXISTS || rename_error == ERROR_FILE_EXISTS;
+    return Fail(error, exists ? BackupError::DestinationExists : BackupError::Io);
+  }
+  // Committed where it was meant to go; anything else is deleted.
+  const auto committed = FinalPathOf(file.get());
+  if (!committed) return Fail(error, BackupError::Io);
+  if (*committed != target) return Fail(error, BackupError::InvalidPath);
+  // The rename has no write-through flag, unlike MoveFileExW.
+  if (!FlushFileBuffers(file.get())) return Fail(error, BackupError::Io);
+  discard.keep = true;
+  return true;
+}
+#else
+bool CommitWithoutReplacing(const Destination& resolved, const std::string& archive, const Hooks*,
                             BackupError* error) {
+  const fs::path& destination = resolved.path;
   auto temporary = destination;
   temporary +=
       ".tmp-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
   if (!learning::WriteTextFileAtomically(temporary, archive)) return Fail(error, BackupError::Io);
   std::error_code ec;
-#ifdef _WIN32
-  // Without MOVEFILE_REPLACE_EXISTING the move fails if the target exists.
-  const bool moved = MoveFileExW(temporary.c_str(), destination.c_str(), MOVEFILE_WRITE_THROUGH);
-  const DWORD move_error = moved ? ERROR_SUCCESS : GetLastError();
-  const bool exists = move_error == ERROR_ALREADY_EXISTS || move_error == ERROR_FILE_EXISTS;
-#else
   fs::create_hard_link(temporary, destination, ec);
   const bool moved = !ec;
   const bool exists = ec == std::errc::file_exists;
-#endif
   fs::remove(temporary, ec);
   if (moved) return true;
   return Fail(error, exists ? BackupError::DestinationExists : BackupError::Io);
 }
+#endif
 
 bool WriteArchive(const fs::path& destination, const std::vector<BackupItem>& items, bool encrypt,
                   const learning::ByteCrypto& crypto, const BackupManifest& meta,
-                  BackupManifest* written, uint64_t* file_size, BackupError* error) {
+                  BackupManifest* written, uint64_t* file_size, BackupError* error,
+                  const Hooks* hooks) {
   Destination resolved;
   if (!CheckDestination(destination, resolved, error) || !ValidateItems(items, error)) {
     return false;
@@ -597,7 +714,7 @@ bool WriteArchive(const fs::path& destination, const std::vector<BackupItem>& it
   const std::string archive = BuildStoreOnlyZip(entries);
   if (archive.size() > kMaxArchiveBytes) return Fail(error, BackupError::TooLarge);
 
-  if (!CommitWithoutReplacing(resolved.path, archive, error)) return false;
+  if (!CommitWithoutReplacing(resolved, archive, hooks, error)) return false;
   if (written) *written = std::move(manifest);
   if (file_size) *file_size = archive.size();
   if (error) *error = BackupError::None;
@@ -709,6 +826,23 @@ BackupError SourceOpenFailure(unsigned long win32_error) {
 std::optional<std::filesystem::path> DrivePathOfFinalPath(std::wstring_view final_path) {
   return backup_archive_detail::DrivePathOf(final_path);
 }
+
+std::wstring JoinFinalPath(std::wstring_view directory, std::wstring_view name) {
+  return backup_archive_detail::JoinFinalPath(directory, name);
+}
+
+bool WriteBackupArchiveWithHooks(const std::filesystem::path& destination,
+                                 const std::vector<BackupItem>& items, bool encrypt,
+                                 const learning::ByteCrypto& crypto, const BackupManifest& meta,
+                                 BackupManifest* written, uint64_t* file_size, BackupError* error,
+                                 const ExportHooks& hooks) {
+  try {
+    return backup_archive_detail::WriteArchive(destination, items, encrypt, crypto, meta, written,
+                                               file_size, error, &hooks);
+  } catch (const std::exception&) {
+    return backup_archive_detail::Fail(error, BackupError::Io);
+  }
+}
 }  // namespace detail
 #endif
 
@@ -752,7 +886,7 @@ bool WriteBackupArchive(const std::filesystem::path& destination,
                         BackupManifest* written, uint64_t* file_size, BackupError* error) {
   try {
     return backup_archive_detail::WriteArchive(destination, items, encrypt, crypto, meta, written,
-                                               file_size, error);
+                                               file_size, error, nullptr);
   } catch (const std::exception&) {
     return backup_archive_detail::Fail(error, BackupError::Io);
   }

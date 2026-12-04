@@ -788,6 +788,43 @@ TEST(BackupArchiveTest, ADestinationCreatedAfterTheCheckIsNotReplaced) {
   EXPECT_EQ(CountEntries(dir.path()), 1u);  // No temporary file is left.
 }
 
+// A parent named by its 8.3 short name is checked by its long final path, and
+// the archive is committed there.
+TEST(BackupArchiveTest, AParentNamedByItsShortNameIsWrittenUnderItsLongName) {
+  TempDir dir;
+  const auto parent = dir.path() / "a long directory name";
+  fs::create_directories(parent);
+  std::wstring short_parent(MAX_PATH, L'\0');
+  const DWORD length = GetShortPathNameW(parent.c_str(), short_parent.data(),
+                                         static_cast<DWORD>(short_parent.size()));
+  if (length == 0 || length >= short_parent.size()) {
+    GTEST_SKIP() << "no short path here: error " << GetLastError();
+  }
+  short_parent.resize(length);
+  if (fs::path(short_parent).filename() == parent.filename()) {
+    GTEST_SKIP() << "8.3 names are not generated on this volume";
+  }
+  BackupError error = BackupError::Io;
+  EXPECT_TRUE(WriteBackupArchive(fs::path(short_parent) / "backup.zip", SampleItems(), true,
+                                 UserKey(), SampleMeta(), nullptr, nullptr, &error))
+      << BackupErrorCode(error);
+  EXPECT_TRUE(fs::is_regular_file(parent / "backup.zip"));
+  EXPECT_EQ(CountEntries(parent), 1u);
+}
+
+// A name written again in other letter case soon after it was deleted keeps
+// the letter case it is given: the check after the commit does not refuse it.
+TEST(BackupArchiveTest, ANameReusedInOtherLetterCaseIsCommitted) {
+  TempDir dir;
+  WriteBytes(dir.path() / "Backup.zip", "old");
+  fs::remove(dir.path() / "Backup.zip");
+  BackupError error = BackupError::Io;
+  EXPECT_TRUE(WriteBackupArchive(dir.path() / "backup.zip", SampleItems(), true, UserKey(),
+                                 SampleMeta(), nullptr, nullptr, &error))
+      << BackupErrorCode(error);
+  EXPECT_EQ(CountEntries(dir.path()), 1u);
+}
+
 // Once the temporary file is in the parent directory, the parent can neither
 // be made a junction nor be renamed, and the archive is committed there
 // (learning-data-management-spec section 5).

@@ -51,11 +51,29 @@ bool Fail(BackupError* error, BackupError value) {
 }
 
 // Windows maps these names to devices in every directory, extension or not
-// ("NUL.zip" is the null device).
+// ("NUL.zip" is the null device). COM and LPT take a superscript digit too
+// ("COM¹", U+00B9, U+00B2, U+00B3).
 bool IsReservedDeviceName(const fs::path& filename) {
+  constexpr char kSuperscriptDigit = '\x01';  // Stands for one of the three in `base`.
+  const auto& name = filename.native();
   std::string base;
-  for (const auto ch : filename.native()) {
-    if (ch == '.') break;
+  for (size_t i = 0; i < name.size() && name[i] != '.'; ++i) {
+#ifdef _WIN32
+    const auto ch = static_cast<uint32_t>(name[i]);
+    if (ch == 0xB9 || ch == 0xB2 || ch == 0xB3) {
+      base.push_back(kSuperscriptDigit);
+      continue;
+    }
+#else
+    // The same three in UTF-8: 0xC2 then 0xB9, 0xB2 or 0xB3.
+    const auto ch = static_cast<unsigned char>(name[i]);
+    const auto next = i + 1 < name.size() ? static_cast<unsigned char>(name[i + 1]) : 0;
+    if (ch == 0xC2 && (next == 0xB9 || next == 0xB2 || next == 0xB3)) {
+      base.push_back(kSuperscriptDigit);
+      ++i;
+      continue;
+    }
+#endif
     if (ch > 0x7F) return false;
     base.push_back(static_cast<char>(ch >= 'a' && ch <= 'z' ? ch - 'a' + 'A' : ch));
   }
@@ -64,7 +82,7 @@ bool IsReservedDeviceName(const fs::path& filename) {
     if (base == reserved) return true;
   }
   return base.size() == 4 && (base.starts_with("COM") || base.starts_with("LPT")) &&
-         base[3] >= '0' && base[3] <= '9';
+         ((base[3] >= '0' && base[3] <= '9') || base[3] == kSuperscriptDigit);
 }
 
 // Absolute, no "." or ".." component, no UNC or device namespace, and no

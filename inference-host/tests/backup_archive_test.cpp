@@ -411,6 +411,34 @@ TEST(BackupArchiveTest, RejectsAColonOrAReservedNameInAnyComponent) {
     EXPECT_EQ(ReadError(path), BackupError::InvalidPath);
     EXPECT_FALSE(azookey::host::IsAcceptableUserDataSourcePath(parent / "d.txt"));
   }
+  // COM and LPT with a superscript digit (U+00B9, U+00B2, U+00B3), built from
+  // their UTF-8 bytes; the file name too, as the temporary file would share it.
+  for (const char8_t digit : {char8_t{0xB9}, char8_t{0xB2}, char8_t{0xB3}}) {
+    for (const std::u8string device : {u8"COM", u8"lpt"}) {
+      auto name = device;
+      name += char8_t{0xC2};
+      name += digit;
+      const fs::path reserved(name);
+      // Not path::string(): the code page may have no such character.
+      SCOPED_TRACE(std::string(name.begin(), name.end()));
+      EXPECT_EQ(WriteError(dir.path() / reserved / "backup.zip", SampleItems()),
+                BackupError::InvalidPath);
+      EXPECT_EQ(WriteError(dir.path() / fs::path(name + u8".zip"), SampleItems()),
+                BackupError::InvalidPath);
+      EXPECT_EQ(ReadError(dir.path() / reserved / "backup.zip"), BackupError::InvalidPath);
+      EXPECT_FALSE(azookey::host::IsAcceptableUserDataSourcePath(dir.path() / reserved / "d.txt"));
+      EXPECT_FALSE(azookey::host::IsAcceptableUserDataSourcePath(dir.path() /
+                                                                 fs::path(name + u8" .txt")));
+    }
+  }
+  // A superscript digit elsewhere, or after another name, is no device.
+  for (const std::u8string name : {u8"COM1x", u8"CON", u8"COMx"}) {
+    auto other = name;
+    other += char8_t{0xC2};
+    other += char8_t{0xB9};
+    SCOPED_TRACE(std::string(other.begin(), other.end()));
+    EXPECT_TRUE(azookey::host::IsAcceptableUserDataSourcePath(dir.path() / fs::path(other)));
+  }
 }
 
 TEST(BackupArchiveTest, ReadUserDataSourceFileReadsARegularFileUpToTheLimit) {
@@ -500,6 +528,13 @@ TEST(BackupArchiveTest, AFinalPathLosesItsPrefixOnlyWhereItStillNamesTheSamePlac
            L"C:\\a\\b",
        }) {
     EXPECT_EQ(written(final_path), L"(refused)") << fs::path(final_path).string();
+  }
+  // COM and LPT with a superscript digit (U+00B9, U+00B2, U+00B3) are devices too.
+  for (const wchar_t digit : {wchar_t{0xB9}, wchar_t{0xB2}, wchar_t{0xB3}}) {
+    for (const wchar_t* device : {L"\\\\?\\C:\\a\\COM", L"\\\\?\\C:\\LPT"}) {
+      const std::wstring final_path = device + std::wstring(1, digit) + L"\\b";
+      EXPECT_EQ(written(final_path.c_str()), L"(refused)") << static_cast<int>(digit);
+    }
   }
 }
 

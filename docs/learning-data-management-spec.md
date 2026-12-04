@@ -487,7 +487,7 @@ azookey-backup-YYYYMMDD-HHMMSS.zip
   どの要素にも `:`（NTFS の代替データストリーム）を含むパスは拒否する。
   Windows では `X:\` または `X:/` で始まるパスだけを許し、UNC（`\\host\share`）、
   デバイス名前空間（`\\?\`、`\\.\`、`//?/`）、NT 名前空間（`\??\UNC\host\share`、`\??\C:\`）は拒否する。予約デバイス名
-  （`CON`、`PRN`、`AUX`、`NUL`、`COM1`〜`COM9`、`LPT1`〜`LPT9` など。拡張子が付いていても同じ）も、どの要素にあっても拒否する。
+  （`CON`、`PRN`、`AUX`、`NUL`、`COM1`〜`COM9`、`LPT1`〜`LPT9`、上付き数字の `COM¹`〜`COM³`・`LPT¹`〜`LPT³` など。拡張子が付いていても同じ）も、どの要素にあっても拒否する。
   ここまでは文字列の検査である。行き先は、開いたハンドルの最終パス（`GetFinalPathNameByHandleW` の
   `VOLUME_NAME_DOS`）で判定する。
   - `source_path` の最後の要素が別のファイルを指す reparse point（シンボリックリンク、junction、WSL のシンボリックリンク）

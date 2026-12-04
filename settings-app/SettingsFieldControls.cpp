@@ -116,8 +116,8 @@ void SettingsFieldControls::Build(const PanelForPane& panels) {
   ResourceLoader resources;
   std::string_view section;
   std::optional<SettingsPane> pane;
-  // The details Expander of the switch the current fields fold under.
-  std::string_view details_switch;
+  // The details Expander of the field the current fields fold under.
+  std::string_view details_parent;
   controls::Expander details{nullptr};
   controls::StackPanel details_panel{nullptr};
   for (const auto& field : GenericSettingFields()) {
@@ -128,12 +128,12 @@ void SettingsFieldControls::Build(const PanelForPane& panels) {
       pane = field.pane;
       section = field.section;
     }
-    const auto folds_under = CollapsingSwitch(field);
+    const auto folds_under = DetailsParent(field);
     if (folds_under.empty()) {
       details = nullptr;
-      details_switch = {};
-    } else if (folds_under != details_switch) {
-      details_switch = folds_under;
+      details_parent = {};
+    } else if (folds_under != details_parent) {
+      details_parent = folds_under;
       details = controls::Expander();
       details.Header(
           winrt::box_value(Resource(resources, std::string(kSettingDetailsHeaderResource))));
@@ -275,7 +275,11 @@ std::optional<SettingValue> SettingsFieldControls::ReadEntry(const Entry& entry)
     case SettingKind::Integer: {
       // An emptied NumberBox holds NaN.
       const double number = CurrentNumber(entry.control.as<controls::NumberBox>());
-      if (!std::isfinite(number) || std::floor(number) != number) return std::nullopt;
+      if (!std::isfinite(number) || std::floor(number) != number ||
+          (entry.field->minimum && number < *entry.field->minimum) ||
+          (entry.field->maximum && number > *entry.field->maximum)) {
+        return std::nullopt;
+      }
       return static_cast<int64_t>(number);
     }
     case SettingKind::Number: {

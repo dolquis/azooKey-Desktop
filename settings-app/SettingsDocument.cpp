@@ -521,28 +521,22 @@ void SetPath(j::Object* root, std::string_view path, j::Value value) {
   (*root)[key] = j::Value(std::move(child));
 }
 
-// The v2 typoCorrection.mode in the v1 names of the "辞書" pane, or nullopt when
-// it is not a v2 mode: rank converts as suggest, aggressive is auto_replace.
-std::optional<std::string> V1TypoCorrectionMode(const j::Object& root) {
-  const auto* v2 = FindPath(root, "typoCorrection.mode");
-  if (!v2 || !IsStringEnum(*v2, {"off", "suggest", "rank", "aggressive"})) return std::nullopt;
-  const auto& value = v2->AsString();
-  return value == "aggressive" ? "auto_replace" : value == "rank" ? "suggest" : value;
+// Compatibility value for a Host that reads only the root key.
+std::string LegacyTypoCorrectionMode(const std::string& mode) {
+  return mode == "aggressive" ? "auto_replace" : mode == "rank" ? "suggest" : mode;
 }
 
 // typo-correction-learning-spec section 12.14: the mode the Host converts with,
-// in the v1 names of the "辞書" pane. A valid typoCorrection.mode wins over the
-// root key and typoCorrection.enabled false is off. Nullopt when no key sets it.
+// with the validated v2 key taking precedence over the legacy root key.
 std::optional<std::string> EffectiveTypoCorrectionMode(const j::Object& root) {
-  std::optional<std::string> mode;
-  if (const auto* v1 = FindPath(root, "typoCorrectionMode");
-      v1 && IsStringEnum(*v1, {"off", "suggest", "auto_replace"}))
-    mode = v1->AsString();
-  if (auto v2 = V1TypoCorrectionMode(root)) mode = std::move(v2);
-  if (const auto* enabled = FindPath(root, "typoCorrection.enabled");
-      enabled && enabled->IsBool() && !enabled->AsBool())
-    mode = "off";
-  return mode;
+  if (const auto* enabled = FindPath(root, "typoCorrection.enabled"); enabled && !enabled->AsBool())
+    return "off";
+  if (const auto* v2 = FindPath(root, kTypoModePath)) return v2->AsString();
+  if (const auto* v1 = FindPath(root, "typoCorrectionMode")) {
+    const auto& mode = v1->AsString();
+    return mode == "auto_replace" ? "aggressive" : mode;
+  }
+  return std::nullopt;
 }
 
 std::optional<SettingValue> FromJson(const SettingField& field, const j::Value& value) {
@@ -630,9 +624,9 @@ EditableSettings ExtractEditableSettings(const j::Object& root,
       if (auto value = FromJson(field, *stored)) settings.values.emplace(field.path, *value);
     }
   }
-  // Section 12.14: the pane shows the mode the Host uses, not only the root key.
-  if (const auto mode = EffectiveTypoCorrectionMode(root))
-    settings.values.insert_or_assign("typoCorrectionMode", *mode);
+  settings.typo_mode_loaded = EffectiveTypoCorrectionMode(root);
+  if (settings.typo_mode_loaded)
+    settings.values.insert_or_assign(std::string(kTypoModePath), *settings.typo_mode_loaded);
   if (const auto* safe_mode = FindPath(root, "safeMode"); safe_mode && safe_mode->IsObject()) {
     settings.safe_mode_enabled = safe_mode->GetBool("enabled").value_or(false);
     settings.safe_mode_entered_at = safe_mode->GetString("enteredAt").value_or("");
@@ -684,24 +678,19 @@ EditableSettings ExtractEditableSettings(const j::Object& root,
 
 // The caller holds the shared settings file lock through the final replacement.
 std::optional<j::Object> ReadSettingsForSave(const std::filesystem::path& path,
+                                             SettingsDocumentStatus& read_status,
                                              SettingsSaveResult& result) {
-  SettingsDocumentStatus read_status = SettingsDocumentStatus::Missing;
   std::optional<std::string> read_error;
   auto root = ReadAndSanitize(path, &read_status, &read_error, &result.warnings);
   if (read_status == SettingsDocumentStatus::ReadError) {
     result.error = read_error.value_or("failed to read settings.json");
     return std::nullopt;
   }
-  if (read_status == SettingsDocumentStatus::Invalid) {
-    result.quarantined_path = QuarantineInvalidFile(path, &result.error);
-    if (!result.quarantined_path) return std::nullopt;
-    result.warnings.push_back("invalid settings.json was quarantined before save");
-  }
   return root;
 }
 
 void ReplaceSettingsFile(const std::filesystem::path& path, j::Object root,
-                         SettingsSaveResult& result) {
+                         SettingsDocumentStatus read_status, SettingsSaveResult& result) {
   if (const auto it = root.find("openAiApiKey"); it != root.end() && it->second.IsString() &&
                                                  !it->second.AsString().empty() &&
                                                  it->second.AsString().rfind("dpapi:", 0) != 0) {
@@ -715,6 +704,11 @@ void ReplaceSettingsFile(const std::filesystem::path& path, j::Object root,
 
   std::string serialized = j::Stringify(j::Value(std::move(root)));
   serialized.push_back('\n');
+  if (read_status == SettingsDocumentStatus::Invalid) {
+    result.quarantined_path = QuarantineInvalidFile(path, &result.error);
+    if (!result.quarantined_path) return;
+    result.warnings.push_back("invalid settings.json was quarantined before save");
+  }
   if (!azookey::learning::WriteTextFileAtomically(path, serialized)) {
     result.error = "failed to atomically replace settings.json";
     return;
@@ -797,7 +791,8 @@ SettingsSaveResult SaveSettingsDocument(const std::filesystem::path& path,
     return result;
   }
 
-  auto document = ReadSettingsForSave(path, result);
+  SettingsDocumentStatus read_status = SettingsDocumentStatus::Missing;
+  auto document = ReadSettingsForSave(path, read_status, result);
   if (!document) return result;
   auto& root = *document;
 
@@ -835,29 +830,40 @@ SettingsSaveResult SaveSettingsDocument(const std::filesystem::path& path,
   if (write_profiles) {
     root["profilesByApp"] = j::Value(AppProfilesToJson(*settings.profiles_by_app));
   }
-  const auto typo_mode_on_disk = EffectiveTypoCorrectionMode(root).value_or("suggest");
   for (const auto& [setting, value] : settings.values) {
+    if (setting == kTypoModePath) continue;
     const auto* field = FindSettingField(setting);
     if (FindPath(root, setting) || value != field->default_value) {
       SetPath(&root, setting, ToJson(value));
     }
   }
-  // typo-correction-learning-spec section 12.14: a mode chosen in the pane also
-  // goes to typoCorrection.mode, which this Host reads before the root key the
-  // loop above wrote (an absent root key left at the default stays absent, as
-  // section 3.7 has it, and an older Host reads that the same). A v2 mode the
-  // choice already stands for stays, so rank survives choosing suggest, and
-  // turning it on clears typoCorrection.enabled false, which would keep it off.
-  // A mode the file already resolves to leaves typoCorrection as it is.
-  if (const auto chosen = settings.values.find("typoCorrectionMode");
-      chosen != settings.values.end()) {
-    const auto* mode = std::get_if<std::string>(&chosen->second);
-    if (mode && *mode != typo_mode_on_disk) {
-      if (V1TypoCorrectionMode(root) != *mode)
-        SetPath(&root, "typoCorrection.mode",
-                j::Value(*mode == "auto_replace" ? "aggressive" : *mode));
-      if (*mode != "off" && FindPath(root, "typoCorrection.enabled"))
+  // Only a mode edit synchronizes the two keys, including when saving a loaded snapshot.
+  if (const auto chosen = settings.values.find(kTypoModePath); chosen != settings.values.end()) {
+    const auto& mode = std::get<std::string>(chosen->second);
+    if (mode != settings.typo_mode_loaded) {
+      SetPath(&root, kTypoModePath, j::Value(mode));
+      const auto legacy = LegacyTypoCorrectionMode(mode);
+      if (FindPath(root, "typoCorrectionMode") || legacy != "suggest") {
+        SetPath(&root, "typoCorrectionMode", j::Value(legacy));
+      }
+      if (mode != "off" && FindPath(root, "typoCorrection.enabled")) {
         SetPath(&root, "typoCorrection.enabled", j::Value(true));
+      }
+    }
+  }
+  const bool ranking_edited = settings.values.contains(kTypoRankingConfidencePath);
+  if (ranking_edited || settings.values.contains(kTypoTopConfidencePath)) {
+    // Validate the pair after merging the edit with the locked file, including inherited defaults.
+    const auto confidence = [&root](std::string_view key) {
+      if (const auto* stored = FindPath(root, key)) return stored->AsNumber();
+      return std::get<double>(FindSettingField(key)->default_value);
+    };
+    if (!(confidence(kTypoRankingConfidencePath) < confidence(kTypoTopConfidencePath))) {
+      result.error = "typo correction ranking confidence must be below top candidate confidence";
+      result.invalid_setting =
+          std::string(ranking_edited ? kTypoRankingConfidencePath : kTypoTopConfidencePath);
+      result.typo_confidences_out_of_order = true;
+      return result;
     }
   }
   if (settings.clear_safe_mode && FindPath(root, "safeMode.enabled")) {
@@ -883,7 +889,7 @@ SettingsSaveResult SaveSettingsDocument(const std::filesystem::path& path,
       root["openAiApiKey"] = j::Value(protected_key.value);
     }
   }
-  ReplaceSettingsFile(path, std::move(root), result);
+  ReplaceSettingsFile(path, std::move(root), read_status, result);
   return result;
 }
 
@@ -895,12 +901,13 @@ SettingsSaveResult SaveExposureTraceSetting(const std::filesystem::path& path, b
     result.error = "settings.json is busy; no changes were written";
     return result;
   }
-  auto root = ReadSettingsForSave(path, result);
+  SettingsDocumentStatus read_status = SettingsDocumentStatus::Missing;
+  auto root = ReadSettingsForSave(path, read_status, result);
   if (!root) return result;
   if (enabled || FindPath(*root, kExposureTraceEnabledPath)) {
     SetPath(&*root, kExposureTraceEnabledPath, j::Value(enabled));
   }
-  ReplaceSettingsFile(path, std::move(*root), result);
+  ReplaceSettingsFile(path, std::move(*root), read_status, result);
   return result;
 }
 

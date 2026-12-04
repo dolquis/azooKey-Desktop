@@ -148,15 +148,14 @@ std::vector<SettingField> BuildFields() {
               8760.0, trending),
       Enum("autoWordRegistration.registrationMode", Pane::Dictionary, "AutoWords", "confirm",
            {"confirm", "auto"}),
-      Enum("typoCorrectionMode", Pane::Dictionary, "Typo", "suggest",
-           {"off", "suggest", "auto_replace"}),
       Integer("typoMinCount", Pane::Dictionary, "Typo", 3, 1.0, 100.0),
-      // typo-correction-learning-spec section 12.14. learnPersonalPatterns is the one v2 key that
-      // changes what the Host does today (the ObserveTypo gate). The rest wait for the correction
-      // engine (M55), so the mode above stays the v1 three values and typoCorrection.enabled folds
-      // into "off".
       Bool("typoCorrection.learnPersonalPatterns", Pane::Dictionary, "Typo", true, std::nullopt,
            true),
+      Integer(kTypoHypothesisLimitPath, Pane::Dictionary, "Typo", 3, 1.0, 8.0),
+      Enum(kTypoModePath, Pane::Dictionary, "Typo", "suggest",
+           {"off", "suggest", "rank", "aggressive"}, std::nullopt, true),
+      Number(kTypoRankingConfidencePath, Pane::Dictionary, "Typo", 0.70),
+      Number(kTypoTopConfidencePath, Pane::Dictionary, "Typo", 0.90),
 
       Enum("powerProfile", Pane::AiConversion, "Performance", "auto",
            {"auto", "performance", "battery_saver"}),
@@ -275,23 +274,14 @@ const std::vector<UneditedSetting>& UneditedSettings() {
       {"reranker.tinyNeuralFailureThreshold", "no dedicated UI (neural-reranker-spec section 8)"},
       {"safeMode.enteredAt", "written by the Host; shown only"},
       {"safeMode.lastCrashCount", "written by the Host; shown only"},
-      {"typoCorrection.mode",
-       "written with typoCorrectionMode when the pane changes it (typo-correction-learning-spec "
-       "12.14)"},
+      {"typoCorrectionMode",
+       "legacy value written when the pane changes typoCorrection.mode "
+       "(typo-correction-learning-spec 12.14)"},
       {"typoCorrection.enabled",
        "kept on save; the pane shows false as \"off\" and has no switch of its own "
        "(typo-correction-learning-spec 12.14)"},
       {"typoCorrection.keyboardLayout",
-       "kept on save; no v2 control yet (typo-correction-learning-spec 12.14)"},
-      {"typoCorrection.maxReadingHypotheses",
-       "kept on save; shown once the correction engine uses it (typo-correction-learning-spec "
-       "12.14)"},
-      {"typoCorrection.minConfidenceForRanking",
-       "kept on save; shown once the correction engine uses it (typo-correction-learning-spec "
-       "12.14)"},
-      {"typoCorrection.minConfidenceForTopCandidate",
-       "kept on save; shown once the correction engine uses it (typo-correction-learning-spec "
-       "12.14)"},
+       "kept on save; auto is the only value (typo-correction-learning-spec 12.14)"},
       {"typoCorrection.disableInSecretApps", "fixed to true (typo-correction-learning-spec 12.14)"},
   };
   return settings;
@@ -368,11 +358,12 @@ const SettingCondition& OpenAiCondition() {
   return condition;
 }
 
-std::string_view CollapsingSwitch(const SettingField& field) {
-  static const auto switches = [] {
-    // The fields after one of these switches in its pane and section are its details.
-    constexpr std::string_view kDetailSwitches[] = {"dynamicPunctuation", "batchRomajiConversion",
-                                                    "inlineEnglishCandidates", "bracketPairing"};
+std::string_view DetailsParent(const SettingField& field) {
+  static const auto parents = [] {
+    // The fields after one of these controls in its pane and section are its details.
+    constexpr std::string_view kDetailParents[] = {"dynamicPunctuation", "batchRomajiConversion",
+                                                   "inlineEnglishCandidates", "bracketPairing",
+                                                   kTypoModePath};
     std::map<std::string_view, std::string_view, std::less<>> under;
     std::string_view current;
     const SettingField* previous = nullptr;
@@ -381,16 +372,16 @@ std::string_view CollapsingSwitch(const SettingField& field) {
         current = {};
       }
       if (!current.empty()) under.emplace(entry.path, current);
-      if (std::find(std::begin(kDetailSwitches), std::end(kDetailSwitches), entry.path) !=
-          std::end(kDetailSwitches)) {
+      if (std::find(std::begin(kDetailParents), std::end(kDetailParents), entry.path) !=
+          std::end(kDetailParents)) {
         current = entry.path;
       }
       previous = &entry;
     }
     return under;
   }();
-  const auto found = switches.find(field.path);
-  return found == switches.end() ? std::string_view{} : found->second;
+  const auto found = parents.find(field.path);
+  return found == parents.end() ? std::string_view{} : found->second;
 }
 
 SettingValues ChangedSettingValues(const SettingValues& edited, const SettingValues& loaded) {

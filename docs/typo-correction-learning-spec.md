@@ -1354,21 +1354,21 @@ v2 は nested `typoCorrection.*` に集約する。型・既定・範囲の正�
 `auto_replace` を `aggressive` と読む。v1 の読みの組を、`rank` は `suggest` と、`aggressive` は `auto_replace` と
 同じに当てる。`rank` と `aggressive` は、v1 の読みの組が読みを置き換えないとき、§12.4 の仮説も作る（§12.7）。
 
-**書き出し**: migration は読み取りだけで、Host は settings.json を書き戻さない。v1 key を残したまま
-（破壊的削除はしない）両方を書くのは設定アプリである。「辞書」ペインはファイルが解決する実効値を
-v1 の 3 モードで示し（`rank` は `suggest`、`aggressive` は `auto_replace`、`enabled` が false なら `off`）、
-ペインでモードを変えた保存では root の `typoCorrectionMode` と `typoCorrection.mode`（`auto_replace` は
-`aggressive`）の両方を書く。root はキーの書き込み規則（`docs/settings-app-spec.md` §3.7）に従い、
-ファイルに無く既定値（`suggest`）なら書かない。古い Host もそれを `suggest` と読む。選んだモードが
-`typoCorrection.mode` の v2 の値と同じ v1 の値（`rank` に対する `suggest` など）なら、v2 の値を残す。
-`off` 以外を選んだときは、`typoCorrection.enabled` の false も true に戻す。
-モードを変えない保存は `typoCorrection` をそのまま残すので、ペインの外で設定した `rank` は消えない。
-「辞書」ペインは、モードのほかに `typoCorrection.learnPersonalPatterns`（スイッチ）を編集する。これは
-`typoCorrection` の中に書き、既にファイルにあるか既定と違うときだけ書き、ほかの下位キーはそのまま残す。
-`learnPersonalPatterns` は Host の `ObserveTypo` の蓄積を今すぐ変える（`SettingsStore` が `typo_learning` を決め、
-`HandleObserveTypo` が止める）。
-`typoCorrection.enabled` はペインに専用のスイッチを持たず、false は `off` として示す。`rank` / `aggressive`、
-`maxReadingHypotheses`、`minConfidenceForRanking` / `minConfidenceForTopCandidate` は、ペインに出さず、保存で残す。
+**書き出し**。Host の migration は読み取り時に適用する。「辞書」ペインはファイルが解決する実効値を
+「しない」「『もしかして』で示す」「通常の候補にも加える」「条件を満たせば第一候補にする」の 4 選択肢で示す。
+`typoCorrection.enabled` が false のときは「しない」と表示する。モードを変えた保存では、選択値を
+`typoCorrection.mode` に書き、旧版用 root `typoCorrectionMode` には `off` / `suggest` / `rank` / `aggressive` に
+対応して `off` / `suggest` / `suggest` / `auto_replace` を書く。root にキーがなく対応値が `suggest` なら省略する。
+旧版の Host は省略時に `suggest` を使う。`off` 以外へ変えたときは、既存の `typoCorrection.enabled` の false を
+true に戻す。モードを変えない保存では、両方のモードキーと `enabled` を維持する。
+
+ペインでは `learnPersonalPatterns` と「補正候補の上限」（`maxReadingHypotheses`）も編集する。
+「詳細設定」には「通常候補に加える確信度」と「第一候補にする確信度」を置く。上限は 1〜8 の整数、確信度は
+それぞれ 0〜1 の数値を受け付ける。確信度を変更したときは、保存直前のファイルに今回の変更を合わせ、欠落値には
+既定値を使う。通常候補の確信度が第一候補の確信度以上なら保存を拒む。各項目は変更した値が既定と異なるか、キーが
+既にファイルにあるときに書く（`docs/settings-app-spec.md` §3.7）。`learnPersonalPatterns` は Host の
+`ObserveTypo` の蓄積を切り替える。
+
 v1 root key は M55 を含むリリースから 3 マイナーバージョンの間は読み込み、
 その後のリリースで削除する（deprecation warning を CHANGELOG に記載）。
 M48 §6 の `promptPrefixByApp` と同じ段階的廃止ポリシー。

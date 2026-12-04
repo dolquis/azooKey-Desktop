@@ -70,6 +70,8 @@ struct EditableSettings {
   // Fields of the generic panes (GenericSettingFields), keyed by path. Only valid stored values
   // are loaded; an absent path keeps what is on disk when saved.
   SettingValues values;
+  // The effective typo mode in a loaded snapshot. A save can also take an edit-only values map.
+  std::optional<std::string> typo_mode_loaded;
   // safeMode is written by the Host; the user can only clear it (section 3.6).
   bool safe_mode_enabled{false};
   std::string safe_mode_entered_at;
@@ -99,6 +101,7 @@ struct SettingsSaveResult {
   std::optional<std::filesystem::path> quarantined_path;
   // The generic field whose value was rejected, when that is why nothing was written.
   std::optional<std::string> invalid_setting;
+  bool typo_confidences_out_of_order{false};
   // A requested SafeMode clear was skipped because the Host entered SafeMode again.
   bool safe_mode_reentered{false};
 };

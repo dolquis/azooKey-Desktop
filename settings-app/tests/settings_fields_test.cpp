@@ -208,31 +208,32 @@ TEST(SettingsFieldsTest, PrivacyAxesAreActiveOnlyInCustomMode) {
   EXPECT_FALSE(azookey::settings::IsSettingFieldActive(*axis, values));
 }
 
-TEST(SettingsFieldsTest, DetailsFoldUnderTheirSwitchInTheSameSection) {
-  // sideload-packaging-spec section 3.2: the details of four switches are folded in a closed
-  // Expander under the switch. Folding is layout only; the conditions stay as they are.
-  using azookey::settings::CollapsingSwitch;
+TEST(SettingsFieldsTest, DetailsFoldUnderTheirParentInTheSameSection) {
+  // Folding is layout only; the conditions stay as they are.
+  using azookey::settings::DetailsParent;
   const auto& fields = azookey::settings::GenericSettingFields();
-  std::set<std::string_view> switches;
+  std::set<std::string_view> parents;
   for (size_t index = 0; index < fields.size(); ++index) {
     const auto& field = fields[index];
-    const auto parent_path = CollapsingSwitch(field);
+    const auto parent_path = DetailsParent(field);
     if (parent_path.empty()) continue;
     SCOPED_TRACE(std::string(field.path));
-    switches.insert(parent_path);
+    parents.insert(parent_path);
     const auto parent = std::find_if(fields.begin(), fields.begin() + index,
                                      [&](const auto& other) { return other.path == parent_path; });
-    ASSERT_NE(parent, fields.begin() + index) << "the switch comes first";
-    EXPECT_EQ(parent->kind, SettingKind::Bool);
+    ASSERT_NE(parent, fields.begin() + index) << "the parent comes first";
+    EXPECT_EQ(parent->kind,
+              parent_path == "typoCorrection.mode" ? SettingKind::Enum : SettingKind::Bool);
     EXPECT_EQ(parent->pane, field.pane);
     EXPECT_EQ(parent->section, field.section);
-    EXPECT_TRUE(CollapsingSwitch(*parent).empty()) << "the switch itself stays out";
+    EXPECT_TRUE(DetailsParent(*parent).empty()) << "the parent itself stays out";
   }
-  EXPECT_EQ(switches, (std::set<std::string_view>{"dynamicPunctuation", "batchRomajiConversion",
-                                                  "inlineEnglishCandidates", "bracketPairing"}));
+  EXPECT_EQ(parents, (std::set<std::string_view>{"dynamicPunctuation", "batchRomajiConversion",
+                                                 "inlineEnglishCandidates", "bracketPairing",
+                                                 "typoCorrection.mode"}));
 
   const auto under = [](std::string_view path) {
-    return CollapsingSwitch(*azookey::settings::FindSettingField(path));
+    return DetailsParent(*azookey::settings::FindSettingField(path));
   };
   // Before the switch in its section, and in other sections, a field stays out.
   EXPECT_TRUE(under("punctuationConversion").empty());
@@ -249,6 +250,32 @@ TEST(SettingsFieldsTest, DetailsFoldUnderTheirSwitchInTheSameSection) {
   const auto names = ResourceNames();
   EXPECT_TRUE(names.contains(std::string(azookey::settings::kSettingDetailsHeaderResource)));
   EXPECT_TRUE(names.contains(std::string(azookey::settings::kSettingDetailsNameResource)));
+}
+
+TEST(SettingsFieldsTest, DictionaryPaneShowsFourTypoModesAndFoldsTheTwoConfidences) {
+  using azookey::settings::DetailsParent;
+  using azookey::settings::FindSettingField;
+  using Pane = azookey::settings::SettingsPane;
+  const auto* mode = FindSettingField("typoCorrection.mode");
+  const auto* limit = FindSettingField("typoCorrection.maxReadingHypotheses");
+  ASSERT_NE(mode, nullptr);
+  ASSERT_NE(limit, nullptr);
+  EXPECT_EQ(mode->pane, Pane::Dictionary);
+  EXPECT_EQ(mode->options, (std::vector<std::string_view>{"off", "suggest", "rank", "aggressive"}));
+  EXPECT_TRUE(mode->described);
+  EXPECT_EQ(limit->pane, Pane::Dictionary);
+  EXPECT_EQ(limit->kind, SettingKind::Integer);
+  EXPECT_TRUE(DetailsParent(*limit).empty());
+  EXPECT_EQ(FindSettingField("typoCorrectionMode"), nullptr);
+  for (const char* path :
+       {"typoCorrection.minConfidenceForRanking", "typoCorrection.minConfidenceForTopCandidate"}) {
+    SCOPED_TRACE(path);
+    const auto* confidence = FindSettingField(path);
+    ASSERT_NE(confidence, nullptr);
+    EXPECT_EQ(confidence->kind, SettingKind::Number);
+    EXPECT_EQ(DetailsParent(*confidence), mode->path);
+    EXPECT_FALSE(confidence->active_when);
+  }
 }
 
 TEST(SettingsFieldsTest, TheApiKeyFollowsTheOpenAiSection) {
@@ -330,9 +357,10 @@ TEST(SettingsFieldsTest, ValuesAreCheckedAgainstTypeRangeAndOptions) {
   EXPECT_FALSE(ValidateSettingValue(confidence, 1.0));
   EXPECT_TRUE(ValidateSettingValue(confidence, 1.5));
   EXPECT_TRUE(ValidateSettingValue(confidence, std::numeric_limits<double>::quiet_NaN()));
-  const auto& mode = *FindSettingField("typoCorrectionMode");
-  EXPECT_FALSE(ValidateSettingValue(mode, std::string("auto_replace")));
-  EXPECT_TRUE(ValidateSettingValue(mode, std::string("aggressive")));
+  const auto* mode = FindSettingField("typoCorrection.mode");
+  ASSERT_NE(mode, nullptr);
+  EXPECT_FALSE(ValidateSettingValue(*mode, std::string("aggressive")));
+  EXPECT_TRUE(ValidateSettingValue(*mode, std::string("auto_replace")));
   EXPECT_TRUE(ValidateSettingValue(*FindSettingField("privacy.secureApps"), std::string("a")));
 }
 
@@ -390,7 +418,7 @@ TEST(SettingsFieldsTest, FieldsSitInThePanesOfTheSpecTable) {
       {"emojiRewriter", Pane::Candidates},
       {"homophoneNotes", Pane::Candidates},
       {"maxCandidates", Pane::Candidates},
-      {"typoCorrectionMode", Pane::Dictionary},
+      {"typoCorrection.mode", Pane::Dictionary},
       {"typoCorrection.learnPersonalPatterns", Pane::Dictionary},
       {"autoWordRegistration.miningEnabled", Pane::Dictionary},
       {"powerProfile", Pane::AiConversion},

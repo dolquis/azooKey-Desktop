@@ -1236,7 +1236,9 @@ Windows::Foundation::IAsyncOperation<bool> MainWindow::SaveSettingsCoreAsync() {
   }
   RefreshSaveBar();
   if (save_result.invalid_setting) {
-    ShowInvalidSetting(*save_result.invalid_setting);
+    ShowInvalidSetting(*save_result.invalid_setting, save_result.typo_confidences_out_of_order
+                                                         ? L"InvalidTypoConfidenceOrder"
+                                                         : nullptr);
   } else if (!save_result.ok) {
     ShowSaveStatus(
         Microsoft::UI::Xaml::Controls::InfoBarSeverity::Error,
@@ -1297,7 +1299,7 @@ void MainWindow::ClearSafeModeButton_Click(Windows::Foundation::IInspectable con
   RefreshSaveBar();
 }
 
-void MainWindow::ShowInvalidSetting(const std::string& path) {
+void MainWindow::ShowInvalidSetting(const std::string& path, const wchar_t* message_resource) {
   // Open the pane holding the field and put the focus on it, so the value can be corrected.
   if (path == "profilesByApp") SettingsNavigationView().SelectedItem(ProfilesNavigationItem());
   if (const auto* field = azookey::settings::FindSettingField(path)) {
@@ -1315,11 +1317,15 @@ void MainWindow::ShowInvalidSetting(const std::string& path) {
         [this, lifetime = get_strong(), path] { field_controls_.Focus(path); });
   }
   Microsoft::Windows::ApplicationModel::Resources::ResourceLoader resources;
-  ShowSaveStatus(
-      Microsoft::UI::Xaml::Controls::InfoBarSeverity::Error,
-      resources.GetString(L"SaveFailedTitle"),
-      resources.GetString(L"InvalidSettingValue") +
-          resources.GetString(winrt::to_hstring(azookey::settings::SettingLabelResource(path))));
+  if (path == azookey::settings::kTypoHypothesisLimitPath) {
+    message_resource = L"InvalidTypoHypothesisLimit";
+  }
+  const auto message = message_resource ? resources.GetString(message_resource)
+                                        : resources.GetString(L"InvalidSettingValue") +
+                                              resources.GetString(winrt::to_hstring(
+                                                  azookey::settings::SettingLabelResource(path)));
+  ShowSaveStatus(Microsoft::UI::Xaml::Controls::InfoBarSeverity::Error,
+                 resources.GetString(L"SaveFailedTitle"), message);
 }
 
 void MainWindow::UpdateCrashReportStatus() {

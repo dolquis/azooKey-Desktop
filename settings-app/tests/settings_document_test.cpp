@@ -964,16 +964,18 @@ TEST(SettingsDocumentTest, ThePaneTypoModeFollowsTypoCorrectionAndAChangeWritesB
   const auto shown = [&](const char* json) {
     WriteText(path, json);
     const auto loaded = azookey::settings::LoadSettingsDocument(path);
-    const auto it = loaded.settings.values.find("typoCorrectionMode");
+    const auto it = loaded.settings.values.find("typoCorrection.mode");
     return it == loaded.settings.values.end() ? std::string("<unset>")
                                               : std::get<std::string>(it->second);
   };
   EXPECT_EQ(shown("{}"), "<unset>");
-  EXPECT_EQ(shown(R"({"typoCorrectionMode":"auto_replace"})"), "auto_replace");
+  EXPECT_EQ(shown(R"({"typoCorrectionMode":"auto_replace"})"), "aggressive");
   EXPECT_EQ(shown(R"({"typoCorrectionMode":"off","typoCorrection":{"mode":"aggressive"}})"),
-            "auto_replace");
+            "aggressive");
   EXPECT_EQ(shown(R"({"typoCorrectionMode":"auto_replace","typoCorrection":{"mode":"rank"}})"),
-            "suggest");
+            "rank");
+  EXPECT_EQ(shown(R"({"typoCorrectionMode":"off","typoCorrection":{"mode":"auto_replace"}})"),
+            "off");
   EXPECT_EQ(shown(R"({"typoCorrectionMode":"suggest","typoCorrection":{"enabled":false}})"), "off");
 
   struct Case {
@@ -984,23 +986,26 @@ TEST(SettingsDocumentTest, ThePaneTypoModeFollowsTypoCorrectionAndAChangeWritesB
     std::optional<bool> enabled;
   };
   for (const auto& item : {
-           // A save that keeps the mode the file resolves to leaves rank alone.
-           Case{R"({"typoCorrection":{"mode":"rank"}})", "suggest", nullptr, "rank", std::nullopt},
+           // Switching between rank and suggest changes only the v2 semantics.
+           Case{R"({"typoCorrection":{"mode":"rank"}})", "suggest", nullptr, "suggest",
+                std::nullopt},
+           Case{R"({"typoCorrectionMode":"auto_replace","typoCorrection":{"mode":"suggest"}})",
+                "rank", "suggest", "rank", std::nullopt},
+           Case{"{}", "rank", nullptr, "rank", std::nullopt},
            Case{R"({"typoCorrection":{"mode":"rank"}})", "off", "off", "off", std::nullopt},
-           Case{R"({"typoCorrectionMode":"suggest"})", "auto_replace", "auto_replace", "aggressive",
+           Case{R"({"typoCorrectionMode":"suggest"})", "aggressive", "auto_replace", "aggressive",
                 std::nullopt},
            Case{R"({"typoCorrectionMode":"auto_replace","typoCorrection":{"mode":"aggressive"}})",
                 "suggest", "suggest", "suggest", std::nullopt},
            // An absent root key left at the default stays absent (settings-app-spec 3.7).
            Case{R"({"typoCorrection":{"mode":"aggressive"}})", "suggest", nullptr, "suggest",
                 std::nullopt},
-           // Turning it on clears the enabled false that would keep it off, and
-           // keeps the v2 mode the choice stands for.
+           // Turning it on clears the enabled false that would keep it off.
            Case{R"({"typoCorrection":{"enabled":false,"mode":"suggest"}})", "suggest", nullptr,
                 "suggest", true},
-           Case{R"({"typoCorrection":{"enabled":false,"mode":"rank"}})", "suggest", nullptr, "rank",
+           Case{R"({"typoCorrection":{"enabled":false,"mode":"rank"}})", "rank", nullptr, "rank",
                 true},
-           Case{R"({"typoCorrection":{"enabled":false,"mode":"aggressive"}})", "auto_replace",
+           Case{R"({"typoCorrection":{"enabled":false,"mode":"aggressive"}})", "aggressive",
                 "auto_replace", "aggressive", true},
            Case{R"({"typoCorrection":{"enabled":false,"mode":"suggest"}})", "off", nullptr,
                 "suggest", false},
@@ -1009,7 +1014,7 @@ TEST(SettingsDocumentTest, ThePaneTypoModeFollowsTypoCorrectionAndAChangeWritesB
     WriteText(path, item.json);
     const auto loaded = azookey::settings::LoadSettingsDocument(path);
     auto edited = loaded.settings;
-    edited.values["typoCorrectionMode"] = std::string(item.chosen);
+    edited.values["typoCorrection.mode"] = std::string(item.chosen);
     // As the window saves: only the generic values the user changed.
     edited.values = azookey::settings::ChangedSettingValues(edited.values, loaded.settings.values);
     const auto saved = azookey::settings::SaveSettingsDocument(path, edited);
@@ -1027,14 +1032,13 @@ TEST(SettingsDocumentTest, ThePaneTypoModeFollowsTypoCorrectionAndAChangeWritesB
     EXPECT_EQ(typo->GetBool("enabled"), item.enabled);
   }
 
-  // The file changed between the load and the save: a choice the file now
-  // resolves to leaves typoCorrection as it is.
+  // An explicit change still writes both keys when the file changed in the meantime.
   WriteText(path, R"({"typoCorrection":{"mode":"suggest"}})");
   const auto loaded = azookey::settings::LoadSettingsDocument(path);
   auto edited = loaded.settings;
-  edited.values["typoCorrectionMode"] = std::string("off");
+  edited.values["typoCorrection.mode"] = std::string("off");
   edited.values = azookey::settings::ChangedSettingValues(edited.values, loaded.settings.values);
-  ASSERT_TRUE(edited.values.contains("typoCorrectionMode"));
+  ASSERT_TRUE(edited.values.contains("typoCorrection.mode"));
   WriteText(path, R"({"typoCorrection":{"enabled":false,"mode":"suggest"}})");
   const auto saved = azookey::settings::SaveSettingsDocument(path, edited);
   ASSERT_TRUE(saved.ok) << saved.error.value_or("");
@@ -1043,8 +1047,131 @@ TEST(SettingsDocumentTest, ThePaneTypoModeFollowsTypoCorrectionAndAChangeWritesB
   EXPECT_EQ(parsed->GetString("typoCorrectionMode"), "off");
   const auto* typo = parsed->Find("typoCorrection");
   ASSERT_TRUE(typo && typo->IsObject());
-  EXPECT_EQ(typo->GetString("mode"), "suggest");
+  EXPECT_EQ(typo->GetString("mode"), "off");
   EXPECT_EQ(typo->GetBool("enabled"), false);
+}
+
+TEST(SettingsDocumentTest, SavingAnUntouchedTypoModeKeepsLegacyAndV2Values) {
+  ScopedTempDirectory temp("azookey_settings_typo_mode_unchanged");
+  const auto path = temp.path() / "settings.json";
+  for (const char* legacy : {"off", "suggest", "auto_replace"}) {
+    WriteText(path, std::string(R"({"typoCorrectionMode":")") + legacy + R"("})");
+    auto settings = azookey::settings::LoadSettingsDocument(path).settings;
+    settings.log_level = "warn";
+    ASSERT_TRUE(azookey::settings::SaveSettingsDocument(path, settings).ok);
+    const auto parsed = azookey::ipc::json::Parse(ReadText(path));
+    ASSERT_TRUE(parsed && parsed->IsObject());
+    EXPECT_EQ(parsed->GetString("typoCorrectionMode"), legacy);
+    EXPECT_FALSE(parsed->Find("typoCorrection"));
+  }
+
+  WriteText(path, R"({"typoCorrectionMode":"off","typoCorrection":{"mode":"rank"}})");
+  auto settings = azookey::settings::LoadSettingsDocument(path).settings;
+  settings.values["typoCorrection.maxReadingHypotheses"] = int64_t{8};
+  ASSERT_TRUE(azookey::settings::SaveSettingsDocument(path, settings).ok);
+  const auto parsed = azookey::ipc::json::Parse(ReadText(path));
+  ASSERT_TRUE(parsed && parsed->IsObject());
+  EXPECT_EQ(parsed->GetString("typoCorrectionMode"), "off");
+  const auto* typo = parsed->Find("typoCorrection");
+  ASSERT_TRUE(typo && typo->IsObject());
+  EXPECT_EQ(typo->GetString("mode"), "rank");
+  EXPECT_EQ(typo->GetInt("maxReadingHypotheses"), 8);
+}
+
+TEST(SettingsDocumentTest, TypoHypothesisLimitRequiresAnIntegerInRange) {
+  ScopedTempDirectory temp("azookey_settings_typo_hypothesis_limit");
+  const auto path = temp.path() / "settings.json";
+  const std::string original = R"({"typoCorrection":{"maxReadingHypotheses":3}})";
+  WriteText(path, original);
+  azookey::settings::EditableSettings settings;
+  constexpr char key[] = "typoCorrection.maxReadingHypotheses";
+  for (const azookey::settings::SettingValue& invalid :
+       {azookey::settings::SettingValue{1.5}, azookey::settings::SettingValue{int64_t{0}},
+        azookey::settings::SettingValue{int64_t{9}}}) {
+    settings.values[key] = invalid;
+    const auto saved = azookey::settings::SaveSettingsDocument(path, settings);
+    EXPECT_FALSE(saved.ok);
+    EXPECT_EQ(saved.invalid_setting, key);
+    EXPECT_EQ(ReadText(path), original);
+  }
+  for (const int64_t limit : {1, 8}) {
+    settings.values[key] = limit;
+    ASSERT_TRUE(azookey::settings::SaveSettingsDocument(path, settings).ok);
+    const auto loaded = azookey::settings::LoadSettingsDocument(path);
+    ASSERT_TRUE(loaded.settings.values.contains(key));
+    EXPECT_EQ(loaded.settings.values.at(key), azookey::settings::SettingValue{limit});
+  }
+}
+
+TEST(SettingsDocumentTest, TypoConfidenceEditsAreValidatedAgainstTheLatestFile) {
+  ScopedTempDirectory temp("azookey_settings_typo_confidence_pair");
+  const auto path = temp.path() / "settings.json";
+  constexpr char ranking[] = "typoCorrection.minConfidenceForRanking";
+  constexpr char top[] = "typoCorrection.minConfidenceForTopCandidate";
+  WriteText(
+      path,
+      R"({"typoCorrection":{"minConfidenceForRanking":0.5,"minConfidenceForTopCandidate":0.95}})");
+  auto settings = azookey::settings::LoadSettingsDocument(path).settings;
+  settings.values[ranking] = 0.8;
+  settings.values.erase(top);  // The other control was untouched.
+
+  const std::string latest =
+      R"({"typoCorrection":{"minConfidenceForRanking":0.5,"minConfidenceForTopCandidate":0.8}})";
+  WriteText(path, latest);
+  for (const double threshold : {0.8, 0.85}) {
+    settings.values[ranking] = threshold;
+    const auto saved = azookey::settings::SaveSettingsDocument(path, settings);
+    EXPECT_FALSE(saved.ok);
+    EXPECT_EQ(saved.invalid_setting, ranking);
+    EXPECT_TRUE(saved.typo_confidences_out_of_order);
+    EXPECT_EQ(ReadText(path), latest);
+  }
+
+  settings.values = {{top, 0.5}};
+  const auto bad_top = azookey::settings::SaveSettingsDocument(path, settings);
+  EXPECT_FALSE(bad_top.ok);
+  EXPECT_EQ(bad_top.invalid_setting, top);
+  EXPECT_EQ(ReadText(path), latest);
+
+  for (const double invalid : {-0.01, 1.01}) {
+    settings.values = {{ranking, invalid}};
+    const auto saved = azookey::settings::SaveSettingsDocument(path, settings);
+    EXPECT_FALSE(saved.ok);
+    EXPECT_EQ(saved.invalid_setting, ranking);
+    EXPECT_FALSE(saved.typo_confidences_out_of_order);
+    EXPECT_EQ(ReadText(path), latest);
+  }
+
+  settings.values = {{ranking, 0.75}};
+  ASSERT_TRUE(azookey::settings::SaveSettingsDocument(path, settings).ok);
+  auto loaded = azookey::settings::LoadSettingsDocument(path);
+  ASSERT_TRUE(loaded.settings.values.contains(ranking));
+  ASSERT_TRUE(loaded.settings.values.contains(top));
+  EXPECT_EQ(loaded.settings.values.at(ranking), azookey::settings::SettingValue{0.75});
+  EXPECT_EQ(loaded.settings.values.at(top), azookey::settings::SettingValue{0.8});
+
+  WriteText(path, "{}");
+  settings.values = {{ranking, 0.9}};  // The missing top threshold defaults to 0.90.
+  const auto bad_default = azookey::settings::SaveSettingsDocument(path, settings);
+  EXPECT_FALSE(bad_default.ok);
+  EXPECT_EQ(bad_default.invalid_setting, ranking);
+  EXPECT_EQ(ReadText(path), "{}");
+
+  settings.values = {{ranking, 0.9}, {top, 1.0}};
+  ASSERT_TRUE(azookey::settings::SaveSettingsDocument(path, settings).ok);
+  loaded = azookey::settings::LoadSettingsDocument(path);
+  ASSERT_TRUE(loaded.settings.values.contains(ranking));
+  ASSERT_TRUE(loaded.settings.values.contains(top));
+  EXPECT_EQ(loaded.settings.values.at(ranking), azookey::settings::SettingValue{0.9});
+  EXPECT_EQ(loaded.settings.values.at(top), azookey::settings::SettingValue{1.0});
+
+  WriteText(path, "{");
+  settings.values = {{ranking, 0.9}};
+  const auto bad_repair = azookey::settings::SaveSettingsDocument(path, settings);
+  EXPECT_FALSE(bad_repair.ok);
+  EXPECT_TRUE(bad_repair.typo_confidences_out_of_order);
+  EXPECT_FALSE(bad_repair.quarantined_path);
+  EXPECT_EQ(ReadText(path), "{");
 }
 
 // DEV-2064, section 12.14: the "辞書" pane edits typoCorrection.learnPersonalPatterns in place.

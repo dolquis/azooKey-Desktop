@@ -65,6 +65,12 @@ const std::vector<SettingField>& GenericSettingFields();
 // Schema keys edited by dedicated controls (EditableSettings' typed members).
 const std::vector<std::string_view>& DedicatedSettingPaths();
 inline constexpr std::string_view kExposureTraceEnabledPath = "reranker.exposureTraceEnabled";
+inline constexpr std::string_view kTypoModePath = "typoCorrection.mode";
+inline constexpr std::string_view kTypoHypothesisLimitPath = "typoCorrection.maxReadingHypotheses";
+inline constexpr std::string_view kTypoRankingConfidencePath =
+    "typoCorrection.minConfidenceForRanking";
+inline constexpr std::string_view kTypoTopConfidencePath =
+    "typoCorrection.minConfidenceForTopCandidate";
 
 // Schema keys kept on save without an editing control.
 const std::vector<UneditedSetting>& UneditedSettings();
@@ -85,12 +91,9 @@ bool IsSettingConditionMet(const SettingCondition& condition, const SettingValue
 // The condition of the "OpenAI" section, which the API key box shares (aiBackend is openai).
 const SettingCondition& OpenAiCondition();
 
-// The switch whose closed Expander the field is drawn in (sideload-packaging-spec section 3.2):
-// a field after one of the detail switches (dynamicPunctuation, batchRomajiConversion,
-// inlineEnglishCandidates, bracketPairing) in the same pane and section. Empty for the other
-// fields and for the switches themselves. Folding only changes the layout; `active_when` still
-// decides whether a field is enabled.
-std::string_view CollapsingSwitch(const SettingField& field);
+// The field whose closed Expander holds these details, or empty for an unfolded field.
+// Folding only changes the layout; `active_when` still decides whether a field is enabled.
+std::string_view DetailsParent(const SettingField& field);
 
 // The entries of `edited` that differ from what was loaded (or the default when nothing valid
 // was loaded), so a save leaves untouched keys exactly as they are on disk.
@@ -110,7 +113,7 @@ std::string SettingLabelResource(std::string_view path);
 std::string SettingDescriptionResource(std::string_view path);
 std::string SettingOptionResource(std::string_view path, std::string_view option);
 std::string SettingSectionResource(std::string_view section);
-// The header of a switch's details Expander, and its accessible name ("{0}" is the switch).
+// The details Expander's header and accessible name ("{0}" is the parent field).
 inline constexpr std::string_view kSettingDetailsHeaderResource = "SettingDetails_Header";
 inline constexpr std::string_view kSettingDetailsNameResource = "SettingDetails_Name";
 

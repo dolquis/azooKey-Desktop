@@ -155,8 +155,9 @@ Host の IPC を読むペインは、その IPC を呼ぶ client と同じ変更
 記述子は各キーの型・既定・範囲・選択肢・ペインと、機能別 spec が「効果を持たない」と定める条件
 （例: `privacy.custom.*` は `privacy.mode` が `custom` のときだけ、カッコ補完の各キーは `bracketPairing` が
 真のときだけ）を持ち、条件を満たさない間はコントロールを無効にする。`dynamicPunctuation` /
-`batchRomajiConversion` / `inlineEnglishCandidates` / `bracketPairing` の 4 つのスイッチは、同じ節で後に並ぶ
-項目を、スイッチの下の閉じた「詳細設定」に畳む。畳むのは表示だけで、有効・無効は上の条件で決める。
+`batchRomajiConversion` / `inlineEnglishCandidates` / `bracketPairing` の 4 つのスイッチと補正モード
+（`typoCorrection.mode`）は、同じ節で後に並ぶ項目を、各コントロールの下の閉じた「詳細設定」に畳む。
+補正モードの下に畳むのは確信度の 2 項目である。有効・無効は上の条件で決める。
 保存できない値が畳んだ項目にあるときは、「詳細設定」を開いてその項目へフォーカスする。
 OpenAI API キーの欄は「OpenAI」の節の末尾に置き、同じ節の条件（`aiBackend` が `openai`）を満たさない間は
 入力欄だけを無効にする。保存済みのキーを消せるように、「削除」は条件によらず押せる。記述子と schema の型・既定・範囲・
@@ -352,8 +353,8 @@ CLSID を `CoCreateInstance` し `IID_ITfFnConfigure` を要求して
 | `mixedEnglishAutoConversion` | bool | `false` | 候補 | M63 | 即時 | `mixed-english-auto-conversion-spec.md` §14 |
 | `numberRewriter` / `katakanaRewriter` / `dateTimeRewriter` / `calculatorRewriter` / `symbolRewriter` / `symbolDataPath` と `emoji*` の 5 キー | bool / integer / string（パス） | 各キーの schema 既定 | 候補 | M62 | 即時 | `candidate-rewriter-spec.md` |
 | `homophoneNotes` | bool | `false` | 候補 | M73 | 即時（`false` から `true` に変えた次の問い合わせで注記データを読む） | `homophone-notes-spec.md` §6 |
-| `typoCorrectionMode` / `typoMinCount` | enum `off`/`suggest`/`auto_replace` / integer（1–100） | `suggest` / `3` | 辞書（`typoCorrectionMode` は `typoCorrection` を含む実効値を示す） | M35 | 即時 | `typo-correction-learning-spec.md`（§8・§12.14） |
-| `typoCorrection` | object | 下位キーの既定に従う | 辞書（`learnPersonalPatterns` だけ。ほかの下位キーは保存時保持。`typoCorrection.mode` は辞書ペインで `typoCorrectionMode` を変えたときに一緒に書く） | M55 | 即時 | `typo-correction-learning-spec.md` §12.14 |
+| `typoCorrectionMode` / `typoMinCount` | enum `off`/`suggest`/`auto_replace` / integer（1–100） | `suggest` / `3` | 辞書（`typoMinCount`。`typoCorrectionMode` は旧版との互換用） | M35 | 即時 | `typo-correction-learning-spec.md`（§8・§12.14） |
+| `typoCorrection` | object | 下位キーの既定に従う | 辞書（`mode` の実効値を 4 選択肢で示す。`learnPersonalPatterns` と `maxReadingHypotheses` を編集し、確信度の 2 項目は「詳細設定」に置く） | M55 | 即時 | `typo-correction-learning-spec.md` §12.14 |
 | `autoWordRegistration` | object | 下位キーの既定に従う | 辞書 | M36-A | 即時（設定再読込） | `auto-word-registration-spec.md` |
 | `reranker` | object | 下位キーの既定に従う | 学習（学習候補タブの `exposureTraceEnabled`。ほかの下位キーは保存時保持） | M56 | 即時 | `neural-reranker-spec.md` §8、`neural-reranker-nll-spec.md` §B9 |
 | `privacy` | object | 下位キーの既定に従う | プライバシー | M46（`crashReportConsent` は M33） | 即時 | `privacy-and-secure-input-spec.md` §7 |
@@ -545,13 +546,13 @@ debug probe で操作し、v1.x（M30 フル UI / 各機能の UI 化マイル�
 | `openAiApiKey` | — | M34（AI サービスペイン。鍵は `sideload-packaging-spec` §9 DPAPI） |
 | `promptPrefixByApp` / `profilesByApp` | — | M48（アプリ別プロファイルの編集 UI。新規編集は `profilesByApp`） |
 | `autoUpdate.*` | — | M32（更新の確認と「バージョン」の結果表示、更新のダウンロードとインストール。`sideload-packaging-spec` §6） |
-| `dictionary.*` / `autoWordRegistration.*` / `typoCorrectionMode` / `typoMinCount` | — | M30（辞書ペイン。`neologdEnabled` を真にするときは帰属の提示と同意を経る。`azdic-physical-layer-spec.md` §15.14） |
+| `dictionary.*` / `autoWordRegistration.*` / `typoMinCount` | — | M30（辞書ペイン。`neologdEnabled` を真にするときは帰属の提示と同意を経る。`azdic-physical-layer-spec.md` §15.14） |
 | `privacy.*` | — | M30（プライバシーペイン） |
 | `safeMode.*` | — | M30（詳細ペインで解除だけを操作する） |
 | `reranker.exposureTraceEnabled` | — | M56（学習候補タブで露出記録のスイッチを表示。`neural-reranker-spec.md` §8） |
 | `reranker` のほかの下位キー | — | 専用 UI を持たない（`neural-reranker-spec.md` §8、`neural-reranker-nll-spec.md` §B9） |
-| `typoCorrection.learnPersonalPatterns` | — | M55（辞書ペイン。`typoCorrection.mode` は辞書ペインの `typoCorrectionMode` と一緒に書く。`typo-correction-learning-spec.md` §12.14） |
-| `typoCorrection` のほかの下位キー | — | 専用 UI を持たない（`enabled` は `off` として示し、`rank` / `aggressive`、`maxReadingHypotheses`、信頼度の 2 キーは出さない。`keyboardLayout` は値が `auto` だけ、`disableInSecretApps` は `true` 固定） |
+| `typoCorrection.mode` / `learnPersonalPatterns` / `maxReadingHypotheses` / 確信度の 2 キー | — | M55（辞書ペイン。詳細と保存規則は `typo-correction-learning-spec.md` §12.14） |
+| `typoCorrectionMode` と `typoCorrection` のほかの下位キー | — | 旧版用の root キーはモード変更時に同期する。`enabled` が false なら「しない」と表示する。`keyboardLayout` は `auto`、`disableInSecretApps` は `true` 固定 |
 | ユーザー辞書の内容（設定キーではない。`user_dict.json.enc`） | ◯（学習ペインのユーザー辞書タブで一覧・追加・忘却。ほかの IME の辞書の取り込みは M71-A。`user-dictionary-pos-spec.md` §8） | M30（語の編集、単独の書き出し、既定で入る語） |
 
 > v1.0 で UI 化しないキーも schema 正典（§3.6）には残り、`settings.json` 直書きと Host hot-reload で

@@ -100,7 +100,7 @@ struct MainWindow : MainWindowT<MainWindow> {
   void RenderUpdateInstall();
   Windows::Foundation::IAsyncOperation<bool> ShowNeologdNoticesAsync(bool ask_consent);
   void ShowSafeMode(const azookey::settings::EditableSettings& settings);
-  void ShowInvalidSetting(const std::string& path);
+  void ShowInvalidSetting(const std::string& path, const wchar_t* message_resource = nullptr);
 
   std::optional<std::filesystem::path> settings_path_;
   // DEV-1974: the available version the pane offers, the SHA-256 the Host verified it against

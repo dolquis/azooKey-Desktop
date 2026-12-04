@@ -1350,6 +1350,18 @@ void DropRepeatedUnitModelCandidates(std::vector<core::Candidate>& candidates,
                    candidates.end());
 }
 
+namespace {
+
+void DropUnusableConversionCandidates(
+    std::vector<core::Candidate>& candidates, const std::string& reading,
+    const std::vector<std::pair<size_t, size_t>>& english_ranges) {
+  DropPrivateUseCandidates(candidates);
+  DropMixedKanaAsciiModelCandidates(candidates, reading, english_ranges);
+  DropRepeatedUnitModelCandidates(candidates, reading);
+}
+
+}  // namespace
+
 // Lock order for user dictionary edits: user_dict_writer_mutex_, then the
 // user dictionary file lock, then state_mutex_ only to copy and to publish.
 // The other takers of the file lock (forget, reset, import, SetUserDictionary)
@@ -2066,10 +2078,8 @@ InferenceEngine::CandidatesResult InferenceEngine::QueryFilteredCandidates(
   auto result =
       QueryCandidatesExImpl(requested_kana, context, now_epoch_sec, cancel, max_candidates, live,
                             telemetry, tag_boosts, mixed, lattice_allowed);
-  DropPrivateUseCandidates(result.candidates);
-  DropMixedKanaAsciiModelCandidates(result.candidates, requested_kana,
-                                    mixed ? mixed->english_ranges : kNoEnglishRanges);
-  DropRepeatedUnitModelCandidates(result.candidates, requested_kana);
+  DropUnusableConversionCandidates(result.candidates, requested_kana,
+                                   mixed ? mixed->english_ranges : kNoEnglishRanges);
   return result;
 }
 
@@ -2084,10 +2094,8 @@ std::optional<core::Candidate> InferenceEngine::QueryLiveConversion(
   // window, so a dropped broken generation leaves the next candidate.
   auto result = QueryCandidatesExImpl(kana, context, now_epoch_sec, cancel, 0, true, telemetry,
                                       nullptr, mixed);
-  DropPrivateUseCandidates(result.candidates);
-  DropMixedKanaAsciiModelCandidates(result.candidates, kana,
-                                    mixed ? mixed->english_ranges : kNoEnglishRanges);
-  DropRepeatedUnitModelCandidates(result.candidates, kana);
+  DropUnusableConversionCandidates(result.candidates, kana,
+                                   mixed ? mixed->english_ranges : kNoEnglishRanges);
   if (result.candidates.empty()) return std::nullopt;
   return std::move(result.candidates.front());
 }
@@ -2118,6 +2126,7 @@ InferenceEngine::CandidatesResult InferenceEngine::QueryAmbiguousCandidatesEx(
   // are its words, not the lattice's paths of it (the DEV-1773 behavior).
   MixedConversionOptions other_options;
   other_options.capture_exposure_features = compared.capture_exposure_features;
+  other_options.nll_privacy_secure = compared.nll_privacy_secure || compared.secure;
   auto other = QueryFilteredCandidates(*alternative, context, now_epoch_sec, cancel, max_candidates,
                                        false, telemetry, tag_boosts, &other_options, false);
   const auto best_model_score = [](const CandidatesResult& result) -> std::optional<double> {
@@ -2506,7 +2515,9 @@ InferenceEngine::CandidatesResult InferenceEngine::QueryCandidatesExImpl(
   }
   // Enabled NLL retains ownership through merge so another request cannot replace
   // the conversion's runtime error or KV state before its scoring step.
-  const bool nll = config.nll.enabled && !live && (!mixed || mixed->nll);
+  const bool nll_requested = config.nll.enabled && !live && (!mixed || mixed->nll);
+  const bool nll_secure = mixed && (mixed->secure || mixed->nll_privacy_secure);
+  const bool nll = nll_requested && !nll_secure;
   if (!nll) converter_lock.unlock();
   model_fell_back = using_model_converter && (model_fell_back || convert_failed);
   // Whether RerankNll scores this request (zenzai-inference-spec section 7.1 step 7), read under
@@ -2642,28 +2653,32 @@ InferenceEngine::CandidatesResult InferenceEngine::QueryCandidatesExImpl(
                             ipc::IsValidTraceId(telemetry->trace_id);
   const auto rerank_start =
       trace_rerank ? std::optional{std::chrono::steady_clock::now()} : std::nullopt;
-  if (nll) {
+  if (nll_requested) {
     NllOutcome outcome;
-    const auto nll_context = BuildContext(kana, limited_context, cancel, conversion_deadline,
-                                          effective_max_candidates, live, instruction_profile);
-    if (nll_context_observer_for_tests_) nll_context_observer_for_tests_(nll_context);
-    if (nll_scores) {
-      outcome = nll_rerank_for_tests_
-                    ? nll_rerank_for_tests_(merged)
-                    : nll_zenzai->RerankNll(kana, merged, nll_context, config.nll, nll_revision);
-      std::lock_guard<std::mutex> lock(state_mutex_);
-      MirrorModelRuntimeErrorLocked(converter);
+    if (nll_secure) {
+      outcome.reason = "secure_mode";
     } else {
-      outcome.reason = "model_not_loaded";
-      outcome.targets = std::min<size_t>(
-          static_cast<size_t>(ClampNllConfig(config.nll).top_k),
-          static_cast<size_t>(
-              std::count_if(merged.begin(), merged.end(), [](const auto& candidate) {
-                return candidate.source == core::CandidateSource::SystemDictionary ||
-                       candidate.source == core::CandidateSource::Heuristic;
-              })));
+      const auto nll_context = BuildContext(kana, limited_context, cancel, conversion_deadline,
+                                            effective_max_candidates, live, instruction_profile);
+      if (nll_context_observer_for_tests_) nll_context_observer_for_tests_(nll_context);
+      if (nll_scores) {
+        outcome = nll_rerank_for_tests_
+                      ? nll_rerank_for_tests_(merged)
+                      : nll_zenzai->RerankNll(kana, merged, nll_context, config.nll, nll_revision);
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        MirrorModelRuntimeErrorLocked(converter);
+      } else {
+        outcome.reason = "model_not_loaded";
+        outcome.targets = std::min<size_t>(
+            static_cast<size_t>(ClampNllConfig(config.nll).top_k),
+            static_cast<size_t>(
+                std::count_if(merged.begin(), merged.end(), [](const auto& candidate) {
+                  return candidate.source == core::CandidateSource::SystemDictionary ||
+                         candidate.source == core::CandidateSource::Heuristic;
+                })));
+      }
+      converter_lock.unlock();
     }
-    converter_lock.unlock();
     if (canceled()) {
       if (rerank_start)
         LogTracePhase(runtime_logger_, telemetry, logging::Phase::Rerank, *rerank_start,
@@ -2800,9 +2815,14 @@ InferenceEngine::CandidatesResult InferenceEngine::QueryCandidatesExImpl(
           words.push_back(std::move(word));
         }
       }
-      if (!canceled())
+      if (!canceled()) {
+        const bool suggestions_only = mixed && mixed->typo_hypotheses_suggestions_only;
+        // A code profile's frame must follow a candidate that survives the final filters.
+        if (suggestions_only && !words.empty())
+          DropUnusableConversionCandidates(result, requested_kana, mixed->english_ranges);
         PlaceTypoHypothesisWords(result, std::move(words), typo_mode, top1_strength, guards,
-                                 config.typo_max_reading_hypotheses);
+                                 config.typo_max_reading_hypotheses, suggestions_only);
+      }
       // Section 12.16 (DEV-2150 plan X): convert the reading of the frame's first word once and
       // put that conversion's first candidate before it, with its reading and label, unless the
       // candidate is shown already (the word itself, say) or is written in kana alone, the kana

@@ -90,12 +90,14 @@ struct TypoHypothesisWord {
 // typo_score first and the given order on a tie, right after the first candidate of
 // `candidates`. A word of a strong pattern (IsStrongTypoPattern) shows as a normal candidate;
 // the others are labelled "もしかして: <reading>". Under aggressive the best word that may lead
-// goes first instead, unlabelled. A surface already in `candidates` is skipped. A placed word
+// goes first instead, unlabelled. `suggestions_only` labels every word and requires a first
+// candidate to place the frame after. A surface already in `candidates` is skipped. A placed word
 // takes the score of the candidate it follows (the lead, that of the one it displaces), so a list
 // in score order stays in score order.
 void PlaceTypoHypothesisWords(std::vector<core::Candidate>& candidates,
                               std::vector<TypoHypothesisWord> words, TypoCorrectionMode mode,
-                              double top1_strength, const TypoGuards& guards, size_t max_words);
+                              double top1_strength, const TypoGuards& guards, size_t max_words,
+                              bool suggestions_only = false);
 
 // The section 12.12.1 observed_pattern and intended_pattern of a hypothesis's edits; nullopt when
 // learning::AbstractTypoEdits refuses them.

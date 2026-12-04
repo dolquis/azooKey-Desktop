@@ -146,7 +146,7 @@ jobs:
               esac
 
               if [ -f "$path" ] &&
-                 [[ "$path" =~ ^(core|ipc|learning|inference-host|bench)/.*\.(cpp|cc)$ ]]; then
+                 [[ "$path" =~ ^(core|ipc|learning|inference-host|bench|correction)/.*\.(cpp|cc)$ ]]; then
                 cpp_tidy=true
               fi
             done < <(git diff --name-only "$BASE" HEAD)

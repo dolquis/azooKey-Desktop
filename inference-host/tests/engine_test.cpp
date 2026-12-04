@@ -4713,6 +4713,33 @@ TEST(TypoCorrectionPolicyTest, PlacementFollowsTheModeAndSkipsShownSurfaces) {
   EXPECT_EQ(surfaces(none), (std::vector<std::string>{"伝記", "電気", "転機"}));
 }
 
+TEST(TypoCorrectionPolicyTest, SuggestionsOnlyRequiresAnAnchorAndLabelsEveryWord) {
+  const azookey::host::TypoGuards guards;
+  azookey::host::TypoHypothesisEvidence strong;
+  strong.confidence = 0.92;
+  strong.pattern = azookey::host::TypoPatternHistory{3, 0};
+  strong.reading_similarity = 2.0 / 3.0;
+  ASSERT_TRUE(azookey::host::TypoHypothesisMayLead(strong, 0.0, guards));
+  const std::vector<azookey::host::TypoHypothesisWord> words = {{{"電気", "でんき", 1.0}, strong},
+                                                                {{"転義", "てんぎ", 1.0}, {}}};
+  const auto mode = azookey::host::TypoCorrectionMode::Aggressive;
+  const bool suggestions_only = true;
+  std::vector<azookey::core::Candidate> empty;
+  azookey::host::PlaceTypoHypothesisWords(empty, words, mode, 0.0, guards, words.size(),
+                                          suggestions_only);
+  EXPECT_TRUE(empty.empty());
+
+  std::vector<azookey::core::Candidate> converted = {{"天気", "てんき", 3.0}};
+  azookey::host::PlaceTypoHypothesisWords(converted, words, mode, 0.0, guards, words.size(),
+                                          suggestions_only);
+  ASSERT_EQ(converted.size(), 3u);
+  EXPECT_EQ(converted[0].surface, "天気");
+  EXPECT_EQ(converted[1].surface, "電気");
+  EXPECT_EQ(converted[1].description, "もしかして: でんき");
+  EXPECT_EQ(converted[2].surface, "転義");
+  EXPECT_EQ(converted[2].description, "もしかして: てんぎ");
+}
+
 // The engine of the M55 rank / aggressive tests: てんき converts to 天気 and has no dictionary
 // word, and the user dictionary holds the words of two of its section 12.4 reading hypotheses.
 struct TypoHypothesisEngine {

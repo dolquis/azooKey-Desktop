@@ -115,8 +115,9 @@ bool TypoHypothesisMayLead(const TypoHypothesisEvidence& evidence, double top1_s
 
 void PlaceTypoHypothesisWords(std::vector<core::Candidate>& candidates,
                               std::vector<TypoHypothesisWord> words, TypoCorrectionMode mode,
-                              double top1_strength, const TypoGuards& guards, size_t max_words) {
-  if (max_words == 0 || words.empty() ||
+                              double top1_strength, const TypoGuards& guards, size_t max_words,
+                              bool suggestions_only) {
+  if (max_words == 0 || words.empty() || (suggestions_only && candidates.empty()) ||
       (mode != TypoCorrectionMode::Rank && mode != TypoCorrectionMode::Aggressive))
     return;
   std::vector<std::pair<double, size_t>> order;
@@ -137,12 +138,12 @@ void PlaceTypoHypothesisWords(std::vector<core::Candidate>& candidates,
     if (frame.size() + (lead ? 1 : 0) == max_words) break;
     auto& word = words[index];
     if (shown(word.candidate.surface)) continue;
-    if (mode == TypoCorrectionMode::Aggressive && !lead &&
+    if (!suggestions_only && mode == TypoCorrectionMode::Aggressive && !lead &&
         TypoHypothesisMayLead(word.evidence, top1_strength, guards)) {
       lead = std::move(word.candidate);
       continue;
     }
-    if (!IsStrongTypoPattern(word.evidence, guards))
+    if (suggestions_only || !IsStrongTypoPattern(word.evidence, guards))
       word.candidate.description = "もしかして: " + word.candidate.reading;
     frame.push_back(std::move(word.candidate));
   }

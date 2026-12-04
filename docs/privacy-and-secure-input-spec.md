@@ -35,7 +35,9 @@ AI 変換 / 学習 / 外部 API / ログが扱う情報をユーザーが制御�
 - **secure は最優先**: temporary mode（将来）/ app profile（M48）/
   M55 typo / M57 ModernBERT の全てに優先する
 - **fail closed**: 判定不能なら safer 側へ
-- **ローカル完結**: クラウド送信は明示同意なしに発生しない
+- **ローカル完結**: クラウド送信は明示同意なしに発生しない。
+  Host と同梱の ONNX Runtime（ORT）は推論テレメトリを自らネットワークへ送信しない。
+  ORT の ETW イベントの収集と送信は Windows の診断データ設定に従う。イベントの扱いは §8 に従う
 - **可逆**: secure 状態は通常アプリへ復帰すれば自動解除される
 - **透明性**: 現在のモードはユーザーが常に確認できる
 
@@ -588,6 +590,14 @@ schema fragment（`properties.privacy` への追加）:
 
 これらは M44 診断 ZIP（`docs/diagnostics-compat-spec.md` §12.5）の
 redaction ポリシーと共通の関数で処理する。
+
+Host は ORT に推論の特徴量とモデルを渡す。
+調査した fork の `telemetry.cc` では入力文字列をテレメトリに渡す経路は確認できなかった。
+このソースと公式 main の一致は確認しておらず、イベントにはモデル作者の任意の文字列（`modelMetaData`）や ORT のエラー文字列（`errorMessage`）が含まれうる。
+DEV-2154 PR-2 では、実機で取得した ORT の ETW のイベント項目を調べ、入力文字列が含まれるかを確かめる。
+ORT の無効化手順は [`neural-reranker-spec.md`](neural-reranker-spec.md) §7.3 に従う。
+DLL の読み込み時と env 作成時の最小の初期化イベントは ETW に出る場合がある。
+このイベントの収集・送信は Windows の診断データ設定に従う。
 
 ## 9. 設定反映とイベント単位の判定
 

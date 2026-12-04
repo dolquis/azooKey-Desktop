@@ -1063,37 +1063,43 @@ TEST(EnglishDictionaryJournalTest, AppendCrashLeavesATornFrameThatIsIgnoredAndRe
 TEST(EnglishDictionaryJournalTest, RepeatedOpsAreRewrittenToTheLatestPerEntry) {
   const auto dir = TestDir();
   const auto journal = dir / "english-words.added.bin";
-  ASSERT_EQ(AppendEnglishJournalOp(journal, Upsert("other", 1)),
-            EnglishJournalAppendResult::Appended);
-  for (uint32_t i = 0; i < 2 * kMinEnglishJournalRewriteOps; ++i) {
-    ASSERT_EQ(AppendEnglishJournalOp(journal, Upsert("same", i)),
-              EnglishJournalAppendResult::Appended);
+  const auto other = Upsert("other", 7);
+  std::vector<EnglishOverlayOp> ops{other, Upsert("same", 1), Upsert("same", 2)};
+  for (const auto& op : ops) {
+    ASSERT_EQ(AppendEnglishJournalOp(journal, op), EnglishJournalAppendResult::Appended);
   }
-  auto contents = ReadEnglishJournal(journal);
-  ASSERT_TRUE(contents);
-  EXPECT_LE(contents->op_count, kMinEnglishJournalRewriteOps);
-  const auto merged = ApplyEnglishJournal({}, contents->ops);
-  ASSERT_EQ(merged.size(), 2u);
-  EXPECT_EQ(merged[0].surface, "other");
-  EXPECT_EQ(merged[1].frequency, 2 * kMinEnglishJournalRewriteOps - 1);
+  ASSERT_EQ(ReadBytes(journal), JournalBytes(ops));
 
-  // A rewrite that dies before the rename leaves the old journal in place.
-  const auto before = ReadBytes(journal);
-  for (uint32_t i = 0; i < 2 * kMinEnglishJournalRewriteOps; ++i) {
-    const auto result = AppendEnglishJournalOp(
-        journal, Upsert("same", 1000 + i),
-        [](EnglishWriteStep s) { return s != EnglishWriteStep::JournalRewriteWritten; });
-    if (result == EnglishJournalAppendResult::Failed) break;
+  // Seed the history one op short of the rewrite threshold.
+  for (uint32_t frequency = 3; frequency < kMinEnglishJournalRewriteOps - 1; ++frequency) {
+    ops.push_back(Upsert("same", frequency));
   }
-  contents = ReadEnglishJournal(journal);
-  ASSERT_TRUE(contents);
-  EXPECT_GT(contents->op_count, 0u);
-  EXPECT_EQ(ApplyEnglishJournal({}, contents->ops).size(), 2u);
-  // No temporary file is left next to it.
-  size_t files = 0;
-  for (const auto& entry : fs::directory_iterator(dir)) files += entry.is_regular_file() ? 1 : 0;
-  EXPECT_EQ(files, 1u);
-  EXPECT_NE(ReadBytes(journal), before);  // The frame appends before the rewrite stuck.
+  WriteText(journal, JournalBytes(ops));
+  ops.push_back(Upsert("same", kMinEnglishJournalRewriteOps - 1));
+  ASSERT_EQ(AppendEnglishJournalOp(journal, ops.back()), EnglishJournalAppendResult::Appended);
+  ASSERT_EQ(ops.size(), kMinEnglishJournalRewriteOps);
+  const auto at_threshold = JournalBytes(ops);
+  ASSERT_EQ(ReadBytes(journal), at_threshold);
+
+  const auto newest = Upsert("same", kMinEnglishJournalRewriteOps);
+  ASSERT_EQ(AppendEnglishJournalOp(journal, newest), EnglishJournalAppendResult::Appended);
+  EXPECT_EQ(ReadBytes(journal), JournalBytes({other, newest}));
+
+  // Stop after writing the replacement and before it can replace the threshold journal.
+  WriteText(journal, at_threshold);
+  bool rewrite_written = false;
+  const auto stop_before_replace = [&](EnglishWriteStep step) {
+    if (step != EnglishWriteStep::JournalRewriteWritten) return true;
+    rewrite_written = true;
+    return false;
+  };
+  EXPECT_EQ(AppendEnglishJournalOp(journal, newest, stop_before_replace),
+            EnglishJournalAppendResult::Failed);
+  EXPECT_TRUE(rewrite_written);
+  EXPECT_EQ(ReadBytes(journal), at_threshold);
+  for (const auto& entry : fs::directory_iterator(dir)) {
+    EXPECT_EQ(entry.path(), journal);
+  }
   fs::remove_all(dir);
 }
 

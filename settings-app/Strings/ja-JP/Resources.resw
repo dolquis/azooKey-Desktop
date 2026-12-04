@@ -496,7 +496,7 @@
   <data name="LearningError_save_failed" xml:space="preserve"><value>保存できませんでした。</value></data>
   <data name="LearningError_unsupported" xml:space="preserve"><value>この操作には対応していません。</value></data>
   <data name="LearningError_blocked" xml:space="preserve"><value>プライバシーの設定またはセーフモードのため、学習データの書き出しと取り込みを止めています。</value></data>
-  <data name="LearningError_invalid_path" xml:space="preserve"><value>ファイルの場所が正しくありません（絶対パスの .zip を指定してください）。</value></data>
+  <data name="LearningError_invalid_path" xml:space="preserve"><value>ファイルの場所が正しくありません。ローカルのドライブにある .zip を絶対パスで指定してください。ネットワーク上の場所と、リンクになっているファイルは使えません。</value></data>
   <data name="LearningError_destination_exists" xml:space="preserve"><value>同じ名前のファイルが既にあります。別の名前を選んでください。</value></data>
   <data name="LearningError_source_missing" xml:space="preserve"><value>取り込むファイルが見つかりません。</value></data>
   <data name="LearningError_io" xml:space="preserve"><value>ファイルの読み書きに失敗しました。取り込み中だった場合、内容はまだディスクに保存されていません。次の保存で再試行されます。</value></data>
@@ -642,7 +642,7 @@
   <data name="UserDictImportError_invalid_request" xml:space="preserve"><value>要求が不正です。</value></data>
   <data name="UserDictImportError_not_authenticated" xml:space="preserve"><value>変換エンジンとの認証が済んでいません。</value></data>
   <data name="UserDictImportError_blocked" xml:space="preserve"><value>プライバシーの設定か、セーフモードのため、ほかの IME の辞書を取り込めません。</value></data>
-  <data name="UserDictImportError_invalid_path" xml:space="preserve"><value>ファイルの場所が正しくないか、ファイルを開けませんでした。</value></data>
+  <data name="UserDictImportError_invalid_path" xml:space="preserve"><value>ファイルの場所が正しくないか、ファイルを開けませんでした。ローカルのドライブにある通常のファイルを指定してください。ネットワーク上の場所と、リンクになっているファイルは使えません。</value></data>
   <data name="UserDictImportError_source_missing" xml:space="preserve"><value>取り込むファイルが見つかりません。</value></data>
   <data name="UserDictImportError_too_large" xml:space="preserve"><value>ファイルが大きすぎます。16 MiB、200,000 行までのファイルを取り込めます。</value></data>
   <data name="UserDictImportError_unsupported_encoding" xml:space="preserve"><value>このファイルの文字コードには対応していません。対応している形式は Microsoft IME、Google 日本語入力、azooKey TSV で、文字コードは UTF-8、BOM 付きの UTF-16、Shift_JIS です。</value></data>

@@ -34,6 +34,20 @@ std::set<std::string> ResourceNames() {
   return names;
 }
 
+// The value of a resource, empty if the resw has no such name.
+std::string ResourceValue(const std::string& name) {
+  std::ifstream input(std::filesystem::path(std::u8string(u8"" AZOOKEY_SETTINGS_RESW_PATH)),
+                      std::ios::binary);
+  std::ostringstream buffer;
+  buffer << input.rdbuf();
+  const auto resw = buffer.str();
+  const auto at = resw.find("<data name=\"" + name + "\"");
+  if (at == std::string::npos) return {};
+  const std::string open = "<value>";
+  const auto begin = resw.find(open, at) + open.size();
+  return resw.substr(begin, resw.find("</value>", begin) - begin);
+}
+
 // Resource names the pane sources refer to by literal, so a string missing from the resw (which
 // the loader turns into an empty label) is caught here.
 std::set<std::string> ResourcesUsedBy(const char* source) {
@@ -316,6 +330,19 @@ TEST(LearningPaneModelTest, IpcLearningErrorsHaveDedicatedMessages) {
     const auto name = LearningErrorResource(code);
     EXPECT_NE(name, "LearningError_other");
     EXPECT_TRUE(names.contains(name)) << name;
+  }
+}
+
+// invalid_path also stands for a network location and a link (learning-data-management-spec
+// section 5), so its strings say so rather than only asking for an absolute path.
+TEST(LearningPaneModelTest, InvalidPathSaysThatNetworkLocationsAndLinksAreRefused) {
+  for (const auto& name : {azookey::settings::LearningErrorResource("invalid_path"),
+                           azookey::settings::UserDictImportErrorResource("invalid_path")}) {
+    SCOPED_TRACE(name);
+    const auto value = ResourceValue(name);
+    EXPECT_NE(value.find("ローカルのドライブ"), std::string::npos);
+    EXPECT_NE(value.find("ネットワーク上の場所"), std::string::npos);
+    EXPECT_NE(value.find("リンク"), std::string::npos);
   }
 }
 

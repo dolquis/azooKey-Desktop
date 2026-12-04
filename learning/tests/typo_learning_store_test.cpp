@@ -10,6 +10,7 @@
 #include <optional>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "TestByteCrypto.h"
@@ -893,6 +894,28 @@ TEST_F(TypoLearningStoreTest, ResetRemovesV1FilesAndLearningButKeepsSettings) {
   EXPECT_FALSE(Contains(saved, "z_sub_x"));
 }
 
+TEST_F(TypoLearningStoreTest, PreparedForgetWritesBeforeReplacingThePublishedDatabase) {
+  MakeMigratedV2();
+  auto store = MakeStore();
+  ASSERT_EQ(store->Load(kNow).mode, TypoLearningMode::V2);
+  store->SetWritesSuspended(true);
+  auto deletion = store->PrepareForgetReadingPair("こんちには", "こんにちは", kNow);
+  ASSERT_TRUE(deletion);
+  EXPECT_EQ(store->LookupReadingPair("こんちには", 3, kNow), "こんにちは");
+
+  store->WriteDeletion(*deletion);
+  auto reloaded = MakeStore();
+  ASSERT_EQ(reloaded->Load(kNow).mode, TypoLearningMode::V2);
+  EXPECT_FALSE(reloaded->LookupReadingPair("こんちには", 3, kNow));
+  EXPECT_EQ(store->LookupReadingPair("こんちには", 3, kNow), "こんにちは");
+
+  const auto result = store->PublishDeletion(std::move(*deletion));
+  EXPECT_EQ(result.outcome, TypoForgetResult::Removed);
+  EXPECT_TRUE(result.database_written);
+  EXPECT_FALSE(store->LookupReadingPair("こんちには", 3, kNow));
+  EXPECT_TRUE(store->writes_suspended());
+}
+
 TEST_F(TypoLearningStoreTest, FailedSaveKeepsThePublishedContents) {
   MakeMigratedV2();
   auto store = MakeStore();
@@ -916,6 +939,8 @@ TEST_F(TypoLearningStoreTest, V1FallbackForgetsAndResetsTheBackupFirst) {
   auto store = MakeStore();
   ASSERT_EQ(store->Load(kNow).mode, TypoLearningMode::V1Fallback);
   crypto_.fail_encrypt = false;
+  EXPECT_FALSE(store->PrepareForgetReadingPair("こんちには", "こんにちは", kNow));
+  EXPECT_FALSE(store->PrepareResetAll(kNow));
   EXPECT_EQ(store->ForgetReadingPair("こんちには", "こんにちは", kNow), TypoForgetResult::Removed);
   EXPECT_FALSE(Contains(DecryptedText(paths_.v1_backup), "こんちには"));
   EXPECT_FALSE(Contains(DecryptedText(v1_), "こんちには"));

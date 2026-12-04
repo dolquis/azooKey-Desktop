@@ -1447,7 +1447,7 @@ size_t TypoLearningStore::EventCount() const {
 // still there, keeping every other byte. Both are read before either is
 // written, so an unreadable one fails the forget with no file changed.
 bool TypoLearningStore::RemovePairFromV1Side(const std::string& wrong, const std::string& correct,
-                                             bool& removed) {
+                                             bool& removed) const {
   removed = false;
   struct Side {
     std::filesystem::path path;
@@ -1483,7 +1483,7 @@ bool TypoLearningStore::RemovePairFromV1Side(const std::string& wrong, const std
   return ok;
 }
 
-bool TypoLearningStore::RemoveV1Files() {
+bool TypoLearningStore::RemoveV1Files() const {
   return RemoveProtectedFile(paths_.v1_backup) && RemoveProtectedFile(paths_.v1_store);
 }
 
@@ -1500,23 +1500,53 @@ std::unique_ptr<TypoLearningStore::Database> TypoLearningStore::CopyDatabase() c
   return copy;
 }
 
-// Runs `change` on a copy of the database. When it changed anything (or
-// `always_save`), the copy is VACUUMed and saved, and replaces the published
-// database only once the save succeeded; any failure leaves the published
-// contents as they were (section 12.8 "学習の削除").
-bool TypoLearningStore::CommitDeletion(uint64_t now, bool always_save, bool& changed,
-                                       const std::function<bool(Database&, bool&)>& change) {
-  changed = false;
-  auto copy = CopyDatabase();
-  if (!copy || !copy->Exec("BEGIN")) return false;
-  if (!change(*copy, changed) || !copy->Exec("COMMIT")) {
-    copy->Exec("ROLLBACK");
-    return false;
+TypoLearningStore::PreparedDeletion::PreparedDeletion(DeletionKind kind, uint64_t now)
+    : kind_(kind), now_(now) {}
+
+TypoLearningStore::PreparedDeletion::PreparedDeletion(PreparedDeletion&&) noexcept = default;
+
+TypoLearningStore::PreparedDeletion::~PreparedDeletion() {
+  SecureErase(wrong_);
+  SecureErase(correct_);
+}
+
+std::optional<TypoLearningStore::PreparedDeletion> TypoLearningStore::PrepareDeletion(
+    DeletionKind kind, uint64_t now, const std::function<bool(Database&, bool&)>& change) const {
+  if (mode_ != TypoLearningMode::V2) return std::nullopt;
+  PreparedDeletion deletion(kind, now);
+  deletion.copy_ = CopyDatabase();
+  if (!deletion.copy_ || !deletion.copy_->Exec("BEGIN")) return std::nullopt;
+  if (!change(*deletion.copy_, deletion.changed_) || !deletion.copy_->Exec("COMMIT")) {
+    deletion.copy_->Exec("ROLLBACK");
+    return std::nullopt;
   }
-  if (!changed && !always_save) return true;
-  if (!copy->Exec("VACUUM") || !WriteDatabase(*copy, true, now)) return false;
-  db_ = std::move(copy);
-  return true;
+  return deletion;
+}
+
+void TypoLearningStore::WriteDeletion(PreparedDeletion& deletion, bool save_pending) const {
+  bool removed_side = false;
+  if (deletion.kind_ == DeletionKind::ReadingPair &&
+      !RemovePairFromV1Side(deletion.wrong_, deletion.correct_, removed_side)) {
+    return;
+  }
+  const bool reset = deletion.kind_ == DeletionKind::Reset;
+  // Remove recovery copies first, so a later rebuild cannot restore the rows.
+  if (reset && (!RemoveV1Files() || !RemoveCorruptCopies(paths_.v2_store))) return;
+
+  // Deletion records no input. Save the snapshot even while learning is suspended.
+  if (reset || deletion.changed_ || save_pending) {
+    if (!deletion.copy_->Exec("VACUUM") || !WriteDatabase(*deletion.copy_, true, deletion.now_)) {
+      return;
+    }
+    deletion.database_written_ = true;
+  }
+  deletion.outcome_ = reset || deletion.changed_ || removed_side ? TypoForgetResult::Removed
+                                                                 : TypoForgetResult::NotFound;
+}
+
+TypoLearningStore::DeletionResult TypoLearningStore::PublishDeletion(PreparedDeletion deletion) {
+  if (deletion.database_written_) db_ = std::move(deletion.copy_);
+  return {deletion.outcome_, deletion.database_written_};
 }
 
 TypoForgetResult TypoLearningStore::ForgetReadingPair(const std::string& wrong,
@@ -1549,24 +1579,10 @@ TypoForgetResult TypoLearningStore::ForgetReadingPair(const std::string& wrong,
     return TypoForgetResult::Removed;
   }
 
-  if (!RemovePairFromV1Side(wrong, correct, removed_side)) return TypoForgetResult::Failed;
-  bool changed = false;
-  const bool ok = CommitDeletion(now_epoch_sec, false, changed, [&](Database& db, bool& any) {
-    for (const char* sql : {
-             "DELETE FROM typo_reading_pairs WHERE wrong_reading = ?1 AND correct_reading = ?2",
-             "DELETE FROM typo_events WHERE observed_reading = ?1 AND corrected_reading = ?2",
-         }) {
-      auto statement = db.Prepare(sql);
-      if (!statement) return false;
-      BindText(statement.get(), 1, wrong);
-      BindText(statement.get(), 2, correct);
-      if (sqlite3_step(statement.get()) != SQLITE_DONE) return false;
-      any = any || sqlite3_changes(db.get()) > 0;
-    }
-    return true;
-  });
-  if (!ok) return TypoForgetResult::Failed;
-  return changed || removed_side ? TypoForgetResult::Removed : TypoForgetResult::NotFound;
+  auto deletion = PrepareForgetReadingPair(wrong, correct, now_epoch_sec);
+  if (!deletion) return TypoForgetResult::Failed;
+  WriteDeletion(*deletion);
+  return PublishDeletion(std::move(*deletion)).outcome;
 }
 
 TypoForgetResult TypoLearningStore::ForgetPattern(const std::string& observed_pattern,
@@ -1575,24 +1591,10 @@ TypoForgetResult TypoLearningStore::ForgetPattern(const std::string& observed_pa
   if (mode_ == TypoLearningMode::Blocked) return TypoForgetResult::Failed;
   // "v1 のまま読む" keeps no patterns.
   if (mode_ == TypoLearningMode::V1Fallback) return TypoForgetResult::NotFound;
-  bool changed = false;
-  const bool ok = CommitDeletion(now_epoch_sec, false, changed, [&](Database& db, bool& any) {
-    for (const char* sql : {
-             "DELETE FROM typo_events WHERE pattern_id IN (SELECT id FROM typo_patterns "
-             "WHERE observed_pattern = ?1 AND intended_pattern = ?2)",
-             "DELETE FROM typo_patterns WHERE observed_pattern = ?1 AND intended_pattern = ?2",
-         }) {
-      auto statement = db.Prepare(sql);
-      if (!statement) return false;
-      BindText(statement.get(), 1, observed_pattern);
-      BindText(statement.get(), 2, intended_pattern);
-      if (sqlite3_step(statement.get()) != SQLITE_DONE) return false;
-      any = any || sqlite3_changes(db.get()) > 0;
-    }
-    return true;
-  });
-  if (!ok) return TypoForgetResult::Failed;
-  return changed ? TypoForgetResult::Removed : TypoForgetResult::NotFound;
+  auto deletion = PrepareForgetPattern(observed_pattern, intended_pattern, now_epoch_sec);
+  if (!deletion) return TypoForgetResult::Failed;
+  WriteDeletion(*deletion);
+  return PublishDeletion(std::move(*deletion)).outcome;
 }
 
 bool TypoLearningStore::ResetAll(uint64_t now_epoch_sec) {
@@ -1612,14 +1614,60 @@ bool TypoLearningStore::ResetAll(uint64_t now_epoch_sec) {
     }
     return true;
   }
-  // 2. The v1 files go first, so a later rebuild cannot bring the rows back,
-  // and the corrupt copies with them.
-  if (!RemoveV1Files() || !RemoveCorruptCopies(paths_.v2_store)) return false;
-  // 3. Empty a copy of the learned tables (typo_settings is not learning) and
-  // save it; the published contents stay until the save succeeds.
-  bool changed = false;
-  return CommitDeletion(now_epoch_sec, true, changed, [](Database& db, bool& any) {
-    any = true;
+  auto deletion = PrepareResetAll(now_epoch_sec);
+  if (!deletion) return false;
+  WriteDeletion(*deletion);
+  return PublishDeletion(std::move(*deletion)).database_written;
+}
+
+std::optional<TypoLearningStore::PreparedDeletion> TypoLearningStore::PrepareForgetReadingPair(
+    const std::string& wrong, const std::string& correct, uint64_t now_epoch_sec) const {
+  auto deletion =
+      PrepareDeletion(DeletionKind::ReadingPair, now_epoch_sec, [&](Database& db, bool& any) {
+        for (const char* sql : {
+                 "DELETE FROM typo_reading_pairs WHERE wrong_reading = ?1 AND correct_reading = ?2",
+                 "DELETE FROM typo_events WHERE observed_reading = ?1 AND corrected_reading = ?2",
+             }) {
+          auto statement = db.Prepare(sql);
+          if (!statement) return false;
+          BindText(statement.get(), 1, wrong);
+          BindText(statement.get(), 2, correct);
+          if (sqlite3_step(statement.get()) != SQLITE_DONE) return false;
+          any = any || sqlite3_changes(db.get()) > 0;
+        }
+        return true;
+      });
+  if (deletion) {
+    deletion->wrong_ = wrong;
+    deletion->correct_ = correct;
+  }
+  return deletion;
+}
+
+std::optional<TypoLearningStore::PreparedDeletion> TypoLearningStore::PrepareForgetPattern(
+    const std::string& observed_pattern, const std::string& intended_pattern,
+    uint64_t now_epoch_sec) const {
+  return PrepareDeletion(DeletionKind::Pattern, now_epoch_sec, [&](Database& db, bool& any) {
+    for (const char* sql : {
+             "DELETE FROM typo_events WHERE pattern_id IN (SELECT id FROM typo_patterns "
+             "WHERE observed_pattern = ?1 AND intended_pattern = ?2)",
+             "DELETE FROM typo_patterns WHERE observed_pattern = ?1 AND intended_pattern = ?2",
+         }) {
+      auto statement = db.Prepare(sql);
+      if (!statement) return false;
+      BindText(statement.get(), 1, observed_pattern);
+      BindText(statement.get(), 2, intended_pattern);
+      if (sqlite3_step(statement.get()) != SQLITE_DONE) return false;
+      any = any || sqlite3_changes(db.get()) > 0;
+    }
+    return true;
+  });
+}
+
+std::optional<TypoLearningStore::PreparedDeletion> TypoLearningStore::PrepareResetAll(
+    uint64_t now_epoch_sec) const {
+  // typo_settings is kept.
+  return PrepareDeletion(DeletionKind::Reset, now_epoch_sec, [](Database& db, bool&) {
     return db.Exec("DELETE FROM typo_patterns") && db.Exec("DELETE FROM typo_events") &&
            db.Exec("DELETE FROM typo_reading_pairs");
   });

@@ -132,9 +132,12 @@ struct TypoPatternEvent {
 enum class TypoForgetResult { Removed, NotFound, Failed };
 
 // The typo v2 store: an in-memory SQLite database saved whole, encrypted,
-// through WriteProtectedText. Like the v1 store it holds no lock; the caller
-// serializes every call.
+// through WriteProtectedText. It holds no lock; the caller serializes access
+// to the published store. WriteDeletion operates on a detached copy.
 class TypoLearningStore {
+  class Database;
+  enum class DeletionKind { ReadingPair, Pattern, Reset };
+
  public:
   // `v1_store` is the v1 logical path (typo_corrections.tsv, or --typo-store).
   explicit TypoLearningStore(std::filesystem::path v1_store, const ByteCrypto* crypto = nullptr,
@@ -193,6 +196,43 @@ class TypoLearningStore {
   // copies; typo_settings is kept.
   bool ResetAll(uint64_t now_epoch_sec);
 
+  class PreparedDeletion {
+   public:
+    PreparedDeletion(PreparedDeletion&&) noexcept;
+    ~PreparedDeletion();
+
+   private:
+    friend class TypoLearningStore;
+    PreparedDeletion(DeletionKind kind, uint64_t now);
+
+    std::unique_ptr<Database> copy_;
+    DeletionKind kind_;
+    uint64_t now_;
+    std::string wrong_;
+    std::string correct_;
+    bool changed_{false};
+    bool database_written_{false};
+    TypoForgetResult outcome_{TypoForgetResult::Failed};
+  };
+
+  struct DeletionResult {
+    TypoForgetResult outcome;
+    bool database_written;
+  };
+
+  // V2 only. Keep writers serialized from preparation through publication.
+  // Hold the store lock for preparation and publication. WriteDeletion can
+  // run once without that lock while readers use the published database.
+  std::optional<PreparedDeletion> PrepareForgetReadingPair(const std::string& wrong,
+                                                           const std::string& correct,
+                                                           uint64_t now_epoch_sec) const;
+  std::optional<PreparedDeletion> PrepareForgetPattern(const std::string& observed_pattern,
+                                                       const std::string& intended_pattern,
+                                                       uint64_t now_epoch_sec) const;
+  std::optional<PreparedDeletion> PrepareResetAll(uint64_t now_epoch_sec) const;
+  void WriteDeletion(PreparedDeletion& deletion, bool save_pending = false) const;
+  DeletionResult PublishDeletion(PreparedDeletion deletion);
+
   // Backup items (docs/learning-data-management-spec.md section 5): the
   // reading pairs in the v1 TSV format (item typo_corrections) and the
   // patterns in an escaped TSV (item typo_patterns). typo_events is not
@@ -214,8 +254,6 @@ class TypoLearningStore {
                                             ImportConflictPolicy policy, uint64_t now_epoch_sec);
 
  private:
-  class Database;
-
   TypoLearningPaths paths_;
   const ByteCrypto* crypto_;
   TypoLearningLimits limits_;
@@ -239,10 +277,11 @@ class TypoLearningStore {
   bool WriteDatabase(bool apply_limits, uint64_t now);
   bool WriteDatabase(Database& db, bool apply_limits, uint64_t now) const;
   std::unique_ptr<Database> CopyDatabase() const;
-  bool CommitDeletion(uint64_t now, bool always_save, bool& changed,
-                      const std::function<bool(Database&, bool&)>& change);
-  bool RemovePairFromV1Side(const std::string& wrong, const std::string& correct, bool& removed);
-  bool RemoveV1Files();
+  std::optional<PreparedDeletion> PrepareDeletion(
+      DeletionKind kind, uint64_t now, const std::function<bool(Database&, bool&)>& change) const;
+  bool RemovePairFromV1Side(const std::string& wrong, const std::string& correct,
+                            bool& removed) const;
+  bool RemoveV1Files() const;
 };
 
 }  // namespace azookey::learning

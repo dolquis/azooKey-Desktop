@@ -273,6 +273,7 @@ pin 値の正典は `CMakeLists.txt` と各取得経路（SQLite は third_party
 | メモリ | 同 bench のピーク常駐 | 明確な増加があれば理由を特定する |
 | ライセンス | 上流 LICENSE と `THIRD_PARTY_LICENSES` の差分 | 変化があれば `docs/licensing-policy.md` を同時に更新する |
 | ONNX Runtime の opset と latency | 固定した opset の M56 / M57 のモデルを新しい版で読めるか、M52 ベンチの reranker の latency（`neural-reranker-spec.md` §7.3） | 読めない、または latency が既存のしきい値を超えるなら更新を保留する |
+| ONNX Runtime のテレメトリ | 配布版に同梱される `Privacy.md` の差分、x64 / ARM64 の DLL の ETW provider・関連文字列・import・Microsoft telemetry group の GUID を比較する。実機の ETW で `DisableTelemetryEvents` の効果を `neural-reranker-spec.md` §7.3 の受入条件に従って確認する | テレメトリの方式が変わる場合、または無効化の効果を確認できない場合は更新を保留する |
 
 GoogleTest と WIL は推論品質に影響しないため、比較は「CTest 全件が緑」と
 「ライセンス差分の確認」に留めてよい。cadence と次項の独立 PR 規約は同じく適用する。

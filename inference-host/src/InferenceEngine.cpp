@@ -2850,17 +2850,19 @@ InferenceEngine::CandidatesResult InferenceEngine::QueryCandidatesExImpl(
           std::lock_guard<std::mutex> again_lock(converter_call_mutex_);
           try {
             // Only the first candidate is read, so Zenzai decodes a single beam (DEV-2234), with
-            // the request's instruction profile as the conversion above.
+            // the instruction profile the conversion above used.
             again = again_converter->Convert(
                 reading, BuildContext(reading, limited_context, cancel, again_deadline, 1, live,
                                       instruction_profile));
             // Zenzai answering with its fallback's candidates (zenzai-degraded,
-            // zenzai-deadline-fallback) is a failed reconversion: the frame stays as it is rather
-            // than show a fallback candidate under the correction's mark.
+            // zenzai-deadline-fallback) or with a beam the deadline cut short (unfinished) is a
+            // failed reconversion: the frame stays as it is rather than show such a candidate
+            // under the correction's mark.
             if (const auto* zenzai =
                     dynamic_cast<const ZenzaiModelConverter*>(again_converter.get())) {
               const auto error = zenzai->last_error();
-              if (zenzai->last_fell_back_at_deadline() ||
+              const auto stats = zenzai->last_decode_stats();
+              if (zenzai->last_fell_back_at_deadline() || (stats && stats->deadline_exceeded) ||
                   (error && error->rfind("zenzai-degraded:", 0) == 0))
                 again.clear();
             }

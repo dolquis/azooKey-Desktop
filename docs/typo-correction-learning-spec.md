@@ -1185,7 +1185,8 @@ overcorrection_penalty =
 - Host は `dictionary_hit_score` を 1 とする（§12.4.4 で語のある仮説だけが残る）。仮説の語の辞書スコアで仮説を
   並べると、層の優先度が高い語（新語辞書のカタカナ語、技術用語）が正解の読みの語を押し出すため、仮説の語の辞書
   スコアは `typo_score` に入れない。`s1_strength` は、元の top1 が
-  元の読みの辞書の語ならその辞書スコアを `D_FULL`（§12.16）で割って `[0, 1]` に収めた値、そうでなければ 0 とする。
+  元の読みの辞書の語ならその辞書スコア（同じ表層の語が複数あればその最大値）を `D_FULL`（§12.16）で割って `[0, 1]` に
+  収めた値、そうでなければ 0 とする。
   `context_score` と `app_factor_typo` は 1.0 とする。
   個人パターンの confidence（§12.2）は、照会の時点の §12.9 の値で、app bonus を含めない。
 
@@ -1563,9 +1564,11 @@ M48 §6 の `promptPrefixByApp` と同じ段階的廃止ポリシー。
 - M55 の受け入れでは `typo_correction_top5_accuracy` の目標を 40% とする（roadmap M55）。M55 は合格基準 v1
   （`conversion-quality-benchmark-spec.md` §9）の 85% の例外で、85% は M53〜M57 完了時点の目標として残す。残りは別
   Issue（Zenzai の NLL による読みの仮説の順位付け、学習済みストアでの評価）で扱う。
-- 変換し直しは第一候補だけを読むので、Zenzai には 1 候補（単一の beam）を求め、要求の instruction profile を元の変換と
-  同じく渡す。受け入れ構成（`conversion-quality-benchmark-spec.md` §7）の `rank` での DEV-2234 の採取（2 回）では、
-  変換し直しの 1 回分が遅延に乗り、typo の p50 / p95 は 25.0 / 40.7〜42.1 ms、clean の p50 / p95 は 22.1 / 54.1〜54.6 ms
-  だった。変換し直しをしない同じ build では、typo が 13.3〜13.5 / 25.3〜28.4 ms、clean が 15.4〜15.6 / 50.5〜50.7 ms、
-  4 候補を求めた変換し直しでは typo の p95 が 70.6〜73.2 ms だった。typo は合格基準 v1 の `latency_p95_ms` 50 ms 以下に
-  収まる。clean の p95 は、変換し直しをしなくても 50 ms を超えた。
+- 変換し直しは第一候補だけを読むので、Zenzai には 1 候補（単一の beam）を求め、元の変換と同じ instruction profile を
+  渡す。時間予算の打ち切りで beam が途中で切れたとき（`unfinished`）も失敗として扱う。受け入れ構成
+  （`conversion-quality-benchmark-spec.md` §7）の `rank` での DEV-2234 の採取（2 回）では、変換し直しの 1 回分が遅延に
+  乗り、typo の p50 / p95 は 25.0 / 40.7〜42.1 ms、clean の p50 / p95 は 22.1 / 54.1〜54.6 ms、
+  `typo_correction_top5_accuracy` は 44% だった。変換し直しをしない同じ build では、typo が 13.3〜13.5 / 25.3〜28.4 ms、
+  clean が 15.4〜15.6 / 50.5〜50.7 ms、4 候補を求めた変換し直しでは typo の p95 が 70.6〜73.2 ms だった。typo は合格
+  基準 v1 の `latency_p95_ms` 50 ms 以下に収まる。clean の p95 は変換し直しをしなくても 50 ms を超えるので、M55 では
+  これを受け入れる。

@@ -5309,8 +5309,8 @@ TEST(EngineTypoCorrectionTest, WithoutAConversionCandidateTheFrontWordIsConverte
 }
 
 // Section 12.16 (DEV-2234): the reconversion reads only the first candidate, so it asks for one,
-// under the request's instruction profile as the conversion of the typed reading.
-TEST(EngineTypoCorrectionTest, TheReconversionAsksForOneCandidateUnderTheRequestsProfile) {
+// under the instruction profile the conversion of the typed reading used.
+TEST(EngineTypoCorrectionTest, TheReconversionAsksForOneCandidateUnderTheConversionsProfile) {
   azookey::host::EngineConfig cfg;
   cfg.typo_correction_mode = "rank";
   std::map<std::string, SeenConversion> seen;
@@ -5395,6 +5395,41 @@ TEST(EngineTypoCorrectionTest, AReconversionZenzaiAnswersWithItsFallbackLeavesTh
                           }));
   EXPECT_TRUE(std::none_of(result.candidates.begin(), result.candidates.end(),
                            [](const azookey::core::Candidate& c) { return c.surface == "注単"; }));
+  std::remove(model_path.c_str());
+}
+
+// Section 12.16 (DEV-2234): a reconversion whose single beam the deadline cut short (the mock's
+// ちゅうだん, an unfinished 日本語) is a failed one, so the frame keeps the user's 中断 alone under
+// the correction's mark.
+TEST(EngineTypoCorrectionTest, AReconversionTheDeadlineCutShortLeavesTheFrame) {
+  if (ProbeOnlyGgufUnsupportedWithRealLlama()) {
+    GTEST_SKIP() << "The minimal GGUF fixture is probe-only; real llama.cpp "
+                    "loads require a full model fixture.";
+  }
+  azookey::host::EngineConfig cfg;
+  cfg.typo_correction_mode = "rank";
+  TypoHypothesisEngine f(cfg);
+  azookey::learning::UserWord chudan;
+  chudan.word = "中断";
+  chudan.ruby = "ちゅうだん";
+  ASSERT_TRUE(f.engine->AddUserWord(chudan));
+  const std::string model_path = TempPath("azookey_typo_reconversion_unfinished_zenzai.gguf");
+  std::remove(model_path.c_str());
+  WriteMinimalGguf(model_path);
+  azookey::host::ModelLoadOptions options;
+  options.path = model_path;
+  EnableMockZenzaiCandidatesForTests(options);
+  ASSERT_TRUE(f.engine->LoadModelWithResult(options).ok);
+
+  const auto result = f.engine->QueryCandidatesEx("ちゅうたん", "", kNowBase, nullptr);
+  EXPECT_TRUE(std::any_of(result.candidates.begin(), result.candidates.end(),
+                          [](const azookey::core::Candidate& c) {
+                            return c.debug_info == "typo-correction" && c.surface == "中断";
+                          }));
+  EXPECT_TRUE(std::none_of(result.candidates.begin(), result.candidates.end(),
+                           [](const azookey::core::Candidate& c) {
+                             return c.debug_info == "typo-correction" && c.surface != "中断";
+                           }));
   std::remove(model_path.c_str());
 }
 

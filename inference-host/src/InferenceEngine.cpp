@@ -2512,6 +2512,11 @@ InferenceEngine::CandidatesResult InferenceEngine::QueryCandidatesExImpl(
       }
       converted = convert(fallback_converter, false, std::nullopt);
     }
+    // Still under converter_call_mutex_: the conversion's own statistics, before the section
+    // 12.16 reconversion or the M35 suggestion converts again (benchmark --decode-stats).
+    if (using_model_converter)
+      if (const auto* zenzai = dynamic_cast<const ZenzaiModelConverter*>(converter.get()))
+        out.model_decode_stats = zenzai->last_decode_stats();
   }
   // Enabled NLL retains ownership through merge so another request cannot replace
   // the conversion's runtime error or KV state before its scoring step.
@@ -2780,13 +2785,13 @@ InferenceEngine::CandidatesResult InferenceEngine::QueryCandidatesExImpl(
         options.personalized = &*lookup;
       }
       const auto hypotheses = correction::GenerateReadingHypotheses({kana, raw_keys}, options);
+      // The strongest of the typed reading's words that share the first candidate's surface (a
+      // dictionary word, the user's and a mined one may all write it).
       double top1_strength = 0.0;
-      if (!result.empty()) {
-        const auto at = std::find(typed_words.begin(), typed_words.end(), result.front().surface);
-        if (at != typed_words.end())
-          top1_strength = TypoDictionaryHitScore(
-              typed_word_scores[static_cast<size_t>(at - typed_words.begin())]);
-      }
+      if (!result.empty())
+        for (size_t i = 0; i < typed_words.size(); ++i)
+          if (typed_words[i] == result.front().surface)
+            top1_strength = (std::max)(top1_strength, TypoDictionaryHitScore(typed_word_scores[i]));
       std::vector<TypoHypothesisWord> words;
       {
         std::lock_guard<std::mutex> lock(state_mutex_);
@@ -2815,66 +2820,79 @@ InferenceEngine::CandidatesResult InferenceEngine::QueryCandidatesExImpl(
           words.push_back(std::move(word));
         }
       }
+      // Where PlaceTypoHypothesisWords put the frame's first word: after the first candidate, or
+      // at the front when the conversion had none, and never an aggressive lead.
+      std::optional<size_t> frame_head;
       if (!canceled()) {
         const bool suggestions_only = mixed && mixed->typo_hypotheses_suggestions_only;
         // A code profile's frame must follow a candidate that survives the final filters.
         if (suggestions_only && !words.empty())
           DropUnusableConversionCandidates(result, requested_kana, mixed->english_ranges);
-        PlaceTypoHypothesisWords(result, std::move(words), typo_mode, top1_strength, guards,
-                                 config.typo_max_reading_hypotheses, suggestions_only);
+        frame_head =
+            PlaceTypoHypothesisWords(result, std::move(words), typo_mode, top1_strength, guards,
+                                     config.typo_max_reading_hypotheses, suggestions_only);
       }
       // Section 12.16 (DEV-2150 plan X): convert the reading of the frame's first word once and
       // put that conversion's first candidate before it, with its reading and label, unless the
       // candidate is shown already (the word itself, say) or is written in kana alone, the kana
-      // of a wrong reading. The frame starts after the first candidate, so an aggressive lead
-      // is not its head.
-      if (!canceled() && request_time_left() && !result.empty()) {
-        const auto head = std::find_if(
-            result.begin() + 1, result.end(),
-            [](const core::Candidate& c) { return c.debug_info == kTypoCorrectionMark; });
-        if (head != result.end()) {
-          const std::string reading = head->reading;
-          const auto at = static_cast<size_t>(head - result.begin());
-          // As for the v1 suggestion below: the converter that did not fail, a fresh budget.
-          const auto& again_converter =
-              convert_failed && fallback_converter ? fallback_converter : converter;
-          auto again_deadline = std::chrono::steady_clock::now() + kModelConversionBudget;
-          if (request_deadline) again_deadline = (std::min)(again_deadline, *request_deadline);
-          std::vector<core::Candidate> again;
-          {
-            std::lock_guard<std::mutex> again_lock(converter_call_mutex_);
-            try {
-              again = again_converter->Convert(
-                  reading, BuildContext(reading, limited_context, cancel, again_deadline,
-                                        effective_max_candidates, live));
-            } catch (...) {
-              // A failed conversion leaves the frame as it is rather than fail the query.
-              again.clear();
+      // of a wrong reading.
+      if (!canceled() && request_time_left() && frame_head) {
+        const auto at = *frame_head;
+        const auto head = result.begin() + static_cast<std::ptrdiff_t>(at);
+        const std::string reading = head->reading;
+        // As for the v1 suggestion below: the converter that did not fail, a fresh budget.
+        const auto& again_converter =
+            convert_failed && fallback_converter ? fallback_converter : converter;
+        auto again_deadline = std::chrono::steady_clock::now() + kModelConversionBudget;
+        if (request_deadline) again_deadline = (std::min)(again_deadline, *request_deadline);
+        std::vector<core::Candidate> again;
+        {
+          std::lock_guard<std::mutex> again_lock(converter_call_mutex_);
+          try {
+            // Only the first candidate is read, so Zenzai decodes a single beam (DEV-2234), with
+            // the instruction profile the conversion above used.
+            again = again_converter->Convert(
+                reading, BuildContext(reading, limited_context, cancel, again_deadline, 1, live,
+                                      instruction_profile));
+            // Zenzai answering with its fallback's candidates (zenzai-degraded,
+            // zenzai-deadline-fallback) or with a beam the deadline cut short (unfinished) is a
+            // failed reconversion: the frame stays as it is rather than show such a candidate
+            // under the correction's mark.
+            if (const auto* zenzai =
+                    dynamic_cast<const ZenzaiModelConverter*>(again_converter.get())) {
+              const auto error = zenzai->last_error();
+              const auto stats = zenzai->last_decode_stats();
+              if (zenzai->last_fell_back_at_deadline() || (stats && stats->deadline_exceeded) ||
+                  (error && error->rfind("zenzai-degraded:", 0) == 0))
+                again.clear();
             }
+          } catch (...) {
+            // A failed conversion leaves the frame as it is rather than fail the query.
+            again.clear();
           }
-          if (!canceled() && !again.empty() && !again.front().surface.empty() &&
-              KanaSurfaceReading(again.front().surface).empty() &&
-              std::none_of(result.begin(), result.end(), [&](const core::Candidate& existing) {
-                return existing.surface == again.front().surface;
-              })) {
-            auto& candidate = again.front();
-            candidate.reading = reading;
-            candidate.debug_info = kTypoCorrectionMark;
-            candidate.description = head->description;
-            candidate.score = head->score;
-            candidate.rerank_signals.typo_confidence = head->rerank_signals.typo_confidence;
-            candidate.rerank_signals.is_typo_corrected = head->rerank_signals.is_typo_corrected;
-            candidate.rerank_signals.candidate_length =
-                core::ComputeCandidateLength(candidate.surface);
-            result.insert(result.begin() + static_cast<std::ptrdiff_t>(at), std::move(candidate));
-            // Keep to typo_max_reading_hypotheses words, a lead included, as placed above.
-            size_t marked = 0;
-            for (size_t i = 0; i < result.size(); ++i) {
-              if (result[i].debug_info != kTypoCorrectionMark) continue;
-              if (++marked > config.typo_max_reading_hypotheses) {
-                result.erase(result.begin() + static_cast<std::ptrdiff_t>(i));
-                break;
-              }
+        }
+        if (!canceled() && !again.empty() && !again.front().surface.empty() &&
+            KanaSurfaceReading(again.front().surface).empty() &&
+            std::none_of(result.begin(), result.end(), [&](const core::Candidate& existing) {
+              return existing.surface == again.front().surface;
+            })) {
+          auto& candidate = again.front();
+          candidate.reading = reading;
+          candidate.debug_info = kTypoCorrectionMark;
+          candidate.description = head->description;
+          candidate.score = head->score;
+          candidate.rerank_signals.typo_confidence = head->rerank_signals.typo_confidence;
+          candidate.rerank_signals.is_typo_corrected = head->rerank_signals.is_typo_corrected;
+          candidate.rerank_signals.candidate_length =
+              core::ComputeCandidateLength(candidate.surface);
+          result.insert(result.begin() + static_cast<std::ptrdiff_t>(at), std::move(candidate));
+          // Keep to typo_max_reading_hypotheses words, a lead included, as placed above.
+          size_t marked = 0;
+          for (size_t i = 0; i < result.size(); ++i) {
+            if (result[i].debug_info != kTypoCorrectionMark) continue;
+            if (++marked > config.typo_max_reading_hypotheses) {
+              result.erase(result.begin() + static_cast<std::ptrdiff_t>(i));
+              break;
             }
           }
         }

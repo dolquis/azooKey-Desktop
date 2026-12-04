@@ -419,7 +419,7 @@ azookey_bench.exe --eval bench/data/kana_kanji_eval.jsonl \
 | `--lattice-band best\|lowest` | 段階 2 の経路を置く score 帯。`best`（既定）はモデルの最上位の候補の直下、`lowest` はモデルの最下位の候補の直下に置く。`--lattice-with-model` が要る |
 | `--nll-breaker product\|per-request` | NLL の breaker（`docs/neural-reranker-nll-spec.md` §B8）の扱い。`product`（既定）は製品と同じ。`per-request` は、設定の変更と同じく変換ごとに breaker を閉じ、予算を超えた変換が後の変換の NLL を止めないようにする。`--eval` と `--nll on` が要る。`config.nll_breaker` に記録（§14.1 互換キー） |
 | `--first-clause-probe` | 各ケースの変換の後に、ラティスの 1 位経路が 2 文節以上なら、その先頭文節を、先頭文節の要求（`docs/segment-editing-spec.md` §5）として続けて照会する。終了時に、読み全体・先頭文節・両者の和の所要時間と、先頭文節の要求の deadline 打ち切りの件数を標準出力に出す。ケースの所要時間は両方の要求を含み、先頭文節の要求の NLL rerank も breaker に数える。`--eval`、`--model`、`--dict-dir` が要る。`config.first_clause_probe` に記録（§14.1 互換キー） |
-| `--decode-stats <jsonl>` | 1 回の変換ごとに、所要時間、`docs/zenzai-inference-spec.md` §8.2 の deadline による打ち切りの有無、候補の source と未完了の印を 1 行ずつ出す（同 §2.4.3 の評価に使う）。候補ごとに、段階 2 が足した経路か（`lattice_model`）と NLL rerank が採点したか（`nll_scored`）も出す。`--first-clause-probe` があれば、先頭文節の要求の境目・所要時間・deadline 打ち切り・1 位を `first_clause` に出す |
+| `--decode-stats <jsonl>` | 1 回の変換ごとに、所要時間、`docs/zenzai-inference-spec.md` §8.2 の deadline による打ち切りの有無、候補の source と未完了の印を 1 行ずつ出す（同 §2.4.3 の評価に使う）。Zenzai の decode の統計は読みそのものの変換のもので、補正の枠の変換し直し（`docs/typo-correction-learning-spec.md` §12.16）と M35 の提案変換の分は含まない。候補ごとに、段階 2 が足した経路か（`lattice_model`）と NLL rerank が採点したか（`nll_scored`）も出す。`--first-clause-probe` があれば、先頭文節の要求の境目・所要時間・deadline 打ち切り・1 位を `first_clause` に出す |
 | `--trace` | M51 trace ログを出す |
 | `--trace-output <jsonl>` | `--trace` の出力先（既定 `trace.jsonl`、`docs/observability-spec.md` §7.7.4） |
 | `--category <name>` | カテゴリ絞込 |

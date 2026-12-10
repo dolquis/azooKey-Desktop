@@ -315,9 +315,10 @@ class TextService final : public ITfTextInputProcessorEx,
   // never shown in the old one, moved to. The next key decides whether the
   // input continues there.
   ITfDocumentMgr* carried_input_document_{nullptr};
-  // The context input was last carried away from. Sessions it still has
-  // queued must not write there until the TIP edits it again.
-  const void* carried_from_context_{nullptr};
+  // The context input was last carried away from, and those it passed through
+  // before it showed (DEV-2353). Sessions they still have queued must not
+  // write there until the TIP edits them again.
+  std::vector<const void*> carried_from_contexts_;
   // DEV-1928: until when a switch may still carry input that the first key
   // typed and already showed. Set by a key that starts the input, cleared by
   // the next key, an input that ends and any document switch.
@@ -328,6 +329,12 @@ class TextService final : public ITfTextInputProcessorEx,
   // The context a shown first key was taken back from (owned). Until the
   // carried input shows, it goes back there instead of being dropped.
   ITfContext* carried_origin_context_{nullptr};
+  // DEV-2353: the first key's window, kept with that context. Until then the
+  // carried input moves on to the next document focused instead of going back.
+  std::optional<std::chrono::steady_clock::time_point> carried_first_key_deadline_;
+  // Whether the carry that last ended went back to that context; key_path_focus
+  // reports it for the switch that ended the carry.
+  bool carried_input_returned_{false};
   bool etw_composition_end_in_progress_{false};
   std::uint64_t etw_composition_length_{0};
   bool committing_{false};
@@ -678,8 +685,10 @@ class TextService final : public ITfTextInputProcessorEx,
   }
   std::string lifecycle_shown_surface_for_test() const { return LifecycleShownSurface(); }
   void set_keyboard_open_for_test(bool open) { keyboard_open_ = open; }
+  // Also ages the window a carried first key keeps (DEV-2353).
   void age_first_key_carry_window_for_test(std::chrono::steady_clock::duration age) {
     if (first_key_carry_deadline_) *first_key_carry_deadline_ -= age;
+    if (carried_first_key_deadline_) *carried_first_key_deadline_ -= age;
   }
   std::vector<ipc::CommitCorrectionRequest> queued_corrections_for_test() {
     std::lock_guard<std::mutex> lock(ipc_mtx_);
@@ -2200,7 +2209,8 @@ class TextService final : public ITfTextInputProcessorEx,
                                bool keep_unshown_input = false);
   bool CanCarryUnshownInput(ITfDocumentMgr* focus) const;
   bool HasCarryableInput() const;
-  bool CanCarryShownFirstKey(ITfDocumentMgr* focus) const;
+  std::string_view ShownFirstKeyCarryBlocker(ITfDocumentMgr* focus) const;
+  std::string_view CarriedInputMoveBlocker(ITfDocumentMgr* focus);
   bool FocusedDocumentKeepsCarriedInput(ITfDocumentMgr* focus);
   bool DiscardShownFirstKey(ITfContext* context);
   void TrackFirstKeyCarry(bool had_input, BOOL eaten);

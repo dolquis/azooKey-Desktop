@@ -234,6 +234,13 @@ TIP の COM 境界（`DllGetClassObject`、`DllRegisterServer`、`DllUnregisterS
 [Environment]::SetEnvironmentVariable('AZOOKEY_LOG_KEYS', '1', 'User')
 ```
 
+TIP は環境変数を TIP の生成時に読むので、設定より前から動いているプロセスでは記録が出ない。Excel のように、
+起動し直しても既存のプロセスへ処理を引き渡すアプリでは、そのアプリのプロセスが 1 つも残っていないことを
+`tasklist` で確かめてから、設定の後に開いたシェルかエクスプローラーから起動する。最初の打鍵で
+`event=key_path` が出なければ、その打鍵を処理したプロセスは `AZOOKEY_LOG_KEYS` を見ていない。
+`AZOOKEY_LOG=1` だけで、TIP は生成時に `event=tip_created` を書く。`process_id`、`thread_id`、
+`key_path_logging`（`key_path` 系を書くか）を持つので、どのプロセスが記録を出さないかをここで確かめる。
+
 - `event=key_path`: `OnTestKeyDown`（`sink=test`）と `OnKeyDown`（`sink=key`）が返した答え。
   `key_class`（`char` / `control`）、`eaten`、`reason`（`input` / `keyboard_disabled` /
   `closed` / `alnum` / `not_handled`）、キーの context が直前に入力した context と同じか
@@ -241,8 +248,22 @@ TIP の COM 境界（`DllGetClassObject`、`DllRegisterServer`、`DllUnregisterS
 - `event=key_path_preedit`: preedit の edit session が同期で走ったか、非同期で待たされたか
   （`mode` = `sync` / `async` / `failed` / `request_failed`）。
 - `event=key_path_focus`: document manager の切り替え時、後始末の前後の composition の
-  有無と保留中の入力の長さ、まだどの document にも出ていない入力を切替先へ持ち越したか
-  （`carried`）。
+  有無と保留中の入力の長さ、入力を切替先へ持ち越したか（`carried`）。持ち越しの規則は
+  `docs/tsf-deep-integration-spec.md` §4.3 が持つ。次の項目で、持ち越した理由と持ち越さなかった理由を追う。
+  - `focus`: 切替先の document manager が無い（`none`、アプリの外か document の無い窓）、context がまだ無い
+    （`no_context`）、context がある（`context`）。
+  - `carry`: 持ち越したときは、その種類（`unshown` = どの document にも出ていない入力、
+    `shown_first_key` = 表示済みの最初の 1 打を旧 document から取り消した、`carried_on` = 持ち越し中の入力を
+    新しい切替先へ持ち越し直した）。持ち越さなかったときは、最初に外れた条件（`no_focus` = 切替先の
+    document manager が無い、`not_shown` = 表示中の composition が無い（入力が無いときを含む）、
+    `busy` = 確定待ちかカッコのペア、`window_closed` = 最初の 1 打から上限を過ぎた（表示済みの入力では、
+    2 打目の後と、一度持ち越して表示された後も含む）、`same_document`、
+    `shown_other` = 候補窓・予測窓・読みと違うライブ変換などを表示中、`origin_secure` = 旧入力欄自体が secure、
+    `focused_drops` = 切替先が持ち越した入力を捨てる、`discard_refused` = 旧 document が同期の取り消しを
+    受け付けなかった、`no_origin` = 持ち越し中の入力に戻り先が無い）。secure 中は出さない。
+  - `returned`: この切替で、持ち越し中の入力を元の document へ確定したか。
+  - `process_id`、`thread_id`: 切り替えを受けたプロセスとスレッド。tip ログは全プロセスが共有するので、
+    `tip_created` の同じ値と突き合わせて、どのアプリの切替かを見分ける。
 - `event=key_path_context`: context の push / pop。
 - `event=key_path_hold`: 動的句読点の Enter の保留（`dynamic-punctuation-spec.md` §7.3）。
   `operation`（`begin` / `kept` / `resolve` / `abort`）と `route`（`enter` / `response` /

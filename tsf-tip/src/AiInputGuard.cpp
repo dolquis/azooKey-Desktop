@@ -39,18 +39,26 @@ class ScopeSession final : public ITfEditSession {
       return E_FAIL;
     ComPtr<ITfRange> range;
     range.Attach(selection.range);
-    probe.status = InputScopeProbeStatus::NoProperty;
     ComPtr<ITfReadOnlyProperty> property;
-    if (FAILED(context->GetAppProperty(GUID_PROP_INPUTSCOPE, &property)) || !property)
+    const auto property_result = context->GetAppProperty(GUID_PROP_INPUTSCOPE, &property);
+    if (property_result == E_NOTIMPL || (SUCCEEDED(property_result) && !property)) {
+      probe.status = InputScopeProbeStatus::NoProperty;
       return E_FAIL;
+    }
+    probe.status = InputScopeProbeStatus::ReadFailed;
+    if (FAILED(property_result)) return E_FAIL;
     VARIANT value;
     VariantInit(&value);
     const auto result = property->GetValue(cookie, range.Get(), &value);
+    if (SUCCEEDED(result) && value.vt == VT_EMPTY) {
+      probe.status = InputScopeProbeStatus::NoProperty;
+      return E_FAIL;
+    }
     ComPtr<ITfInputScope> scope;
-    if (SUCCEEDED(result) && value.vt == VT_UNKNOWN && value.punkVal)
-      value.punkVal->QueryInterface(IID_PPV_ARGS(&scope));
+    const bool scope_read = SUCCEEDED(result) && value.vt == VT_UNKNOWN && value.punkVal &&
+                            SUCCEEDED(value.punkVal->QueryInterface(IID_PPV_ARGS(&scope)));
     VariantClear(&value);
-    if (!scope) return E_FAIL;
+    if (!scope_read || !scope) return E_FAIL;
     InputScope* scopes = nullptr;
     UINT count = 0;
     if (FAILED(scope->GetInputScopes(&scopes, &count))) return E_FAIL;
@@ -236,19 +244,22 @@ bool IsContextKeyboardDisabled(ITfContext* context) {
   return false;
 }
 
-InputGateDecision CombineInputGate(InputScopeClass focus, InputScopeClass scope) {
-  // AI needs both axes to say Normal, so anything unclassified refuses it.
-  // Secure needs one axis to positively say Password, so nothing unclassified
-  // claims it. IS_PRIVATE only withholds learning (spec section 3 `private`).
+InputGateDecision CombineInputGate(InputScopeClass focus, InputScopeClass scope,
+                                   InputScopeProbeStatus status) {
   InputGateDecision decision;
   decision.focus = focus;
   decision.scope.classification = scope;
+  decision.scope.status = status;
   if (focus == InputScopeClass::Password) {
     decision.secure = true;
     decision.learning_allowed = false;
     return decision;
   }
-  decision.ai_allowed = focus == InputScopeClass::Normal && scope == InputScopeClass::Normal;
+  // An absent property counts as normal for AI only. Unreadable scopes fail closed.
+  decision.ai_allowed =
+      focus == InputScopeClass::Normal &&
+      (scope == InputScopeClass::Normal ||
+       (scope == InputScopeClass::Unknown && status == InputScopeProbeStatus::NoProperty));
   decision.secure = scope == InputScopeClass::Password;
   decision.learning_allowed = !decision.secure && scope != InputScopeClass::Private;
   return decision;
@@ -279,7 +290,7 @@ InputGateDecision EvaluateInputGate(ITfContext* context, TfClientId client_id,
     return decision;
   }
   auto scope = ProbeInputScope(context, client_id, edit_cookie);
-  auto decision = CombineInputGate(focus, scope.classification);
+  auto decision = CombineInputGate(focus, scope.classification, scope.status);
   decision.scope = std::move(scope);
   return decision;
 }
@@ -304,6 +315,8 @@ std::string_view InputScopeProbeStatusName(InputScopeProbeStatus value) noexcept
       return "session_failed";
     case InputScopeProbeStatus::NoProperty:
       return "no_property";
+    case InputScopeProbeStatus::ReadFailed:
+      return "read_failed";
     case InputScopeProbeStatus::Empty:
       return "empty";
     case InputScopeProbeStatus::Read:

@@ -9699,7 +9699,8 @@ TEST(TsfTipDocumentSwitchTest, ShownFirstKeyCommitsWhenTheFocusedDocumentWouldDr
 }
 
 // A shown key carried away that the focused document never shows goes back to
-// the document it was shown in at the next switch, as it was before the carry.
+// the document it was shown in at a switch after the first key's window, as it
+// was before the carry (within the window it moves on, DEV-2353).
 TEST(TsfTipDocumentSwitchTest, ShownFirstKeyReturnsWhenItNeverShows) {
   for (const bool batch_romaji : {true, false}) {
     SCOPED_TRACE(batch_romaji);
@@ -9710,6 +9711,7 @@ TEST(TsfTipDocumentSwitchTest, ShownFirstKeyReturnsWhenItNeverShows) {
     ASSERT_NE(s.h.service.carried_input_document_, nullptr) << "the key must be carried";
     ASSERT_EQ(s.h.context.document->text, L"") << "the old document must give the key back";
     ASSERT_EQ(s.cell.document->text, L"") << "the focused document must not show it yet";
+    s.h.service.age_first_key_carry_window_for_test(std::chrono::hours(2));
 
     s.Switch(&s.dialog_document, &s.cell_document);
 
@@ -9720,6 +9722,155 @@ TEST(TsfTipDocumentSwitchTest, ShownFirstKeyReturnsWhenItNeverShows) {
     EXPECT_TRUE(s.h.service.preedit_kana_.empty());
     EXPECT_FALSE(s.h.service.romaji_pending_for_test());
   }
+}
+
+// DEV-2353: Excel may move focus twice for the first key, through a document
+// that never shows it (one without a context yet, or one that does not grant
+// the session). Within the first key's window the key moves on to the next
+// document and goes on there instead of going back to the grid.
+TEST(TsfTipDocumentSwitchTest, ShownFirstKeyMovesOnWhenItNeverShows) {
+  for (const bool context_less : {true, false}) {
+    for (const bool batch_romaji : {true, false}) {
+      SCOPED_TRACE(context_less ? "no context" : "session not granted");
+      SCOPED_TRACE(batch_romaji);
+      FakeDocumentMgr transit;  // no context yet; outlives the harness
+      DocumentSwitch s(batch_romaji);
+      FixDocumentSwitchHarness(s);
+      TypeShownFirstKey(s);
+      FakeDocumentMgr* first = context_less ? &transit : &s.dialog_document;
+      s.Switch(first, &s.grid_document, context_less ? nullptr : &s.dialog);
+      ASSERT_NE(s.h.service.carried_input_document_, nullptr) << "the key must be carried";
+      ASSERT_EQ(s.h.context.document->text, L"") << "the old document must give the key back";
+      ASSERT_EQ(s.dialog.document->text, L"") << "the first document must not show it";
+
+      s.Switch(&s.cell_document, first);
+      ASSERT_EQ(s.cell.document->text, L"k") << "the second switch must move the key on";
+      s.Type(s.cell, {'Y', 'O', 'U'});
+
+      EXPECT_EQ(s.h.context.document->text, L"");
+      EXPECT_EQ(s.dialog.document->text, L"");
+      EXPECT_EQ(s.h.service.preedit_kana_, kKyouKana);
+      EXPECT_EQ(s.cell.document->text, kKyouText);
+    }
+  }
+}
+
+// A session the document passed through grants after the key moved on must not
+// show the key there.
+TEST(TsfTipDocumentSwitchTest, ShownFirstKeyThatMovedOnIsNotShownByALateSession) {
+  DocumentSwitch s(/*batch_romaji=*/false);
+  FixDocumentSwitchHarness(s);
+  TypeShownFirstKey(s);
+  s.dialog.defer_write_callback = true;
+  EXPECT_EQ(s.h.service.OnSetFocus(&s.dialog_document, &s.grid_document), S_OK);
+  s.dialog.defer_write_callback = false;
+  ASSERT_FALSE(s.dialog.deferred_writes.empty()) << "the dialog must hold its session";
+  s.Switch(&s.cell_document, &s.dialog_document);
+  ASSERT_EQ(s.cell.document->text, L"k") << "the second switch must move the key on";
+
+  EXPECT_EQ(s.dialog.RunDeferredWrites(), S_OK);
+  s.Type(s.cell, {'Y', 'O', 'U'});
+
+  EXPECT_EQ(s.h.context.document->text, L"");
+  EXPECT_EQ(s.dialog.document->text, L"");
+  EXPECT_EQ(s.cell.document->text, kKyouText);
+}
+
+// Nor may any earlier document it passed through, when it moves on twice and
+// their sessions run before the last one shows it.
+TEST(TsfTipDocumentSwitchTest, ShownFirstKeyThatMovedOnTwiceIsNotShownByLateSessions) {
+  FakeDocumentMgr panel_document;  // both outlive the harness
+  DocumentContext panel;
+  panel_document.context_ = &panel;
+  panel.document_mgr_ = &panel_document;
+  panel.run_edit_session = true;
+  DocumentSwitch s(/*batch_romaji=*/false);
+  FixDocumentSwitchHarness(s);
+  TypeShownFirstKey(s);
+  s.dialog.defer_write_callback = true;
+  panel.defer_write_callback = true;
+  s.cell.defer_write_callback = true;
+  EXPECT_EQ(s.h.service.OnSetFocus(&s.dialog_document, &s.grid_document), S_OK);
+  EXPECT_EQ(s.h.service.OnSetFocus(&panel_document, &s.dialog_document), S_OK);
+  EXPECT_EQ(s.h.service.OnSetFocus(&s.cell_document, &panel_document), S_OK);
+  s.dialog.defer_write_callback = false;
+  panel.defer_write_callback = false;
+  s.cell.defer_write_callback = false;
+  ASSERT_FALSE(s.dialog.deferred_writes.empty()) << "the dialog must hold its session";
+  ASSERT_FALSE(panel.deferred_writes.empty()) << "the panel must hold its session";
+
+  EXPECT_EQ(s.dialog.RunDeferredWrites(), S_OK);
+  EXPECT_EQ(panel.RunDeferredWrites(), S_OK);
+  EXPECT_EQ(s.cell.RunDeferredWrites(), S_OK);
+  ASSERT_EQ(s.cell.document->text, L"k") << "the last document must show the key";
+  s.Type(s.cell, {'Y', 'O', 'U'});
+
+  EXPECT_EQ(s.h.context.document->text, L"");
+  EXPECT_EQ(s.dialog.document->text, L"");
+  EXPECT_EQ(panel.document->text, L"");
+  EXPECT_EQ(s.cell.document->text, kKyouText);
+}
+
+// Within the window the key still does not move on to a NULL focus, which is
+// outside the app (spec section 4.3), nor to a document that would drop it; it
+// goes back to the grid.
+TEST(TsfTipDocumentSwitchTest, ShownFirstKeyReturnsWhenTheNextFocusWouldNotKeepIt) {
+  PrivateScopeProperty password;
+  password.scope.value = IS_PASSWORD;
+  for (const bool leaves_app : {true, false}) {
+    SCOPED_TRACE(leaves_app ? "NULL focus" : "password field");
+    DocumentSwitch s(/*batch_romaji=*/false);
+    FixDocumentSwitchHarness(s);
+    TypeShownFirstKey(s);
+    s.Switch(&s.cell_document, &s.grid_document, &s.cell);
+    ASSERT_NE(s.h.service.carried_input_document_, nullptr) << "the key must be carried";
+    if (!leaves_app) s.dialog.input_scope_property = &password;
+
+    s.Switch(leaves_app ? nullptr : &s.dialog_document, &s.cell_document);
+
+    EXPECT_EQ(s.h.context.document->text, L"k");
+    EXPECT_EQ(s.cell.document->text, L"");
+    EXPECT_EQ(s.dialog.document->text, L"");
+    EXPECT_EQ(s.h.service.carried_input_document_, nullptr);
+    s.dialog.input_scope_property = nullptr;
+  }
+}
+
+// A key moved on is still the grid's until it shows, so it goes back there when
+// the TIP is deactivated first.
+TEST(TsfTipDocumentSwitchTest, ShownFirstKeyThatMovedOnReturnsOnDeactivate) {
+  FakeDocumentMgr first;  // no context yet; both outlive the harness
+  FakeDocumentMgr second;
+  DocumentSwitch s(/*batch_romaji=*/false);
+  FixDocumentSwitchHarness(s);
+  TypeShownFirstKey(s);
+  s.Switch(&first, &s.grid_document);
+  s.Switch(&second, &first);
+  ASSERT_NE(s.h.service.carried_input_document_, nullptr) << "the key must still be carried";
+
+  EXPECT_TRUE(SUCCEEDED(s.h.service.Deactivate()));
+
+  EXPECT_EQ(s.h.context.document->text, L"k");
+  EXPECT_EQ(s.h.service.carried_input_document_, nullptr);
+}
+
+// Once the key shows where it moved on, it is a composition there like any
+// other, and the next switch commits it in that document.
+TEST(TsfTipDocumentSwitchTest, ShownFirstKeyThatMovedOnCommitsWhereItShows) {
+  FakeDocumentMgr transit;  // no context yet; outlives the harness
+  DocumentSwitch s(/*batch_romaji=*/false);
+  FixDocumentSwitchHarness(s);
+  TypeShownFirstKey(s);
+  s.Switch(&transit, &s.grid_document);
+  s.Switch(&s.cell_document, &transit);
+  ASSERT_EQ(s.cell.document->text, L"k") << "the second switch must move the key on";
+
+  s.Switch(&s.dialog_document, &s.cell_document);
+
+  EXPECT_EQ(s.h.context.document->text, L"");
+  EXPECT_EQ(s.cell.document->text, L"k");
+  EXPECT_EQ(s.dialog.document->text, L"");
+  EXPECT_EQ(s.h.service.composition_, nullptr);
 }
 
 // The same holds when the focused document goes away before it shows the key.
@@ -10553,12 +10704,13 @@ class ScopedKeyPathLog {
     std::error_code error;
     std::filesystem::remove_all(root_, error);
   }
-  // Lines whose event starts with key_path.
-  std::vector<std::string> Records() const {
+  // Lines whose event starts with `event` (key_path unless given).
+  std::vector<std::string> Records(std::string_view event = "key_path") const {
     std::ifstream input(root_ / "tip.jsonl", std::ios::binary);
     std::vector<std::string> records;
+    const std::string needle = "\"event\":\"" + std::string(event);
     for (std::string line; std::getline(input, line);) {
-      if (line.find("\"event\":\"key_path") != std::string::npos) records.push_back(line);
+      if (line.find(needle) != std::string::npos) records.push_back(line);
     }
     return records;
   }
@@ -10664,6 +10816,89 @@ TEST(TsfTipKeyPathLogTest, SecureFieldKeysLeaveOneRecordWithoutLengths) {
   EXPECT_EQ(CountContaining(records, "\"event\":\"key_path_preedit\""), 0u);
   EXPECT_EQ(CountContaining(records, "pending_length"), 0u);
   EXPECT_EQ(CountContaining(records, "key_class"), 0u);
+}
+
+// DEV-2353: the tip log is shared by every process, so each TIP records its
+// process and whether it read the key path opt-in when it was created.
+TEST(TsfTipKeyPathLogTest, CreationRecordsTheProcessAndTheOptIn) {
+  for (const bool keys : {false, true}) {
+    SCOPED_TRACE(keys);
+    ScopedKeyPathLog log(keys);
+    { TextServiceHarness h; }
+    const auto records = log.Records("tip_created");
+    ASSERT_EQ(records.size(), 1u);
+    EXPECT_EQ(NumberField(records[0], "process_id"),
+              std::optional<uint64_t>(GetCurrentProcessId()));
+    EXPECT_TRUE(NumberField(records[0], "thread_id").has_value()) << records[0];
+    EXPECT_NE(records[0].find(keys ? "\"key_path_logging\":true" : "\"key_path_logging\":false"),
+              std::string::npos)
+        << records[0];
+  }
+}
+
+// DEV-2353: key_path_focus tells what kind of document took focus, why the
+// pending input moved or stayed, and whether a carry ended in its origin.
+TEST(TsfTipKeyPathLogTest, FocusRecordsTheDocumentAndWhyTheInputMovedOrStayed) {
+  ScopedKeyPathLog log(/*keys=*/true);
+  {
+    FakeDocumentMgr transit;  // no context yet; outlives the harness
+    DocumentSwitch s(/*batch_romaji=*/false);
+    FixDocumentSwitchHarness(s);
+    TypeShownFirstKey(s);
+    s.Switch(&transit, &s.grid_document);
+    s.Switch(&s.cell_document, &transit);
+    ASSERT_EQ(s.cell.document->text, L"k") << "the second switch must move the key on";
+    s.Switch(nullptr, &s.cell_document);
+  }
+  {
+    DocumentSwitch s(/*batch_romaji=*/false);
+    FixDocumentSwitchHarness(s);
+    TypeShownFirstKey(s);
+    s.Switch(&s.cell_document, &s.grid_document, &s.cell);
+    s.h.service.age_first_key_carry_window_for_test(std::chrono::hours(2));
+    s.Switch(&s.dialog_document, &s.cell_document);
+    ASSERT_EQ(s.h.context.document->text, L"k") << "the key must go back to the grid";
+  }
+  const auto records = log.Records("key_path_focus");
+  const std::vector<std::vector<std::string_view>> expected = {
+      {"\"focus\":\"no_context\"", "\"carry\":\"shown_first_key\"", "\"carried\":true"},
+      {"\"focus\":\"context\"", "\"carry\":\"carried_on\"", "\"returned\":false"},
+      {"\"focus\":\"none\"", "\"carry\":\"no_focus\"", "\"carried\":false"},
+      {"\"focus\":\"context\"", "\"carry\":\"shown_first_key\"", "\"carried\":true"},
+      {"\"focus\":\"context\"", "\"carry\":\"window_closed\"", "\"returned\":true"},
+  };
+  ASSERT_EQ(records.size(), expected.size());
+  for (size_t i = 0; i < records.size(); ++i) {
+    SCOPED_TRACE(records[i]);
+    for (const std::string_view field : expected[i])
+      EXPECT_NE(records[i].find(field), std::string::npos) << field;
+    EXPECT_EQ(NumberField(records[i], "process_id"),
+              std::optional<uint64_t>(GetCurrentProcessId()));
+    EXPECT_TRUE(NumberField(records[i], "thread_id").has_value());
+  }
+}
+
+// Secure, the switch records neither why the input moved nor whether it went
+// back: those tell how many keys were pending.
+TEST(TsfTipKeyPathLogTest, SecureFocusRecordsNoCarryReason) {
+  ScopedKeyPathLog log(/*keys=*/true);
+  {
+    FakeDocumentMgr first;
+    FakeDocumentMgr second;
+    TextServiceHarness h;
+    h.service.set_foreground_app_for_test({"KeePass.exe", "KeePass", true});
+    ASSERT_TRUE(h.service.resolve_secure_for_test(&h.context));
+    EXPECT_TRUE(h.TestPress('K'));
+    EXPECT_TRUE(h.Press('K'));
+    EXPECT_EQ(h.service.OnSetFocus(&second, &first), S_OK);
+  }
+  const auto records = log.Records("key_path_focus");
+  ASSERT_EQ(records.size(), 1u);
+  EXPECT_NE(records[0].find("\"secure\":true"), std::string::npos) << records[0];
+  EXPECT_NE(records[0].find("\"focus\":"), std::string::npos) << records[0];
+  EXPECT_EQ(records[0].find("\"carry\""), std::string::npos) << records[0];
+  EXPECT_EQ(records[0].find("\"returned\""), std::string::npos) << records[0];
+  EXPECT_EQ(records[0].find("pending_"), std::string::npos) << records[0];
 }
 
 TEST(TsfTipSecureInputTest, AutoSecureInputFalseKeepsDisabledContextsSecureAndKeysPassThrough) {

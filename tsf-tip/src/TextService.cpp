@@ -1496,6 +1496,18 @@ TextService::EtwRegistration::~EtwRegistration() noexcept { core::EtwLogger::Unr
 
 TextService::TextService() : ipc_client_id_(CreateIpcClientId()) {
   key_path_logging_ = KeyPathLoggingRequested();
+  // DEV-2353: which process this TIP serves and whether its keys leave key_path
+  // records. An app that hands a new launch to a process already running keeps
+  // that process's environment, so its keys may log no key path at all.
+  try {
+    if (TipRuntimeLogger().enabled()) {
+      RuntimeLog(azookey::logging::RuntimeLogLevel::Info, "tip_created",
+                 {{"process_id", static_cast<uint64_t>(GetCurrentProcessId())},
+                  {"thread_id", static_cast<uint64_t>(GetCurrentThreadId())},
+                  {"key_path_logging", key_path_logging_}});
+    }
+  } catch (...) {
+  }
   ipc_client_.SetRuntimeLogger(&TipRuntimeLogger());
   ipc_client_.SetTraceClientId(TraceGuid(ipc_client_id_));
   candidate_ui_.SetBeginObserver(&LogCandidateUiBegin, nullptr);
@@ -1877,7 +1889,7 @@ STDMETHODIMP TextService::Deactivate() try {
 
   CleanupForLifecycleLoss(active_context_, /*release_active_context=*/false,
                           LifecycleCleanupFailurePolicy::ReleaseComposition);
-  carried_from_context_ = nullptr;
+  carried_from_contexts_.clear();
   ReleaseCarriedOrigin();
   // Idempotent: also breaks the tracker <-> sink cycle if cleanup kept a composition.
   UnadviseCompositionMouseSink();
@@ -4994,58 +5006,108 @@ STDMETHODIMP TextService::OnSetFocus(ITfDocumentMgr* pdimFocus, ITfDocumentMgr* 
     const bool had_active_context = active_context_ != nullptr;
     const bool had_composition = composition_ != nullptr;
     const uint64_t pending_before = KeyPathPendingLength(batch_raw_romaji_, preedit_kana_);
-    bool carry_input = !CarriesUnshownInput() && CanCarryUnshownInput(pdimFocus);
+    // DEV-2353: why the pending input moved or stayed, for key_path_focus.
+    std::string_view carry;
+    // DEV-2353: a first key taken back from where it showed and not shown
+    // since moves on to the document focused next, within its window.
+    const bool carrying = CarriesUnshownInput();
+    bool carry_on = false;
+    if (carrying) {
+      carry = CarriedInputMoveBlocker(pdimFocus);
+      carry_on = carry.empty();
+      if (carry_on) carry = "carried_on";
+    }
+    bool carry_input = carry_on || (!carrying && CanCarryUnshownInput(pdimFocus));
+    if (carry_input && !carry_on) carry = "unshown";
     // Input typed in a field that is itself secure never leaves it.
     const bool drop_input =
-        carry_input && active_context_ &&
+        carry_input && !carry_on && active_context_ &&
         EvaluateInputGate(active_context_, client_id_, std::nullopt, true).secure;
     // DEV-1928: the first key's preedit shown just before the switch moves
     // too, once the old document has taken it back without committing it.
     // When it cannot, the composition commits there as before.
     ITfContext* shown_origin = nullptr;
-    if (!carry_input && CanCarryShownFirstKey(pdimFocus) &&
-        !EvaluateInputGate(active_context_, client_id_, std::nullopt, true).secure &&
-        FocusedDocumentKeepsCarriedInput(pdimFocus)) {
-      carry_input = DiscardShownFirstKey(active_context_);
-      if (carry_input) {
+    if (!carry_input && !carrying) carry = ShownFirstKeyCarryBlocker(pdimFocus);
+    if (!carry_input && !carrying && carry.empty()) {
+      if (EvaluateInputGate(active_context_, client_id_, std::nullopt, true).secure) {
+        carry = "origin_secure";
+      } else if (!FocusedDocumentKeepsCarriedInput(pdimFocus)) {
+        carry = "focused_drops";
+      } else if (!DiscardShownFirstKey(active_context_)) {
+        carry = "discard_refused";
+      } else {
+        carry = "shown_first_key";
+        carry_input = true;
         shown_origin = active_context_;
         shown_origin->AddRef();
       }
     }
-    first_key_carry_deadline_.reset();
+    const auto first_key_deadline = std::exchange(first_key_carry_deadline_, std::nullopt);
     const void* carried_from = ComIdentity(active_context_);
+    carried_input_returned_ = false;
     CleanupForLifecycleLoss(active_context_, /*release_active_context=*/true,
                             LifecycleCleanupFailurePolicy::PreserveComposition, carry_input);
     if (drop_input) {
       ClearTextStateForLifecycle();
       carry_input = false;
+      carry = "origin_secure";
+    } else if (carry_on) {
+      // The origin and its window stay; sessions queued in the origin and in
+      // each document the input passed through must not show it there.
+      pdimFocus->AddRef();
+      if (carried_input_document_) carried_input_document_->Release();
+      carried_input_document_ = pdimFocus;
+      if (carried_from && std::find(carried_from_contexts_.begin(), carried_from_contexts_.end(),
+                                    carried_from) == carried_from_contexts_.end())
+        carried_from_contexts_.push_back(carried_from);
+      ShowCarriedInput(pdimFocus);
     } else if (carry_input) {
       pdimFocus->AddRef();
       carried_input_document_ = pdimFocus;
-      carried_from_context_ = carried_from;
+      carried_from_contexts_.clear();
+      if (carried_from) carried_from_contexts_.push_back(carried_from);
       ReleaseCarriedOrigin();
       carried_origin_context_ = std::exchange(shown_origin, nullptr);
+      if (carried_origin_context_) carried_first_key_deadline_ = first_key_deadline;
       ShowCarriedInput(pdimFocus);
     }
     if (shown_origin) shown_origin->Release();
-    if (log_key_path && secure_input_.load(std::memory_order_relaxed)) {
-      try {
-        RuntimeLog(azookey::logging::RuntimeLogLevel::Info, "key_path_focus",
-                   {{"had_active_context", had_active_context},
-                    {"secure", true},
-                    {"carried", carry_input}});
-      } catch (...) {
+    if (log_key_path) {
+      // DEV-2353: the tip log is shared by every process; these tell whose
+      // switch this is and what kind of document took focus.
+      std::string_view focus = "none";
+      if (pdimFocus) {
+        Microsoft::WRL::ComPtr<ITfContext> top;
+        focus = SUCCEEDED(pdimFocus->GetTop(&top)) && top ? "context" : "no_context";
       }
-    } else if (log_key_path) {
-      // DEV-1637: what the document switch did to input still pending.
+      const auto process_id = static_cast<uint64_t>(GetCurrentProcessId());
+      const auto thread_id = static_cast<uint64_t>(GetCurrentThreadId());
       try {
-        RuntimeLog(azookey::logging::RuntimeLogLevel::Info, "key_path_focus",
-                   {{"had_active_context", had_active_context},
-                    {"composition_before", had_composition},
-                    {"pending_before", pending_before},
-                    {"composition_after", composition_ != nullptr},
-                    {"pending_after", KeyPathPendingLength(batch_raw_romaji_, preedit_kana_)},
-                    {"carried", carry_input}});
+        if (secure_input_.load(std::memory_order_relaxed)) {
+          // Neither why the input moved nor whether it went back: those tell
+          // how many keys were pending.
+          RuntimeLog(azookey::logging::RuntimeLogLevel::Info, "key_path_focus",
+                     {{"had_active_context", had_active_context},
+                      {"secure", true},
+                      {"carried", carry_input},
+                      {"focus", SafeLogText(std::string(focus))},
+                      {"process_id", process_id},
+                      {"thread_id", thread_id}});
+        } else {
+          // DEV-1637: what the document switch did to input still pending.
+          RuntimeLog(azookey::logging::RuntimeLogLevel::Info, "key_path_focus",
+                     {{"had_active_context", had_active_context},
+                      {"composition_before", had_composition},
+                      {"pending_before", pending_before},
+                      {"composition_after", composition_ != nullptr},
+                      {"pending_after", KeyPathPendingLength(batch_raw_romaji_, preedit_kana_)},
+                      {"carried", carry_input},
+                      {"focus", SafeLogText(std::string(focus))},
+                      {"carry", SafeLogText(std::string(carry))},
+                      {"returned", carried_input_returned_},
+                      {"process_id", process_id},
+                      {"thread_id", thread_id}});
+        }
       } catch (...) {
       }
     }
@@ -5414,7 +5476,7 @@ HRESULT TextService::RequestPreeditUpdate(ITfContext* context, bool* request_acc
   if (!context) return E_INVALIDARG;
   ITfEditSession* edit = NewComBoundaryObject<EditSession>(this, context);
   if (!edit) return E_OUTOFMEMORY;
-  if (carried_from_context_ == ComIdentity(context)) carried_from_context_ = nullptr;
+  std::erase(carried_from_contexts_, ComIdentity(context));
   if (active_context_ != context) {
     if (active_context_) active_context_->Release();
     active_context_ = context;
@@ -5956,7 +6018,7 @@ HRESULT TextService::ReplayRetryWaitingKeys(ITfContext* context, WPARAM retry_ke
 
 HRESULT TextService::RequestCommitEditSession(ITfContext* context) {
   if (!context) return E_INVALIDARG;
-  if (carried_from_context_ == ComIdentity(context)) carried_from_context_ = nullptr;
+  std::erase(carried_from_contexts_, ComIdentity(context));
   if (active_context_ != context) {
     if (active_context_) active_context_->Release();
     active_context_ = context;
@@ -6545,7 +6607,7 @@ bool TextService::RequestLifecycleCommitOrEndComposition(ITfContext* context,
     commit_surface_.clear();
   }
 
-  if (carried_from_context_ == ComIdentity(context)) carried_from_context_ = nullptr;
+  std::erase(carried_from_contexts_, ComIdentity(context));
   ITfEditSession* edit = NewComBoundaryObject<EditSession>(this, context);
   if (!edit) {
     preedit_kana_ = saved_preedit;
@@ -6621,12 +6683,13 @@ void TextService::CleanupForLifecycleLoss(ITfContext* context, bool release_acti
   CancelPendingQueriesForLifecycle();
 
   ITfContext* cleanup_context = context ? context : active_context_;
-  if (CarriesUnshownInput()) {
+  if (keep_unshown_input) {
+    // The caller carries the input to the next document (DEV-1637), or on to
+    // another one before it shows (DEV-2353).
+  } else if (CarriesUnshownInput()) {
     // Input carried over a document switch is still not shown anywhere, so a
     // second loss drops it instead of committing it.
     DropCarriedInput();
-  } else if (keep_unshown_input) {
-    // The caller carries the input to the next document (DEV-1637).
   } else if (RequestLifecycleCommitOrEndComposition(cleanup_context, shown_surface)) {
     ClearTextStateForLifecycle();
   } else {
@@ -6679,17 +6742,33 @@ bool TextService::HasCarryableInput() const {
 // so its composition shows that one key in the old document. A switch that
 // soon after the key that started the input carries it too, as long as the
 // composition shows only the reading. Anything typed or shown after it, and a
-// focus move a person makes later, commits as section 4.3 describes.
-bool TextService::CanCarryShownFirstKey(ITfDocumentMgr* focus) const {
-  if (!focus || !composition_ || !active_context_ || committing_ || bracket_composition_ ||
-      carried_input_document_)
-    return false;
+// focus move a person makes later, commits as section 4.3 describes. Returns
+// why it does not carry, as key_path_focus records it (DEV-2353), or nothing.
+std::string_view TextService::ShownFirstKeyCarryBlocker(ITfDocumentMgr* focus) const {
+  if (!focus) return "no_focus";
+  if (!composition_ || !active_context_) return "not_shown";
+  if (committing_ || bracket_composition_ || carried_input_document_) return "busy";
   if (!first_key_carry_deadline_ || std::chrono::steady_clock::now() > *first_key_carry_deadline_)
-    return false;
-  if (ContextBelongsToDocumentMgr(active_context_, focus) || candidate_ui_.IsShowingPredictions() ||
-      !LifecycleShownSurface().empty())
-    return false;
-  return HasCarryableInput();
+    return "window_closed";
+  if (ContextBelongsToDocumentMgr(active_context_, focus)) return "same_document";
+  if (candidate_ui_.IsShowingPredictions() || !LifecycleShownSurface().empty() ||
+      !HasCarryableInput())
+    return "shown_other";
+  return {};
+}
+
+// DEV-2353: Excel may move focus twice for the first key, through a document
+// that never shows it. Within the first key's window, input taken back from
+// where it showed moves on to the next document that would keep it, while
+// that origin could still take it back. Returns why it does not, or nothing.
+std::string_view TextService::CarriedInputMoveBlocker(ITfDocumentMgr* focus) {
+  if (!carried_origin_context_ || !carried_first_key_deadline_) return "no_origin";
+  if (!focus) return "no_focus";
+  if (std::chrono::steady_clock::now() > *carried_first_key_deadline_) return "window_closed";
+  if (EvaluateInputGate(carried_origin_context_, client_id_, std::nullopt, true).secure)
+    return "origin_secure";
+  if (!FocusedDocumentKeepsCarriedInput(focus)) return "focused_drops";
+  return {};
 }
 
 // Shown input is taken back from the old document only when the focused one
@@ -6789,6 +6868,7 @@ void TextService::DropCarriedInput() {
 }
 
 bool TextService::ReturnCarriedInputToOrigin() {
+  carried_first_key_deadline_.reset();
   ITfContext* origin = std::exchange(carried_origin_context_, nullptr);
   if (!origin) return false;
   const bool committed = keyboard_open_ && !alnum_mode_ &&
@@ -6796,10 +6876,12 @@ bool TextService::ReturnCarriedInputToOrigin() {
                          RequestLifecycleCommitOrEndComposition(origin, {});
   origin->Release();
   if (committed) ClearTextStateForLifecycle();
+  carried_input_returned_ = committed;
   return committed;
 }
 
 void TextService::ReleaseCarriedOrigin() {
+  carried_first_key_deadline_.reset();
   if (carried_origin_context_) {
     carried_origin_context_->Release();
     carried_origin_context_ = nullptr;
@@ -9654,8 +9736,9 @@ TextService::PrivacyDecision TextService::EvaluatePrivacy(ITfContext* context, b
   // Only the consent is missing while AI candidates stay allowed: a cleared
   // decision (the field, the app, secure) took external AI away for another cause.
   if (!evaluate_ai || !decision.ai.ai) decision.external_ai_needs_consent = false;
-  // An unresolved app or failed scope probe must never unlock development body logging.
-  decision.detailed_logging_allowed &= !decision.secure && app.resolved && gate.ai_allowed;
+  // Development body logging requires a scope that was actually read.
+  decision.detailed_logging_allowed &= !decision.secure && app.resolved && gate.ai_allowed &&
+                                       gate.scope.status == InputScopeProbeStatus::Read;
   decision.scope_status = gate.scope.status;
   decision.field = gate.scope.field;
   if (gate_out) *gate_out = std::move(gate);
@@ -9894,9 +9977,10 @@ ProofreadCapture TextService::CaptureProofreadDocument(ITfContext* context) {
   AZOOKEY_ASSERT_UI_THREAD();
   ProofreadCapture capture;
   // DEV-1532 contract and the AI routes' gate: no text leaves a secure or
-  // no-learning context, nor one where external AI is not allowed (unknown
-  // input scope, unresolved app, a local-zenzai app profile), so it is not
-  // read at all. The Host detects with an external backend only.
+  // no-learning context, nor one where external AI is not allowed (scope read
+  // failure, unresolved app, a local-zenzai app profile), so it is not read at
+  // all. An absent scope property follows the shared AI gate. The Host detects
+  // with an external backend only.
   const auto privacy = ResolvePrivacy(context, true);
   capture.secure = privacy.secure;
   capture.learning_allowed = privacy.learning_allowed;
@@ -13269,9 +13353,12 @@ STDMETHODIMP EditSession::DoEditSession(TfEditCookie ec) {
     service_->tip_edit_session_ran_ = true;
     // A queued normal-preedit callback must not rewrite the fixed bracket pair.
     if (service_->bracket_composition_) return S_OK;
-    // DEV-1637: a session still queued in the context input was carried away
-    // from must neither show nor commit that input there.
-    if (service_->carried_from_context_ && ComIdentity(context_) == service_->carried_from_context_)
+    // DEV-1637: a session still queued in a context input was carried away
+    // from, or passed through (DEV-2353), must neither show nor commit that
+    // input there.
+    const auto& carried_from = service_->carried_from_contexts_;
+    if (std::find(carried_from.begin(), carried_from.end(), ComIdentity(context_)) !=
+        carried_from.end())
       return S_OK;
 
     // Ends the composition with its text removed, so nothing is committed.
@@ -14091,7 +14178,7 @@ HRESULT TextService::UndoLastCommit(ITfContext* context, uint32_t modifiers, BOO
   live_carries_.clear();
   composition_range_surface_.clear();
   composition_range_readback_.reset();
-  if (carried_from_context_ == ComIdentity(context)) carried_from_context_ = nullptr;
+  std::erase(carried_from_contexts_, ComIdentity(context));
   if (active_context_ != context) {
     if (active_context_) active_context_->Release();
     active_context_ = context;

@@ -7,6 +7,7 @@
 #include <atomic>
 #include <deque>
 #include <memory>
+#include <new>
 #include <optional>
 #include <string>
 #include <thread>
@@ -75,6 +76,8 @@ class DefaultInputScope final : public ITfInputScope {
 
 class DefaultInputScopeProperty final : public ITfReadOnlyProperty {
  public:
+  explicit DefaultInputScopeProperty(HRESULT read_result) : read_result_(read_result) {}
+
   STDMETHODIMP QueryInterface(REFIID iid, void** out) override {
     if (!out) return E_POINTER;
     *out = nullptr;
@@ -83,8 +86,12 @@ class DefaultInputScopeProperty final : public ITfReadOnlyProperty {
     AddRef();
     return S_OK;
   }
-  STDMETHODIMP_(ULONG) AddRef() override { return 2; }
-  STDMETHODIMP_(ULONG) Release() override { return 1; }
+  STDMETHODIMP_(ULONG) AddRef() override { return ++refs_; }
+  STDMETHODIMP_(ULONG) Release() override {
+    const auto remaining = --refs_;
+    if (remaining == 0) delete this;
+    return remaining;
+  }
   STDMETHODIMP GetType(GUID* type) override {
     if (type) *type = GUID_PROP_INPUTSCOPE;
     return S_OK;
@@ -96,6 +103,7 @@ class DefaultInputScopeProperty final : public ITfReadOnlyProperty {
   STDMETHODIMP GetValue(TfEditCookie, ITfRange*, VARIANT* value) override {
     if (!value) return E_POINTER;
     VariantInit(value);
+    if (FAILED(read_result_)) return read_result_;
     value->vt = VT_UNKNOWN;
     value->punkVal = static_cast<IUnknown*>(&scope_);
     scope_.AddRef();
@@ -107,10 +115,10 @@ class DefaultInputScopeProperty final : public ITfReadOnlyProperty {
   }
 
  private:
+  HRESULT read_result_;
+  ULONG refs_{1};
   DefaultInputScope scope_;
 };
-
-DefaultInputScopeProperty g_default_input_scope;
 
 class TestRange final : public ITfRange {
  public:
@@ -263,8 +271,8 @@ class TestContext final : public ITfContext {
     if (!out) return E_POINTER;
     *out = nullptr;
     if (!provides_input_scope || guid != GUID_PROP_INPUTSCOPE) return E_NOTIMPL;
-    *out = &g_default_input_scope;
-    return S_OK;
+    *out = new (std::nothrow) DefaultInputScopeProperty(input_scope_value_result);
+    return *out ? S_OK : E_OUTOFMEMORY;
   }
   STDMETHODIMP TrackProperties(const GUID**, ULONG, const GUID**, ULONG,
                                ITfReadOnlyProperty**) override {
@@ -281,8 +289,9 @@ class TestContext final : public ITfContext {
   std::optional<size_t> selection;
   // The range SetSelection last received.
   std::optional<std::pair<size_t, size_t>> selected;
-  // GUID_PROP_INPUTSCOPE answers IS_DEFAULT; without it the field is unknown.
+  // A provided property answers IS_DEFAULT unless its value read fails.
   bool provides_input_scope{true};
+  HRESULT input_scope_value_result{S_OK};
   std::vector<DWORD> flags_seen;
 
  private:
@@ -556,12 +565,23 @@ TEST_F(ProofreadHotkeyTest, ReadsNoTextWhereLearningIsNotAllowed) {
   EXPECT_EQ(document->get_text_calls, 0);
 }
 
-// The AI routes' gate (proofread-view-spec §2): the Host checks with an external backend only.
-TEST_F(ProofreadHotkeyTest, ReadsNoTextFromAnInputFieldOfUnknownKind) {
-  auto document = MakeDocument(L"種類の分からない入力欄の本文。");
+TEST_F(ProofreadHotkeyTest, CapturesTextWhenInputScopeIsNotProvided) {
+  auto document = MakeDocument(L"入力 scope を提供しない欄の本文。");
   auto& context = NewContext(document);
   context.selection = 0;
   context.provides_input_scope = false;
+  EXPECT_TRUE(Press(&context));
+  const auto& capture = service_.proofread_capture_for_test();
+  ASSERT_TRUE(capture);
+  EXPECT_EQ(capture->status, ProofreadCapture::Status::Captured);
+  EXPECT_EQ(document->get_text_calls, 1);
+}
+
+TEST_F(ProofreadHotkeyTest, ReadsNoTextWhenInputScopeValueReadFails) {
+  auto document = MakeDocument(L"入力 scope を読めない欄の本文。");
+  auto& context = NewContext(document);
+  context.selection = 0;
+  context.input_scope_value_result = E_FAIL;
   EXPECT_TRUE(Press(&context));
   const auto& capture = service_.proofread_capture_for_test();
   ASSERT_TRUE(capture);

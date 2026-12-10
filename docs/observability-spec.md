@@ -121,6 +121,10 @@ phase 別の絶対オフセット（key_down=0 起点）が必要な場合のみ
 記録対象イベント: Host 起動・終了、pipe listen 開始、model load 成否、
 backend 選択、query latency、error、exception summary、learning/user-dict
 の load/save 結果。
+TIP は `AZOOKEY_LOG=1` のとき、TIP の生成ごとに `event=tip_created` を 1 件書く。
+項目は `process_id`、`thread_id`、`key_path_logging`（そのプロセスで `key_path` 系を書くか。§7.1.1）に限る。
+入力の内容も、アプリ名やウィンドウの名前も含まないので、secure による抑止の対象にしない。
+`key_path` 系との突き合わせ方は `docs/debugging.md` の「キー単位の経路を収集する」が持つ。
 トレンド語取得の `trending_word_fetch` と固定 `reason` は
 `auto-word-registration-spec.md` §5-1 で定義する。
 更新の確認の `update_check` と固定 `reason` は `sideload-packaging-spec.md` §6.1 で、更新の通知の
@@ -273,9 +277,11 @@ IME である以上、入力本文・候補語をそのままログに出すと�
   本文を拒否する。`AZOOKEY_LOG_BODY` は文字列が厳密に `1` の場合のみ有効。
 - TIP の同期 `conversion_selected` イベントは、`CommitSelected` 内で
   `RequestCommitEditSession` より前に解決した policy と `reading` / `surface` を渡す。
-  非 secure、入力先アプリの解決成功、入力 scope の検査成功、グローバルの詳細ログ許可をすべて満たし、
-  プロファイルが `private` でない場合だけ本文を許可する。アプリ未解決または scope 不明なら、
-  `privacy.autoSecureInput` の値によらず詳細ログを拒否する。
+  非 secure、入力先アプリの解決成功、通常のフォーカス欄と通常の入力 scope の読取成功、
+  グローバルの詳細ログ許可をすべて満たし、プロファイルが `private` でない場合だけ本文を許可する。
+  `input_gate` の `scope_status` が未提供（プロパティが無い、または取得した値が空の
+  `no_property`）または読取失敗（`read_failed`）の場合も詳細ログを拒否する
+  （`docs/privacy-and-secure-input-spec.md` §4.3）。
   非同期の確定処理へ許可を持ち越さない。他のメタデータの出力条件は変えない。
 - redact 時は値を `***redacted***` に置換する。`window_title`、資格情報、
   パス、typo の `raw_keys`（生の打鍵列。`typo-correction-learning-spec.md` §12.12.1）は本文許可時も redact する。診断 ZIP は詳細ログを収集時に再 redact する。

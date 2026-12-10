@@ -20,6 +20,7 @@
 #include <filesystem>
 #include <iterator>
 #include <limits>
+#include <numeric>
 #include <string>
 #include <utility>
 
@@ -60,25 +61,32 @@ void SetId(xaml::DependencyObject const& object, const std::wstring& id) {
   xaml::Automation::AutomationProperties::SetAutomationId(object, id);
 }
 
+constexpr double kTableColumnSpacing = 12;
+// Reading, surface, last used, tags or part of speech, and the row action.
+constexpr double kTableColumnMinWidths[] = {96, 120, 96, 80, 72};
+constexpr double kTableMinWidth =
+    std::accumulate(std::begin(kTableColumnMinWidths), std::end(kTableColumnMinWidths), 0.0) +
+    (std::size(kTableColumnMinWidths) - 1) * kTableColumnSpacing;
+
 // One table row: the cells in the shared column widths, then an optional trailing control.
 controls::Grid TableRow(const std::vector<winrt::hstring>& cells, bool header,
                         xaml::UIElement const& action) {
   controls::Grid grid;
-  grid.ColumnSpacing(12);
+  grid.ColumnSpacing(kTableColumnSpacing);
   // Reading, surface, last used, tags (or the part of speech on the user dictionary tab). The
   // weight is an internal number and is not shown.
   static constexpr double kStar[] = {1.2, 1.5, 0.0, 1.0};
-  static constexpr double kFixed[] = {0.0, 0.0, 96.0, 0.0};
   constexpr size_t kColumns = std::size(kStar);
   for (size_t i = 0; i < kColumns; ++i) {
     controls::ColumnDefinition column;
-    column.Width(kFixed[i] > 0 ? xaml::GridLengthHelper::FromPixels(kFixed[i])
+    column.MinWidth(kTableColumnMinWidths[i]);
+    column.Width(kStar[i] == 0 ? xaml::GridLengthHelper::FromPixels(kTableColumnMinWidths[i])
                                : xaml::GridLengthHelper::FromValueAndType(
                                      kStar[i], xaml::GridUnitType::Star));
     grid.ColumnDefinitions().Append(column);
   }
   controls::ColumnDefinition action_column;
-  action_column.Width(xaml::GridLengthHelper::FromPixels(72));
+  action_column.Width(xaml::GridLengthHelper::FromPixels(kTableColumnMinWidths[kColumns]));
   grid.ColumnDefinitions().Append(action_column);
   for (size_t i = 0; i < cells.size() && i < kColumns; ++i) {
     auto cell = Block(cells[i], !header);
@@ -224,10 +232,13 @@ void LearningPane::Build(controls::StackPanel panel,
   entries_section_.Children().Append(add_section_);
 
   controls::StackPanel search_row;
-  search_row.Orientation(controls::Orientation::Horizontal);
-  search_row.Spacing(8);
+  constexpr double kSearchSpacing = 8;
+  constexpr double kSearchBoxWidth = 280;
+  constexpr double kSearchRowMinWidth = kSearchBoxWidth + kSearchSpacing + 96;
+  search_row.Spacing(kSearchSpacing);
   search_box_ = controls::TextBox();
-  search_box_.Width(280);
+  search_box_.MaxWidth(kSearchBoxWidth);
+  search_box_.HorizontalAlignment(xaml::HorizontalAlignment::Left);
   search_box_.PlaceholderText(resources.GetString(L"Learning_SearchPlaceholder"));
   SetId(search_box_, L"LearningSearchBox");
   search_box_.KeyDown(
@@ -251,6 +262,13 @@ void LearningPane::Build(controls::StackPanel panel,
     }
   });
   search_row.Children().Append(search_button_);
+  search_row.SizeChanged([box = search_box_](winrt::Windows::Foundation::IInspectable const& sender,
+                                             xaml::SizeChangedEventArgs const& args) {
+    const bool fits_inline = args.NewSize().Width >= kSearchRowMinWidth;
+    sender.as<controls::StackPanel>().Orientation(fits_inline ? controls::Orientation::Horizontal
+                                                              : controls::Orientation::Vertical);
+    box.Width(fits_inline ? kSearchBoxWidth : std::numeric_limits<double>::quiet_NaN());
+  });
   entries_section_.Children().Append(search_row);
 
   exposure_trace_text_ = Block(L"", true);
@@ -259,9 +277,22 @@ void LearningPane::Build(controls::StackPanel panel,
   entries_section_.Children().Append(exposure_trace_text_);
 
   entries_panel_ = controls::StackPanel();
+  entries_panel_.Width(kTableMinWidth);
   entries_panel_.Spacing(6);
+  entries_panel_.Visibility(xaml::Visibility::Collapsed);
   SetId(entries_panel_, L"LearningEntries");
-  entries_section_.Children().Append(entries_panel_);
+  controls::ScrollViewer table_scroll;
+  table_scroll.HorizontalScrollMode(controls::ScrollMode::Enabled);
+  table_scroll.HorizontalScrollBarVisibility(controls::ScrollBarVisibility::Auto);
+  table_scroll.VerticalScrollMode(controls::ScrollMode::Disabled);
+  table_scroll.VerticalScrollBarVisibility(controls::ScrollBarVisibility::Disabled);
+  table_scroll.Content(entries_panel_);
+  table_scroll.SizeChanged([table = entries_panel_](auto const&, auto const& args) {
+    // Horizontal scrolling measures the content without a width constraint. Give all rows the
+    // same finite width so that their star columns align and their text wraps.
+    table.Width((std::max)(kTableMinWidth, static_cast<double>(args.NewSize().Width)));
+  });
+  entries_section_.Children().Append(table_scroll);
 
   controls::StackPanel pager;
   pager.Orientation(controls::Orientation::Horizontal);
@@ -643,6 +674,8 @@ winrt::fire_and_forget LearningPane::LoadPage(bool keep_status) {
 void LearningPane::RenderEntries() {
   ResourceLoader resources;
   entries_panel_.Children().Clear();
+  entries_panel_.Visibility(entries_.empty() ? xaml::Visibility::Collapsed
+                                             : xaml::Visibility::Visible);
   // User dictionary entries carry no tags; with a Host that lists the part of speech, the fourth
   // column shows it instead (user-dictionary-pos-spec section 8).
   const bool show_pos = IsUserDictTab() && user_dict_features_.pos;

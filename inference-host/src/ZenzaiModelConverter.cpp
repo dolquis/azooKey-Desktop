@@ -1815,6 +1815,12 @@ std::vector<core::Candidate> ZenzaiModelConverter::Convert(const std::string& ka
   if (IsCanceled(context)) {
     return {};
   }
+  if (!context.live &&
+      (kana.find("＿") != std::string::npos || kana.find("＠") != std::string::npos)) {
+    // The model can replace these symbols and the kana around them.
+    if (runtime_) runtime_->last_decode_stats.reset();
+    return {{kana, kana, 1.0, core::CandidateSource::Heuristic, "symbol-passthrough"}};
+  }
   if (!runtime_) {
     return DegradeToFallback(kana, context, "model-not-ready");
   }

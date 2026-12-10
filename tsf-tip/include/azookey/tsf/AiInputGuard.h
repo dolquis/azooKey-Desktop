@@ -8,9 +8,8 @@
 
 namespace azookey::tsf {
 // How a context classifies for privacy. `Unknown` is "could not tell", which
-// the two axes read differently: the AI axis refuses it (spec section 2 fail
-// closed), the secure axis does not, because spec section 4 makes password-field
-// detection best effort and a silent learning blackout is its own defect.
+// the two axes read differently: the AI axis refuses it except for an absent
+// scope property (spec section 4.3), and the secure axis needs a positive signal.
 // `Private` is IS_PRIVATE: the app asks not to learn, but the field is not
 // known to be a password (Chromium sends it for incognito fields too).
 enum class InputScopeClass { Unknown, Password, Private, Normal };
@@ -18,9 +17,18 @@ enum class InputScopeClass { Unknown, Password, Private, Normal };
 // Why the TSF probe ended where it did. Logged next to the classification so a
 // field report can tell "the app gave no scope" from "the app gave IS_DEFAULT".
 // SessionFailed: the read session was refused, deferred, or had no selection.
-// NoProperty: no GUID_PROP_INPUTSCOPE, or its value was not a readable scope.
+// NoProperty: GUID_PROP_INPUTSCOPE is absent or its value is VT_EMPTY.
+// ReadFailed: the property lookup or scope read failed.
 // Skipped: a disabled context or a password-styled window already decided.
-enum class InputScopeProbeStatus { NoContext, SessionFailed, NoProperty, Empty, Read, Skipped };
+enum class InputScopeProbeStatus {
+  NoContext,
+  SessionFailed,
+  NoProperty,
+  ReadFailed,
+  Empty,
+  Read,
+  Skipped,
+};
 
 // M67 (app-profile-spec §13.2): the kind of field the scope values name. The
 // probe takes the first value in the app's order that the §13.2 table lists;
@@ -72,10 +80,9 @@ struct InputGateDecision {
   InputScopeProbe scope;
 };
 
-// Pure composition of the two classifications. Kept separate from the probes so
-// the asymmetry between the axes can be pinned without a focus window, which a
-// test process does not have.
-InputGateDecision CombineInputGate(InputScopeClass focus, InputScopeClass scope);
+// Compose the classifications and account for an absent scope property on the AI axis.
+InputGateDecision CombineInputGate(InputScopeClass focus, InputScopeClass scope,
+                                   InputScopeProbeStatus status = InputScopeProbeStatus::NoContext);
 
 // Owner-thread only. No UIA or network calls. Probes the context compartments,
 // the focus window and the input scope once each, then derives every axis from

@@ -70,8 +70,10 @@ TIP は有効化のたびに Ctrl+Shift+Space を preserved key として登録�
 ### 2.3 文書の取得
 
 TIP は既存の AI 経路と同じ判定（event privacy の `secure` / `learning_allowed` と AI の可否）で、
-secure の文脈、学習を許さない文脈、外部 AI を使えない文脈（入力欄の種類を判定できない、前面アプリを
-特定できない、アプリ別プロファイルの `aiBackend` が `local-zenzai` など）では本文を一切読まない。それ以外では、選択の開始位置（選択が無ければ文書の先頭）から前後に
+secure の文脈、学習を許さない文脈、外部 AI を使えない文脈（入力 scope の読取失敗、前面アプリを
+特定できない、アプリ別プロファイルの `aiBackend` が `local-zenzai` など）では本文を一切読まない。
+入力 scope の未提供は、`docs/privacy-and-secure-input-spec.md` §4.3 に従い、AI 送信の scope 軸を
+通常として扱う。取得条件を満たす場合は、選択の開始位置（選択が無ければ文書の先頭）から前後に
 UTF-16 で `kMaxAnomalyTextBytes` ずつまでを読み取り専用の edit session で読み、選択位置を中心に UTF-8 で
 `kMaxAnomalyTextBytes` 以下の窓を切り出す。窓はサロゲートペアを割らず、対になっていないサロゲートは
 U+FFFD（3 バイト）として数える。読めた本文が空のアプリ、edit session や `GetText` を拒むアプリでは、本文を

@@ -6,6 +6,7 @@
 #include <initguid.h>
 #include <inputscope.h>
 #include <msctf.h>
+#include <wrl/client.h>
 
 #include <algorithm>
 #include <string>
@@ -15,12 +16,18 @@
 #include "azookey/core/SecureApps.h"
 #include "azookey/tsf/AiInputGuard.h"
 #include "azookey/tsf/ForegroundAppDetector.h"
+#include "azookey/tsf/TextService.h"
 
 namespace {
 using azookey::tsf::ClassifyFocusWindow;
 using azookey::tsf::ClassifyInputScope;
 using azookey::tsf::CombineInputGate;
+using azookey::tsf::EvaluateInputGate;
 using azookey::tsf::InputScopeClass;
+using azookey::tsf::InputScopeProbeStatus;
+using azookey::tsf::InputScopeProbeStatusName;
+using azookey::tsf::ScopedFocusClassificationForTest;
+using Microsoft::WRL::ComPtr;
 
 class FakeRange final : public ITfRange {
  public:
@@ -115,7 +122,7 @@ class FakeRange final : public ITfRange {
   LONG refs_{1};
 };
 
-class FakeInputScope final : public ITfInputScope {
+class FakeInputScope : public ITfInputScope {
  public:
   explicit FakeInputScope(std::vector<InputScope> values) : scopes(std::move(values)) {}
   STDMETHODIMP QueryInterface(REFIID riid, void** out) override {
@@ -190,14 +197,14 @@ class FakeInputScopeProperty final : public ITfReadOnlyProperty {
   STDMETHODIMP GetValue(TfEditCookie, ITfRange*, VARIANT* value) override {
     if (!value) return E_POINTER;
     VariantInit(value);
-    if (FAILED(get_value_result)) return get_value_result;
+    if (FAILED(get_value_result) || empty_value) return get_value_result;
     if (!variant_is_unknown) {
       value->vt = VT_I4;
       value->lVal = 1;
       return S_OK;
     }
     value->vt = VT_UNKNOWN;
-    value->punkVal = static_cast<IUnknown*>(scope);
+    value->punkVal = scope;
     if (value->punkVal) value->punkVal->AddRef();
     return S_OK;
   }
@@ -206,8 +213,9 @@ class FakeInputScopeProperty final : public ITfReadOnlyProperty {
     return E_NOTIMPL;
   }
 
-  ITfInputScope* scope{nullptr};
+  IUnknown* scope{nullptr};
   bool variant_is_unknown{true};
+  bool empty_value{false};
   HRESULT get_value_result{S_OK};
 
  private:
@@ -293,7 +301,7 @@ class FakeCompartmentMgr final : public ITfCompartmentMgr {
 
 // Only the calls the guard makes carry behaviour; the rest of ITfContext is
 // present because COM demands the whole vtable.
-class FakeGuardContext final : public ITfContext {
+class FakeGuardContext : public ITfContext {
  public:
   STDMETHODIMP QueryInterface(REFIID riid, void** out) override {
     if (!out) return E_POINTER;
@@ -375,6 +383,7 @@ class FakeGuardContext final : public ITfContext {
   STDMETHODIMP GetAppProperty(REFGUID guid, ITfReadOnlyProperty** out) override {
     if (!out) return E_POINTER;
     *out = nullptr;
+    if (FAILED(app_property_result)) return app_property_result;
     if (!provides_input_scope || guid != GUID_PROP_INPUTSCOPE) return E_NOTIMPL;
     *out = &property;
     property.AddRef();
@@ -403,6 +412,7 @@ class FakeGuardContext final : public ITfContext {
   FakeCompartmentMgr compartments;
   bool provides_compartments{true};
   bool provides_input_scope{true};
+  HRESULT app_property_result{S_OK};
   bool run_session{true};
   HRESULT request_result{S_OK};
   HRESULT deferred_result{TF_S_ASYNC};
@@ -412,6 +422,31 @@ class FakeGuardContext final : public ITfContext {
 
  private:
   LONG refs_{1};
+};
+
+template <typename Fake>
+class RefCountedGuardFake final : public Fake {
+ public:
+  using Fake::Fake;
+
+  STDMETHODIMP_(ULONG) Release() override {
+    const ULONG remaining = Fake::Release();
+    if (remaining == 0) delete this;
+    return remaining;
+  }
+};
+
+class TsfTipAiInputScopeGateTest : public testing::Test {
+ protected:
+  TsfTipAiInputScopeGateTest() {
+    context.Attach(new RefCountedGuardFake<FakeGuardContext>());
+    scope.Attach(new RefCountedGuardFake<FakeInputScope>(std::vector<InputScope>{IS_DEFAULT}));
+    context->property.scope = scope.Get();
+  }
+
+  ScopedFocusClassificationForTest focus{InputScopeClass::Normal};
+  ComPtr<RefCountedGuardFake<FakeInputScope>> scope;
+  ComPtr<RefCountedGuardFake<FakeGuardContext>> context;
 };
 
 // Wires a scope provider into the context the way a cooperating app would.
@@ -451,12 +486,21 @@ TEST(TsfTipAiInputGuardTest, EmptyScopeSetIsUnknownSoAiIsRefusedButLearningIsNot
   EXPECT_FALSE(gate.secure);
 }
 
-// The one combination that must let AI through. Without this, a regression that
-// refused every context would still satisfy every other case in this file.
-TEST(TsfTipAiInputGuardTest, BothAxesNormalIsTheOnlyCombinationThatAllowsAi) {
+// AI requires normal focus and either a normal scope or an absent scope property.
+TEST(TsfTipAiInputGuardTest, AiRequiresNormalFocusAndNormalOrMissingScope) {
   const auto allowed = CombineInputGate(InputScopeClass::Normal, InputScopeClass::Normal);
   EXPECT_TRUE(allowed.ai_allowed);
   EXPECT_FALSE(allowed.secure);
+
+  EXPECT_TRUE(CombineInputGate(InputScopeClass::Normal, InputScopeClass::Unknown,
+                               InputScopeProbeStatus::NoProperty)
+                  .ai_allowed);
+  EXPECT_FALSE(CombineInputGate(InputScopeClass::Unknown, InputScopeClass::Unknown,
+                                InputScopeProbeStatus::NoProperty)
+                   .ai_allowed);
+  EXPECT_FALSE(CombineInputGate(InputScopeClass::Password, InputScopeClass::Unknown,
+                                InputScopeProbeStatus::NoProperty)
+                   .ai_allowed);
 
   for (const auto focus : {InputScopeClass::Unknown, InputScopeClass::Password})
     for (const auto scope :
@@ -664,6 +708,85 @@ TEST(TsfTipAiInputGuardTest, ProbeReportsScopeValuesAndWhereItStopped) {
   }
   EXPECT_EQ(azookey::tsf::ProbeInputScope(nullptr, 1).status,
             azookey::tsf::InputScopeProbeStatus::NoContext);
+}
+
+TEST_F(TsfTipAiInputScopeGateTest, MissingPropertyAllowsAiButKeepsBodyLoggingBlocked) {
+  azookey::tsf::TextService service;
+  service.set_foreground_app_for_test({"notepad.exe", "Notepad", true});
+  service.set_privacy_settings_for_test(R"({"privacy":{"mode":"normal","redactLogs":false}})");
+  ASSERT_TRUE(service.resolve_detailed_logging_for_test(context.Get()));
+
+  context->provides_input_scope = false;
+  const auto gate = EvaluateInputGate(context.Get(), 1);
+  EXPECT_EQ(gate.scope.status, InputScopeProbeStatus::NoProperty);
+  EXPECT_EQ(InputScopeProbeStatusName(gate.scope.status), "no_property");
+  EXPECT_EQ(gate.scope.classification, InputScopeClass::Unknown);
+  EXPECT_TRUE(gate.ai_allowed);
+  EXPECT_TRUE(service.resolve_ai_privacy_for_test(context.Get()).ai);
+  EXPECT_FALSE(service.resolve_detailed_logging_for_test(context.Get()));
+}
+
+TEST_F(TsfTipAiInputScopeGateTest, EmptyPropertyValueCountsAsMissing) {
+  context->property.empty_value = true;
+  for (const auto result : {S_OK, S_FALSE}) {
+    SCOPED_TRACE(result);
+    context->property.get_value_result = result;
+    const auto gate = EvaluateInputGate(context.Get(), 1);
+    EXPECT_EQ(gate.scope.status, InputScopeProbeStatus::NoProperty);
+    EXPECT_EQ(InputScopeProbeStatusName(gate.scope.status), "no_property");
+    EXPECT_EQ(gate.scope.classification, InputScopeClass::Unknown);
+    EXPECT_TRUE(gate.ai_allowed);
+  }
+}
+
+TEST_F(TsfTipAiInputScopeGateTest, ScopeReadFailuresBlockAi) {
+  const auto expect_read_failure = [this] {
+    const auto gate = EvaluateInputGate(context.Get(), 1);
+    EXPECT_EQ(gate.scope.status, InputScopeProbeStatus::ReadFailed);
+    EXPECT_EQ(InputScopeProbeStatusName(gate.scope.status), "read_failed");
+    EXPECT_FALSE(gate.ai_allowed);
+  };
+
+  context->app_property_result = E_FAIL;
+  expect_read_failure();
+  context->app_property_result = S_OK;
+
+  context->property.get_value_result = E_FAIL;
+  expect_read_failure();
+  context->property.get_value_result = S_OK;
+
+  context->property.variant_is_unknown = false;
+  expect_read_failure();
+  context->property.variant_is_unknown = true;
+
+  context->property.scope = &context->range;
+  expect_read_failure();
+  context->property.scope = scope.Get();
+
+  scope->get_result = E_FAIL;
+  expect_read_failure();
+}
+
+TEST_F(TsfTipAiInputScopeGateTest, RefusedSessionAndEmptyScopesBlockAi) {
+  context->request_result = TF_E_SYNCHRONOUS;
+  const auto refused = EvaluateInputGate(context.Get(), 1);
+  EXPECT_EQ(refused.scope.status, InputScopeProbeStatus::SessionFailed);
+  EXPECT_FALSE(refused.ai_allowed);
+  context->request_result = S_OK;
+
+  scope->scopes.clear();
+  const auto empty = EvaluateInputGate(context.Get(), 1);
+  EXPECT_EQ(empty.scope.status, InputScopeProbeStatus::Empty);
+  EXPECT_FALSE(empty.ai_allowed);
+}
+
+TEST_F(TsfTipAiInputScopeGateTest, PasswordFocusBlocksAiEvenWithoutProperty) {
+  const ScopedFocusClassificationForTest password_focus{InputScopeClass::Password};
+  context->provides_input_scope = false;
+  const auto gate = EvaluateInputGate(context.Get(), 1, std::nullopt, true);
+  EXPECT_EQ(gate.scope.status, InputScopeProbeStatus::NoProperty);
+  EXPECT_TRUE(gate.secure);
+  EXPECT_FALSE(gate.ai_allowed);
 }
 
 // M67 (app-profile-spec §13.2, §13.3): the field kind comes from the same

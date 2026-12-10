@@ -34,7 +34,9 @@ AI 変換 / 学習 / 外部 API / ログが扱う情報をユーザーが制御�
 
 - **secure は最優先**: temporary mode（将来）/ app profile（M48）/
   M55 typo / M57 ModernBERT の全てに優先する
-- **fail closed**: 判定不能なら safer 側へ
+- **fail closed** — AI 送信では判定不能な入力を抑止する。入力 scope のプロパティが無い、
+  または取得した値が空の場合は、scope 軸を通常として扱い、フォーカス欄と入力先アプリの判定を
+  適用する（§4.3）。
 - **ローカル完結**: クラウド送信は明示同意なしに発生しない。
   Host と同梱の ONNX Runtime（ORT）は推論テレメトリを自らネットワークへ送信しない。
   ORT の ETW イベントの収集と送信は Windows の診断データ設定に従う。イベントの扱いは §8 に従う
@@ -70,8 +72,8 @@ external-AI / AI-candidate / detailed-logging の 5 軸をユーザーが個別�
 いずれの自動判定も行わず（§4.3 の解決不能時 fail-closed も含め auto-secure しない）、secure は
 ユーザーが明示設定したときのみ有効になる。アプリによる IME 無効化への追従（§4.3）は
 この自動判定に含めず、`autoSecureInput=false` でも secure とキー素通しを維持する。
-AI 入力ゲート（§2、§4.3）も独立して働き、パスワード欄・判定不能な scope・入力先アプリの
-解決不能では、auto-secure を無効にしても AI 本文送信を許可しない。
+AI 入力ゲート（§2、§4.3）は独立して働く。パスワード欄、scope の読取失敗や 0 件、
+入力先アプリの解決不能では、auto-secure を無効にしても AI 本文送信を許可しない。
 
 以下のいずれかに該当した場合（`autoSecureInput` 有効時）、モードを一時的に `secure` とする:
 
@@ -185,15 +187,26 @@ UTF-8 の basename を `Invalidate()` までキャッシュする。各 `Get()` 
 できたときだけ** secure とし、取得できない場合（property 未提供・同期読取セッション
 の拒否・scope 0 件）は secure 側へ倒さない。前面アプリ軸の fail-closed が backstop
 として働くうえ、`GUID_PROP_INPUTSCOPE` を提供しないアプリは珍しくなく、ここで倒すと
-学習が無言で広範に停止するためである。AI 送信軸は §2 のとおり fail closed を保ち、
-判定不能な scope では送信を抑止する。この二軸の非対称は `CombineInputGate` /
-`EvaluateInputGate`（`tsf-tip/src/AiInputGuard.cpp`）の `ai_allowed` と `secure` に表れる。
+学習が無言で広範に停止するためである。
+
+AI 送信には、フォーカス欄と入力 scope の両方が通常であることを求める。
+`GUID_PROP_INPUTSCOPE` が無い、または値の取得に成功して値が空（`VT_EMPTY`）の場合は
+未提供（`NoProperty`）とし、AI 送信の scope 軸だけを通常として扱う。
+フォーカス欄が `ES_PASSWORD` なら AI を抑止し、前面アプリ軸も `autoSecureInput` と
+`secureApps` に従って secure を適用するため、これらで検出できるパスワード欄やアプリの
+抑止は維持される。同期読取セッションの拒否（`SessionFailed`）、scope の読取失敗
+（`ReadFailed`）、scope 0 件（`Empty`）では AI 送信を抑止する。
+`CombineInputGate` / `EvaluateInputGate`（`tsf-tip/src/AiInputGuard.cpp`）は
+この規則で `ai_allowed` と `secure` を決める。
 TIP の `ResolvePrivacy` は `autoSecureInput` で後者の自動 secure の適用を切り替え、
 前者の AI 入力ゲートは維持する。`false` ではパスワード欄検出だけを理由とする学習・予測の
 抑止も解除するが、`IS_PRIVATE` の学習抑止と明示的な secure 設定は維持する。
 password/PIN と `IS_PRIVATE` が同時に返る場合も private の学習抑止を維持する。
 `autoSecureInput=false` では `ES_PASSWORD` 形式のフォーカス欄でも入力 scope を調べ、
 private の学習禁止を自動 secure とは独立に適用する。
+
+開発用の詳細ログで本文を許可するには、通常の入力 scope の読取成功を要する。
+未提供の場合も本文を抑止する（`docs/observability-spec.md` §7.6）。
 
 **キーボード無効化された context**: context の `GUID_COMPARTMENT_KEYBOARD_DISABLED`
 または `GUID_COMPARTMENT_EMPTYCONTEXT` が非 0 のとき（`IsContextKeyboardDisabled`）、
@@ -214,6 +227,9 @@ URL・メール・数値・検索欄の scope による入力挙動の切替は 
 
 判定に使った compartment、scope 値（`InputScope` の数値）、分類、結果は、値が
 変わったときだけ TIP の info ログ `input_gate` に記録する。入力本文は含めない。
+同ログの `scope_status` は未提供を `no_property`、読取失敗を `read_failed` とする。
+M16 の Human Gate では、メモ帳（WinUI 版）、Word、WinUI 3 の TextBox で
+`scope_status` を確認し、未提供と読取失敗のどちらの経路に入るかを記録する。
 
 ## 5. secure 中の挙動契約
 
@@ -508,7 +524,8 @@ schema をここで正典として定義し、値の意味（`off` / `local` の
 （bare な `"upload"` 値を先行して永続化しない。理由は §8.3）。ローダは欠落・未知値・型不正を
 `off` に正規化し、設定ファイルの読み取り・解析失敗時も収集を停止する。
 **導入 M の区別**: 共有AI基盤では`mode`と`custom.aiCandidate` / `custom.externalAi`を
-先行導入する。TIPの入力scopeがpassword/PIN、または判定不能ならAI送信を抑止する。
+先行導入する。TIP は入力 scope が password / PIN の場合に AI 送信を抑止する。
+scope の未提供や読取失敗は §4.3 の入力 scope 軸の規則に従う。
 hostはリクエストの許可と設定の許可の積を取り、TIPから許可を引き上げられない。
 他の学習・予測・ログの各軸とM46のUIはこのAI用判定とは別範囲とする。
 `crashReportConsent`はM33（ETW/WER）で、M33では`privacy` objectに

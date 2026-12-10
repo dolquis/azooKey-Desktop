@@ -347,6 +347,7 @@ ObserveCommit(reading, surface)]`、as-is 確定は `[ReplaceMarkedText(reading)
   ときは、Shift の無い ← / → と同じ文節移動とする。この区別は `MapUserAction` の引数 `segment_resize`（既定 false）が
   受け持ち、true の Selecting でだけ `ShrinkSegment` / `ExtendSegment` に写す。TIP は通常変換で true、batch 変換の
   文節を表示しているときは false を渡す。
+- Zenzai の非ライブ変換では、読みが全角の `＿` または `＠` を含む場合、モデル生成を行わず読み全体をそのまま候補にする。
 - Ctrl+H は reading（または Unicode 16 進バッファ）がある状態で `Backspace`、Ctrl+P / Ctrl+N は
   Selecting で `Up` / `Down` になる。
 - PageUp / PageDown（`VK_PRIOR` / `VK_NEXT`。修飾キーなし）は Selecting でだけ `Up` / `Down` になり、ページ単位の移動で

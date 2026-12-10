@@ -244,8 +244,9 @@ F6〜F10 による部分確定は、TIP が `docs/tsf-deep-integration-spec.md` 
 残りの読みの composition を始め直す。属性を消せないときの扱いは、確定で composition を終えるときと同じとする
 （`docs/tsf-deep-integration-spec.md` §5.6）。
 
-edit session が拒否されたときは、読み全体の確定と同じく確定を待つものとして残し、次のキーで確定し直す
-（`docs/tsf-deep-integration-spec.md` §2.4.1）。残りの読みの要求は、確定が済んでから出す。
+edit session が拒否されたときは、読み全体の確定と同じく確定を待つものとして残し、次のキーか、`TF_E_SYNCHRONOUS`
+のときに代わりに要求した非同期の edit session で確定し直す（`docs/tsf-deep-integration-spec.md` §2.4.1）。
+残りの読みの要求は、確定が済んでから出す。
 
 残りの読みの要求の左文脈は、確定が済んだ後に文書から読む。確定した表層は左文脈に入る。
 

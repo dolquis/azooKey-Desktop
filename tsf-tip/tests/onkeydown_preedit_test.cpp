@@ -1302,6 +1302,8 @@ class DocumentContext final : public NoopContext, public ITfContextComposition {
   STDMETHODIMP_(ULONG) Release() override { return NoopContext::Release(); }
   STDMETHODIMP RequestEditSession(TfClientId id, ITfEditSession* session, DWORD flags,
                                   HRESULT* result) override {
+    if ((flags & TF_ES_READWRITE) == TF_ES_READWRITE && (flags & TF_ES_ASYNC))
+      ++async_write_requests;
     if ((flags & TF_ES_READWRITE) == TF_ES_READ && reject_read) {
       *result = TF_E_SYNCHRONOUS;
       return S_OK;
@@ -1390,6 +1392,8 @@ class DocumentContext final : public NoopContext, public ITfContextComposition {
   // Word outside its own key callback: a sync write lock is refused
   // (TF_E_SYNCHRONOUS) and any other write session is queued.
   bool refuse_sync_write{false};
+  // Write sessions asked for with TF_ES_ASYNC, whatever their outcome.
+  int async_write_requests{0};
   bool skip_callback{false};
   bool skip_write_callback{false};
   bool defer_write_callback{false};
@@ -16318,6 +16322,57 @@ TEST(TsfTipDeferredCommitTest, KeyBeforeTheQueuedSessionCommitsOnce) {
   }
 }
 
+// A key Word refuses too waits with the commit. The queued session ends the
+// wait and drops that key, as the other ends of the wait do (§2.4.1).
+TEST(TsfTipDeferredCommitTest, QueuedSessionDropsTheKeyThatWaited) {
+  DocumentPreeditHarness h;
+  OpenPagedWindow(h, /*legacy=*/false);
+  h.context.refuse_sync_write = true;
+  h.service.click_candidate_for_test(2);
+  ASSERT_TRUE(h.service.committing_);
+  EXPECT_TRUE(ProbeTypoKey(h, 'K'));
+  EXPECT_TRUE(h.Press('K'));
+  ASSERT_TRUE(h.service.committing_);
+  ASSERT_EQ(h.context.document->text, Numbered(0));
+
+  RunQueuedSessions(h);
+  EXPECT_FALSE(h.service.committing_);
+  EXPECT_EQ(h.context.document->text, Numbered(2));
+  EXPECT_TRUE(h.service.preedit_kana_.empty());
+  EXPECT_FALSE(h.service.romaji_pending_for_test());
+  ASSERT_TRUE(h.Press('A'));
+  EXPECT_EQ(h.context.document->text, Numbered(2) + L"あ");
+}
+
+// The queued session's commit records no undo target (commit-undo-spec §4.1),
+// though the same click records one when the lock is granted.
+TEST(TsfTipDeferredCommitTest, QueuedCommitRecordsNoUndoTarget) {
+  for (const bool refuse : {false, true}) {
+    SCOPED_TRACE(refuse);
+    DocumentPreeditHarness h;
+    OpenPagedWindow(h, /*legacy=*/false);
+    h.service.set_text_edit_context_for_test(&h.context);
+    h.context.refuse_sync_write = refuse;
+    h.service.click_candidate_for_test(2);
+    RunQueuedSessions(h);
+    ASSERT_FALSE(h.service.committing_);
+    ASSERT_EQ(h.context.document->text, Numbered(2));
+    EXPECT_EQ(h.service.commit_undo_target_for_test(), !refuse);
+  }
+}
+
+// A refusal for another reason (TS_E_READONLY) asks for no async session; the
+// commit waits for the next key.
+TEST(TsfTipDeferredCommitTest, ReadOnlyRefusalAsksForNoQueuedSession) {
+  DocumentPreeditHarness h;
+  OpenPagedWindow(h, /*legacy=*/false);
+  h.context.reject_write = true;
+  h.service.click_candidate_for_test(2);
+  ASSERT_EQ(h.context.document->text, Numbered(0));
+  EXPECT_EQ(h.context.async_write_requests, 0);
+  EXPECT_TRUE(h.context.deferred_writes.empty());
+}
+
 // DEV-2356 (tsf-deep-integration-spec §4.3): the commit of a focus loss waits,
 // and the app ends the composition with the text still there. The next key's
 // retry finds the text kept and writes nothing, so that key is typed.
@@ -16367,6 +16422,31 @@ TEST(TsfTipDeferredCommitTest, FirstKeyAfterTheAppClearedTheEndedTextIsConsumed)
   EXPECT_EQ(h.context.document->text, L"蚊");
   EXPECT_TRUE(h.service.preedit_kana_.empty());
   EXPECT_FALSE(h.service.romaji_pending_for_test());
+}
+
+// The queued session of a refused click wrote the cleared text back before the
+// user returned. The first key's cleanup then writes nothing, so it is typed.
+TEST(TsfTipDeferredCommitTest, FirstKeyAfterTheQueuedSessionWroteTheTextBackIsTyped) {
+  DocumentPreeditHarness h;
+  OpenPagedWindow(h, /*legacy=*/false);
+  h.context.refuse_sync_write = true;
+  h.service.click_candidate_for_test(2);
+  ASSERT_TRUE(h.service.committing_);
+  ASSERT_EQ(h.ExternallyTerminate(L""), S_OK);
+  ASSERT_EQ(h.context.document->text, L"");
+  EXPECT_EQ(h.service.OnSetFocus(FALSE), S_OK);
+  ASSERT_TRUE(h.service.committing_);
+
+  RunQueuedSessions(h);
+  ASSERT_FALSE(h.service.committing_);
+  ASSERT_EQ(h.context.document->text, Numbered(2));
+  const auto end = static_cast<LONG>(h.context.document->text.size());
+  h.context.document->start = end;
+  h.context.document->end = end;
+  EXPECT_TRUE(ProbeTypoKey(h, 'K'));
+  EXPECT_TRUE(h.Press('K'));
+  EXPECT_TRUE(h.Press('A'));
+  EXPECT_EQ(h.context.document->text, Numbered(2) + L"か");
 }
 
 TEST(TsfTipCandidateExposureTest, CommitKeepsTheDrawnPageBeforeClosingTheWindow) {

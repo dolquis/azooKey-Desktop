@@ -6083,6 +6083,9 @@ HRESULT TextService::FinishDeferredCommit(ITfContext* context) {
   retry_waiting_keys_.clear();
   retry_waiting_drop_logged_ = false;
   ClearCommitContext();
+  // Spec §4.3 (DEV-2356): text this session wrote back is in place before the
+  // next key, so that key's focus cleanup writes nothing and the key is typed.
+  terminated_text_restored_ = false;
   // Segment-editing-spec §6.2: the remaining reading asks for its list now.
   if (completed_partial_commit_) return FinishPartialCommit(context);
   preedit_kana_.clear();
@@ -14160,7 +14163,8 @@ void TextService::RecordCommitUndoTarget(ITfContext* context, std::string readin
   auto exposure_id = std::exchange(last_commit_exposure_id_, std::nullopt);
   // §4.2 item 5: only the context the text edit sink watches reports a caret
   // move after the commit. A commit that left input behind is no target.
-  // DEV-2351: each commit that records nothing logs why, by name only.
+  // DEV-2351: a commit that reaches here and records nothing logs why, by name
+  // only. A refused commit retried later does not reach here (debugging.md).
   const std::string_view skipped =
       !context                                                                       ? "no_context"
       : reading.empty() || surface.empty()                                           ? "empty"

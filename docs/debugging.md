@@ -294,7 +294,9 @@ TIP は環境変数を TIP の生成時に読むので、設定より前から�
   `focus` / `context_push` / `context_pop` / `deactivate` / `lifecycle` / `next_composition` / `bracket` /
   `partial_commit` / `reconversion`、Ctrl+Backspace の時点で同 §4.2 の条件 2〜4 を満たさなかったときは
   `other_context` / `keyboard_off` / `input_active` / `candidate_window` / `other_mode` /
-  `terminated_composition` / `pending_state`。
+  `terminated_composition` / `pending_state`。同期の書き込みを拒否された確定（`key_path_commit` の
+  `refused`）は、次のキーか非同期の session で確定し直しても対象を記録せず、このログも出さない。
+  一括入力や絵文字検索など、取り消しの対象にしない確定も出さない。そのときは `key_path_commit` を見る。
 
 打鍵した文字、読み、表層、キーコードは出力しない。IME が切れている間、
 アプリが入力を無効にした context、secure の入力欄（`privacy.secureApps` など）の打鍵は、

@@ -1143,32 +1143,39 @@ TEST(LatticeSearch, AlternativePathsFollowALimitedSearch) {
   EXPECT_EQ(Summaries(result), expected);
 }
 
-// Section 6.4: a stop that the backward search did not look at stops the pass for alternatives,
+// Section 6.2: a stop that the backward search did not look at stops the pass for alternatives,
 // which leaves the search's paths as they are.
 TEST(LatticeSearch, AlternativePathsStopWithSection64) {
-  TestMatrix matrix(4, [](uint32_t, uint32_t) { return int16_t{0}; });
-  WordVocabulary vocabulary({{"あ", "A", 2, 2, 0}});
+  TestMatrix matrix(200, [](uint32_t, uint32_t) { return int16_t{0}; });
+  // 64 x N words X of one cost: A* settles X with its last take, so the limit ends the search
+  // right after it reports Settled, before it looks at a stop.
+  std::vector<Word> words;
+  for (uint16_t id = 1; id <= 128; ++id) words.push_back({"あ", "X", id, id, 1});
+  words.push_back({"あ", "Y", 1, 1, 1000});
+  WordVocabulary vocabulary(words);
   const ILatticeVocabulary* vocabularies[] = {&vocabulary};
   Lattice lattice;
-  ASSERT_EQ(BuildLattice("あ", Parameters(matrix, NoPenalties()), vocabularies, {}, lattice).status,
-            LatticeStatus::Complete);
-  const std::vector<Summary> both = {{0, "A", {}}, {0, "あ", {}}};
-  EXPECT_EQ(Summaries(SearchAlternatives(lattice, 3, 1)), both);
+  ASSERT_EQ(
+      BuildLattice("あ", Parameters(matrix, {0, 0, 0, 30000}), vocabularies, {}, lattice).status,
+      LatticeStatus::Complete);
+  const std::vector<Summary> search = {{1, "X", {}}};
+  const std::vector<Summary> with_alternative = {{1, "X", {}}, {1000, "Y", {}}};
+  ASSERT_EQ(Summaries(SearchAlternatives(lattice, 2, 1)), with_alternative);
   std::atomic<bool> flag{false};
   LatticeLimits settled;
   settled.cancel = &flag;
   settled.on_stage = [&](LatticeStage reached) {
     if (reached == LatticeStage::Settled) flag = true;
   };
-  // A and the unknown word あ tie, so A* settles both at once and has no path left when it
-  // reports Settled: without alternatives the stop is never looked at.
-  const auto without = SearchAlternatives(lattice, 3, 0, settled);
+  const auto without = SearchAlternatives(lattice, 2, 0, settled);
   ASSERT_EQ(without.status, LatticeStatus::Complete);
-  ASSERT_EQ(Summaries(without), both);
+  ASSERT_TRUE(without.limited);
+  ASSERT_EQ(Summaries(without), search);
   flag = false;
-  const auto stopped = SearchAlternatives(lattice, 3, 1, settled);
+  const auto stopped = SearchAlternatives(lattice, 2, 1, settled);
   EXPECT_EQ(stopped.status, LatticeStatus::Complete);
-  EXPECT_EQ(Summaries(stopped), both);
+  EXPECT_TRUE(stopped.limited);
+  EXPECT_EQ(Summaries(stopped), search);
 }
 
 // Every BOS-to-EOS path with its nodes, in the section 6.3 order.

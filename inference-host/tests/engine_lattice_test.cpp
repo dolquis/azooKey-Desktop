@@ -661,6 +661,32 @@ TEST(EngineLattice, TheLastTwoPathsGoThroughAnotherWordOfTheFirstPath) {
   }
 }
 
+// Section 3.5: N below 8 takes no alternative paths. A learning store orders the window by
+// score, so A転機 (0.75) would come before the converter's candidates had N = 7 taken it.
+TEST(EngineLattice, FewerThanEightPathsTakeNoAlternativePaths) {
+  const LatticeDirectory directory("sudachi_lexicon", "lattice_core");
+  azookey::learning::AutoWordStore auto_words(directory.Path() / "auto_words.tsv",
+                                              &azookey::learning::test::Crypto());
+  ASSERT_NO_FATAL_FAILURE(ObserveTiedPaths(auto_words));
+  azookey::learning::LearningStore store(directory.Path() / "learning.tsv",
+                                         &azookey::learning::test::Crypto());
+  const auto engine = MakeEngine(NoLimitConfig(), directory.Path(), true, &store);
+  engine->SetAutoWordStore(&auto_words);
+  const auto has_alternative = [](const std::vector<Candidate>& candidates) {
+    return std::any_of(candidates.begin(), candidates.end(), [](const Candidate& c) {
+      return c.surface == "A転機" || c.surface == "Aテンキ";
+    });
+  };
+
+  const auto eight = engine->QueryCandidatesEx(kTiedReading, "", kNow, nullptr, 8).candidates;
+  EXPECT_TRUE(has_alternative(eight)) << ::testing::PrintToString(Describe(eight));
+  const auto seven = engine->QueryCandidatesEx(kTiedReading, "", kNow, nullptr, 7).candidates;
+  EXPECT_FALSE(has_alternative(seven)) << ::testing::PrintToString(Describe(seven));
+  const auto lattice = LatticeCandidates(seven);
+  EXPECT_EQ(lattice.size(), 7U) << ::testing::PrintToString(Describe(seven));
+  for (const auto& candidate : lattice) EXPECT_EQ(candidate.score, 1.0) << candidate.surface;
+}
+
 #if !AZOOKEY_WITH_LLAMA_CPP
 constexpr std::string_view kLatticeModelPrefix = "lattice-model;rank=";
 

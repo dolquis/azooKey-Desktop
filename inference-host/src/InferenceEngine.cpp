@@ -336,14 +336,14 @@ InferenceEngine::InferenceEngine(std::unique_ptr<core::IConverter> converter,
 
 InferenceEngine::~InferenceEngine() {
   WaitForModelPreload();
+  std::thread flush_thread;
   {
     std::lock_guard<std::mutex> lock(state_mutex_);
     learning_flush_stop_ = true;
+    flush_thread = std::move(learning_flush_thread_);
   }
   learning_flush_cv_.notify_all();
-  if (learning_flush_thread_.joinable()) {
-    learning_flush_thread_.join();
-  }
+  if (flush_thread.joinable()) flush_thread.join();
   // Give a transient save failure two bounded retries before shutdown ends.
   for (int attempt = 0; attempt < 3; ++attempt) {
     {
@@ -3544,10 +3544,11 @@ bool InferenceEngine::NoteObservationIdLocked(const std::string& observation_id)
   return true;
 }
 
-uint64_t InferenceEngine::BeginTypoCapture(const Dispatcher* connection) {
+std::optional<uint64_t> InferenceEngine::BeginTypoCapture(const Dispatcher* connection) {
   std::lock_guard lock(state_mutex_);
-  // The converter can still learn with no kana store attached. In that case
-  // start the worker on the first capture so cached replies still expire.
+  if (learning_flush_stop_ || !typo_store_) return std::nullopt;
+  // A typo store can supply corrections even without a kana store. Start the
+  // worker on demand so those replies still expire and typo saves can run.
   if (!learning_flush_thread_.joinable()) {
     learning_flush_thread_ = std::thread([this] {
       core::ReserveCurrentThreadStack();
@@ -3991,20 +3992,23 @@ void InferenceEngine::RecordUserDictionaryFailureLocked(const char* error) {
 }
 
 void InferenceEngine::LearningFlushWorker() {
+  constexpr auto no_deadline = (std::chrono::steady_clock::time_point::max)();
   std::unique_lock<std::mutex> lock(state_mutex_);
   const auto exposure_expiry = [this]() -> std::optional<std::chrono::steady_clock::time_point> {
     if (exposures_.empty() || exposure_clock_for_tests_) return std::nullopt;
     return exposures_.front().expires;
   };
   while (!learning_flush_stop_) {
-    if (!exposure_clock_for_tests_) PruneExpiredExposuresLocked(std::chrono::steady_clock::now());
-    PruneExpiredTypoWordsLocked(std::chrono::steady_clock::now());
+    const auto now = std::chrono::steady_clock::now();
+    if (!exposure_clock_for_tests_) PruneExpiredExposuresLocked(now);
+    PruneExpiredTypoWordsLocked(now);
     // learning-data-management-spec §15: the persona is computed at startup (the store
     // is loaded before the engine) and again every kPersonaRefreshInterval.
-    const auto persona_due = persona_computed_steady_
-                                 ? *persona_computed_steady_ + kPersonaRefreshInterval
-                                 : std::chrono::steady_clock::now();
-    if (std::chrono::steady_clock::now() >= persona_due) {
+    const auto persona_due =
+        store_
+            ? (persona_computed_steady_ ? *persona_computed_steady_ + kPersonaRefreshInterval : now)
+            : no_deadline;
+    if (store_ && now >= persona_due) {
       RefreshPersonaLocked();
       continue;
     }
@@ -4023,8 +4027,8 @@ void InferenceEngine::LearningFlushWorker() {
     const auto exposure_due = exposure_expiry();
     const auto typo_words_due = TypoWordsExpiryLocked();
     const auto wake_due =
-        (std::min)({persona_due, typo_due.value_or(persona_due), exposure_due.value_or(persona_due),
-                    typo_words_due.value_or(persona_due)});
+        (std::min)({persona_due, typo_due.value_or(no_deadline), exposure_due.value_or(no_deadline),
+                    typo_words_due.value_or(no_deadline)});
     const auto schedule_changed = [&] {
       return learning_flush_stop_ || typo_flush_due_steady_ != typo_due ||
              exposure_expiry() != exposure_due || TypoWordsExpiryLocked() != typo_words_due;
@@ -4033,11 +4037,16 @@ void InferenceEngine::LearningFlushWorker() {
     if (learning_erasure_in_progress_ || !store_ || !store_->dirty() ||
         config_.learning_flush_interval_sec == 0 ||
         !first_unsaved_observation_steady_.has_value()) {
-      learning_flush_cv_.wait_until(lock, wake_due, [&]() {
+      const auto ready = [&] {
         return schedule_changed() || (!learning_erasure_in_progress_ && store_ && store_->dirty() &&
                                       config_.learning_flush_interval_sec > 0 &&
                                       first_unsaved_observation_steady_.has_value());
-      });
+      };
+      if (wake_due == no_deadline) {
+        learning_flush_cv_.wait(lock, ready);
+      } else {
+        learning_flush_cv_.wait_until(lock, wake_due, ready);
+      }
       continue;
     }
 

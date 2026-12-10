@@ -6,6 +6,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -14,6 +15,7 @@
 #include <iterator>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
@@ -6595,6 +6597,12 @@ class DispatcherTypoLearningTest : public DispatcherTest {
   bool Commit(const ipc::CandidateField& chosen, std::string id = "chosen",
               const std::vector<ipc::CandidateField>& shown = {}, bool secure = false,
               bool learning_allowed = true) {
+    return CommitOn(target, chosen, std::move(id), shown, secure, learning_allowed);
+  }
+
+  bool CommitOn(azookey::host::Dispatcher& receiver, const ipc::CandidateField& chosen,
+                std::string id, const std::vector<ipc::CandidateField>& shown = {},
+                bool secure = false, bool learning_allowed = true) {
     ipc::CommitObservationRequest request;
     request.reading = kTyped;
     request.chosen = chosen;
@@ -6603,8 +6611,8 @@ class DispatcherTypoLearningTest : public DispatcherTest {
     request.app = ipc::AppIdentity{kApp, ""};
     request.secure = secure;
     request.learning_allowed = learning_allowed;
-    return IsOk(
-        Send(ipc::MessageType::CommitObservation, ipc::BuildCommitObservationRequest(request)));
+    return IsOk(receiver.Dispatch(MakeReq(++request_id, ipc::MessageType::CommitObservation,
+                                          ipc::BuildCommitObservationRequest(request))));
   }
 
   bool Correct(std::string id, std::optional<std::string> selected = {},
@@ -6967,6 +6975,179 @@ TEST_F(DispatcherTypoLearningTest, TheCorrectionCacheIsDroppedWhenPrivacyTurnsSe
   EXPECT_TRUE(Patterns().empty());
   EXPECT_FALSE(Row(kCorrected));
   EXPECT_TRUE(Row(kTyped));
+}
+
+TEST_F(DispatcherTypoLearningTest, BatchAndFollowUpFinishWithoutAKanaStore) {
+  class RetrySignallingCrypto final : public azookey::learning::ByteCrypto {
+   public:
+    bool Encrypt(const std::vector<uint8_t>& plain, std::vector<uint8_t>& cipher) const override {
+      std::lock_guard lock(mutex_);
+      if (fail_next_) {
+        fail_next_ = false;
+        failed_ = true;
+        return false;
+      }
+      if (!crypto_.Encrypt(plain, cipher)) return false;
+      if (failed_) {
+        retried_ = true;
+        changed_.notify_one();
+      }
+      return true;
+    }
+
+    bool Decrypt(const std::vector<uint8_t>& cipher, std::vector<uint8_t>& plain) const override {
+      return crypto_.Decrypt(cipher, plain);
+    }
+
+    void FailNextSave() {
+      std::lock_guard lock(mutex_);
+      fail_next_ = true;
+    }
+
+    bool WaitForRetry() const {
+      std::unique_lock lock(mutex_);
+      return changed_.wait_for(lock, std::chrono::seconds(8), [&] { return retried_; });
+    }
+
+   private:
+    azookey::learning::test::TestByteCrypto crypto_;
+    mutable std::mutex mutex_;
+    mutable std::condition_variable changed_;
+    mutable bool fail_next_{};
+    mutable bool failed_{};
+    mutable bool retried_{};
+  };
+
+  const auto started = std::chrono::steady_clock::now();
+  {
+    RetrySignallingCrypto crypto;
+    azookey::learning::TypoLearningStore local_typo(temp_directory.File("without-kana.tsv"),
+                                                    &crypto);
+    ASSERT_EQ(local_typo.Load(0).mode, azookey::learning::TypoLearningMode::V2);
+    auto config = EngineSettings();
+    config.typo_correction_mode = "rank";
+    config.learning_flush_interval_sec = 1;
+    azookey::host::InferenceEngine local_engine(std::make_unique<azookey::core::SimpleConverter>(),
+                                                nullptr, config);
+    local_engine.SetTypoStore(&local_typo);
+    local_engine.SetUserDictionary(&user_dict);
+    azookey::host::RequestScheduler local_scheduler;
+    azookey::host::Dispatcher connection(&local_engine, &local_scheduler, &user_dict,
+                                         DefaultDispatcherConfig());
+
+    // Leave a retry pending before the batch starts the worker. The retry
+    // shows that the worker entered its loop and got past persona scheduling.
+    crypto.FailNextSave();
+    ASSERT_TRUE(local_engine.ObserveTypo("こんちには", "こんにちは", 1));
+    ipc::QueryBatchConversionRequest batch;
+    batch.reading = kTyped;
+    batch.secure = false;
+    const auto response =
+        connection.Dispatch(MakeReq(++request_id, ipc::MessageType::QueryBatchConversion,
+                                    ipc::BuildQueryBatchConversionRequest(batch)));
+    ASSERT_TRUE(response);
+    const auto parsed = ipc::ParseQueryBatchConversionResponse(response->payload_json);
+    ASSERT_TRUE(parsed && !parsed->canceled && !parsed->segments.empty());
+    ASSERT_TRUE(CorrectionIn(parsed->segments.front().candidates));
+
+    ASSERT_TRUE(crypto.WaitForRetry());
+    ASSERT_TRUE(connection.Dispatch(MakeReq(++request_id, ipc::MessageType::Health, "{}")));
+  }
+  EXPECT_LT(std::chrono::steady_clock::now() - started, std::chrono::seconds(12));
+}
+
+TEST_F(DispatcherTypoLearningTest, EnteringSafeModeClearsTheCorrectionCache) {
+  const auto chosen = CorrectionIn(Query());
+  ASSERT_TRUE(chosen);
+  host_engine.RestoreHealthState(azookey::host::HealthState::SafeMode);
+  ASSERT_TRUE(host_engine.ApplyHealthEvent(azookey::host::HealthEvent::SafeModeCleared));
+
+  ASSERT_TRUE(Commit(*chosen));
+  EXPECT_TRUE(Patterns().empty());
+  EXPECT_TRUE(Row(kTyped));
+  EXPECT_FALSE(Row(kCorrected));
+}
+
+TEST_F(DispatcherTypoLearningTest, ChangingClientIdClearsTheCorrectionCache) {
+  const auto chosen = CorrectionIn(Query());
+  ASSERT_TRUE(chosen);
+  ipc::HandshakeRequest handshake;
+  handshake.tip_version = "test";
+  handshake.client_id = "replacement-client";
+  handshake.capabilities = {"secure_flag"};
+  const auto reply = Send(ipc::MessageType::Handshake, ipc::BuildHandshakeRequest(handshake));
+  ASSERT_TRUE(reply);
+  const auto parsed = ipc::ParseHandshakeResponse(reply->payload_json);
+  ASSERT_TRUE(parsed && parsed->accepted);
+
+  ASSERT_TRUE(Commit(*chosen));
+  EXPECT_TRUE(Patterns().empty());
+  EXPECT_TRUE(Row(kTyped));
+  EXPECT_FALSE(Row(kCorrected));
+}
+
+TEST_F(DispatcherTypoLearningTest, ReplacingTheTypoStoreClearsTheCorrectionCache) {
+  const auto chosen = CorrectionIn(Query());
+  ASSERT_TRUE(chosen);
+  host_engine.SetTypoStore(nullptr);
+  host_engine.SetTypoStore(&typo);
+
+  ASSERT_TRUE(Commit(*chosen));
+  EXPECT_TRUE(Patterns().empty());
+  EXPECT_TRUE(Row(kTyped));
+  EXPECT_FALSE(Row(kCorrected));
+}
+
+TEST_F(DispatcherTypoLearningTest, ResettingLearningClearsTheCorrectionCache) {
+  const auto chosen = CorrectionIn(Query());
+  ASSERT_TRUE(chosen);
+  const auto reply = Send(ipc::MessageType::ResetLearningStore, R"({"store":"learning"})");
+  ASSERT_TRUE(reply);
+  const auto parsed = ipc::ParseResetLearningStoreResponse(reply->payload_json);
+  ASSERT_TRUE(parsed && parsed->ok);
+
+  ASSERT_TRUE(Commit(*chosen));
+  EXPECT_TRUE(Patterns().empty());
+  EXPECT_TRUE(Row(kTyped));
+  EXPECT_FALSE(Row(kCorrected));
+}
+
+TEST_F(DispatcherTypoLearningTest, SecureBatchClearsTheCorrectionCache) {
+  const auto chosen = CorrectionIn(Query());
+  ASSERT_TRUE(chosen);
+  ipc::QueryBatchConversionRequest request;
+  request.reading = kTyped;
+  request.secure = true;
+  const auto reply =
+      Send(ipc::MessageType::QueryBatchConversion, ipc::BuildQueryBatchConversionRequest(request));
+  ASSERT_TRUE(reply);
+  const auto parsed = ipc::ParseQueryBatchConversionResponse(reply->payload_json);
+  ASSERT_TRUE(parsed && !parsed->canceled && !parsed->segments.empty());
+
+  ASSERT_TRUE(Commit(*chosen));
+  EXPECT_TRUE(Patterns().empty());
+  EXPECT_TRUE(Row(kTyped));
+  EXPECT_FALSE(Row(kCorrected));
+}
+
+TEST_F(DispatcherTypoLearningTest,
+       CorrectionCachesAreIsolatedAcrossConnectionsWithTheSameClientId) {
+  azookey::host::Dispatcher other(&host_engine, &scheduler, &user_dict, DefaultDispatcherConfig(),
+                                  &settings);
+  EnableEventPrivacy(other);
+  const auto chosen = CorrectionIn(Query());
+  ASSERT_TRUE(chosen);
+
+  ASSERT_TRUE(CommitOn(other, *chosen, "other-connection"));
+  EXPECT_TRUE(Patterns().empty());
+  EXPECT_TRUE(Row(kTyped));
+  EXPECT_FALSE(Row(kCorrected));
+
+  ASSERT_TRUE(Commit(*chosen));
+  const auto patterns = Patterns();
+  ASSERT_EQ(patterns.size(), 1u);
+  EXPECT_EQ(patterns.front().accept_count, 1u);
+  EXPECT_TRUE(Row(kCorrected));
 }
 
 TEST_F(DispatcherTypoLearningTest, TypoEventLogsContainOnlyKindAndCount) {

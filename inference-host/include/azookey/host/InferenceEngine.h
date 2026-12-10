@@ -569,7 +569,7 @@ class InferenceEngine {
 
   // The Dispatcher supplies the final response's words. The token invalidates
   // captures started before a privacy transition, disconnect or erasure.
-  uint64_t BeginTypoCapture(const Dispatcher* connection);
+  std::optional<uint64_t> BeginTypoCapture(const Dispatcher* connection);
   void PublishTypoWords(const Dispatcher* connection, uint64_t generation,
                         const std::string& reading, std::vector<CandidatesResult::TypoWord> words);
   void ClearTypoConnection(const Dispatcher* connection);

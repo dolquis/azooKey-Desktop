@@ -9895,9 +9895,10 @@ ProofreadCapture TextService::CaptureProofreadDocument(ITfContext* context) {
   AZOOKEY_ASSERT_UI_THREAD();
   ProofreadCapture capture;
   // DEV-1532 contract and the AI routes' gate: no text leaves a secure or
-  // no-learning context, nor one where external AI is not allowed (unknown
-  // input scope, unresolved app, a local-zenzai app profile), so it is not
-  // read at all. The Host detects with an external backend only.
+  // no-learning context, nor one where external AI is not allowed (scope read
+  // failure, unresolved app, a local-zenzai app profile), so it is not read at
+  // all. An absent scope property follows the shared AI gate. The Host detects
+  // with an external backend only.
   const auto privacy = ResolvePrivacy(context, true);
   capture.secure = privacy.secure;
   capture.learning_allowed = privacy.learning_allowed;

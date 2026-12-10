@@ -9654,8 +9654,9 @@ TextService::PrivacyDecision TextService::EvaluatePrivacy(ITfContext* context, b
   // Only the consent is missing while AI candidates stay allowed: a cleared
   // decision (the field, the app, secure) took external AI away for another cause.
   if (!evaluate_ai || !decision.ai.ai) decision.external_ai_needs_consent = false;
-  // An unresolved app or failed scope probe must never unlock development body logging.
-  decision.detailed_logging_allowed &= !decision.secure && app.resolved && gate.ai_allowed;
+  // Development body logging requires a scope that was actually read.
+  decision.detailed_logging_allowed &= !decision.secure && app.resolved && gate.ai_allowed &&
+                                       gate.scope.status == InputScopeProbeStatus::Read;
   decision.scope_status = gate.scope.status;
   decision.field = gate.scope.field;
   if (gate_out) *gate_out = std::move(gate);

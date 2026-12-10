@@ -15,6 +15,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -50,6 +51,7 @@
 
 namespace azookey::host {
 
+class Dispatcher;
 class TypoPatternIndex;
 
 // Removes candidates whose surface holds a Private Use Area character (U+E000..U+F8FF), the
@@ -77,6 +79,7 @@ void DropRepeatedUnitModelCandidates(std::vector<core::Candidate>& candidates,
 // reading that holds M63 English segments is converted.
 struct MixedConversionOptions {
   bool capture_exposure_features{};
+  bool capture_typo_words{};
   // Byte ranges of the reading that the English segments occupy (section 7).
   std::vector<std::pair<size_t, size_t>> english_ranges;
   // Section 10: the conversion ends by the earlier of this and the Zenzai budget.
@@ -397,7 +400,8 @@ class InferenceEngine {
   // the English channel only. false for a duplicate observation_id or when no
   // English store is set.
   bool CommitEnglishObservation(const std::string& raw_romaji, const std::string& surface,
-                                uint64_t now_epoch_sec, const std::string& observation_id = {});
+                                uint64_t now_epoch_sec, const std::string& observation_id = {},
+                                const Dispatcher* connection = nullptr);
   // M63-B (mixed-english-auto-conversion-spec sections 8.1 and 11): whether the
   // English channel holds a negative observation of lower_key. Never waits:
   // while a commit saves the channel, it answers as the last lookup or record
@@ -551,7 +555,26 @@ class InferenceEngine {
     // model converter or when the converter kept none.
     std::optional<ZenzaiDecodeStats> model_decode_stats;
     std::vector<ExposureFeature> exposure_features;
+    struct TypoWord {
+      std::string surface;
+      std::string reading;
+      core::CandidateSource source{};
+      std::string observed_pattern;
+      std::string intended_pattern;
+      std::string typo_type;
+      bool first{};
+    };
+    std::vector<TypoWord> typo_words;
   };
+
+  // The Dispatcher supplies the final response's words. The token invalidates
+  // captures started before a privacy transition, disconnect or erasure.
+  uint64_t BeginTypoCapture(const Dispatcher* connection);
+  void PublishTypoWords(const Dispatcher* connection, uint64_t generation,
+                        const std::string& reading, std::vector<CandidatesResult::TypoWord> words);
+  void ClearTypoConnection(const Dispatcher* connection);
+  void ClearTypoLearning();
+  void NoteUnlearnedTypoCommit(const Dispatcher* connection, const std::string& observation_id);
 
   std::optional<std::string> PublishExposure(
       uint64_t generation, std::string_view client_id, std::string_view context,
@@ -650,9 +673,13 @@ class InferenceEngine {
                          uint64_t now_epoch_sec, const std::string& observation_id = {},
                          const std::string& app_name = {}, const std::string& left_context = {},
                          const ipc::CommitObservationRequest* exposure = nullptr,
-                         const std::string* payload = nullptr, std::string_view client_id = {});
+                         const std::string* payload = nullptr, std::string_view client_id = {},
+                         const Dispatcher* connection = nullptr,
+                         const ipc::CommitObservationRequest* observation = nullptr,
+                         bool record_typo_patterns = true);
   bool CommitSegmentsObservation(const ipc::CommitSegmentsObservationRequest& request,
-                                 uint64_t now_epoch_sec);
+                                 uint64_t now_epoch_sec, const Dispatcher* connection = nullptr,
+                                 bool record_typo_patterns = true);
   // M35: records one observed (mistyped reading -> retyped reading) pair.
   // Saved by count and time like the learning store (section 12.8 and
   // user-learning-enhancement-spec section 3.1.1). Returns false when there is
@@ -670,7 +697,10 @@ class InferenceEngine {
                         const std::optional<std::string>& selected_surface, uint64_t now_epoch_sec,
                         const std::string& observation_id = {}, const std::string& app_name = {},
                         const std::string& left_context = {},
-                        const ipc::CommitCorrectionRequest* exposure = nullptr);
+                        const ipc::CommitCorrectionRequest* exposure = nullptr,
+                        const Dispatcher* connection = nullptr,
+                        const std::optional<std::string>& target_observation_id = {},
+                        bool record_typo_patterns = true);
   bool FlushLearningStore();
 
   // M49 learning data management (DEV-1190, learning-data-management-spec
@@ -683,7 +713,8 @@ class InferenceEngine {
                                        size_t offset, size_t limit);
   ForgetOutcome ForgetLearningEntry(LearningDataStore store, const std::string& id);
   // The TIP's Ctrl+Shift+Backspace: the kana pair, also removed from the M7 file.
-  ForgetOutcome ForgetLearningPair(const std::string& reading, const std::string& surface);
+  ForgetOutcome ForgetLearningPair(const std::string& reading, const std::string& surface,
+                                   const Dispatcher* connection = nullptr);
   LearningExportResult ExportLearningData(const std::vector<LearningDataStore>& selected,
                                           const std::filesystem::path& destination, bool encrypt,
                                           const BackupManifest& meta);
@@ -849,6 +880,49 @@ class InferenceEngine {
   void InvalidateExposuresLocked();
   void PruneExpiredExposuresLocked(std::chrono::steady_clock::time_point now);
   void LogExposureSkipped(std::string_view reason) const;
+  struct CachedTypoWords {
+    std::string typed_reading;
+    std::vector<CandidatesResult::TypoWord> words;
+    std::chrono::steady_clock::time_point expires;
+  };
+  struct CommittedTypoWord {
+    std::string typed_reading;
+    CandidatesResult::TypoWord word;
+    std::optional<int64_t> pattern_id;
+    bool correction_matched{};
+  };
+  struct TypoCommit {
+    std::string observation_id;
+    std::vector<CommittedTypoWord> words;
+    std::vector<int64_t> r1_patterns;
+  };
+  struct TypoConnectionState {
+    uint64_t generation{};
+    std::deque<CachedTypoWords> candidates;
+    TypoCommit current;
+    TypoCommit previous;
+  };
+  TypoCommit* BeginTypoCommitLocked(const Dispatcher* connection,
+                                    const std::string& observation_id);
+  std::string MatchTypoCommitLocked(const Dispatcher* connection, TypoCommit* commit,
+                                    const std::string& reading, const ipc::CandidateField& chosen,
+                                    const std::vector<ipc::CandidateField>& shown,
+                                    const std::string& context_hash, uint64_t now_epoch_sec,
+                                    bool record_patterns, bool& flush_patterns);
+  std::string MatchTypoCorrectionLocked(const Dispatcher* connection, const std::string& reading,
+                                        const std::string& surface, bool undo,
+                                        const std::optional<std::string>& target_observation_id,
+                                        const std::string& context_hash, uint64_t now_epoch_sec,
+                                        bool record_patterns, bool& flush_patterns);
+  std::optional<int64_t> RecordTypoPatternLocked(const CandidatesResult::TypoWord& word,
+                                                 const std::string& typed_reading,
+                                                 const std::string& context_hash,
+                                                 uint64_t now_epoch_sec,
+                                                 learning::TypoPatternOutcome outcome,
+                                                 bool record_patterns, bool& flush_patterns);
+  void ClearTypoLearningLocked();
+  void PruneExpiredTypoWordsLocked(std::chrono::steady_clock::time_point now);
+  std::optional<std::chrono::steady_clock::time_point> TypoWordsExpiryLocked() const;
   const char* RecordExposureLocked(const ipc::CommitObservationRequest& request,
                                    const std::string& payload, std::string_view client_id);
   const char* RecordExposureCorrectionLocked(const ipc::CommitCorrectionRequest& request);
@@ -876,7 +950,8 @@ class InferenceEngine {
   bool SaveLearningSnapshots(LearningSnapshots& snapshots);
   void PublishLearningSnapshotsLocked(LearningSnapshots& snapshots);
   ForgetOutcome ForgetPairSnapshot(learning::LearningStore& store, const std::string& reading,
-                                   const std::string& surface);
+                                   const std::string& surface,
+                                   std::optional<std::string_view> exposure_reading = {});
   bool ShouldFlushLearningStoreLocked(uint64_t now_epoch_sec) const;
   // Flushes reached while queries wait on state_mutex_ pass zero: they try once
   // and keep the store dirty. Shutdown and explicit flushes retry conflicts.
@@ -963,8 +1038,8 @@ class InferenceEngine {
   bool user_dictionary_enabled_{true};
   // Serializes TypoLearningStore, which keeps no lock of its own. The query
   // path holds it on its own, so the store's disk write does not stall queries
-  // that take state_mutex_ several times per request; only the learning data
-  // operations take it together with state_mutex_ (one std::scoped_lock).
+  // that take state_mutex_ several times per request. Writers that need both
+  // acquire them together and release the typo lock before ordinary learning I/O.
   // Nothing takes state_mutex_ while holding it.
   mutable std::mutex typo_store_mutex_;
   // Guarded by typo_store_mutex_: the batching of typo saves (count, burst
@@ -980,6 +1055,9 @@ class InferenceEngine {
   // Guarded by typo_store_mutex_; a query copies the pointer and reads the index after letting
   // the lock go.
   std::shared_ptr<const TypoPatternIndex> typo_pattern_index_;
+  // The memory-only reply cache and commit records are guarded by state_mutex_.
+  std::unordered_map<const Dispatcher*, TypoConnectionState> typo_connections_;
+  uint64_t next_typo_capture_generation_{};
   const learning::TypoLearningStore* typo_pattern_index_store_{nullptr};
   mutable std::mutex state_mutex_;
   mutable std::mutex converter_call_mutex_;

@@ -117,7 +117,8 @@ std::optional<size_t> PlaceTypoHypothesisWords(std::vector<core::Candidate>& can
                                                std::vector<TypoHypothesisWord> words,
                                                TypoCorrectionMode mode, double top1_strength,
                                                const TypoGuards& guards, size_t max_words,
-                                               bool suggestions_only) {
+                                               bool suggestions_only, bool* placed_lead) {
+  if (placed_lead) *placed_lead = false;
   if (max_words == 0 || words.empty() || (suggestions_only && candidates.empty()) ||
       (mode != TypoCorrectionMode::Rank && mode != TypoCorrectionMode::Aggressive))
     return std::nullopt;
@@ -150,6 +151,7 @@ std::optional<size_t> PlaceTypoHypothesisWords(std::vector<core::Candidate>& can
   }
 
   if (lead) {
+    if (placed_lead) *placed_lead = true;
     if (!candidates.empty()) lead->score = candidates.front().score;
     candidates.insert(candidates.begin(), std::move(*lead));
   }

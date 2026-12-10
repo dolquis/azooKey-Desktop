@@ -6,6 +6,7 @@
 #include <cmath>
 #include <format>
 #include <string_view>
+#include <unordered_map>
 
 #include "azookey/host/AnomalyDetector.h"
 #include "azookey/host/HealthStateMachine.h"
@@ -211,6 +212,19 @@ ipc::CandidateField ToField(const core::Candidate& c) {
   f.description = c.description;
   f.tag = static_cast<uint8_t>(c.tag);
   return f;
+}
+
+void FilterTypoWords(std::vector<InferenceEngine::CandidatesResult::TypoWord>& words,
+                     const std::vector<ipc::CandidateField>& candidates) {
+  const auto matches = [](const auto& word, const auto& candidate) {
+    return candidate.segments.empty() && candidate.surface == word.surface &&
+           candidate.reading == word.reading && candidate.source == SourceToWire(word.source);
+  };
+  std::erase_if(words, [&](const auto& word) {
+    return std::none_of(candidates.begin(), candidates.end(),
+                        [&](const auto& candidate) { return matches(word, candidate); });
+  });
+  for (auto& word : words) word.first = word.first && matches(word, candidates.front());
 }
 
 // docs/app-profile-spec.md section 3: an absent or unresolved app gets no
@@ -718,7 +732,10 @@ Dispatcher::Dispatcher(InferenceEngine* engine, RequestScheduler* scheduler,
   }
 }
 
-Dispatcher::~Dispatcher() { SetClientId({}); }
+Dispatcher::~Dispatcher() {
+  engine_->ClearTypoConnection(this);
+  SetClientId({});
+}
 
 std::optional<ipc::Envelope> Dispatcher::Dispatch(const ipc::Envelope& req) {
   if (req.type != ipc::MessageType::Handshake && RequiresAuthenticatedSession()) {
@@ -772,11 +789,15 @@ std::optional<ipc::Envelope> Dispatcher::Dispatch(const ipc::Envelope& req) {
       auto privacy =
           settings_store_ ? std::optional{settings_store_->LockPrivacyPolicy()} : std::nullopt;
       ipc::CommitObservationResponse response;
-      if (auto parsed = ipc::ParseCommitSegmentsObservationRequest(req.payload_json);
-          parsed &&
-          LearningAllowed(parsed->secure, parsed->learning_allowed, HostLearningBlocked(privacy))) {
-        engine_->CommitSegmentsObservation(*parsed, NowSec());
-        response.ok = true;
+      if (auto parsed = ipc::ParseCommitSegmentsObservationRequest(req.payload_json)) {
+        if (LearningAllowed(parsed->secure, parsed->learning_allowed,
+                            HostLearningBlocked(privacy))) {
+          engine_->CommitSegmentsObservation(*parsed, NowSec(), this,
+                                             !privacy || privacy->typo_learning);
+          response.ok = true;
+        } else {
+          engine_->NoteUnlearnedTypoCommit(this, parsed->observation_id);
+        }
       }
       return MakeResponse(req, ipc::BuildCommitObservationResponse(response));
     }
@@ -1137,6 +1158,7 @@ void Dispatcher::AddHomophoneNotes(std::vector<ipc::CandidateField>& candidates)
 void Dispatcher::SetClientId(std::string client_id) {
   if (client_id == client_id_) return;
 
+  engine_->ClearTypoConnection(this);
   if (!client_id_.empty()) {
     scheduler_->UnregisterClient(client_id_);
   }
@@ -1258,6 +1280,7 @@ std::optional<ipc::Envelope> Dispatcher::HandleQueryCandidates(const ipc::Envelo
     res.partial = false;
     return MakeResponse(req, ipc::BuildQueryCandidatesResponse(res));
   }
+  if (parsed->secure || !parsed->learning_allowed) engine_->ClearTypoConnection(this);
   const auto queue_start =
       runtime_logger_ && runtime_logger_->enabled() && ipc::IsValidTraceId(req.trace_id)
           ? std::optional{std::chrono::steady_clock::now()}
@@ -1276,11 +1299,15 @@ std::optional<ipc::Envelope> Dispatcher::HandleQueryCandidates(const ipc::Envelo
   const auto engine_config = engine_->config();
   const auto rewriters = engine_config.rewriters;
   std::optional<uint64_t> exposure_generation;
+  std::optional<uint64_t> typo_generation;
   bool nll_privacy_secure = false;
   if (!parsed->live && parsed->emoji_trigger.empty()) {
     const auto privacy =
         settings_store_ ? std::optional{settings_store_->LockPrivacyPolicy()} : std::nullopt;
     nll_privacy_secure = privacy && privacy->privacy_mode_secure;
+    if (!parsed->secure && parsed->learning_allowed && !nll_privacy_secure &&
+        !HostLearningBlocked(privacy))
+      typo_generation = engine_->BeginTypoCapture(this);
     if (parsed->remaining_reading.empty()) {
       exposure_generation = engine_->BeginExposureCapture(
           (!privacy || privacy->exposure_trace_enabled) &&
@@ -1291,6 +1318,7 @@ std::optional<ipc::Envelope> Dispatcher::HandleQueryCandidates(const ipc::Envelo
   }
   std::vector<core::Candidate> candidates;
   std::vector<InferenceEngine::ExposureFeature> exposure_features;
+  std::vector<InferenceEngine::CandidatesResult::TypoWord> typo_words;
   std::string corrected_reading;
   std::optional<core::MixedRomajiSegment> mixed_first;
   std::vector<ipc::CandidateField> mixed_front;
@@ -1367,6 +1395,7 @@ std::optional<ipc::Envelope> Dispatcher::HandleQueryCandidates(const ipc::Envelo
     plain.secure = parsed->secure;
     plain.nll_privacy_secure = nll_privacy_secure;
     plain.capture_exposure_features = exposure_generation.has_value();
+    plain.capture_typo_words = typo_generation.has_value();
     plain.typo_hypotheses_suggestions_only =
         profile_name && core::EqualAsciiAppName(*profile_name, "code");
     if (!parsed->secure) plain.raw_keys = parsed->raw_keys;
@@ -1385,6 +1414,7 @@ std::optional<ipc::Envelope> Dispatcher::HandleQueryCandidates(const ipc::Envelo
                                   : std::nullopt;
     candidates = std::move(queried.candidates);
     exposure_features = std::move(queried.exposure_features);
+    typo_words = std::move(queried.typo_words);
     corrected_reading = std::move(queried.corrected_reading);
     // Under auto_replace the conversion ran on the corrected reading, so the
     // rewriters have to key off the same reading or they would look up the
@@ -1500,6 +1530,13 @@ std::optional<ipc::Envelope> Dispatcher::HandleQueryCandidates(const ipc::Envelo
   AddHomophoneNotes(res.candidates);
   res.partial = false;
   res.corrected_reading = std::move(corrected_reading);
+  if (typo_generation) {
+    FilterTypoWords(typo_words, res.candidates);
+    const auto privacy =
+        settings_store_ ? std::optional{settings_store_->LockPrivacyPolicy()} : std::nullopt;
+    if ((!privacy || !privacy->privacy_mode_secure) && !HostLearningBlocked(privacy))
+      engine_->PublishTypoWords(this, *typo_generation, parsed->reading, std::move(typo_words));
+  }
   if (exposure_generation && !exposure_features.empty()) {
     std::vector<std::optional<std::array<float, 12>>> features(res.candidates.size());
     for (size_t i = 0; i < res.candidates.size(); ++i) {
@@ -1883,7 +1920,7 @@ std::optional<ipc::Envelope> Dispatcher::HandleForgetLearningEntry(const ipc::En
     return reply();
   }
   const auto outcome = parsed->id.empty()
-                           ? engine_->ForgetLearningPair(parsed->reading, parsed->surface)
+                           ? engine_->ForgetLearningPair(parsed->reading, parsed->surface, this)
                            : engine_->ForgetLearningEntry(*store, parsed->id);
   res.removed = outcome == InferenceEngine::ForgetOutcome::Forgotten;
   if (outcome == InferenceEngine::ForgetOutcome::SaveFailed) {
@@ -2197,6 +2234,14 @@ std::optional<ipc::Envelope> Dispatcher::HandleQueryBatchConversion(const ipc::E
     return MakeResponse(req, ipc::BuildQueryBatchConversionResponse(res));
   }
 
+  if (parsed->secure) engine_->ClearTypoConnection(this);
+  std::optional<uint64_t> typo_generation;
+  if (!parsed->secure) {
+    const auto privacy =
+        settings_store_ ? std::optional{settings_store_->LockPrivacyPolicy()} : std::nullopt;
+    if ((!privacy || !privacy->privacy_mode_secure) && !HostLearningBlocked(privacy))
+      typo_generation = engine_->BeginTypoCapture(this);
+  }
   const auto queue_start =
       runtime_logger_ && runtime_logger_->enabled() && ipc::IsValidTraceId(req.trace_id)
           ? std::optional{std::chrono::steady_clock::now()}
@@ -2215,6 +2260,7 @@ std::optional<ipc::Envelope> Dispatcher::HandleQueryBatchConversion(const ipc::E
   RequestCompletionGuard completion(scheduler_, client_id_, req.request_id);
 
   ipc::QueryBatchConversionResponse res;
+  std::vector<std::vector<InferenceEngine::CandidatesResult::TypoWord>> typo_words_by_segment;
   bool suppress_learning = false;
   if (parsed->mode == "ai-cleanup") {
     // Section 8.5.3 of host-availability-spec stops ai-cleanup in SafeMode by
@@ -2321,15 +2367,15 @@ std::optional<ipc::Envelope> Dispatcher::HandleQueryBatchConversion(const ipc::E
     MixedConversionOptions as_requested;
     as_requested.typo_correction = !parsed->secure;
     as_requested.secure = parsed->secure;
+    as_requested.capture_typo_words = typo_generation.has_value() && !suppress_learning;
     as_requested.nll_privacy_secure =
         settings_store_ && settings_store_->LockPrivacyPolicy().privacy_mode_secure;
     for (const auto& reading : chunks) {
       if (cancel->load(std::memory_order_acquire)) break;
-      auto candidates =
-          engine_
-              ->QueryCandidatesEx(reading, "", NowSec(), cancel.get(), parsed->max_candidates,
-                                  false, trace.context(), nullptr, &as_requested)
-              .candidates;
+      auto queried =
+          engine_->QueryCandidatesEx(reading, "", NowSec(), cancel.get(), parsed->max_candidates,
+                                     false, trace.context(), nullptr, &as_requested);
+      auto& candidates = queried.candidates;
       if (parsed->max_candidates > 0 && candidates.size() > parsed->max_candidates) {
         candidates.resize(parsed->max_candidates);
       }
@@ -2354,6 +2400,10 @@ std::optional<ipc::Envelope> Dispatcher::HandleQueryBatchConversion(const ipc::E
       // TIP settings snapshots differ. The surface still comes from neural.
       if (suppress_learning)
         for (auto& candidate : segment.candidates) candidate.source = "privacy-fallback";
+      if (typo_generation) {
+        FilterTypoWords(queried.typo_words, segment.candidates);
+        typo_words_by_segment.push_back(std::move(queried.typo_words));
+      }
       res.full_surface += segment.candidates.front().surface;
       res.segments.push_back(std::move(segment));
     }
@@ -2365,6 +2415,37 @@ std::optional<ipc::Envelope> Dispatcher::HandleQueryBatchConversion(const ipc::E
   // homophone-notes-spec section 4: each segment's list is one candidate list.
   for (auto& segment : res.segments) AddHomophoneNotes(segment.candidates);
   completion.Complete();
+  if (typo_generation && !res.canceled) {
+    const auto privacy =
+        settings_store_ ? std::optional{settings_store_->LockPrivacyPolicy()} : std::nullopt;
+    if ((!privacy || !privacy->privacy_mode_secure) && !HostLearningBlocked(privacy)) {
+      // AI output has a segment but no typo words. An empty reply for a reading
+      // supersedes any older candidates for that reading on this connection.
+      typo_words_by_segment.resize(res.segments.size());
+      std::unordered_map<std::string_view, size_t> first_segment_by_reading;
+      for (size_t i = 0; i < res.segments.size(); ++i) {
+        const auto [first, inserted] =
+            first_segment_by_reading.try_emplace(res.segments[i].reading, i);
+        if (inserted) continue;
+        auto& words = typo_words_by_segment[first->second];
+        for (auto& word : typo_words_by_segment[i]) {
+          const auto same = std::find_if(words.begin(), words.end(), [&](const auto& row) {
+            return row.surface == word.surface && row.reading == word.reading;
+          });
+          if (same == words.end()) {
+            words.push_back(std::move(word));
+          } else {
+            same->first = same->first || word.first;
+          }
+        }
+      }
+      for (size_t i = 0; i < res.segments.size(); ++i) {
+        if (first_segment_by_reading.at(res.segments[i].reading) != i) continue;
+        engine_->PublishTypoWords(this, *typo_generation, res.segments[i].reading,
+                                  std::move(typo_words_by_segment[i]));
+      }
+    }
+  }
   uint64_t candidate_count = 0;
   for (const auto& segment : res.segments) candidate_count += segment.candidates.size();
   trace.Finish(res.canceled ? core::EtwResult::Cancelled : core::EtwResult::Success,
@@ -2473,18 +2554,20 @@ std::optional<ipc::Envelope> Dispatcher::HandleCommitObservation(const ipc::Enve
     if (IsEnglishObservation(parsed->reading, parsed->chosen.tag)) {
       // M60 section 6.4: never the kana store, auto-word mining or the converter.
       engine_->CommitEnglishObservation(parsed->reading, parsed->chosen.surface, NowSec(),
-                                        parsed->observation_id);
+                                        parsed->observation_id, this);
     } else if (engine_->CommitObservation(
                    parsed->reading, parsed->chosen.surface, NowSec(), parsed->observation_id,
                    parsed->app ? parsed->app->process_name : std::string(), parsed->left_context,
                    !privacy || privacy->exposure_trace_enabled ? &*parsed : nullptr,
-                   &req.payload_json, client_id_)) {
+                   &req.payload_json, client_id_, this, &*parsed,
+                   !privacy || privacy->typo_learning)) {
       // M63-B (mixed-english-auto-conversion-spec section 11): the English the
       // composition was shown first, turned down.
       engine_->RecordRejectedEnglish(parsed->shown, parsed->chosen.surface, NowSec());
     }
     res.ok = true;
   } else {
+    if (parsed) engine_->NoteUnlearnedTypoCommit(this, parsed->observation_id);
     res.ok = false;
   }
   return MakeResponse(req, ipc::BuildCommitObservationResponse(res));
@@ -2502,7 +2585,8 @@ std::optional<ipc::Envelope> Dispatcher::HandleCommitCorrection(const ipc::Envel
     engine_->CommitCorrection(
         parsed->reading, parsed->rejected_surface, parsed->selected_surface, NowSec(),
         parsed->observation_id, parsed->app ? parsed->app->process_name : std::string(),
-        parsed->left_context, !privacy || privacy->exposure_trace_enabled ? &*parsed : nullptr);
+        parsed->left_context, !privacy || privacy->exposure_trace_enabled ? &*parsed : nullptr,
+        this, parsed->target_observation_id, !privacy || privacy->typo_learning);
     res.ok = true;
   }
   return MakeResponse(req, ipc::BuildCommitObservationResponse(res));
@@ -2675,20 +2759,21 @@ std::optional<ipc::Envelope> Dispatcher::HandleUpdateConfig(const ipc::Envelope&
   // engine config. Update both privacy gates before that return and release the
   // settings privacy lock before taking the engine's locks.
   bool privacy_secure;
-  bool exposure_learning_allowed;
+  bool host_learning_allowed;
   bool exposure_enabled;
   {
     const auto privacy = settings_store_->LockPrivacyPolicy();
     privacy_secure = privacy.privacy_mode_secure;
-    exposure_learning_allowed = !privacy.policy.secure && privacy.policy.learning_allowed;
+    host_learning_allowed = !privacy.policy.secure && privacy.policy.learning_allowed;
     exposure_enabled = privacy.exposure_trace_enabled;
   }
   engine_->SetTinyRerankerPrivacyMode(privacy_secure);
   engine_->SetTypoWritesSuspended(privacy_secure);
+  if (!host_learning_allowed) engine_->ClearTypoLearning();
   engine_->SetExposureTracePolicy(load_result.status == SettingsLoadStatus::Invalid
                                       ? engine_->config().exposure_trace_enabled
                                       : exposure_enabled,
-                                  exposure_learning_allowed);
+                                  host_learning_allowed);
   core::CrashReporting::SetConsent(load_result.settings.crash_report_consent == "local"
                                        ? core::CrashConsent::Local
                                        : core::CrashConsent::Off);

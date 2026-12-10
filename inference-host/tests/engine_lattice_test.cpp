@@ -478,7 +478,10 @@ TEST(EngineLattice, AFirstSegmentsCandidatesAreItsSurfacesBeforeTheRemainingRead
     EXPECT_EQ(first[i].surface.find("は"), std::string::npos) << first[i].surface;
   }
 
-  // Over 64 code points together: the first segment alone. Up to 64: still together.
+  // Up to 64 code points together: still together. Over 64: the first segment alone, which is
+  // searched without the alternative paths of section 3.5, so its candidates are those of the
+  // reading alone but for them. おきょう has no alternative path that its two paths do not
+  // already hold (AFirstSegmentSearchedAloneTakesNoAlternativePaths covers one that it has).
   const auto padded = [&](size_t total) {
     std::string padding;
     for (size_t i = 4 + 8; i < total; ++i) padding += "て";
@@ -685,6 +688,30 @@ TEST(EngineLattice, FewerThanEightPathsTakeNoAlternativePaths) {
   const auto lattice = LatticeCandidates(seven);
   EXPECT_EQ(lattice.size(), 7U) << ::testing::PrintToString(Describe(seven));
   for (const auto& candidate : lattice) EXPECT_EQ(candidate.score, 1.0) << candidate.surface;
+}
+
+// Section 3.5: a first segment searched alone because its reading and the remaining one exceed
+// 64 code points together takes no alternative paths, unlike the same reading without the
+// remaining one.
+TEST(EngineLattice, AFirstSegmentSearchedAloneTakesNoAlternativePaths) {
+  const LatticeDirectory directory("sudachi_lexicon", "lattice_core");
+  azookey::learning::AutoWordStore auto_words(directory.Path() / "auto_words.tsv",
+                                              &azookey::learning::test::Crypto());
+  ASSERT_NO_FATAL_FAILURE(ObserveTiedPaths(auto_words));
+  const auto engine = MakeEngine(NoLimitConfig(), directory.Path());
+  engine->SetAutoWordStore(&auto_words);
+
+  const auto whole = QueryFirstSegment(*engine, kTiedReading, "");
+  EXPECT_EQ(Ranked(whole), kTiedRanked) << ::testing::PrintToString(Describe(whole));
+  std::string remaining;
+  for (size_t i = 0; i < 60; ++i) remaining += "て";
+  const auto alone = QueryFirstSegment(*engine, kTiedReading, remaining);
+  const std::vector<std::pair<std::string, double>> searched = {
+      {"A天気", 1.0}, {"Bx", 1.0}, {"By", 1.0}, {"Bz", 1.0},
+      {"Cx", 1.0},    {"Cy", 1.0}, {"Cz", 1.0}, {"Dx", 1.0}};
+  EXPECT_EQ(Ranked(alone), searched) << ::testing::PrintToString(Describe(alone));
+  for (const auto& candidate : LatticeCandidates(alone))
+    EXPECT_EQ(candidate.reading, kTiedReading) << candidate.surface;
 }
 
 #if !AZOOKEY_WITH_LLAMA_CPP

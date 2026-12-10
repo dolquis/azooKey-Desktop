@@ -1,3 +1,4 @@
+#include <combaseapi.h>
 #include <gtest/gtest.h>
 
 #include <optional>
@@ -12,6 +13,7 @@ using namespace azookey::tsf::ime_switch;
 constexpr CLSID kOwn = {
     0x71ee04fa, 0xb35d, 0x4eb8, {0x87, 0xa1, 0x58, 0x2d, 0x44, 0xa9, 0xa5, 0x8c}};
 constexpr CLSID kOtherTip = {0x11111111, 0x2222, 0x3333, {1, 2, 3, 4, 5, 6, 7, 8}};
+constexpr wchar_t kMicrosoftJapaneseImeClsidString[] = L"{03B5835F-F03C-411B-9CE2-AA23E1171E36}";
 
 ProfileEntry Tip(const CLSID& clsid, bool enabled = true) {
   ProfileEntry entry;
@@ -52,6 +54,22 @@ class FakeApi final : public ProfileApi {
   int activate_calls{0};
   ProfileEntry activated;
 };
+
+TEST(ImeSwitchTest, MicrosoftImeClsidMatchesStringLiteral) {
+  CLSID microsoft_ime{};
+  ASSERT_EQ(CLSIDFromString(kMicrosoftJapaneseImeClsidString, &microsoft_ime), S_OK);
+  EXPECT_TRUE(IsEqualGUID(kMicrosoftJapaneseImeClsid, microsoft_ime));
+}
+
+TEST(ImeSwitchTest, PrefersMicrosoftImeRegardlessOfEnumerationOrder) {
+  CLSID microsoft_ime{};
+  ASSERT_EQ(CLSIDFromString(kMicrosoftJapaneseImeClsidString, &microsoft_ime), S_OK);
+  const auto microsoft_tip = Tip(microsoft_ime);
+  const auto other_tip = Tip(kOtherTip);
+
+  EXPECT_EQ(ChooseTarget({other_tip, microsoft_tip}, kOwn), std::optional<size_t>(1));
+  EXPECT_EQ(ChooseTarget({microsoft_tip, other_tip}, kOwn), std::optional<size_t>(0));
+}
 
 TEST(ImeSwitchTest, PrefersMicrosoftImeOverOtherTipsAndLayouts) {
   const std::vector<ProfileEntry> entries = {Layout(), Tip(kOwn), Tip(kOtherTip),

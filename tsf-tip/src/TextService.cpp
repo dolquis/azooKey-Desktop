@@ -5084,13 +5084,13 @@ STDMETHODIMP TextService::OnSetFocus(ITfDocumentMgr* pdimFocus, ITfDocumentMgr* 
       const auto thread_id = static_cast<uint64_t>(GetCurrentThreadId());
       try {
         if (secure_input_.load(std::memory_order_relaxed)) {
-          // No reason either: some of them tell how many keys were pending.
+          // Neither why the input moved nor whether it went back: those tell
+          // how many keys were pending.
           RuntimeLog(azookey::logging::RuntimeLogLevel::Info, "key_path_focus",
                      {{"had_active_context", had_active_context},
                       {"secure", true},
                       {"carried", carry_input},
                       {"focus", SafeLogText(std::string(focus))},
-                      {"returned", carried_input_returned_},
                       {"process_id", process_id},
                       {"thread_id", thread_id}});
         } else {

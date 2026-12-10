@@ -10878,8 +10878,8 @@ TEST(TsfTipKeyPathLogTest, FocusRecordsTheDocumentAndWhyTheInputMovedOrStayed) {
   }
 }
 
-// Secure, the switch records no reason: some of them tell how many keys were
-// pending.
+// Secure, the switch records neither why the input moved nor whether it went
+// back: those tell how many keys were pending.
 TEST(TsfTipKeyPathLogTest, SecureFocusRecordsNoCarryReason) {
   ScopedKeyPathLog log(/*keys=*/true);
   {
@@ -10897,6 +10897,7 @@ TEST(TsfTipKeyPathLogTest, SecureFocusRecordsNoCarryReason) {
   EXPECT_NE(records[0].find("\"secure\":true"), std::string::npos) << records[0];
   EXPECT_NE(records[0].find("\"focus\":"), std::string::npos) << records[0];
   EXPECT_EQ(records[0].find("\"carry\""), std::string::npos) << records[0];
+  EXPECT_EQ(records[0].find("\"returned\""), std::string::npos) << records[0];
   EXPECT_EQ(records[0].find("pending_"), std::string::npos) << records[0];
 }
 

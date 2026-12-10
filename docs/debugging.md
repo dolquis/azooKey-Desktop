@@ -261,7 +261,7 @@ TIP は環境変数を TIP の生成時に読むので、設定より前から�
     `shown_other` = 候補窓・予測窓・読みと違うライブ変換などを表示中、`origin_secure` = 旧入力欄自体が secure、
     `focused_drops` = 切替先が持ち越した入力を捨てる、`discard_refused` = 旧 document が同期の取り消しを
     受け付けなかった、`no_origin` = 持ち越し中の入力に戻り先が無い）。secure 中は出さない。
-  - `returned`: この切替で、持ち越し中の入力を元の document へ確定したか。
+  - `returned`: この切替で、持ち越し中の入力を元の document へ確定したか。secure 中は出さない。
   - `process_id`、`thread_id`: 切り替えを受けたプロセスとスレッド。tip ログは全プロセスが共有するので、
     `tip_created` の同じ値と突き合わせて、どのアプリの切替かを見分ける。
 - `event=key_path_context`: context の push / pop。

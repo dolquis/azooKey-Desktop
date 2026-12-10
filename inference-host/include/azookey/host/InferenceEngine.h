@@ -357,11 +357,10 @@ class InferenceEngine {
   // The store is the M55 v2 store (typo-correction-learning-spec section
   // 12.8), already loaded; the engine applies the writes suspension to it.
   void SetTypoStore(learning::TypoLearningStore* store);
-  // Section 12.12.2: while the Host's secure setting is on, the typo store
-  // neither learns nor saves what it learned; forgetting and resetting still
-  // write. The lift saves or schedules what waits. The caller passes the published
-  // privacy_mode_secure at startup and after every settings reload,
-  // including one that failed (which publishes secure).
+  // Section 12.12.2: suspend new observations and pattern events while the
+  // Host's secure setting is on. Pending data follows the regular flush schedule.
+  // The caller passes the published privacy_mode_secure at startup and after
+  // every settings reload, including one that failed (which publishes secure).
   void SetTypoWritesSuspended(bool suspended);
   void SetTinyRerankerPrivacyMode(bool secure);
   // The Host owns the trace store and keeps it alive through engine shutdown.
@@ -893,9 +892,8 @@ class InferenceEngine {
   // releases it during the V2 write. A null entry selects a full reset.
   learning::TypoForgetResult DeleteTypoV2(std::unique_lock<std::mutex> typo_lock,
                                           const LearningDataEntry* entry, uint64_t now_epoch_sec);
-  // Whether unsaved observations wait for a save that can still succeed:
-  // none while a deletion writes, writes are suspended, or the store is
-  // blocked. Expects typo_store_mutex_ held.
+  // Whether the typo store has unsaved data eligible for a flush. Returns false
+  // while a deletion writes or the store is blocked. Expects typo_store_mutex_ held.
   bool TypoSavePendingLocked() const;
   // DEV-2149 decision 7: the M55 pattern index of `store`, rebuilt from its Patterns() after an
   // invalidation or for another store. Whatever may change the store's patterns invalidates it

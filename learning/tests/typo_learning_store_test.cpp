@@ -670,15 +670,14 @@ TEST_F(TypoLearningStoreTest, RetentionLimitsApplyBeforeSaving) {
   EXPECT_EQ(store->Patterns().size(), 1u);
 }
 
-// Section 12.12.2: suspended writes refuse learning and saving, while
-// forgetting and resetting record no input and still write.
-TEST_F(TypoLearningStoreTest, SuspendedWritesRefuseLearningButNotDeletion) {
+// Section 12.12.2: suspension refuses new learning. Saving, forgetting and
+// resetting can still persist the content already in memory.
+TEST_F(TypoLearningStoreTest, SuspensionRefusesLearningButAllowsSavingAndDeletion) {
   MakeMigratedV2();
   auto store = MakeStore();
   ASSERT_EQ(store->Load(kNow).mode, TypoLearningMode::V2);
   // Learned before the suspension and not saved yet.
   ASSERT_TRUE(store->ObserveReadingPair("おはよお", "おはよう", kNow));
-  const auto v2_bytes = ReadBytes(EncryptedPathFor(paths_.v2_store));
   const auto backup_bytes = ReadBytes(EncryptedPathFor(paths_.v1_backup));
 
   store->SetWritesSuspended(true);
@@ -687,8 +686,10 @@ TEST_F(TypoLearningStoreTest, SuspendedWritesRefuseLearningButNotDeletion) {
                    ->RecordPatternEvent(PatternEvent("j_insert_after_u", "j_delete_after_u",
                                                      TypoPatternOutcome::Accept, kNow))
                    .has_value());
-  EXPECT_FALSE(store->Save(kNow + 1));
-  EXPECT_EQ(ReadBytes(EncryptedPathFor(paths_.v2_store)), v2_bytes);
+  ASSERT_TRUE(store->Save(kNow + 1));
+  const auto saved_while_suspended = DecryptedText(paths_.v2_store);
+  EXPECT_TRUE(Contains(saved_while_suspended, "おはよお"));
+  EXPECT_FALSE(Contains(saved_while_suspended, "きょうわ"));
   EXPECT_EQ(ReadBytes(EncryptedPathFor(paths_.v1_backup)), backup_bytes);
   EXPECT_FALSE(store->LookupReadingPair("きょうわ", 1, kNow).has_value());
   EXPECT_TRUE(store->Patterns().empty());
@@ -1193,17 +1194,18 @@ TEST_F(TypoLearningStoreTest, AnUnreadableBackupAloneIsReportedAsAnUnreadableV1S
   EXPECT_EQ(store->ForgetReadingPair("こんちには", "こんにちは", kNow), TypoForgetResult::Failed);
 }
 
-TEST_F(TypoLearningStoreTest, SuspendedWritesWhileReadingV1AsItIsRefuseLearningButNotDeletion) {
+TEST_F(TypoLearningStoreTest, V1FallbackSuspensionRefusesLearningButAllowsSavingAndDeletion) {
   WriteEncrypted(v1_, std::string(kHeader) + "こんちには\tこんにちは\t3 1700000000\n");
   crypto_.fail_encrypt = true;
   auto store = MakeStore();
   ASSERT_EQ(store->Load(kNow).mode, TypoLearningMode::V1Fallback);
   crypto_.fail_encrypt = false;
-  const auto v1_bytes = ReadBytes(EncryptedPathFor(v1_));
+  ASSERT_TRUE(store->ObserveReadingPair("おはよお", "おはよう", kNow));
+  ASSERT_FALSE(Contains(DecryptedText(v1_), "おはよお"));
   store->SetWritesSuspended(true);
   EXPECT_FALSE(store->ObserveReadingPair("こんちには", "こんにちは", kNow));
-  EXPECT_FALSE(store->Save(kNow));
-  EXPECT_EQ(ReadBytes(EncryptedPathFor(v1_)), v1_bytes);
+  ASSERT_TRUE(store->Save(kNow));
+  EXPECT_TRUE(Contains(DecryptedText(v1_), "おはよお"));
   EXPECT_EQ(store->LookupReadingPair("こんちには", 3, kNow), "こんにちは");
   EXPECT_FALSE(store->LookupReadingPair("こんちには", 4, kNow).has_value());
 

@@ -9,6 +9,7 @@ import hashlib
 import json
 import math
 from pathlib import Path
+import struct
 from typing import TypedDict
 import unicodedata
 
@@ -22,6 +23,44 @@ FEATURES = (
 )
 SHOWN_LIMIT = 9
 NEGATIVE_LIMIT = 8
+FLOAT32_MAX = 3.4028234663852886e38
+
+
+def _to_feature_float(value: float) -> float:
+    if abs(value) > FLOAT32_MAX:
+        return math.copysign(math.inf, value)
+    return struct.unpack("<f", struct.pack("<f", value))[0]
+
+
+def extract_features_v1(
+    surface: str,
+    *,
+    zenzai_avg_logprob: float | None = None,
+    dictionary_score: float | None = None,
+    user_frequency: float = 0.0,
+    recency_score: float = 0.0,
+    typo_confidence: float | None = None,
+    lattice_segment_count: int | None = None,
+    is_named_entity: bool = False,
+    is_user_dict: bool = False,
+    is_neologism: bool = False,
+    is_typo_corrected: bool = False,
+) -> list[float]:
+    """Mirror C++ ExtractFeaturesV1 for candidate surfaces decoded from UTF-8."""
+    return [
+        _to_feature_float(-10.0 if zenzai_avg_logprob is None else zenzai_avg_logprob),
+        _to_feature_float(0.0 if dictionary_score is None else dictionary_score),
+        _to_feature_float(user_frequency),
+        _to_feature_float(recency_score),
+        _to_feature_float(0.0 if typo_confidence is None else typo_confidence),
+        0.0,  # M48 tag boosts are applied after reranking.
+        _to_feature_float(len(surface)),
+        _to_feature_float(1 if lattice_segment_count is None else lattice_segment_count),
+        float(is_named_entity),
+        float(is_user_dict),
+        float(is_neologism),
+        float(is_typo_corrected),
+    ]
 
 
 def write_jsonl(path: Path, rows: Iterable[object]) -> None:
@@ -133,7 +172,7 @@ def build_exclusions(directory: Path) -> Exclusions:
 def feature_vector(value: object, surface: str | None = None) -> tuple[float, ...]:
     if not isinstance(value, list) or len(value) != len(FEATURES) or any(
         not isinstance(number, (int, float)) or isinstance(number, bool)
-        or abs(number) > 3.4028234663852886e38 or not math.isfinite(number) for number in value
+        or abs(number) > FLOAT32_MAX or not math.isfinite(number) for number in value
     ):
         raise TrainingError("expected 12 finite fp32 features")
     vector = tuple(float(number) for number in value)
@@ -258,14 +297,20 @@ def fixture_rows() -> Iterator[tuple[dict[str, object], dict[str, object]]]:
             surfaces = [good, "架空乙" if good == "架空甲" else "架空甲", "架空丙"]
             candidates = []
             for index, surface in enumerate(surfaces):
-                corrected = int((index + number) % 5 == 0)
-                features = [
-                    -10.0 if (index + number) % 7 == 0 else -0.4 - index - number * 0.02,
-                    0.8 - index * 0.2, number * 0.03, 0.5 / (1 + index),
-                    0.85 if corrected else 0.0, 0.0, len(surface), 1 + (number % 3),
-                    int(index == 0 and number % 2 == 0), int(index == 1 and number % 4 == 0),
-                    int(index == 2 and number % 3 == 0), corrected,
-                ]
+                corrected = (index + number) % 5 == 0
+                features = extract_features_v1(
+                    surface,
+                    zenzai_avg_logprob=None if (index + number) % 7 == 0 else -0.4 - index - number * 0.02,
+                    dictionary_score=0.8 - index * 0.2,
+                    user_frequency=number * 0.03,
+                    recency_score=0.5 / (1 + index),
+                    typo_confidence=0.85 if corrected else None,
+                    lattice_segment_count=1 + (number % 3),
+                    is_named_entity=index == 0 and number % 2 == 0,
+                    is_user_dict=index == 1 and number % 4 == 0,
+                    is_neologism=index == 2 and number % 3 == 0,
+                    is_typo_corrected=corrected,
+                )
                 candidates.append({"surface": surface, "features": features})
             if number % 2 == 0:
                 candidates.reverse()

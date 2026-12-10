@@ -8,7 +8,9 @@ from http.client import HTTPMessage
 import importlib.util
 import io
 import json
+import math
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
@@ -23,7 +25,10 @@ sys.path.insert(0, str(ROOT / "reranker" / "training"))
 
 from tiny_reranker import check_reproducibility, make_fixture, make_labels, prepare, publish
 from training_corpus import TrainingError, _HttpsOnly, fetch_asset, json_bytes, load_manifest
-from training_data import build_exclusions, feature_vector, fixture_rows, read_jsonl, synthesize, write_jsonl
+from training_data import (
+    FEATURES, build_exclusions, extract_features_v1, feature_vector, fixture_rows,
+    read_jsonl, synthesize, write_jsonl,
+)
 
 
 class TemporaryCase(unittest.TestCase):
@@ -133,7 +138,42 @@ class CorpusTests(TemporaryCase):
         self.assertEqual(rows[-1]["chosen"], "三ヶ月")
 
 
+class FeatureExtractionTests(unittest.TestCase):
+    def test_extract_features_v1_matches_cpp_golden(self) -> None:
+        golden = ROOT / "reranker" / "tests" / "features_v1_golden.json"
+        fixture = json.loads(golden.read_bytes())
+        self.assertEqual(list(FEATURES), fixture["feature_names"])
+        self.assertTrue(fixture["cases"])
+        for case in fixture["cases"]:
+            with self.subTest(case=case["name"]):
+                signals = {key: value for key, value in case.items() if key not in ("name", "expected")}
+                expected = list(struct.unpack("<12f", struct.pack("<12f", *case["expected"])))
+                self.assertEqual(extract_features_v1(**signals), expected)
+
+    def test_extract_features_v1_preserves_nonfinite_signals(self) -> None:
+        features = extract_features_v1(
+            "架空", zenzai_avg_logprob=math.nan, dictionary_score=sys.float_info.max,
+            user_frequency=-math.inf,
+        )
+        self.assertTrue(math.isnan(features[0]))
+        self.assertEqual(features[1:3], [math.inf, -math.inf])
+
+
 class SynthesisTests(TemporaryCase):
+    def test_fixture_uses_extractor_and_synthesizes(self) -> None:
+        extracted = [0.0] * len(FEATURES)
+        with patch("training_data.extract_features_v1", return_value=extracted) as extractor:
+            _, batch = next(fixture_rows())
+        self.assertEqual(extractor.call_count, 3)
+        for candidate in batch["candidates"]:
+            self.assertIs(candidate["features"], extracted)
+
+        queries, batches = zip(*fixture_rows())
+        labels, counts = synthesize(queries, batches, build_exclusions(self.m52))
+        self.assertEqual(counts["queries"], 60)
+        self.assertEqual(len(labels), 180)
+        self.assertEqual({row["split"] for row in labels}, {"train", "holdout"})
+
     def test_repository_eval_files_are_supported(self) -> None:
         manifest = build_exclusions(ROOT / "bench" / "data")
         self.assertGreater(len(manifest["keys"]), 0)

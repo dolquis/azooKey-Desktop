@@ -2,7 +2,7 @@
   SHARED CORE — Agent / Linear 運用規約（管制塔モデル）
   この「共有コア」は全リポジトリで同一内容をミラーする。
   個別 repo で直接編集しない。編集は origin（後述）で行い、各 repo へ伝播する。
-  version: 0.11  updated: 2026-12-03
+  version: 0.14  updated: 2026-12-06
   改訂履歴は origin の git log を正典とし、本ヘッダには追記しない。
   上書き型で日付を持たない器へ履歴を手書きすると、§7.2 が禁じている
   手書きキャッシュそのものになるためである。
@@ -24,7 +24,7 @@ Dev チーム配下の全プロジェクトで共通の、Linear 運用ルール
 
 - **Linear = 管制塔**: 状態・優先度・進捗・親子関係・依存・担当エージェント・「次に AI へ渡す Issue」のルーティング。
 - **GitHub = 正典(source of truth)**: 実装規約・ビルド/テスト手順・詳細仕様・ロードマップ、そして本運用規約。
-- **Repository docs**: `AGENTS.md` / `README.md` / `docs/*` / `ROADMAP`（または `WORKFLOW.md`）。
+- **Repository docs**: `AGENTS.md` / `README.md` / `docs/*` / `ROADMAP`（または `WORKFLOW.md`。repo に存在する場合）。
 
 原則: Linear に仕様を複製しない。詳細は GitHub 正典を参照する。
 
@@ -85,7 +85,8 @@ Issue には「次の AI 役割」を示す `agent:*` を 1 つ付ける。た�
 In Review が「PR レビュー待ち」「マージ済み検証メモ待ち」「人間ゲート待ち」を兼ねると、キューの内訳が Linear 単体では分からず、監査のたびに GitHub の open PR 実態と突合することになる（2026-08-31 監査では In Review 18 件のうち open PR を持つ課題は 1 件だった。DEV-923）。次のように使い分ける。
 
 - **In Review** は open な PR（Draft 含む）を持つ課題だけに使う。open PR が無い課題を In Review に置かない。
-- **Merged** は PR がマージ済みで、検証メモの記載と Done への明示遷移（§7.1.3）が済んでいない課題に使う。マージと同じ作業で検証メモを書く課題は、§7.1.3-5 の条件で Merged を省略してよい。
+- **Merged** は PR がマージ済みで、検証メモの記載と Done への明示遷移（§7.1.3）だけを待つ課題に限る。マージと同じ作業で検証メモを書く課題は、§7.1.3-5 の条件で Merged を省略してよい。
+- **PR マージ後に残作業や待ちがある課題** は Merged に置かない。自分で進められる残作業（受入条件の未達、後続の PR など）がある課題は In Progress に置く。分割していない外部待ち（人間の作業、第三者の返答など）がある課題は Todo / Backlog に戻し、止めている Issue を blockedBy に張る（人間ゲート課題を Todo に置くのと同じく、着手できないまま cycle 集計に乗せないためである）。止めている Issue が無い待ち（第三者の返答など）は、待っている理由と再開の条件をコメントに残す。分割済みの人間ゲート（`related` の別 Issue）が未完了でも、Merged に留める理由にはならない。分割後の設計 / 実装 Issue の Done 条件は PR マージと検証メモである（§7.1.2）。
 - **人間ゲート課題**（`gate:human-required` の人間専任 Issue）は PR を持たないため In Review / Merged に置かず、Todo のまま人間の着手を待つ。PR から参照するときは状態を動かさない `related to` を使う（§7.1.3-2）。キューは §10 の Needs Human Verification ビューが担う（started 系の状態に置くと、着手できないまま cycle 集計に乗り続ける）。
 - **`type:tracking`** は子 Issue の進行中は In Progress を維持する。子 PR のマージは束ねの完了ではないため、In Review / Merged に置かない。
 
@@ -96,14 +97,14 @@ Linear は cycle の終了時に未完了 Issue を次の cycle へ自動で繰�
 数値（件数・Project 数・持ち越し回数）は人間 lead が決め、cycle の実績で見直す。
 
 1. **投入は commitment として決める**。その週に状態が動く見込みのあるものだけを入れる。上限は 20 件。
-2. **同時 In Progress は 8 件まで**（`type:tracking` と `gate:human-required` を除く）。上限に達したら、新規着手より In Review / Merged の解消を先に行う。
+2. **同時 In Progress は 8 件まで**（`type:tracking` と `gate:human-required` を除く）。上限に達したら、新規着手より In Review / Merged の解消を先に行う。Merged に置くのは検証メモだけを待つ課題で、残作業や外部待ちのある課題の置き場は §3.1 に従う。
 3. **`type:tracking` を Cycle に入れない**。束ね Issue は 1 週間で閉じないため、scope と burndown の両方を歪める。追跡は Project とラベルで行い、Cycle には子の implementation Issue を入れる。
-4. **外部要因で止まっているものは Cycle から外す**。第三者の返答、他者のリリース、ベンダーの回答を待つ Issue は、こちらの帯域を消費しないまま未完了として積み上がる。
+4. **外部要因で止まっているものは Cycle から外す**。第三者の返答、他者のリリース、ベンダーの回答を待つ Issue は、こちらの帯域を消費しないまま未完了として積み上がる。そのうち PR がマージ済みの課題は Merged に残さず、Todo / Backlog に戻して blockedBy を張る（§3.1）。
 5. **人間ゲートは、その週に人間が処理すると決めたものだけ入れる**。`gate:human-required` は AI 側から動かせないため、入れっぱなしにすると滞留の芯になる。
 6. **`[Recurring] ... control tower audit`（§11）を Cycle に入れない**。週次トリガで回し、scope に数えない。
 7. **同時に進める Project は 3 つまで**。残りは Cycle の外に置き、Project の Status Update に止めている理由と再開条件を書く（§12）。
-8. **PR がマージされたら In Progress に留めない**。マージ → Merged（Merged state を持たない間は In Review）→ 検証メモ記載 → Done（§7.1.3。Merged を省略できる条件は §7.1.3-5）。`Refs` / `Part of` などの非クローズ参照でも、PR を開いたときの遷移（チームの workflow 設定による。Dev では In Review）は自動で起きる。マージ時の遷移は起きないため、Merged へは手で動かす。状態を動かさずに関連だけを示すには `related to` を使う。検出は `scripts/linear-audit.py`（§11）が持つ。
-9. **止めるときにアーカイブを使わない**。アーカイブした Issue は通常ビュー・Cycle・Project の集計から消えるため、状態の正典が Linear であるという前提が崩れる。取り下げは `Canceled`、続けるが今は動かさないものは Backlog へ戻し、いずれも理由をコメントに書く（team に停止用の状態を設けるならそれを使う）。未完了のままアーカイブされた Issue の検出は `scripts/linear-audit.py` が持つ。
+8. **PR がマージされたら In Progress に留めない**（§3.1 の残作業や外部待ちがある課題は、同節の置き場に置く）。マージ → Merged（Merged state を持たない間は In Review）→ 検証メモ記載 → Done（§7.1.3。Merged を省略できる条件は §7.1.3-5）。`Refs` / `Part of` などの非クローズ参照でも、PR を開いたときの遷移（チームの workflow 設定による。Dev では In Review）は自動で起きる。マージ時の遷移は起きないため、Merged へは手で動かす。状態を動かさずに関連だけを示すには `related to` を使う。検出は origin（`dolquis/agent-ops`）の `scripts/linear-audit.py`（§11）が持つ。
+9. **止めるときにアーカイブを使わない**。アーカイブした Issue は通常ビュー・Cycle・Project の集計から消えるため、状態の正典が Linear であるという前提が崩れる。取り下げは `Canceled`、続けるが今は動かさないものは Backlog へ戻し、いずれも理由をコメントに書く（team に停止用の状態を設けるならそれを使う）。未完了のままアーカイブされた Issue の検出は origin（`dolquis/agent-ops`）の `scripts/linear-audit.py` が持つ。
 10. **2 cycle 続けて持ち越された Issue は Cycle から外す**。外すのは取り下げではなく triage への差し戻しで、Project・Priority・ラベルは保持したまま Backlog / Todo に置く。繰り越し以外の出口が無いと、Cycle は commitment ではなく堆積物になる。
 11. **同じ所見が 2 回続けて出たら扱いを変える**。ラベル・メタデータ級は監査セッションがその場で直して記録する。構造・方針級は人間へ通知し、通知しないまま次回へ持ち越さない。監査が同じ指摘を書き足すだけの装置になると、検出はできても処置されない状態が固定する。
 
@@ -205,7 +206,7 @@ Codex Cloud を実行した場合は、追加で **Codex Run Record** を残す:
 - 可能なら関連 PR / GitHub Issue がリンクされている。
 - 必要な follow-up Issue が作成/リンクされている。
 - `gate:human-required` または旧 `type:human-gate` の Issue は人間確認が取れている。
-- repo 固有 Delta / `AGENTS.md` / `WORKFLOW.md` が追加ゲート（PR マージ、検証メモなど）を要求する場合、それを満たしている。
+- repo 固有 Delta / `AGENTS.md` / `WORKFLOW.md`（repo に存在する場合）が追加ゲート（PR マージ、検証メモなど）を要求する場合、それを満たしている。
 
 Done は「Linear 上で運用的に完了」を意味し、GitHub docs のリリース基準を置き換えない。
 
@@ -242,15 +243,19 @@ Done は「Linear 上で運用的に完了」を意味し、GitHub docs のリ�
 1. **連携設定（採用）**: チームの GitHub 連携で「PR マージ時の遷移先」を **Done ではなく Merged** にする（`Merged` は team `Dev` に作成済み。2026-09-01・DEV-924）。最終 Done は必ず人間 / Claude の明示操作とする。これにより設計 PR のマージは Merged で止まり、人間ゲートの取りこぼしが構造的に起きない。マージ済みの課題がレビュー待ちの課題と混ざらないため、In Review は「open PR あり」を保ち続ける（§3.1。この設定変更は人間 lead が Linear 側で行う）。**ただしマージ時の自動遷移が働くのはクローズ系リンク（`Fixes` / `Closes` / `Resolves`）で参照した課題に限る。** 非クローズ参照（`Refs` / `Part of` など）の課題は、PR を開いたときの遷移は自動で起きるが、マージ時には連携が動かさないため、-4 の手動処置が唯一の経路になる（2026-09-01 に PR 10 本をマージした際、`Part of` で参照された DEV-928 / DEV-929 が In Progress のまま残った）。
 2. **closing キーワードの使い分け**: 設計 PR は設計 Issue のみを `Fixes DEV-<design>` で閉じる。人間ゲート Issue は closing キーワードでも `Refs` / `Part of` でも参照せず、`related to DEV-<gate>` だけを使う。`Refs` / `Part of` は PR を開いた時点で Issue を In Review へ動かし、§3.1 に反するためである。PR の範囲外で見つけた follow-up の Issue も同じく `related to` で参照する。 GitHub ミラー Issue も同様に、人間ゲート / 検証メモ待ちの Issue では `Fixes #<N>`（マージで GitHub Issue をクローズ → Linear 同期で Done 化し Merged を迂回する）を避け、`Refs #<N>` 等の非クローズ参照にする（`#<N>` は GitHub Issue の参照で、Linear の状態は動かさない）。 PR が実装する Issue を `Refs` / `Part of` で参照した場合は、PR を開いたときの遷移は起きるが merge 自動遷移は止まる。自動 Done を防ぐのと引き換えに Merged への遷移も自動では起きないため、-4 で手動処置する。
 3. **分割の徹底**: §7.1.1 に該当する Issue は分割し、auto-close が人間ゲート Issue に当たらないようにする。
-4. **検証メモのフロー化**（§7.2 遷移時記録原則の適用例）: PR のマージを検知したセッション（マージを実行した人間から引き継いだエージェント・PR 監視エージェント・直後に該当 repo で作業するセッション）は、その場で検証メモ（確認したテスト名・CI ジョブ名を含む）を Issue にコメントし、`gate:human-required` が無ければ Done へ明示遷移する。**非クローズ参照の課題では Merged への遷移そのものも手動で行う**（-2 のとおり連携は動かさない）。自動遷移を前提にしない。遷移時にやることは §7 Done チェックリストに集約してある。検証メモを週次監査でまとめて書く運用は Merged の滞留を生む（DEV-662 で 18 件、DEV-925 で 11 件が一括処理になった）ため、監査での記入は取りこぼしの回収に限る。
+4. **検証メモのフロー化**（§7.2 遷移時記録原則の適用例）: PR のマージを検知したセッション（マージを実行した人間から引き継いだエージェント・PR 監視エージェント・直後に該当 repo で作業するセッション）は、その場で検証メモ（確認したテスト名・CI ジョブ名を含む）を Issue にコメントし、`gate:human-required` も §3.1 の残作業や外部待ちも無ければ Done へ明示遷移する。**非クローズ参照の課題では Merged への遷移そのものも手動で行う**（-2 のとおり連携は動かさない）。自動遷移を前提にしない。遷移時にやることは §7 Done チェックリストに集約してある。検証メモを週次監査でまとめて書く運用は Merged の滞留を生む（DEV-662 で 18 件、DEV-925 で 11 件が一括処理になった）ため、監査での記入は取りこぼしの回収に限る。
 5. **Merged を省略できる場合**: 次をすべて満たす Issue は、Merged で止めずに In Review から Done へ進めてよい（closing キーワードで参照し、連携が先に Merged へ動かした場合も同じ）。Merged は検証メモ待ちの滞留を見せる状態で、マージと同じ作業で検証メモを書けば滞留は生じないためである。`type:tracking` は §3.1 のとおり対象外とする。
    - Issue 自身にも子 Issue にも `gate:human-required`（旧 `type:human-gate` を含む）が無い。
    - 検証メモを、PR のマージと同じ作業で Issue にコメントする（-4 と同じ内容）。
    - 複数 PR で分担する Issue は、最後の PR のマージ時に限る。途中の PR のマージでは Done にしない。
 
-   1 つでも満たさない場合と、検証メモをその場で書けない場合は Merged を経由する。§7 の Done チェックリストは変わらない。関連 Issue の塊では Issue ごとに判定する。
+   1 つでも満たさない場合と、検証メモをその場で書けない場合は Merged を経由する（§3.1 の残作業や外部待ちがある課題は、同節の置き場に置く）。§7 の Done チェックリストは変わらない。関連 Issue の塊では Issue ごとに判定する。
+6. **親子の自動完了と stale の自動クローズ（Team Dev の設定）**: 設定の変更は人間 lead が Linear 側で行う（-1 と同じ）。Linear の公式ドキュメントによると、親子の自動完了は Git 連携が起こした状態変更にも適用される。
+   - **親の自動完了は ON**。子がすべて完了すると、親も Done になる。`type:tracking` は子がすべて完了した時点で自動で Done になる。子の進行中は In Progress に置く規約（§3.1）とは矛盾しない。
+   - **子の自動完了は OFF**。ON だと、親を Done にしたとき `gate:human-required` の子も検証メモなしで Done になり、-3 の「auto-close を人間ゲートに当てない」を迂回するためである（2026-12-06 に ON から OFF へ変更）。親を Done にしても未完了の子は残るので、子は個別に閉じる。
+   - **stale の自動クローズは ON**。6 か月更新が無い Issue を Canceled にする。active cycle や未完了の project に属す Issue は対象外。Backlog に長く置く Issue が対象になりうるので、残す Issue は更新するか、cycle または project に入れる。
 
-本節の遷移規約（PR マージ→Merged、Done は明示遷移）は、各 repo の `AGENTS.md` / `docs/GITHUB_LINEAR_MAPPING.md` / `docs/WORKFLOW.md` 等のライフサイクル要約より**優先**する。要約側が「PR マージ→Done」と記す場合は本節に読み替え、可能なら要約側も更新する。
+本節の遷移規約（PR マージ→Merged、Done は明示遷移）は、各 repo の `AGENTS.md` / `docs/GITHUB_LINEAR_MAPPING.md` / `docs/WORKFLOW.md`（後の 2 つは repo に存在する場合）等のライフサイクル要約より**優先**する。要約側が「PR マージ→Done」と記す場合は本節に読み替え、可能なら要約側も更新する。
 
 ---
 
@@ -320,7 +325,7 @@ GitHub docs remain canonical.
 - **Delegated to Codex**: delegate = Codex（暴発・実行中・実行済みの監査用。Candidate と必ず分離する）
 - **Needs Human Verification**: `gate:human-required`（+ not Done。旧 `type:human-gate` も読む）
 - **In Review**: status In Review（open PR のレビュー・マージ待ち。open PR の無い課題が現れたら §11 で再分類する）
-- **Merged / Needs Verification Memo**: status Merged（マージ済み・検証メモ待ち。滞留は検証メモ債務として §11 で点検する）
+- **Merged / Needs Verification Memo**: status Merged（マージ済みで検証メモだけを待つ。残作業や外部待ちのある課題の置き場は §3.1。滞留は検証メモ債務として §11 で点検する）
 - **Missing Metadata**: repo / area / agent ラベル欠落、または Migrated Issue の GitHub リンク欠落（移行期の旧 repo/area ラベルと `gate:human-required` / 旧 `type:human-gate` 人間専任タスクの `agent:*` 免除を考慮）
 
 Codex Candidate（`agent:codex-*` 候補）と Delegated to Codex（delegate 済み・実行）は絶対に混ぜない。`delegate = Codex` が見えたら必ずレビュー対象にする。

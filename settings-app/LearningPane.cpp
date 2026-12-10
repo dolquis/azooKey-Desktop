@@ -5,10 +5,12 @@
 // clang-format on
 
 #include <shobjidl_core.h>
+#include <winrt/Microsoft.UI.Interop.h>
 #include <winrt/Microsoft.UI.Text.h>
 #include <winrt/Microsoft.UI.Xaml.Automation.h>
 #include <winrt/Microsoft.UI.Xaml.Controls.Primitives.h>
 #include <winrt/Microsoft.UI.Xaml.Input.h>
+#include <winrt/Microsoft.Windows.Storage.Pickers.h>
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Storage.Pickers.h>
 #include <winrt/Windows.Storage.h>
@@ -865,11 +867,18 @@ winrt::fire_and_forget LearningPane::Export() {
       co_return;
     }
 
-    winrt::Windows::Storage::Pickers::FileSavePicker picker;
-    winrt::check_hresult(picker.as<IInitializeWithWindow>()->Initialize(host_.window_handle()));
+    // The Windows App SDK picker only returns the path. The Windows.Storage one creates an empty
+    // file there, which the Host refuses as an existing destination, and this app may not be
+    // allowed to remove it (Controlled Folder Access can block that in a protected folder).
+    // A name that is taken is not offered for replacement: the Host never overwrites a file and
+    // reports destination_exists (learning-data-management-spec section 5).
+    winrt::Microsoft::Windows::Storage::Pickers::FileSavePicker picker(
+        winrt::Microsoft::UI::GetWindowIdFromWindow(host_.window_handle()));
     picker.SuggestedFileName(L"azookey-backup");
     picker.FileTypeChoices().Insert(L"ZIP",
                                     winrt::single_threaded_vector<winrt::hstring>({L".zip"}));
+    picker.DefaultFileExtension(L".zip");
+    picker.ShowOverwritePrompt(false);
     const auto file = co_await picker.PickSaveFileAsync();
     if (!file) co_return;
     request.destination_path = winrt::to_string(file.Path());
@@ -879,16 +888,6 @@ winrt::fire_and_forget LearningPane::Export() {
       co_return;
     }
 
-    // The picker creates an empty placeholder, which the Host would refuse as an existing
-    // destination. It is removed only now, after the local checks and just before the request.
-    // Only an empty file is removed; a file with content is left for the Host to report as
-    // destination_exists, so nothing the user wrote is deleted here.
-    std::error_code ignored;
-    const std::filesystem::path chosen(file.Path().c_str());
-    if (std::filesystem::is_regular_file(chosen, ignored) &&
-        std::filesystem::file_size(chosen, ignored) == 0) {
-      std::filesystem::remove(chosen, ignored);
-    }
     SetBusy(true);
     co_await winrt::resume_background();
     const auto result = RequestExportLearningData(DefaultSettingsIpcOptions(), request);
@@ -904,7 +903,7 @@ winrt::fire_and_forget LearningPane::Export() {
     const auto& response = *result.response;
     if (response.status != "success") {
       ShowStatus(controls::InfoBarSeverity::Error, after.GetString(L"Learning_ProblemTitle"),
-                 Str(after, LearningErrorResource(response.error.value_or(""))));
+                 Str(after, ExportErrorResource(response.error.value_or(""))));
       co_return;
     }
     std::wstring summary(after.GetString(L"Learning_ExportDone"));

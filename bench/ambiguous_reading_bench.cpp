@@ -6,7 +6,8 @@
 //
 // DIR holds the bundled .azdic layers. Prints one line per romaji (the typed and
 // the other reading, each one's best model score, the reading the window
-// converts and its first candidates), then the window's time with one reading
+// converts, its first candidates, and the candidates of the reading not chosen
+// with their positions), then the window's time with one reading
 // (QueryCandidatesEx) and with two (QueryAmbiguousCandidatesEx).
 #include <algorithm>
 #include <chrono>
@@ -131,6 +132,17 @@ int main(int argc, char** argv) {
         std::cout << '/' << window.candidates.size() << " window=";
         for (size_t i = 0; i < window.candidates.size(); ++i)
           std::cout << (i ? "," : "") << window.candidates[i].surface;
+      } else if (!readings.empty()) {
+        // Without a switch, the other reading's candidates added to the window and where: its
+        // words, and its lattice paths when neither reading is a word (DEV-2366).
+        std::cout << " other_added=";
+        bool first_added = true;
+        for (size_t i = 0; i < window.candidates.size(); ++i) {
+          if (window.candidates[i].reading != readings.front()) continue;
+          std::cout << (first_added ? "" : ",") << window.candidates[i].surface << '@' << (i + 1);
+          first_added = false;
+        }
+        std::cout << '/' << window.candidates.size();
       }
       std::cout << '\n';
       if (readings.empty()) continue;

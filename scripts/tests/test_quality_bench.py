@@ -23,7 +23,8 @@ def result():
         "model_sha256": "", "backend": "cpu", "decode": "simple", "beam_width": 1,
         "n_best": 5, "max_new_tokens": 0, "prompt_template_version": 0,
         "thread_count": 1, "batch_size": 1, "typo_correction_mode": "off",
-        "learning_state": "empty", "dictionary_bundle_sha256": "none", "lattice": "off",
+        "learning_state": "empty", "typo_learning": "none", "typo_guards": "default",
+        "dictionary_bundle_sha256": "none", "lattice": "off",
         "lattice_with_model": "off", "nll": "off", "nll_breaker": "product",
         "first_clause_probe": "off", "eval_source": "bundled", "profile_sha256": "none",
         "category_filter": "all",
@@ -89,6 +90,22 @@ class QualityBenchTests(unittest.TestCase):
     def test_result_without_source_or_profile_is_bundled_without_profile(self):
         # Spec section 14.1: results kept before M74 are bundled-data runs without a profile.
         for key, other in (("eval_source", "personal"), ("profile_sha256", "a" * 64)):
+            with self.subTest(key=key):
+                current = result()
+                baseline = copy.deepcopy(current)
+                del baseline["config"][key]
+                self.write_baseline(baseline)
+                self.assertEqual(QUALITY.baseline_status(current, self.baseline)[0],
+                                 "compatible")
+                current["config"][key] = other
+                state, reason, _ = QUALITY.baseline_status(current, self.baseline)
+                self.assertEqual((state, reason), ("incompatible", f"config differs: {key}"))
+
+    def test_result_without_typo_learning_or_guards_is_empty_store_with_default_guards(self):
+        # Spec section 14.1: results kept before DEV-2233 ran on the empty typo store with the
+        # engine's own guards.
+        for key, other in (("typo_learning", "snapshot=sha256:" + "a" * 64 + ";accepts=3"),
+                           ("typo_guards", "min_count=3;ranking=0.7;top=0.95")):
             with self.subTest(key=key):
                 current = result()
                 baseline = copy.deepcopy(current)

@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -8,10 +9,10 @@
 #include <memory>
 #include <optional>
 #include <set>
-#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -829,9 +830,13 @@ int main(int argc, char** argv) {
     const auto now = static_cast<uint64_t>(
         std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()));
     std::optional<azookey::bench::TypoLearnedStore> learned;
+    std::string snapshot_sha256;
     if (quality_options.typo_snapshot) {
       try {
-        const auto snapshot = azookey::bench::ReadTypoSnapshot(typo_snapshot_path);
+        // One read: the recorded SHA names the very text that was parsed.
+        const auto text = ReadText(typo_snapshot_path);
+        snapshot_sha256 = azookey::learning::Sha256Hex(text);
+        const auto snapshot = azookey::bench::ParseTypoSnapshot(text);
         // The rows name cases of one evaluation file; another would split the cases wrongly.
         if (snapshot.eval_dataset_sha256 !=
             azookey::bench::EvaluationDatasetSha256(quality_options.eval_path)) {
@@ -849,8 +854,7 @@ int main(int argc, char** argv) {
       }
       quality_options.learning_state = learned->learning_state;
       quality_options.typo_learning =
-          "snapshot=sha256:" + azookey::learning::Sha256Hex(ReadText(typo_snapshot_path)) + ";" +
-          learned->description;
+          "snapshot=sha256:" + snapshot_sha256 + ";" + learned->description;
       quality_options.typo_learned_pattern_keys = learned->learned_pattern_keys;
       quality_options.typo_learned_case_ids = learned->learned_case_ids;
     }
@@ -879,11 +883,18 @@ int main(int argc, char** argv) {
   if (typo_min_confidence_top)
     engine_config.typo_min_confidence_for_top_candidate = *typo_min_confidence_top;
   if (typo_min_count || typo_min_confidence_ranking || typo_min_confidence_top) {
-    std::ostringstream guards;
-    guards << "min_count=" << engine_config.typo_min_count
-           << ";ranking=" << engine_config.typo_min_confidence_for_ranking
-           << ";top=" << engine_config.typo_min_confidence_for_top_candidate;
-    quality_options.typo_guards = guards.str();
+    // The shortest text that reads back as the same double, so two guards differ in the key
+    // exactly when they differ.
+    const auto exact = [](double value) {
+      char buffer[32];
+      const auto [end, error] = std::to_chars(buffer, buffer + sizeof(buffer), value);
+      if (error != std::errc{}) throw std::runtime_error("cannot format a typo guard");
+      return std::string(buffer, end);
+    };
+    quality_options.typo_guards =
+        "min_count=" + std::to_string(engine_config.typo_min_count) +
+        ";ranking=" + exact(engine_config.typo_min_confidence_for_ranking) +
+        ";top=" + exact(engine_config.typo_min_confidence_for_top_candidate);
   }
   engine_config.backend = quality_options.backend == "cuda" ? azookey::host::BackendKind::Cuda
                                                             : azookey::host::BackendKind::Cpu;

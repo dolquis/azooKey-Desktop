@@ -23,6 +23,7 @@
 #include "azookey/host/InferenceEngine.h"
 #include "azookey/ipc/Json.h"
 #include "azookey/learning/AutoWordStore.h"
+#include "azookey/learning/LearningStore.h"
 #include "azookey/logging/RuntimeLogger.h"
 
 namespace engine_lattice_test {
@@ -84,9 +85,10 @@ EngineConfig NoLimitConfig(bool lattice = true) {
 
 std::unique_ptr<InferenceEngine> MakeEngine(const EngineConfig& config,
                                             const std::filesystem::path& directory,
-                                            bool expect_lattice = true) {
+                                            bool expect_lattice = true,
+                                            azookey::learning::LearningStore* store = nullptr) {
   auto engine = std::make_unique<InferenceEngine>(
-      std::make_unique<azookey::core::SimpleConverter>(), nullptr, config);
+      std::make_unique<azookey::core::SimpleConverter>(), store, config);
   const auto results = engine->LoadBundledDictionaryLayers(directory);
   EXPECT_EQ(results.size(), config.lattice.enabled ? 5U : 4U);
   if (config.lattice.enabled) {
@@ -358,9 +360,9 @@ TEST(EngineLattice, NaibugenninnShowsTheOtherReadingsSentenceAfterTheTypedOnes) 
   EXPECT_LE(PathsOf(window.candidates, "ないぶげんいん").size(),
             InferenceEngine::kAmbiguousReadingLatticePaths);
 
-  // genninn: げんいん is the word 原因, which follows (DEV-2101). That a word keeps the paths out
-  // is checked with てんき in AnotherReadingGetsItsFirstPathsOnlyWhenNeitherReadingIsAWord: here
-  // the confirmed 原因 takes in its own path.
+  // genninn: げんいん is a word, the confirmed auto-word 原因, so it is converted without the
+  // lattice (DEV-2101) and 原因 follows as its word. That a word keeps the paths out is checked
+  // with てんき in AnotherReadingGetsItsFirstPathsOnlyWhenNeitherReadingIsAWord.
   const auto word_readings = azookey::core::RomajiKanaConverter::AmbiguousReadings("genninn", 1);
   ASSERT_EQ(word_readings, (std::vector<std::string>{"げんにん", "げんいん"}));
   const auto words =
@@ -368,6 +370,45 @@ TEST(EngineLattice, NaibugenninnShowsTheOtherReadingsSentenceAfterTheTypedOnes) 
   EXPECT_TRUE(std::any_of(words.candidates.begin(), words.candidates.end(), [](const Candidate& c) {
     return c.reading == "げんいん" && c.surface == "原因";
   })) << ::testing::PrintToString(Describe(words.candidates));
+}
+
+// DEV-1773 after DEV-2366, without a model: 内部原因 committed once from naibugenninn's window
+// (under its own reading, as the TIP reports a window pick) leads the window, ahead of
+// ないぶげんにん's candidates, which all stay.
+TEST(EngineLattice, ASentenceOfTheOtherReadingCommittedOnceLeadsTheWindow) {
+  const LatticeDirectory directory("sudachi_lexicon", "lattice_core");
+  azookey::learning::AutoWordStore auto_words(directory.Path() / "auto_words.tsv",
+                                              &azookey::learning::test::Crypto());
+  ASSERT_TRUE(auto_words.Observe("内部", "ないぶ", kNow, 1, true));
+  ASSERT_TRUE(auto_words.Observe("原因", "げんいん", kNow, 1, true));
+  azookey::learning::LearningStore store(directory.Path() / "learning.tsv",
+                                         &azookey::learning::test::Crypto());
+  const auto engine = MakeEngine(NoLimitConfig(), directory.Path(), true, &store);
+  engine->SetAutoWordStore(&auto_words);
+
+  const std::string typed_reading = "ないぶげんにん";
+  const std::string other_reading = "ないぶげんいん";
+  const auto is_sentence = [&](const Candidate& c) {
+    return c.surface == "内部原因" && c.reading == other_reading;
+  };
+  const auto before =
+      engine->QueryAmbiguousCandidatesEx(typed_reading, {other_reading}, "", kNow, nullptr);
+  ASSERT_FALSE(before.candidates.empty());
+  ASSERT_FALSE(is_sentence(before.candidates.front()));
+  ASSERT_TRUE(std::any_of(before.candidates.begin(), before.candidates.end(), is_sentence))
+      << ::testing::PrintToString(Describe(before.candidates));
+
+  ASSERT_TRUE(engine->CommitObservation(other_reading, "内部原因", kNow + 1));
+  const auto typed = engine->QueryCandidates(typed_reading, "", kNow + 2);
+  const auto learned =
+      engine->QueryAmbiguousCandidatesEx(typed_reading, {other_reading}, "", kNow + 2, nullptr);
+  EXPECT_TRUE(learned.corrected_reading.empty());
+  ASSERT_GT(learned.candidates.size(), typed.size())
+      << ::testing::PrintToString(Describe(learned.candidates));
+  EXPECT_TRUE(is_sentence(learned.candidates.front()))
+      << ::testing::PrintToString(Describe(learned.candidates));
+  for (size_t i = 0; i < typed.size(); ++i)
+    EXPECT_EQ(learned.candidates[i + 1].surface, typed[i].surface) << i;
 }
 
 TEST(EngineLattice, TheRequestsOwnDeadlineBoundsTheLattice) {
@@ -639,9 +680,10 @@ TEST(EngineLattice, ModelFallbacksGetTheLatticeAndAnsweredRequestsDoNot) {
   std::filesystem::remove(model, ec);
 }
 
-// DEV-2366 with a model: another reading the model fell back on (the mock generates nothing for
-// きょうはいいてんき: zenzai-degraded) gets its first stage 1 paths after the typed reading's
-// candidates, as without a model.
+// DEV-2366 with a model: the model answers the typed reading (にほんご) and falls back on the other
+// one (the mock generates nothing for きょうは: zenzai-degraded). With no model score for the
+// other reading the two are not compared, and the other reading, neither being a word, gets its
+// first stage 1 paths after the typed reading's candidates, as without a model.
 TEST(EngineLattice, AnotherReadingTheModelFellBackOnGetsItsFirstPaths) {
   const auto model = UniqueTempPath("azookey_engine_lattice_other_reading", ".gguf");
   {
@@ -655,9 +697,18 @@ TEST(EngineLattice, AnotherReadingTheModelFellBackOnGetsItsFirstPaths) {
   ASSERT_TRUE(engine->LoadModelWithResult(options).ok);
   engine->SetLatticeFallbackBudgetForTests(std::chrono::hours(1));
 
-  const std::string other = "きょうはいいてんき";
-  const auto typed = engine->QueryCandidates(kSentence, "", kNow);
-  const auto window = engine->QueryAmbiguousCandidatesEx(kSentence, {other}, "", kNow, nullptr);
+  const std::string typed_reading = "にほんご";
+  const std::string other = "きょうは";
+  const auto from_model = [](const Candidate& c) { return c.source == CandidateSource::Model; };
+  const auto typed = engine->QueryCandidates(typed_reading, "", kNow);
+  ASSERT_TRUE(std::any_of(typed.begin(), typed.end(), from_model))
+      << ::testing::PrintToString(Describe(typed));
+  const auto fell_back = engine->QueryCandidates(other, "", kNow);
+  ASSERT_TRUE(std::none_of(fell_back.begin(), fell_back.end(), from_model));
+  ASSERT_TRUE(std::any_of(fell_back.begin(), fell_back.end(), [](const Candidate& c) {
+    return c.debug_info.find("zenzai-degraded") != std::string::npos;
+  })) << ::testing::PrintToString(Describe(fell_back));
+  const auto window = engine->QueryAmbiguousCandidatesEx(typed_reading, {other}, "", kNow, nullptr);
   EXPECT_TRUE(window.corrected_reading.empty());
   ASSERT_GE(window.candidates.size(), typed.size());
   for (size_t i = 0; i < typed.size(); ++i)

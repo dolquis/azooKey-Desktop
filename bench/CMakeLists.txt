@@ -232,6 +232,15 @@ if(AZOOKEY_BUILD_TESTS)
                      "-DDECODE_STATS_PATH=${CMAKE_CURRENT_BINARY_DIR}/conversion-quality-decode-stats.jsonl"
                      -P "${CMAKE_CURRENT_SOURCE_DIR}/AssertDecodeStatsOutput.cmake")
     set_tests_properties(azookey_conversion_quality_decode_stats PROPERTIES TIMEOUT 10)
+    # DEV-2233: a learned typo snapshot of other evaluation data, or a missing one, exits 2.
+    add_test(NAME azookey_conversion_quality_typo_snapshot_rejected
+             COMMAND "${CMAKE_COMMAND}"
+                     "-DBENCH_EXE=$<TARGET_FILE:azookey_bench>"
+                     "-DEVAL_DATA=${CMAKE_CURRENT_SOURCE_DIR}/data/conversion_quality_smoke.jsonl"
+                     "-DSNAPSHOT=${CMAKE_CURRENT_SOURCE_DIR}/data/typo_learned_snapshot.jsonl"
+                     "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/typo-snapshot-rejected"
+                     -P "${CMAKE_CURRENT_SOURCE_DIR}/AssertTypoSnapshotRejected.cmake")
+    set_tests_properties(azookey_conversion_quality_typo_snapshot_rejected PROPERTIES TIMEOUT 10)
     # --dict-dir reads the dictbuild fixture; --lattice on and off run on the same dictionaries.
     add_dependencies(azookey_bench dictionary_fixtures)
     add_test(NAME azookey_conversion_quality_dict_dir

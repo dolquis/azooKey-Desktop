@@ -223,6 +223,8 @@ TEST(TypoLearnedSnapshotTest, RecordedStoreHoldsThePlannedCountsAndConfidence) {
     }
     return confidence;
   };
+  // Two accepts stay under minConfidenceForRanking 0.70 (typo spec section 12.16).
+  EXPECT_NEAR(confidence_after(2, 0, 0), 0.690, 0.001);
   EXPECT_NEAR(confidence_after(3, 0, 0), 0.741, 0.001);
   EXPECT_NEAR(confidence_after(3, 0, 60), 0.679, 0.001);
   EXPECT_NEAR(confidence_after(8, 0, 0), 0.909, 0.001);

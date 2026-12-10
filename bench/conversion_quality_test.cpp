@@ -576,8 +576,87 @@ TEST(ConversionQualityTest, LearnedTypoStoreWritesSnapshotsAndSplitsTypoCases) {
   options.typo_mode = "suggest";
   EXPECT_FALSE(RunConversionQualityEvaluation(options, query, &error));
   EXPECT_EQ(error,
-            "--typo-snapshot and --typo-snapshot-build require --typo-mode rank or aggressive");
+            "--typo-snapshot, --typo-snapshot-build and --typo-min-* require --eval and "
+            "--typo-mode rank or aggressive");
 #endif
+}
+
+TEST(ConversionQualityTest, ValidatesTheLearnedTypoStoreOptions) {
+  ConversionQualityOptions options;
+  options.eval_path = "typo_eval.jsonl";
+  options.typo_mode = "rank";
+  const auto rejects = [](const ConversionQualityOptions& candidate, bool personal_eval,
+                          const std::string& message) {
+    try {
+      ValidateTypoLearningOptions(candidate, personal_eval);
+      ADD_FAILURE() << "accepted: " << message;
+    } catch (const std::invalid_argument& ex) {
+      EXPECT_EQ(std::string(ex.what()), message);
+    }
+  };
+  const std::string needs_rank =
+      "--typo-snapshot, --typo-snapshot-build and --typo-min-* require --eval and "
+      "--typo-mode rank or aggressive";
+
+  // The empty store with no option, and a learned store in rank or aggressive, pass.
+  EXPECT_NO_THROW(ValidateTypoLearningOptions(options, false));
+  auto learned = options;
+  learned.typo_snapshot = true;
+  learned.typo_learn_given = true;
+  EXPECT_NO_THROW(ValidateTypoLearningOptions(learned, false));
+  learned.typo_mode = "aggressive";
+  EXPECT_NO_THROW(ValidateTypoLearningOptions(learned, false));
+
+  // --typo-learn-* without a snapshot.
+  auto learn_only = options;
+  learn_only.typo_learn_given = true;
+  rejects(learn_only, false, "--typo-learn-* require --typo-snapshot");
+
+  // A snapshot, a build or a guard override outside rank and aggressive, without --eval, or
+  // with --personal-eval.
+  auto guards = options;
+  guards.typo_guard_override = true;
+  guards.typo_min_confidence_for_ranking = 0.7;
+  guards.typo_min_confidence_for_top_candidate = 0.9;
+  EXPECT_NO_THROW(ValidateTypoLearningOptions(guards, false));
+  auto build = options;
+  build.typo_snapshot_build_path = "snapshot.jsonl";
+  EXPECT_NO_THROW(ValidateTypoLearningOptions(build, false));
+  for (const auto& candidate : {learned, guards, build}) {
+    for (const std::string mode : {"off", "suggest"}) {
+      auto other_mode = candidate;
+      other_mode.typo_mode = mode;
+      rejects(other_mode, false, needs_rank);
+    }
+    auto no_eval = candidate;
+    no_eval.eval_path.clear();
+    rejects(no_eval, false, needs_rank);
+    rejects(candidate, true, needs_rank);
+  }
+
+  // A snapshot and a build at once.
+  auto both = learned;
+  both.typo_snapshot_build_path = "snapshot.jsonl";
+  rejects(both, false, "--typo-snapshot-build runs on the empty store");
+
+  // The confidence thresholds keep 0 < ranking < top <= 1.
+  const std::string order =
+      "--typo-min-confidence-ranking and --typo-min-confidence-top must keep "
+      "0 < ranking < top <= 1";
+  for (const auto& [ranking, top] :
+       {std::pair{0.9, 0.9}, std::pair{0.95, 0.9}, std::pair{0.0, 0.9}, std::pair{0.7, 1.01}}) {
+    auto bad = guards;
+    bad.typo_min_confidence_for_ranking = ranking;
+    bad.typo_min_confidence_for_top_candidate = top;
+    rejects(bad, false, order);
+  }
+  auto edge = guards;
+  edge.typo_min_confidence_for_top_candidate = 1.0;
+  EXPECT_NO_THROW(ValidateTypoLearningOptions(edge, false));
+  // The thresholds are read only with an override.
+  auto unread = options;
+  unread.typo_min_confidence_for_ranking = 0.95;
+  EXPECT_NO_THROW(ValidateTypoLearningOptions(unread, false));
 }
 
 }  // namespace

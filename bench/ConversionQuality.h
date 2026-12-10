@@ -73,6 +73,13 @@ struct ConversionQualityOptions {
   // --typo-snapshot-build: the snapshot this empty-store run writes, and its reference time.
   std::filesystem::path typo_snapshot_build_path;
   uint64_t typo_snapshot_reference_epoch_sec{};
+  // What ValidateTypoLearningOptions checks: whether any --typo-learn-* was given, and whether
+  // --typo-min-* overrode the section 12.11 thresholds, with the two confidence thresholds the
+  // engine then uses (the override, or the engine default for the one not given).
+  bool typo_learn_given{false};
+  bool typo_guard_override{false};
+  double typo_min_confidence_for_ranking{};
+  double typo_min_confidence_for_top_candidate{};
   // The personal bench writes --per-case only when the user allowed it (spec section 15.7).
   bool include_personal_text{false};
   size_t beam_width{1};
@@ -179,6 +186,10 @@ std::string DictionaryBundleSha256(const std::filesystem::path& directory);
 bool ContainsKatakana(const std::string& text);
 // The floor(fraction x (n - 1))-th of the n sorted values, 0 when empty (spec section 8).
 double LatencyPercentile(std::vector<double> values, double fraction);
+
+// Spec section 7: throws std::invalid_argument when the learned typo store options do not fit the
+// run. The bench calls it before it starts the engine; both evaluations call it again.
+void ValidateTypoLearningOptions(const ConversionQualityOptions& options, bool personal_eval);
 
 bool RunConversionQualityEvaluation(const ConversionQualityOptions& options,
                                     const CandidateQuery& query, std::string* error);

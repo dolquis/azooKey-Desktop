@@ -604,7 +604,7 @@ size_t AcceptedRank(const std::vector<core::Candidate>& candidates, const Evalua
   return 0;
 }
 
-void ValidateRunOptions(const ConversionQualityOptions& options) {
+void ValidateRunOptions(const ConversionQualityOptions& options, bool personal_eval) {
   if (options.iterations == 0) throw std::invalid_argument("--iterations must be greater than 0");
   if (options.n_best == 0 || options.n_best > kConversionQualityCandidateLimit) {
     throw std::invalid_argument("n_best must be between 1 and 5");
@@ -614,16 +614,7 @@ void ValidateRunOptions(const ConversionQualityOptions& options) {
       options.typo_mode != "aggressive") {
     throw std::invalid_argument("--typo-mode must be off, suggest, rank or aggressive");
   }
-  // Only rank and aggressive read the patterns (typo-correction-learning-spec section 12.11).
-  const bool hypotheses = options.typo_mode == "rank" || options.typo_mode == "aggressive";
-  if ((options.typo_snapshot || !options.typo_snapshot_build_path.empty()) && !hypotheses) {
-    throw std::invalid_argument(
-        "--typo-snapshot and --typo-snapshot-build require --typo-mode "
-        "rank or aggressive");
-  }
-  if (options.typo_snapshot && !options.typo_snapshot_build_path.empty()) {
-    throw std::invalid_argument("--typo-snapshot-build runs on the empty store");
-  }
+  ValidateTypoLearningOptions(options, personal_eval);
 }
 
 // Queries the case options.iterations times, keeping the last candidates and the median latency.
@@ -931,13 +922,40 @@ CandidateMatchMetrics EvaluateCandidateMatch(const std::string& top1, const std:
   return result;
 }
 
+void ValidateTypoLearningOptions(const ConversionQualityOptions& options, bool personal_eval) {
+  if (options.typo_learn_given && !options.typo_snapshot) {
+    throw std::invalid_argument("--typo-learn-* require --typo-snapshot");
+  }
+  // Only rank and aggressive read the patterns (typo-correction-learning-spec section 12.11),
+  // and a personal run has no typo cases to learn from.
+  const bool hypotheses = options.typo_mode == "rank" || options.typo_mode == "aggressive";
+  if ((options.typo_snapshot || !options.typo_snapshot_build_path.empty() ||
+       options.typo_guard_override) &&
+      (personal_eval || options.eval_path.empty() || !hypotheses)) {
+    throw std::invalid_argument(
+        "--typo-snapshot, --typo-snapshot-build and --typo-min-* require --eval and "
+        "--typo-mode rank or aggressive");
+  }
+  if (options.typo_snapshot && !options.typo_snapshot_build_path.empty()) {
+    throw std::invalid_argument("--typo-snapshot-build runs on the empty store");
+  }
+  // Section 12.16 keeps 0 < ranking < top <= 1 whatever the measurement tries.
+  const double ranking = options.typo_min_confidence_for_ranking;
+  const double top = options.typo_min_confidence_for_top_candidate;
+  if (options.typo_guard_override && !(ranking > 0.0 && ranking < top && top <= 1.0)) {
+    throw std::invalid_argument(
+        "--typo-min-confidence-ranking and --typo-min-confidence-top must keep "
+        "0 < ranking < top <= 1");
+  }
+}
+
 bool RunConversionQualityEvaluation(const ConversionQualityOptions& options,
                                     const CandidateQuery& query, std::string* error) {
   try {
     if (options.eval_path.empty()) throw std::invalid_argument("--eval is required");
     if (options.output_path.empty())
       throw std::invalid_argument("--output is required with --eval");
-    ValidateRunOptions(options);
+    ValidateRunOptions(options, false);
     auto cases = LoadCases(options.eval_path, options.category);
     std::vector<EvaluatedCase> evaluated;
     evaluated.reserve(cases.size());
@@ -1038,7 +1056,7 @@ bool RunPersonalEvaluation(const ConversionQualityOptions& options,
       throw std::invalid_argument(
           "--per-case requires --include-personal-text with --personal-eval");
     }
-    ValidateRunOptions(options);
+    ValidateRunOptions(options, true);
     // Spec section 15.5: no category filter, whatever the caller left in the options.
     auto personal_options = options;
     personal_options.category = "all";

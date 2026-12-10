@@ -633,41 +633,27 @@ int main(int argc, char** argv) {
       throw std::invalid_argument("--typo-mode must be off, suggest, rank or aggressive");
     }
     quality_options.typo_snapshot = !typo_snapshot_path.empty();
-    if (typo_learn_given && !quality_options.typo_snapshot) {
-      throw std::invalid_argument("--typo-learn-* require --typo-snapshot");
-    }
-    const bool typo_guard_override =
+    quality_options.typo_learn_given = typo_learn_given;
+    quality_options.typo_guard_override =
         typo_min_count || typo_min_confidence_ranking || typo_min_confidence_top;
-    if ((quality_options.typo_snapshot || !quality_options.typo_snapshot_build_path.empty() ||
-         typo_guard_override) &&
-        (personal_eval || quality_options.eval_path.empty() ||
-         (quality_options.typo_mode != "rank" && quality_options.typo_mode != "aggressive"))) {
-      throw std::invalid_argument(
-          "--typo-snapshot, --typo-snapshot-build and --typo-min-* require --eval and "
-          "--typo-mode rank or aggressive");
-    }
-    if (quality_options.typo_snapshot && !quality_options.typo_snapshot_build_path.empty()) {
-      throw std::invalid_argument("--typo-snapshot-build runs on the empty store");
-    }
-    if (typo_guard_override) {
-      // Section 12.16 keeps 0 < ranking < top <= 1 whatever the measurement tries.
-      const azookey::host::EngineConfig defaults;
-      const double ranking =
-          typo_min_confidence_ranking.value_or(defaults.typo_min_confidence_for_ranking);
-      const double top =
-          typo_min_confidence_top.value_or(defaults.typo_min_confidence_for_top_candidate);
-      if (!(ranking > 0.0 && ranking < top && top <= 1.0)) {
-        throw std::invalid_argument(
-            "--typo-min-confidence-ranking and --typo-min-confidence-top must keep "
-            "0 < ranking < top <= 1");
-      }
-    }
+    const azookey::host::EngineConfig typo_defaults;
+    quality_options.typo_min_confidence_for_ranking =
+        typo_min_confidence_ranking.value_or(typo_defaults.typo_min_confidence_for_ranking);
+    quality_options.typo_min_confidence_for_top_candidate =
+        typo_min_confidence_top.value_or(typo_defaults.typo_min_confidence_for_top_candidate);
+    azookey::bench::ValidateTypoLearningOptions(quality_options, personal_eval);
     if (!quality_options.typo_snapshot_build_path.empty() &&
         (SamePath(quality_options.typo_snapshot_build_path, output_path) ||
          SamePath(quality_options.typo_snapshot_build_path, quality_options.per_case_path) ||
          SamePath(quality_options.typo_snapshot_build_path, quality_options.eval_path) ||
          SamePath(quality_options.typo_snapshot_build_path, baseline_path))) {
       throw std::invalid_argument("--typo-snapshot-build must differ from input and result paths");
+    }
+    // The snapshot is bundled data: no result may write over it.
+    if (quality_options.typo_snapshot &&
+        (SamePath(typo_snapshot_path, output_path) ||
+         SamePath(typo_snapshot_path, quality_options.per_case_path))) {
+      throw std::invalid_argument("--output and --per-case must differ from --typo-snapshot");
     }
     if (!quality_run && (!quality_options.per_case_path.empty() ||
                          quality_options.category != "all" || quality_options.typo_mode != "off")) {
@@ -704,6 +690,7 @@ int main(int argc, char** argv) {
          SamePath(decode_stats_path, quality_options.eval_path) ||
          SamePath(decode_stats_path, baseline_path) ||
          SamePath(decode_stats_path, trace_output_path) ||
+         SamePath(decode_stats_path, typo_snapshot_path) ||
          SamePath(decode_stats_path, azookey::bench::Utf8Path(quality_options.model)))) {
       throw std::invalid_argument("--decode-stats must differ from input and result paths");
     }
@@ -718,6 +705,7 @@ int main(int argc, char** argv) {
          SamePath(trace_output_path, quality_options.per_case_path) ||
          SamePath(trace_output_path, quality_options.eval_path) ||
          SamePath(trace_output_path, baseline_path) ||
+         SamePath(trace_output_path, typo_snapshot_path) ||
          SamePath(trace_output_path, azookey::bench::Utf8Path(quality_options.model)))) {
       throw std::invalid_argument("--trace-output must differ from input and result paths");
     }
@@ -1019,8 +1007,10 @@ int main(int argc, char** argv) {
           // A learned store converts at the snapshot's reference time (section 12.9 recency).
           const auto now = fixed_now.value_or(static_cast<uint64_t>(
               std::chrono::system_clock::to_time_t(std::chrono::system_clock::now())));
+          // Only a learned store or a snapshot build reads the hypothesis words; any other run
+          // keeps the engine's default path and its latency.
           const bool capture =
-              quality_options.typo_mode == "rank" || quality_options.typo_mode == "aggressive";
+              quality_options.typo_snapshot || !quality_options.typo_snapshot_build_path.empty();
           const auto start = std::chrono::steady_clock::now();
           auto result = QueryCandidates(
               engine, input, context, now,

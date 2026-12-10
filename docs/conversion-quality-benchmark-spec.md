@@ -455,8 +455,8 @@ azookey_bench.exe --eval bench/data/kana_kanji_eval.jsonl \
     `typo_overcorrection_rate` の床になるため。
 - 通常変換（`kana_kanji_eval`）は常に `off`（補正非対象）。baseline は
   モードごとに別管理（互換キーに `typo_correction_mode` を含む、§14）。
-- `off` 以外のモードでは、空の打ち間違え学習ストア（`learning_state = empty`）を Host の
-  エンジンに渡して変換する。ケースに `raw_keys`（§4.3）があれば、Host の候補照会と同じく
+- `off` 以外のモードでは、`--typo-snapshot` が無いときは空の打ち間違え学習ストア（`learning_state = empty`）を
+  Host のエンジンに渡して変換する。ケースに `raw_keys`（§4.3）があれば、Host の候補照会と同じく
   補正仮説の入力として渡す。v1 の `auto_replace` は bench のモードとして受け付けない
   （`aggressive` を指定する）。
 

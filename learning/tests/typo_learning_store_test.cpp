@@ -883,15 +883,69 @@ TEST_F(TypoLearningStoreTest, ResetRemovesV1FilesAndLearningButKeepsSettings) {
   auto store = MakeStore();
   ASSERT_EQ(store->Load(kNow).mode, TypoLearningMode::V2);
   store->RecordPatternEvent(PatternEvent("z_sub_x", "x_sub_z", TypoPatternOutcome::Accept, kNow));
+  const auto migration_backup = dir_ / "typo_corrections.tsv.bak";
+  const auto leftover = std::string(kHeader) + "こんちには\tこんにちは\t3 1700000000\n";
+  WriteEncrypted(v1_, leftover);
+  WriteBytes(v1_, leftover);
+  WriteBytes(migration_backup, leftover);
   ASSERT_TRUE(store->ResetAll(kNow));
   EXPECT_FALSE(Exists(EncryptedPathFor(paths_.v1_backup)));
   EXPECT_FALSE(Exists(EncryptedPathFor(v1_)));
+  EXPECT_FALSE(Exists(v1_));
+  EXPECT_FALSE(Exists(migration_backup));
   EXPECT_TRUE(store->ReadingPairs().empty());
   EXPECT_TRUE(store->Patterns().empty());
   EXPECT_EQ(store->origin(), TypoStoreOrigin::V1Migrated);
   const auto saved = DecryptedText(paths_.v2_store);
   EXPECT_FALSE(Contains(saved, "こんちには"));
   EXPECT_FALSE(Contains(saved, "z_sub_x"));
+
+  auto reloaded = MakeStore();
+  ASSERT_EQ(reloaded->Load(kNow).mode, TypoLearningMode::V2);
+  EXPECT_TRUE(reloaded->ReadingPairs().empty());
+}
+
+TEST_F(TypoLearningStoreTest, ResetKeepsEncryptedV1WhenTheLeftoverPlaintextCannotBeRemoved) {
+  const auto legacy = std::string(kHeader) + "こんちには\tこんにちは\t3 1700000000\n";
+  WriteEncrypted(v1_, legacy);
+  WriteEncrypted(paths_.v1_backup, legacy);
+  auto store = MakeStore();
+  ASSERT_EQ(store->Load(kNow).mode, TypoLearningMode::V2);
+  ASSERT_EQ(store->LookupReadingPair("こんちには", 3, kNow), "こんにちは");
+  // Leave a v1 store alongside v2 after Load has settled the migrated source.
+  WriteEncrypted(v1_, legacy);
+  const auto migration_backup = dir_ / "typo_corrections.tsv.bak";
+  WriteBytes(migration_backup, legacy);
+  ASSERT_TRUE(std::filesystem::create_directory(v1_));
+  WriteBytes(v1_ / "held", "keep");
+
+  EXPECT_FALSE(store->ResetAll(kNow));
+  EXPECT_EQ(DecryptedText(v1_), legacy);
+  EXPECT_EQ(ReadBytes(migration_backup), legacy);
+  EXPECT_EQ(ReadBytes(v1_ / "held"), "keep");
+  EXPECT_EQ(store->LookupReadingPair("こんちには", 3, kNow), "こんにちは");
+}
+
+TEST_F(TypoLearningStoreTest, ResetWithoutEncryptedV1RemovesTheMigrationBackupFirst) {
+  MakeMigratedV2();
+  auto store = MakeStore();
+  ASSERT_EQ(store->Load(kNow).mode, TypoLearningMode::V2);
+  ASSERT_EQ(store->LookupReadingPair("こんちには", 3, kNow), "こんにちは");
+  ASSERT_FALSE(Exists(EncryptedPathFor(v1_)));
+
+  // A nonempty directory at the plaintext path forces a portable deletion failure.
+  ASSERT_TRUE(std::filesystem::create_directory(v1_));
+  const auto held = v1_ / "held";
+  WriteBytes(held, "keep");
+  const auto migration_backup = dir_ / "typo_corrections.tsv.bak";
+  WriteBytes(migration_backup, "backup");
+  ASSERT_TRUE(Exists(migration_backup));
+
+  EXPECT_FALSE(store->ResetAll(kNow));
+  EXPECT_FALSE(Exists(migration_backup));
+  EXPECT_FALSE(Exists(EncryptedPathFor(v1_)));
+  EXPECT_EQ(ReadBytes(held), "keep");
+  EXPECT_EQ(store->LookupReadingPair("こんちには", 3, kNow), "こんにちは");
 }
 
 TEST_F(TypoLearningStoreTest, PreparedForgetWritesBeforeReplacingThePublishedDatabase) {
@@ -947,9 +1001,14 @@ TEST_F(TypoLearningStoreTest, V1FallbackForgetsAndResetsTheBackupFirst) {
   auto corrupt_copy = EncryptedPathFor(paths_.v2_store);
   corrupt_copy += ".corrupt-1";
   WriteBytes(corrupt_copy, "an earlier corrupt file");
+  const auto migration_backup = dir_ / "typo_corrections.tsv.bak";
+  WriteBytes(v1_, "leftover plaintext");
+  WriteBytes(migration_backup, "backup");
   EXPECT_TRUE(store->ResetAll(kNow));
   EXPECT_FALSE(Exists(EncryptedPathFor(paths_.v1_backup)));
   EXPECT_FALSE(Exists(corrupt_copy));
+  EXPECT_FALSE(Exists(v1_));
+  EXPECT_FALSE(Exists(migration_backup));
   EXPECT_TRUE(store->ReadingPairs().empty());
 }
 

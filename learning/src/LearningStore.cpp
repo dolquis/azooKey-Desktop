@@ -872,7 +872,13 @@ bool LearningStore::RewriteLegacyFile(
   if (source == ProtectedFileSource::Missing) return true;
   if (source == ProtectedFileSource::Error) {
     SecureErase(text);
-    return false;
+    // A verified v2 save can leave only the M34 migration backup. There are
+    // no M7 rows to rewrite in that case.
+    std::error_code ec;
+    auto backup = path_;
+    backup += ".bak";
+    return !std::filesystem::exists(EncryptedPathFor(path_), ec) && !ec &&
+           !std::filesystem::exists(path_, ec) && !ec && std::filesystem::exists(backup, ec) && !ec;
   }
   bool removed = false;
   auto rewritten = WithoutLegacyRows(text, pair ? &*pair : nullptr, removed);

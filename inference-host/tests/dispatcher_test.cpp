@@ -8047,11 +8047,19 @@ TEST_F(ResetLearningStoreTest, LearningRemovesCorruptCopiesAndSavesBothChannels)
     WriteAllBytes(WithSuffix(v2, ".corrupt-1"), "plain copy");
     WriteAllBytes(WithSuffix(EncryptedPathFor(v2), ".corrupt-2"), "encrypted copy");
   }
-  const auto backup = WithSuffix(kana_v2, ".bak");
+  const auto outside = ScopedTempDirectory{};
+  const auto outside_backup = outside.File("learning.v2.tsv.bak");
   const auto other_copy = WithSuffix(user_dict_path, ".corrupt.1");
+  const auto other_backup = WithSuffix(user_dict_path, ".bak");
   const auto directory = WithSuffix(kana_v2, ".corrupt-directory");
   ASSERT_TRUE(std::filesystem::create_directory(directory));
-  WriteAllBytes(backup, "backup");
+  const std::filesystem::path kana_m7 = learning_path;
+  for (const auto& path : {kana_v2, english_v2, kana_m7, english_path}) {
+    WriteAllBytes(path, "leftover plaintext");
+    WriteAllBytes(WithSuffix(path, ".bak"), "backup");
+  }
+  WriteAllBytes(outside_backup, "outside store");
+  WriteAllBytes(other_backup, "other backup");
   WriteAllBytes(other_copy, "other store");
 
   const auto result = ResetStore("learning");
@@ -8062,7 +8070,12 @@ TEST_F(ResetLearningStoreTest, LearningRemovesCorruptCopiesAndSavesBothChannels)
     EXPECT_TRUE(CorruptCopiesOf(EncryptedPathFor(v2), ".corrupt-").empty());
   }
   EXPECT_TRUE(std::filesystem::is_directory(directory));
-  EXPECT_EQ(ReadAllBytes(backup), "backup");
+  for (const auto& path : {kana_v2, english_v2, kana_m7, english_path}) {
+    EXPECT_FALSE(std::filesystem::exists(path));
+    EXPECT_FALSE(std::filesystem::exists(WithSuffix(path, ".bak")));
+  }
+  EXPECT_EQ(ReadAllBytes(outside_backup), "outside store");
+  EXPECT_EQ(ReadAllBytes(other_backup), "other backup");
   EXPECT_EQ(ReadAllBytes(other_copy), "other store");
   EXPECT_EQ(store.size(), 0u);
 
@@ -8072,6 +8085,81 @@ TEST_F(ResetLearningStoreTest, LearningRemovesCorruptCopiesAndSavesBothChannels)
   EXPECT_EQ(text, empty);
   ASSERT_EQ(ReadProtectedText(english_v2, english_crypto, text), ProtectedFileSource::Encrypted);
   EXPECT_EQ(text, empty);
+}
+
+TEST_F(ResetLearningStoreTest, LearningClearsRowsFromTheEncryptedEnglishM7File) {
+  using namespace azookey::learning;
+  const auto path = temp_directory.File("english_learning.tsv");
+  // The malformed line keeps verified-save cleanup from deleting the M7 file.
+  // ClearLegacyFile must still remove the valid row.
+  ASSERT_TRUE(WriteProtectedText(path, "apple\tApple\t1 100\nmalformed\n", english_crypto));
+  LearningStore english(path, &english_crypto);
+  ASSERT_TRUE(english.Load());
+  ASSERT_EQ(english.size(), 1u);
+  engine.SetEnglishLearningStore(&english);
+  const auto result = ResetStore("learning");
+  engine.SetEnglishLearningStore(nullptr);
+  ASSERT_TRUE(result && result->ok);
+
+  std::string text;
+  ASSERT_EQ(ReadProtectedText(path, english_crypto, text), ProtectedFileSource::Encrypted);
+  EXPECT_EQ(text, "malformed\n");
+}
+
+TEST_F(ResetLearningStoreTest, ResetAllSucceedsWhenTheM7FileIsOnlyAMigrationBackup) {
+  using namespace azookey::learning;
+  const auto backup = WithSuffix(learning_path, ".bak");
+  WriteAllBytes(learning_path, "にほん\t日本\t2 1999999000\n");
+  ASSERT_TRUE(store.Load());
+  ASSERT_TRUE(store.Save());
+  ASSERT_EQ(store.size(), 1u);
+  ASSERT_FALSE(std::filesystem::exists(learning_path));
+  ASSERT_FALSE(std::filesystem::exists(EncryptedPathFor(learning_path)));
+  ASSERT_TRUE(std::filesystem::exists(backup));
+
+  const auto result = ResetStore("learning");
+  ASSERT_TRUE(result && result->ok);
+  EXPECT_FALSE(std::filesystem::exists(backup));
+  EXPECT_EQ(store.size(), 0u);
+}
+
+TEST_F(ResetLearningStoreTest, MigrationCleanupFailureKeepsPublishedLearning) {
+  using namespace azookey::learning;
+  ASSERT_TRUE(store.LoadText("かな\t仮名\t1 100\n"));
+  ASSERT_TRUE(store.Save());
+  const auto kana_file = EncryptedPathFor(kana_v2);
+  const auto before = ReadAllBytes(kana_file);
+  const auto backup = WithSuffix(kana_v2, ".bak");
+  ASSERT_TRUE(std::filesystem::create_directory(backup));
+  WriteAllBytes(backup / "held", "keep");
+  WriteAllBytes(kana_v2, "leftover");
+
+  const auto result = ResetStore("learning");
+  ASSERT_TRUE(result);
+  EXPECT_FALSE(result->ok);
+  EXPECT_EQ(result->error, std::optional<std::string>("save_failed"));
+  EXPECT_FALSE(std::filesystem::exists(kana_v2));
+  EXPECT_EQ(ReadAllBytes(backup / "held"), "keep");
+  EXPECT_EQ(ReadAllBytes(kana_file), before);
+  EXPECT_EQ(store.size(), 1u);
+}
+
+TEST_F(ResetLearningStoreTest, WithoutCiphertextResetRemovesTheBackupFirst) {
+  using namespace azookey::learning;
+  ASSERT_TRUE(store.LoadText("かな\t仮名\t1 100\n"));
+  ASSERT_TRUE(store.Save());
+  ASSERT_FALSE(std::filesystem::exists(EncryptedPathFor(learning_path)));
+  ASSERT_TRUE(std::filesystem::create_directory(learning_path));
+  const auto backup = WithSuffix(learning_path, ".bak");
+  WriteAllBytes(backup, "backup");
+
+  const auto result = ResetStore("learning");
+  ASSERT_TRUE(result);
+  EXPECT_FALSE(result->ok);
+  EXPECT_EQ(result->error, std::optional<std::string>("save_failed"));
+  EXPECT_FALSE(std::filesystem::exists(backup));
+  EXPECT_TRUE(std::filesystem::is_directory(learning_path));
+  EXPECT_EQ(store.size(), 1u);
 }
 
 TEST_F(ResetLearningStoreTest, LearningRestoresCorruptCopyOnlyForChannelWhoseSaveFailed) {
@@ -8113,6 +8201,7 @@ TEST_F(ResetLearningStoreTest, UserDictionaryRemovesOnlyItsCorruptCopies) {
   ASSERT_TRUE(user_dict.Save());
   const auto backup = WithSuffix(user_dict_path, ".bak");
   const auto other_copy = WithSuffix(kana_v2, ".corrupt-1");
+  WriteAllBytes(user_dict_path, "leftover plaintext");
   WriteAllBytes(backup, "backup");
   WriteAllBytes(other_copy, "other store");
   for (const char* suffix : {".corrupt.1", ".corrupt.2"}) {
@@ -8123,7 +8212,8 @@ TEST_F(ResetLearningStoreTest, UserDictionaryRemovesOnlyItsCorruptCopies) {
   ASSERT_TRUE(result);
   ASSERT_TRUE(result->ok);
   EXPECT_TRUE(CorruptCopiesOf(user_dict_path, ".corrupt.").empty());
-  EXPECT_EQ(ReadAllBytes(backup), "backup");
+  EXPECT_FALSE(std::filesystem::exists(user_dict_path));
+  EXPECT_FALSE(std::filesystem::exists(backup));
   EXPECT_EQ(ReadAllBytes(other_copy), "other store");
   EXPECT_TRUE(user_dict.Lookup("あずきー").empty());
   azookey::learning::UserDictionary reloaded(user_dict_path, &azookey::learning::test::Crypto());
@@ -8135,6 +8225,9 @@ TEST_F(ResetLearningStoreTest, UserDictionaryKeepsCorruptCopiesWhenSavingIsBlock
   const auto copy = WithSuffix(user_dict_path, ".corrupt.1");
   WriteAllBytes(copy, "quarantined dictionary");
   const auto encrypted = user_dict.storage_path();
+  const auto backup = WithSuffix(user_dict_path, ".bak");
+  WriteAllBytes(user_dict_path, "leftover plaintext");
+  WriteAllBytes(backup, "backup");
   WriteAllBytes(encrypted, "not a protected blob");
   ASSERT_FALSE(user_dict.Load());
   ASSERT_TRUE(user_dict.save_blocked());
@@ -8145,6 +8238,8 @@ TEST_F(ResetLearningStoreTest, UserDictionaryKeepsCorruptCopiesWhenSavingIsBlock
   EXPECT_EQ(result->error, std::optional<std::string>("save_failed"));
   EXPECT_EQ(ReadAllBytes(copy), "quarantined dictionary");
   EXPECT_EQ(ReadAllBytes(encrypted), "not a protected blob");
+  EXPECT_EQ(ReadAllBytes(user_dict_path), "leftover plaintext");
+  EXPECT_EQ(ReadAllBytes(backup), "backup");
 }
 
 TEST_F(ResetLearningStoreTest, UserDictionaryKeepsNewQuarantineOnReloadFailureUntilRetry) {
@@ -8270,6 +8365,11 @@ TEST_F(DispatcherTest, ResetLearningStoreEmptiesTheTypoAndAutoWordStores) {
   azookey::learning::AutoWordStore mining(mining_path, &azookey::learning::test::Crypto());
   ASSERT_TRUE(typo.ObserveReadingPair("こんちには", "こんにちは", 1700000000));
   mining.Observe("azooKey社", "あずきーしゃ", 1700000000, 3, false);
+  ASSERT_TRUE(mining.Save());
+  for (const auto& path : {typo_path, mining_path}) {
+    WriteAllBytes(path, "leftover plaintext");
+    WriteAllBytes(WithSuffix(path, ".bak"), "backup");
+  }
   ASSERT_EQ(typo.ReadingPairs().size(), 1u);
   ASSERT_FALSE(mining.All().empty());
   engine.SetTypoStore(&typo);
@@ -8287,6 +8387,11 @@ TEST_F(DispatcherTest, ResetLearningStoreEmptiesTheTypoAndAutoWordStores) {
   }
   EXPECT_EQ(typo.ReadingPairs().size(), 0u);
   EXPECT_TRUE(mining.All().empty());
+  for (const auto& path : {typo_path, mining_path}) {
+    EXPECT_FALSE(std::filesystem::exists(path));
+    EXPECT_FALSE(std::filesystem::exists(WithSuffix(path, ".bak")));
+  }
+  EXPECT_TRUE(mining.Save());
   azookey::learning::TypoLearningStore typo_reloaded(typo_path, &azookey::learning::test::Crypto());
   ASSERT_EQ(typo_reloaded.Load(0).mode, azookey::learning::TypoLearningMode::V2);
   EXPECT_TRUE(typo_reloaded.ReadingPairs().empty());
@@ -8298,6 +8403,33 @@ TEST_F(DispatcherTest, ResetLearningStoreEmptiesTheTypoAndAutoWordStores) {
     std::filesystem::remove(path, ec);
     std::filesystem::remove(azookey::learning::EncryptedPathFor(path), ec);
   }
+}
+
+TEST_F(ResetLearningStoreTest, AutoWordResetAllKeepsTheMigrationLeftoversWhileSavingIsBlocked) {
+  using namespace azookey::learning;
+  const auto path = temp_directory.File("auto_words.tsv");
+  const auto backup = WithSuffix(path, ".bak");
+  SaveFailureCrypto crypto;
+  AutoWordStore mining(path, &crypto);
+  mining.Observe("azooKey社", "あずきーしゃ", 1700000000, 3, false);
+  const auto before = mining.SerializeText();
+  ASSERT_FALSE(mining.All().empty());
+  WriteAllBytes(path, before);
+  crypto.fail = true;
+  ASSERT_FALSE(mining.Load());
+  ASSERT_TRUE(mining.save_blocked());
+  ASSERT_EQ(ReadAllBytes(backup), before);
+  ASSERT_EQ(mining.SerializeText(), before);
+
+  engine.SetAutoWordStore(&mining);
+  const auto result = ResetStore("auto_word");
+  engine.SetAutoWordStore(nullptr);
+  ASSERT_TRUE(result);
+  EXPECT_FALSE(result->ok);
+  EXPECT_EQ(result->error, std::optional<std::string>("save_failed"));
+  EXPECT_EQ(mining.SerializeText(), before);
+  EXPECT_EQ(ReadAllBytes(path), before);
+  EXPECT_EQ(ReadAllBytes(backup), before);
 }
 
 TEST_F(DispatcherTest, ResetLearningStoreRefusesUnreadableTypoAndAutoWordFiles) {
@@ -9058,6 +9190,31 @@ TEST_F(DispatcherTest, ForgettingReachesPairsOnlyInTheLegacyFile) {
   EXPECT_FALSE(forgot->ok);
   EXPECT_EQ(forgot->error, "save_failed");
   RemoveLearningFiles(learning_path);
+}
+
+TEST_F(DispatcherTest, ForgetAfterAPlaintextMigrationPreservesTheMigrationBackup) {
+  using namespace azookey::learning;
+  const std::string legacy = "にほん\t日本\t2 1999999000\n";
+  WriteAllBytes(learning_path, legacy);
+  ASSERT_TRUE(store.Load());
+  ASSERT_TRUE(store.Save());
+  const auto backup = WithSuffix(learning_path, ".bak");
+  ASSERT_FALSE(std::filesystem::exists(learning_path));
+  ASSERT_FALSE(std::filesystem::exists(EncryptedPathFor(learning_path)));
+  ASSERT_EQ(ReadAllBytes(backup), legacy);
+
+  ipc::ForgetLearningEntryRequest forget;
+  forget.store = "learning";
+  forget.reading = "にほん";
+  forget.surface = "日本";
+  const auto reply = SendLearningData(dispatcher, 760, ipc::MessageType::ForgetLearningEntry,
+                                      ipc::BuildForgetLearningEntryRequest(forget));
+  ASSERT_TRUE(reply);
+  const auto result = ipc::ParseForgetLearningEntryResponse(reply->payload_json);
+  ASSERT_TRUE(result);
+  EXPECT_TRUE(result->ok) << result->error.value_or("");
+  EXPECT_TRUE(result->removed);
+  EXPECT_EQ(ReadAllBytes(backup), legacy);
 }
 
 // DEV-1584: confirming an English new word adds it to the English dictionary;

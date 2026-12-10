@@ -8087,6 +8087,25 @@ TEST_F(ResetLearningStoreTest, LearningRemovesCorruptCopiesAndSavesBothChannels)
   EXPECT_EQ(text, empty);
 }
 
+TEST_F(ResetLearningStoreTest, LearningClearsRowsFromTheEncryptedEnglishM7File) {
+  using namespace azookey::learning;
+  const auto path = temp_directory.File("english_learning.tsv");
+  // The malformed line keeps verified-save cleanup from deleting the M7 file.
+  // ClearLegacyFile must still remove the valid row.
+  ASSERT_TRUE(WriteProtectedText(path, "apple\tApple\t1 100\nmalformed\n", english_crypto));
+  LearningStore english(path, &english_crypto);
+  ASSERT_TRUE(english.Load());
+  ASSERT_EQ(english.size(), 1u);
+  engine.SetEnglishLearningStore(&english);
+  const auto result = ResetStore("learning");
+  engine.SetEnglishLearningStore(nullptr);
+  ASSERT_TRUE(result && result->ok);
+
+  std::string text;
+  ASSERT_EQ(ReadProtectedText(path, english_crypto, text), ProtectedFileSource::Encrypted);
+  EXPECT_EQ(text, "malformed\n");
+}
+
 TEST_F(ResetLearningStoreTest, ResetAllSucceedsWhenTheM7FileIsOnlyAMigrationBackup) {
   using namespace azookey::learning;
   const auto backup = WithSuffix(learning_path, ".bak");

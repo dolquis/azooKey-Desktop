@@ -926,6 +926,28 @@ TEST_F(TypoLearningStoreTest, ResetKeepsEncryptedV1WhenTheLeftoverPlaintextCanno
   EXPECT_EQ(store->LookupReadingPair("こんちには", 3, kNow), "こんにちは");
 }
 
+TEST_F(TypoLearningStoreTest, ResetWithoutEncryptedV1RemovesTheMigrationBackupFirst) {
+  MakeMigratedV2();
+  auto store = MakeStore();
+  ASSERT_EQ(store->Load(kNow).mode, TypoLearningMode::V2);
+  ASSERT_EQ(store->LookupReadingPair("こんちには", 3, kNow), "こんにちは");
+  ASSERT_FALSE(Exists(EncryptedPathFor(v1_)));
+
+  // A nonempty directory at the plaintext path forces a portable deletion failure.
+  ASSERT_TRUE(std::filesystem::create_directory(v1_));
+  const auto held = v1_ / "held";
+  WriteBytes(held, "keep");
+  const auto migration_backup = dir_ / "typo_corrections.tsv.bak";
+  WriteBytes(migration_backup, "backup");
+  ASSERT_TRUE(Exists(migration_backup));
+
+  EXPECT_FALSE(store->ResetAll(kNow));
+  EXPECT_FALSE(Exists(migration_backup));
+  EXPECT_FALSE(Exists(EncryptedPathFor(v1_)));
+  EXPECT_EQ(ReadBytes(held), "keep");
+  EXPECT_EQ(store->LookupReadingPair("こんちには", 3, kNow), "こんにちは");
+}
+
 TEST_F(TypoLearningStoreTest, PreparedForgetWritesBeforeReplacingThePublishedDatabase) {
   MakeMigratedV2();
   auto store = MakeStore();

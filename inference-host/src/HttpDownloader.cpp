@@ -32,9 +32,10 @@ static_assert(sizeof(HttpDownloadStatus) == sizeof(uint8_t));
 
 namespace {
 
-HttpDownloadResult Failure(std::string message) {
+HttpDownloadResult Failure(std::string message, uint64_t bytes_received = 0) {
   HttpDownloadResult result;
   result.error = std::move(message);
+  result.bytes_received = bytes_received;
   return result;
 }
 
@@ -558,6 +559,7 @@ bool ReadResponseToFile(AsyncRequest& request, HANDLE file, uint64_t initial_siz
             DWORD written = 0;
             if (!WriteFile(file, data, size, &written, nullptr) || written != size) {
               *error = WindowsError("writing partial download");
+              *bytes_received += written;
               return false;
             }
             // ReadResponse adds size to *bytes_received only after the sink returns.
@@ -785,17 +787,22 @@ HttpDownloadResult HttpDownloader::Download(const HttpDownloadRequest& request) 
     const uint64_t initial_size = partial ? resume_offset : 0;
     if (!ReadResponseToFile(http_request, file.get(), initial_size, request.max_bytes,
                             &result.bytes_received, cancelled, request.progress, &error)) {
-      return Failure(std::move(error));
+      return Failure(std::move(error), result.bytes_received);
     }
     file.reset();
 
     std::string hash_error;
     if (!FileMatches(part, expected, &hash_error, cancelled)) {
       return Failure(hash_error.empty() ? "downloaded file SHA256 does not match expected value"
-                                        : std::move(hash_error));
+                                        : std::move(hash_error),
+                     result.bytes_received);
     }
-    if (CheckCancelled(cancelled, &error)) return Failure(std::move(error));
-    if (!PromotePartFile(part, request.destination, &error)) return Failure(std::move(error));
+    if (CheckCancelled(cancelled, &error)) {
+      return Failure(std::move(error), result.bytes_received);
+    }
+    if (!PromotePartFile(part, request.destination, &error)) {
+      return Failure(std::move(error), result.bytes_received);
+    }
     result.status = HttpDownloadStatus::Downloaded;
     return result;
   }

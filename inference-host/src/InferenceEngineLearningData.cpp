@@ -16,6 +16,7 @@
 
 #include "azookey/host/InferenceEngine.h"
 #include "azookey/learning/AtomicFile.h"
+#include "azookey/learning/DpapiCrypto.h"
 #include "azookey/learning/FileLock.h"
 
 namespace azookey::host {
@@ -444,7 +445,8 @@ InferenceEngine::ResetOutcome InferenceEngine::ResetLearningStore(LearningDataSt
     RefreshDictionaryLocked();
     return ResetOutcome::Unavailable;
   }
-  if (snapshot->save_blocked() || !RemoveCorruptCopies(snapshot->path(), ".corrupt.")) {
+  if (snapshot->save_blocked() || !RemoveCorruptCopies(snapshot->path(), ".corrupt.") ||
+      !learning::RemovePlaintextMigrationLeftovers(snapshot->path())) {
     return ResetOutcome::SaveFailed;
   }
   snapshot->Clear();
@@ -458,9 +460,9 @@ InferenceEngine::ResetOutcome InferenceEngine::ResetLearningStore(LearningDataSt
 
 // Every learning channel is emptied or none is. A store whose file could not
 // be read refuses to save, so its file would survive an "ok"; it is refused
-// before anything changes. Remove the corrupt copies before saving, and empty
-// the v2 files before clearing the M7 source. A failed save or M7 clear puts
-// the old rows back in memory and saves them again.
+// before anything changes. Remove corrupt copies and migration leftovers
+// before saving, and empty the v2 files before clearing the M7 sources.
+// A failed save or M7 clear puts the old rows back in memory and saves them again.
 InferenceEngine::ResetOutcome InferenceEngine::ResetLearningChannels() {
   LearningSnapshots snapshots;
   learning::RerankerTraceStore* exposure_trace = nullptr;
@@ -483,9 +485,18 @@ InferenceEngine::ResetOutcome InferenceEngine::ResetLearningChannels() {
              RemoveCorruptCopies(learning::EncryptedPathFor(v2), ".corrupt-");
     });
     if (copies_removed) {
+      copies_removed = std::all_of(snapshots.begin(), snapshots.end(), [](const auto& channel) {
+        const auto& snapshot = channel.second;
+        return learning::RemovePlaintextMigrationLeftovers(snapshot.v2_path()) &&
+               learning::RemovePlaintextMigrationLeftovers(snapshot.legacy_path());
+      });
+    }
+    if (copies_removed) {
       auto before = snapshots;
       for (auto& [target, snapshot] : snapshots) snapshot.PrepareFullReset();
-      saved = SaveLearningSnapshots(snapshots) && (!store_ || store_->ClearLegacyFile()) &&
+      saved = SaveLearningSnapshots(snapshots) &&
+              std::all_of(snapshots.begin(), snapshots.end(),
+                          [](const auto& channel) { return channel.second.ClearLegacyFile(); }) &&
               (!exposure_trace || exposure_trace->Reset());
       if (!saved) {
         for (size_t i = 0; i < snapshots.size(); ++i) {

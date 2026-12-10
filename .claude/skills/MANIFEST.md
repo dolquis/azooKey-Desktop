@@ -16,12 +16,12 @@
 | Skill | 区分 | origin | 取り込み revision | Codex 側 |
 |---|---|---|---|---|
 | `argument-gap-edit` | shared | `dolquis/agent-ops` | `0cbbe66`（repo 側 `6c286e9`） | あり |
-| `doc-governance` | shared | `dolquis/agent-ops` | 未記録（repo 側 `d5e19e7`） | あり |
+| `doc-governance` | shared | `dolquis/agent-ops` | `27d2b8a`（DEV-2319 で再配布） | あり |
 | `japanese-doc-workflow` | shared | `dolquis/agent-ops` | `0cbbe66`（repo 側 `6c286e9`） | あり |
 | `japanese-tech-writing` | shared | `dolquis/agent-ops` | `0cbbe66`（repo 側 `6c286e9`） | あり |
-| `create-draft-pr` | shared | `dolquis/agent-ops` | 未記録（repo 側 `aa8378a`、`f8e5731` で同期） | あり |
-| `pre-pr-self-review` | shared | `dolquis/agent-ops` | 未記録（repo 側 `aa8378a`、`f8e5731` で同期） | あり |
-| `doc-coauthoring` | third-party | `anthropics/skills` | 未記録（repo 側 `aa8378a`。`NOTICE.md` 参照） | なし（`.docs-lint.toml` の `mirror.claude_only`） |
+| `create-draft-pr` | shared | `dolquis/agent-ops` | `27d2b8a`（DEV-2319 で再配布） | あり |
+| `pre-pr-self-review` | shared | `dolquis/agent-ops` | `27d2b8a`（DEV-2319 で再配布） | あり |
+| `doc-coauthoring` | third-party | `anthropics/skills` | agent-ops `27d2b8a` 経由で再配布（DEV-2319。`NOTICE.md` 参照） | なし（`.docs-lint.toml` の `mirror.claude_only`） |
 | `azookey-doc-governance` | repo | この repo | `6c286e9` で agent-ops から初回配布 | あり（`agents/openai.yaml`） |
 | `azookey-inference-model-workflow` | repo | この repo | `6c286e9` で agent-ops から初回配布 | あり（`agents/openai.yaml`） |
 | `azookey-learning-data-safety` | repo | この repo | `6c286e9` で agent-ops から初回配布 | あり（`agents/openai.yaml`） |

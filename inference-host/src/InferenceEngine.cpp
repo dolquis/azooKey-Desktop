@@ -2067,17 +2067,17 @@ InferenceEngine::CandidatesResult InferenceEngine::QueryCandidatesEx(
     const InferenceTelemetry* telemetry, const TagBoosts* tag_boosts,
     const MixedConversionOptions* mixed) {
   return QueryFilteredCandidates(requested_kana, context, now_epoch_sec, cancel, max_candidates,
-                                 live, telemetry, tag_boosts, mixed, true);
+                                 live, telemetry, tag_boosts, mixed, LatticeUse::All);
 }
 
 InferenceEngine::CandidatesResult InferenceEngine::QueryFilteredCandidates(
     const std::string& requested_kana, const std::string& context, uint64_t now_epoch_sec,
     const std::atomic<bool>* cancel, uint32_t max_candidates, bool live,
     const InferenceTelemetry* telemetry, const TagBoosts* tag_boosts,
-    const MixedConversionOptions* mixed, bool lattice_allowed) {
+    const MixedConversionOptions* mixed, LatticeUse lattice_use) {
   auto result =
       QueryCandidatesExImpl(requested_kana, context, now_epoch_sec, cancel, max_candidates, live,
-                            telemetry, tag_boosts, mixed, lattice_allowed);
+                            telemetry, tag_boosts, mixed, lattice_use);
   DropUnusableConversionCandidates(result.candidates, requested_kana,
                                    mixed ? mixed->english_ranges : kNoEnglishRanges);
   return result;
@@ -2098,6 +2098,21 @@ std::optional<core::Candidate> InferenceEngine::QueryLiveConversion(
                                    mixed ? mixed->english_ranges : kNoEnglishRanges);
   if (result.candidates.empty()) return std::nullopt;
   return std::move(result.candidates.front());
+}
+
+bool InferenceEngine::ReadingIsAWord(const std::string& kana, uint64_t now_epoch_sec) {
+  learning::AutoWordStore* auto_words = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    if (!DictionaryCandidates(dictionaries_, kana, learning::LookupMode::Exact, now_epoch_sec, 1,
+                              false, config_.user_word_default_score, nullptr)
+             .empty())
+      return true;
+    if (user_dict_ && user_dictionary_enabled_ && !user_dict_->Lookup(kana).empty()) return true;
+    if (config_.dictionary.auto_words_enabled) auto_words = auto_word_store_;
+  }
+  // As in QueryCandidatesExImpl, the auto-word store is read outside the engine state lock.
+  return auto_words && !auto_words->LookupConfirmed(kana).empty();
 }
 
 InferenceEngine::CandidatesResult InferenceEngine::QueryAmbiguousCandidatesEx(
@@ -2123,12 +2138,21 @@ InferenceEngine::CandidatesResult InferenceEngine::QueryAmbiguousCandidatesEx(
       typed.model_deadline_exceeded || (cancel && cancel->load(std::memory_order_relaxed)))
     return typed;
   // DEV-2101: without the lattice, so the other reading's dictionary candidates appended below
-  // are its words, not the lattice's paths of it (the DEV-1773 behavior).
+  // are its words, not the lattice's paths of it (the DEV-1773 behavior). DEV-2366: when neither
+  // reading is a word as a whole (naibugenninn), its first stage 1 paths (内部原因) come too; a
+  // word on either side (konnichiha, genninn) keeps it to the words.
+  const auto other_lattice =
+      !ReadingIsAWord(kana, now_epoch_sec) && !ReadingIsAWord(*alternative, now_epoch_sec)
+          ? LatticeUse::OtherReadingPaths
+          : LatticeUse::None;
   MixedConversionOptions other_options;
   other_options.capture_exposure_features = compared.capture_exposure_features;
   other_options.nll_privacy_secure = compared.nll_privacy_secure || compared.secure;
+  // The request's own deadline bounds the alternative's conversion too, its lattice included
+  // (lattice-conversion-spec section 3.2).
+  other_options.deadline = compared.deadline;
   auto other = QueryFilteredCandidates(*alternative, context, now_epoch_sec, cancel, max_candidates,
-                                       false, telemetry, tag_boosts, &other_options, false);
+                                       false, telemetry, tag_boosts, &other_options, other_lattice);
   const auto best_model_score = [](const CandidatesResult& result) -> std::optional<double> {
     std::optional<double> best;
     for (const auto& candidate : result.candidates)
@@ -2239,8 +2263,17 @@ InferenceEngine::CandidatesResult InferenceEngine::QueryCandidatesExImpl(
     const std::string& requested_kana, const std::string& context, uint64_t now_epoch_sec,
     const std::atomic<bool>* cancel, uint32_t max_candidates, bool live,
     const InferenceTelemetry* telemetry, const TagBoosts* tag_boosts,
-    const MixedConversionOptions* mixed, bool lattice_allowed) {
+    const MixedConversionOptions* mixed, LatticeUse lattice_use) {
   auto canceled = [cancel]() { return cancel && cancel->load(std::memory_order_relaxed); };
+  const bool lattice_allowed = lattice_use == LatticeUse::All;
+  // Stage 1 (lattice-conversion-spec section 3.2), for another reading too under DEV-2366.
+  const bool stage1_allowed = lattice_use != LatticeUse::None;
+  const auto stage1_paths = [&](uint32_t effective_max_candidates) {
+    const auto paths = LatticePathCount(effective_max_candidates, live);
+    return lattice_use == LatticeUse::OtherReadingPaths
+               ? (std::min)(paths, kAmbiguousReadingLatticePaths)
+               : paths;
+  };
 
   if (canceled()) return {};
 
@@ -2355,12 +2388,12 @@ InferenceEngine::CandidatesResult InferenceEngine::QueryCandidatesExImpl(
     }
     // Without the model (not loaded, failed to load, SafeMode) the lattice is built in this
     // section, under the request's cancel and deadline only.
-    if (lattice_allowed && !using_model_converter && LatticeApplies(config.lattice, false) &&
+    if (stage1_allowed && !using_model_converter && LatticeApplies(config.lattice, false) &&
         request_time_left()) {
       lattice = LatticeCandidatesLocked(
           kana, remaining_reading,
-          LatticePathCount(EffectiveMaxCandidates(config.max_candidates, max_candidates), live),
-          cancel, request_deadline, lattice_status.emplace());
+          stage1_paths(EffectiveMaxCandidates(config.max_candidates, max_candidates)), cancel,
+          request_deadline, lattice_status.emplace());
     }
     // Not for live conversion (and so not for reconversion) or another reading (DEV-2101), not
     // with the lattice switched off (lattice_core then counts as unusable), and only up to 64
@@ -2531,8 +2564,8 @@ InferenceEngine::CandidatesResult InferenceEngine::QueryCandidatesExImpl(
   auto* nll_zenzai = dynamic_cast<ZenzaiModelConverter*>(converter.get());
   const bool nll_scores = nll && !convert_failed && nll_zenzai && nll_zenzai->runtime_loaded() &&
                           !nll_zenzai->last_error() && !nll_zenzai->last_fell_back_at_deadline();
-  if (lattice_allowed && using_model_converter &&
-      LatticeApplies(config.lattice, !model_fell_back) && request_time_left()) {
+  if (stage1_allowed && using_model_converter && LatticeApplies(config.lattice, !model_fell_back) &&
+      request_time_left()) {
     // Section 3.2: not the converter's spent budget but 15 ms from here, within the request's
     // own deadline and under its cancel.
     auto deadline =
@@ -2541,9 +2574,9 @@ InferenceEngine::CandidatesResult InferenceEngine::QueryCandidatesExImpl(
             std::chrono::nanoseconds(lattice_fallback_budget_ns_.load(std::memory_order_relaxed)));
     if (request_deadline) deadline = (std::min)(deadline, *request_deadline);
     std::lock_guard<std::mutex> lock(state_mutex_);
-    lattice = LatticeCandidatesLocked(kana, remaining_reading,
-                                      LatticePathCount(effective_max_candidates, live), cancel,
-                                      deadline, lattice_status.emplace());
+    lattice =
+        LatticeCandidatesLocked(kana, remaining_reading, stage1_paths(effective_max_candidates),
+                                cancel, deadline, lattice_status.emplace());
   }
   // user-dictionary-pos-spec section 5.2: the model answered (it neither fell back nor threw),
   // so the path through a conjugating user dictionary word is added under the same timing as a

@@ -355,16 +355,18 @@ FileState LoadV1Backup(const std::filesystem::path& path, const ByteCrypto& cryp
   return state;
 }
 
-// Removes both forms of a logical path (never the M34 plaintext .bak) under
-// the lock WriteProtectedText takes.
-bool RemoveProtectedFile(const std::filesystem::path& logical) {
+// Removes both forms of a logical path under the lock WriteProtectedText takes.
+// Full reset clears the M34 leftovers before deleting the encrypted store.
+bool RemoveProtectedFile(const std::filesystem::path& logical, bool full_reset = false) {
   const auto encrypted = EncryptedPathFor(logical);
   FileLockFailure failure;
   auto lock = AcquireExclusiveFileLockForPath(encrypted, failure);
   if (!lock) return false;
+  if (full_reset && !RemovePlaintextMigrationLeftovers(logical)) return false;
   std::error_code ec;
   std::filesystem::remove(encrypted, ec);
   if (ec) return false;
+  if (full_reset) return true;
   std::filesystem::remove(logical, ec);
   return !ec;
 }
@@ -1484,7 +1486,8 @@ bool TypoLearningStore::RemovePairFromV1Side(const std::string& wrong, const std
 }
 
 bool TypoLearningStore::RemoveV1Files() const {
-  return RemoveProtectedFile(paths_.v1_backup) && RemoveProtectedFile(paths_.v1_store);
+  return RemoveProtectedFile(paths_.v1_backup) &&
+         RemoveProtectedFile(paths_.v1_store, /*full_reset=*/true);
 }
 
 // A separate copy of the published database, so a change is published only
@@ -1602,8 +1605,9 @@ bool TypoLearningStore::ResetAll(uint64_t now_epoch_sec) {
   // not stop a reset, which records no input (section 12.12.2).
   if (mode_ == TypoLearningMode::Blocked) return false;
   if (mode_ == TypoLearningMode::V1Fallback) {
-    // The backup and the v2 copies first, then the v1 store emptied and saved.
-    if (!RemoveProtectedFile(paths_.v1_backup) || !RemoveCorruptCopies(paths_.v2_store)) {
+    // Remove recovery copies and migration leftovers before saving the empty v1.
+    if (!RemoveProtectedFile(paths_.v1_backup) || !RemoveCorruptCopies(paths_.v2_store) ||
+        !RemovePlaintextMigrationLeftovers(paths_.v1_store)) {
       return false;
     }
     const auto before = v1_->All();

@@ -518,6 +518,7 @@ AutoWordSaveOutcome AutoWordStore::SetStateAndSave(const std::string& surface,
 
 bool AutoWordStore::ResetAndSave() {
   std::lock_guard<std::mutex> lock(mutex_);
+  if (save_blocked_by_load_failure_ || !RemovePlaintextMigrationLeftovers(path_)) return false;
   Table empty;
   if (!SaveSnapshot(empty)) return false;
   {

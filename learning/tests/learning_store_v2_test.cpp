@@ -599,6 +599,31 @@ TEST(LearningStoreV2Test, RemoveFromLegacyFileIsANoOpWithoutTheFile) {
   EXPECT_FALSE(std::filesystem::exists(path));
 }
 
+TEST(LearningStoreV2Test, RemoveFromLegacyFileTreatsAMigrationBackupAloneAsNoFile) {
+  ScopedLearningDirectory directory("azookey_learning_v2_legacy_forget_backup");
+  const auto path = directory.LegacyPath();
+  const std::string legacy = "にほん\t日本\t2 1999999000\n";
+  WriteBytes(path, legacy);
+  auto backup = path;
+  backup += ".bak";
+
+  LearningStore store(path, &learning::test::Crypto());
+  ASSERT_TRUE(store.Load());
+  ASSERT_TRUE(store.Save());
+  ASSERT_FALSE(std::filesystem::exists(path));
+  ASSERT_FALSE(std::filesystem::exists(learning::EncryptedPathFor(path)));
+  ASSERT_EQ(ReadBytes(backup), legacy);
+
+  bool removed_rows = true;
+  EXPECT_TRUE(store.RemoveFromLegacyFile("にほん", "日本", &removed_rows));
+  EXPECT_FALSE(removed_rows);
+  EXPECT_EQ(ReadBytes(backup), legacy);
+
+  WriteBytes(learning::EncryptedPathFor(path), "not a protected blob");
+  EXPECT_FALSE(store.RemoveFromLegacyFile("にほん", "日本"));
+  EXPECT_EQ(ReadBytes(backup), legacy);
+}
+
 TEST(LearningStoreV2Test, RemoveFromLegacyFileLeavesAnUnreadableFileUntouched) {
   ScopedLearningDirectory directory("azookey_learning_v2_legacy_forget_unreadable");
   const auto path = directory.LegacyPath();

@@ -6069,6 +6069,10 @@ HRESULT TextService::RequestCommitEditSession(ITfContext* context) {
           client_id_, deferred, TF_ES_ASYNC | TF_ES_READWRITE, &hr_deferred);
       deferred->Release();
       LogKeyPathCommitSession(hr_request, hr_deferred, /*completed=*/false);
+    } else {
+      // No async session is asked for; the commit waits for the next key alone.
+      RuntimeLog(azookey::logging::RuntimeLogLevel::Warn,
+                 "commit_deferred_session_allocation_failed");
     }
   }
   if (FAILED(hr)) return hr;

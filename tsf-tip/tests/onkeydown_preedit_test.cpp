@@ -1312,6 +1312,10 @@ class DocumentContext final : public NoopContext, public ITfContextComposition {
       *result = TS_E_READONLY;
       return S_OK;
     }
+    // An app that refuses every write lock, the async ones too, so a refused
+    // commit waits for the next key alone, as the tests written before DEV-2350
+    // expect. Real TSF queues an async request instead: refuse_sync_write below
+    // is Word's refusal of the sync lock, with the async session queued.
     if ((flags & TF_ES_READWRITE) == TF_ES_READWRITE && lock_write) {
       *result = TF_E_SYNCHRONOUS;
       return S_OK;
@@ -16427,7 +16431,8 @@ TEST(TsfTipDeferredCommitTest, FirstKeyAfterTheAppClearedTheEndedTextIsConsumed)
 // The queued session of a refused click wrote the cleared text back before the
 // user returned. The first key's cleanup then writes nothing, so it is typed.
 // The key comes without OnTestKeyDown, whose own cleanup would end that state
-// before OnKeyDown sees it.
+// before OnKeyDown sees it: this checks only the path of an app that sends
+// OnKeyDown without the probe, not the probe's own cleanup.
 TEST(TsfTipDeferredCommitTest, FirstKeyAfterTheQueuedSessionWroteTheTextBackIsTyped) {
   DocumentPreeditHarness h;
   OpenPagedWindow(h, /*legacy=*/false);
@@ -16448,6 +16453,40 @@ TEST(TsfTipDeferredCommitTest, FirstKeyAfterTheQueuedSessionWroteTheTextBackIsTy
   EXPECT_TRUE(h.Press('K'));
   EXPECT_TRUE(h.Press('A'));
   EXPECT_EQ(h.context.document->text, Numbered(2) + L"か");
+}
+
+// Focus moved to another document before Word ran the queued session, and the
+// lifecycle commit of that move was granted (§4.3). The queued session then
+// finds the commit done and writes nothing in the document it was asked for.
+TEST(TsfTipDeferredCommitTest, QueuedSessionAfterAFocusMoveWritesNothing) {
+  FakeDocumentMgr old_document;
+  FakeDocumentMgr new_document;
+  NoopContext other_context;
+  DocumentPreeditHarness h;
+  old_document.context_ = &h.context;
+  new_document.context_ = &other_context;
+  h.context.document_mgr_ = &old_document;
+  OpenPagedWindow(h, /*legacy=*/false);
+  h.context.refuse_sync_write = true;
+  h.service.click_candidate_for_test(2);
+  ASSERT_TRUE(h.service.committing_);
+  const auto queued = std::exchange(h.context.deferred_writes, {});
+  ASSERT_FALSE(queued.empty());
+
+  h.context.refuse_sync_write = false;
+  ASSERT_EQ(h.service.OnSetFocus(&new_document, &old_document), S_OK);
+  ASSERT_FALSE(h.service.committing_);
+  ASSERT_EQ(h.context.document->text, Numbered(2));
+  const int writes = h.context.document->writes;
+  const int compositions = h.context.started_compositions;
+
+  h.context.deferred_writes = queued;
+  RunQueuedSessions(h);
+  EXPECT_EQ(h.context.document->text, Numbered(2));
+  EXPECT_EQ(h.context.document->writes, writes);
+  EXPECT_EQ(h.context.started_compositions, compositions);
+  EXPECT_FALSE(h.service.committing_);
+  EXPECT_EQ(h.service.composition_, nullptr);
 }
 
 TEST(TsfTipCandidateExposureTest, CommitKeepsTheDrawnPageBeforeClosingTheWindow) {
@@ -21454,6 +21493,36 @@ TEST(TsfTipCommitUndoTest, KeyPathLogNamesWhyThereIsNoTarget) {
   }
 }
 
+// §9: in a secure context the same commits log nothing, though the undo works
+// there and the target is recorded and dropped as above.
+TEST(TsfTipCommitUndoTest, SecureContextLogsNoReasonForTheTarget) {
+  ScopedKeyPathLog log(/*keys=*/true);
+  const auto make_secure = [](DocumentPreeditHarness& h) {
+    h.service.set_foreground_app_for_test({"KeePass.exe", "KeePass", true});
+    ASSERT_TRUE(h.service.resolve_secure_for_test(&h.context));
+  };
+  {
+    DocumentPreeditHarness h;
+    ConfigureUndoHarness(h);
+    make_secure(h);
+    h.service.set_text_edit_context_for_test(nullptr);
+    CommitKanaCandidate(h);
+    ASSERT_TRUE(h.service.secure_input_for_test());
+    ASSERT_FALSE(h.service.commit_undo_target_for_test());
+  }
+  {
+    DocumentPreeditHarness h;
+    ConfigureUndoHarness(h);
+    make_secure(h);
+    CommitKanaCandidate(h);
+    ASSERT_TRUE(h.service.secure_input_for_test());
+    ASSERT_TRUE(h.service.commit_undo_target_for_test());
+    EXPECT_FALSE(ProbeOnly(h, VK_LEFT));
+    ASSERT_FALSE(h.service.commit_undo_target_for_test());
+  }
+  EXPECT_TRUE(log.Records("key_path_commit_undo").empty());
+}
+
 // §3: the Ctrl+Backspace held down after the undo repeats into the put-back
 // input; the repeats are eaten, and a fresh press goes to the app again.
 TEST(TsfTipCommitUndoTest, RepeatOfTheUndoKeyIsEaten) {
@@ -23174,6 +23243,39 @@ TEST(TsfTipDeferredCommitTest, FirstSegmentClickCommitsWhenTheQueuedSessionRuns)
   EXPECT_EQ(h.context.document->text, L"夏季く");
   ExpectRemainingKuAwaited(h);
   ExpectFirstSegmentObserved(h, "夏季");
+}
+
+// §4: a focus loss or an off click before Word runs that queued session is
+// refused too. The queued session then commits the text shown whole, the
+// remaining reading as typed, and asks for no list of the remaining reading.
+TEST(TsfTipDeferredCommitTest, FocusLossOrOffBeforeTheQueuedSessionCommitsTheShownTextWhole) {
+  for (const bool off : {false, true}) {
+    SCOPED_TRACE(off ? "off click" : "focus loss");
+    OpenCloseCompartment compartment;  // Outlives the service, which releases it.
+    DocumentPreeditHarness h;
+    h.service.set_keyboard_open_compartment_for_test(&compartment, 7);
+    ConfigureTypoHarness(h);
+    OpenKakiku(h);
+    ShrinkToKaki(h);
+    h.context.refuse_sync_write = true;
+    h.service.click_candidate_for_test(1);
+    ASSERT_TRUE(h.service.committing_);
+    ASSERT_TRUE(h.service.partial_commit_pending_for_test());
+    if (off)
+      h.service.click_input_mode_langbar_for_test(TF_LBI_CLK_LEFT);
+    else
+      ASSERT_EQ(h.service.OnSetFocus(FALSE), S_OK);
+    ASSERT_TRUE(h.service.committing_);
+    ASSERT_EQ(h.context.document->text, L"柿く");
+
+    RunQueuedSessions(h);
+    EXPECT_FALSE(h.service.committing_);
+    EXPECT_FALSE(h.service.partial_commit_pending_for_test());
+    EXPECT_EQ(h.context.document->text, L"夏季く");
+    EXPECT_EQ(h.service.composition_, nullptr);
+    EXPECT_EQ(h.service.input_state_for_test().kind(), azookey::core::InputStateKind::Idle);
+    EXPECT_FALSE(h.service.has_pending_ipc_query_for_test());
+  }
 }
 
 // tsf-deep-integration-spec §2.3, §4: an app that draws the list moves the

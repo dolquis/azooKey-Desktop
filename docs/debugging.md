@@ -352,6 +352,14 @@ Get-Content "$env:LOCALAPPDATA\azooKey\logs\tip-$utcDate.jsonl" |
   Where-Object event -Like 'candidate_ui_begin*'
 ```
 
+### composition のマウスシンク登録を調べる
+
+メモ帳で一括変換中に注目していない文節をクリックすると composition が確定する場合（D-12）、
+ランタイムログを有効にして `tip-YYYYMMDD.jsonl` を確認する。
+`composition_mouse_tracker_query_failed` は `QueryInterface` での `ITfMouseTracker` 取得失敗、
+`composition_mouse_sink_advise_failed` は `AdviseMouseSink` での登録失敗を示す。
+どちらも失敗した呼び出しごとに 1 行出力され、`hresult` で失敗理由を確認できる。
+
 ## CI
 
 CI のジョブ一覧は [`test-inventory.md`](./test-inventory.md) の「CTest 以外の自動検査」、

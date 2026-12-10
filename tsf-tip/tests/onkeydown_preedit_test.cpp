@@ -778,11 +778,16 @@ class FakeMouseTracker final : public ITfMouseTracker {
     return S_OK;
   }
   STDMETHODIMP_(ULONG) AddRef() override { return static_cast<ULONG>(++ref_count); }
-  STDMETHODIMP_(ULONG) Release() override { return static_cast<ULONG>(--ref_count); }
+  STDMETHODIMP_(ULONG) Release() override {
+    const auto remaining = static_cast<ULONG>(--ref_count);
+    if (remaining == 0) delete this;
+    return remaining;
+  }
 
   STDMETHODIMP AdviseMouseSink(ITfRange* range, ITfMouseSink* sink, DWORD* cookie) override {
     if (!range || !sink || !cookie) return E_INVALIDARG;
     ++advise_count;
+    if (FAILED(advise_result)) return advise_result;
     sink->AddRef();
     *cookie = next_cookie_++;
     sinks_.push_back({*cookie, sink});
@@ -806,7 +811,8 @@ class FakeMouseTracker final : public ITfMouseTracker {
   int advise_count{0};
   int unadvise_count{0};
   int unknown_cookie_count{0};
-  // Starts at 1 for the stack owner; TextService adds one while it holds the tracker.
+  HRESULT advise_result{S_OK};
+  // Starts at 1 for the test owner; TextService adds one while it holds the tracker.
   int ref_count{1};
 
  private:
@@ -6194,30 +6200,32 @@ TEST(TsfTipOnKeyDownPreeditTest, MouseSinkFollowsTheCompositionAndIsReleasedOnEv
   };
   for (const auto& test_case : cases) {
     SCOPED_TRACE(test_case.name);
-    FakeMouseTracker tracker;
+    Microsoft::WRL::ComPtr<FakeMouseTracker> tracker;
+    tracker.Attach(new FakeMouseTracker);
     TextServiceHarness h;
-    h.context.mouse_tracker = &tracker;
+    h.context.mouse_tracker = tracker.Get();
     FakeCompositionAttachment attachment(h);
 
     ASSERT_TRUE(h.Press('K'));
     ASSERT_TRUE(h.Press('A'));
     // Each preedit update re-advises over the new composition text.
-    EXPECT_EQ(tracker.advise_count, 2);
-    EXPECT_EQ(tracker.active_sinks(), 1u);
+    EXPECT_EQ(tracker->advise_count, 2);
+    EXPECT_EQ(tracker->active_sinks(), 1u);
 
     test_case.end(h, attachment);
-    EXPECT_EQ(tracker.active_sinks(), 0u);
-    EXPECT_EQ(tracker.unadvise_count, tracker.advise_count);
-    EXPECT_EQ(tracker.unknown_cookie_count, 0);
-    EXPECT_EQ(tracker.ref_count, 1);
+    EXPECT_EQ(tracker->active_sinks(), 0u);
+    EXPECT_EQ(tracker->unadvise_count, tracker->advise_count);
+    EXPECT_EQ(tracker->unknown_cookie_count, 0);
+    EXPECT_EQ(tracker->ref_count, 1);
     h.context.mouse_tracker = nullptr;
   }
 }
 
 TEST(TsfTipOnKeyDownPreeditTest, PreeditClickDoesNotReadviseTheSinkBeingCalled) {
-  FakeMouseTracker tracker;
+  Microsoft::WRL::ComPtr<FakeMouseTracker> tracker;
+  tracker.Attach(new FakeMouseTracker);
   TextServiceHarness h;
-  h.context.mouse_tracker = &tracker;
+  h.context.mouse_tracker = tracker.Get();
   h.service.set_batch_romaji_options_for_test(true);
   ASSERT_TRUE(h.Press('K'));
   ASSERT_TRUE(h.Press('A'));
@@ -6239,23 +6247,23 @@ TEST(TsfTipOnKeyDownPreeditTest, PreeditClickDoesNotReadviseTheSinkBeingCalled) 
   FakeCompositionAttachment attachment(h);
   ASSERT_TRUE(h.Press('1'));
   ASSERT_EQ(attachment.composition_range.last_text, L"𩸽二");
-  const int advised = tracker.advise_count;
-  ASSERT_EQ(tracker.active_sinks(), 1u);
+  const int advised = tracker->advise_count;
+  ASSERT_EQ(tracker->active_sinks(), 1u);
 
   BOOL eaten = FALSE;
   // Edge 1 lies inside the surrogate pair, so both of its quadrants stay on the first segment.
   EXPECT_EQ(h.service.OnMouseEvent(1, 3, MK_LBUTTON, &eaten), S_OK);
   EXPECT_TRUE(eaten);
-  EXPECT_EQ(tracker.advise_count, advised);
+  EXPECT_EQ(tracker->advise_count, advised);
   // Edge 2 quadrant 2 is the first character of the second segment.
   EXPECT_EQ(h.service.OnMouseEvent(2, 2, MK_LBUTTON, &eaten), S_OK);
   EXPECT_TRUE(eaten);
   // The synchronous preedit update ran without re-advising the sink being called.
-  EXPECT_EQ(tracker.advise_count, advised);
-  EXPECT_EQ(tracker.active_sinks(), 1u);
+  EXPECT_EQ(tracker->advise_count, advised);
+  EXPECT_EQ(tracker->active_sinks(), 1u);
   ASSERT_TRUE(h.Press('2'));
   EXPECT_EQ(attachment.composition_range.last_text, L"𩸽煮");
-  const int advised_after_key = tracker.advise_count;
+  const int advised_after_key = tracker->advise_count;
 
   // A failed request still clears the in-progress flag, so later updates re-advise.
   h.context.throw_on_request = true;
@@ -6264,7 +6272,7 @@ TEST(TsfTipOnKeyDownPreeditTest, PreeditClickDoesNotReadviseTheSinkBeingCalled) 
   // The click had already moved the focus to the first segment.
   ASSERT_TRUE(h.Press('2'));
   EXPECT_EQ(attachment.composition_range.last_text, L"ほっけ煮");
-  EXPECT_GT(tracker.advise_count, advised_after_key);
+  EXPECT_GT(tracker->advise_count, advised_after_key);
   h.service.Deactivate();
   h.context.mouse_tracker = nullptr;
 }
@@ -10741,6 +10749,50 @@ size_t CountContaining(const std::vector<std::string>& records, std::string_view
   return static_cast<size_t>(std::count_if(records.begin(), records.end(), [&](const auto& line) {
     return line.find(needle) != std::string::npos;
   }));
+}
+
+class TsfTipMouseSinkLogTest : public ::testing::Test {
+ protected:
+  void CheckFailure(FakeMouseTracker* tracker, std::string_view event, HRESULT hr) {
+    class Context final : public NoopContext {
+     public:
+      STDMETHODIMP_(ULONG) Release() override {
+        const ULONG remaining = NoopContext::Release();
+        if (remaining == 0) delete this;
+        return remaining;
+      }
+    };
+    ScopedKeyPathLog log(/*keys=*/false);
+    Microsoft::WRL::ComPtr<Context> context;
+    context.Attach(new Context);
+    context->mouse_tracker = tracker;
+    Microsoft::WRL::ComPtr<DocumentRange> range;
+    range.Attach(new DocumentRange(std::make_shared<BracketDocument>(), 0, 0));
+    azookey::tsf::TextService service;
+    service.advise_composition_mouse_sink_for_test(context.Get(), range.Get());
+
+    const auto records = log.Records("composition_mouse_");
+    ASSERT_EQ(records.size(), 1u);
+    const auto record = azookey::ipc::json::Parse(records.front());
+    ASSERT_TRUE(record && record->IsObject());
+    EXPECT_EQ(record->GetString("event"), std::string(event));
+    EXPECT_EQ(record->GetString("level"), "warn");
+    EXPECT_EQ(record->GetInt("hresult"), static_cast<int64_t>(hr));
+  }
+};
+
+TEST_F(TsfTipMouseSinkLogTest, LogsMissingMouseTrackerOnce) {
+  CheckFailure(nullptr, "composition_mouse_tracker_query_failed", E_NOINTERFACE);
+}
+
+TEST_F(TsfTipMouseSinkLogTest, LogsAdviseMouseSinkFailureOnce) {
+  Microsoft::WRL::ComPtr<FakeMouseTracker> tracker;
+  tracker.Attach(new FakeMouseTracker);
+  tracker->advise_result = E_FAIL;
+
+  CheckFailure(tracker.Get(), "composition_mouse_sink_advise_failed", E_FAIL);
+  EXPECT_EQ(tracker->advise_count, 1);
+  EXPECT_EQ(tracker->ref_count, 1);
 }
 
 // The unsigned value of `"name":<digits>` wherever the field sits in the line.

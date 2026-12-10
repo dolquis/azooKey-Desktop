@@ -608,11 +608,13 @@ class InferenceEngine {
   //   kAmbiguousReadingTypedKept candidates whose surfaces it lacks; otherwise
   //   kana's.
   // - Otherwise (no model) kana's candidates come back, followed by the
-  //   alternative's dictionary candidates whose surfaces kana's lack. The
-  //   alternative is converted without the lattice (DEV-2101), so these are
-  //   the words of its dictionaries only.
+  //   alternative's dictionary candidates whose surfaces kana's lack. These are
+  //   the words of its dictionaries (DEV-2101), and when neither reading is a
+  //   word as a whole, its first kAmbiguousReadingLatticePaths lattice paths
+  //   (DEV-2366: naibugenninn gets 内部原因).
   // `mixed` (M55 raw_keys) applies to kana's conversion only. The alternative is converted
-  // without it and, like without the lattice, without the M55 reading hypotheses.
+  // without it (its deadline aside), without the M55 reading hypotheses and with no more of the
+  // lattice than those first paths of stage 1.
   CandidatesResult QueryAmbiguousCandidatesEx(
       const std::string& kana, const std::vector<std::string>& alternatives,
       const std::string& context, uint64_t now_epoch_sec, const std::atomic<bool>* cancel,
@@ -623,6 +625,9 @@ class InferenceEngine {
   static constexpr double kAmbiguousReadingModelMargin = 0.05;
   // How many of the typed reading's candidates stay in the window after a switch.
   static constexpr size_t kAmbiguousReadingTypedKept = 3;
+  // How many of the alternative's lattice paths follow kana's candidates when
+  // neither reading is a word as a whole (DEV-2366).
+  static constexpr size_t kAmbiguousReadingLatticePaths = 3;
 
   // Exact dictionary surface lookup. Empty means no known reading.
   std::string ReverseConvert(const std::string& surface, uint64_t now_epoch_sec);
@@ -743,21 +748,34 @@ class InferenceEngine {
   HealthState health_state() const;
 
  private:
+  // What of the lattice (docs/lattice-conversion-spec.md section 3) a request gets.
+  enum class LatticeUse {
+    // Stages 1 and 2, the path through a conjugated user word and the M55 hypotheses' words.
+    All,
+    // QueryAmbiguousCandidatesEx's alternative (DEV-2101): none of them.
+    None,
+    // The same alternative when neither reading is a word as a whole (DEV-2366): stage 1's first
+    // kAmbiguousReadingLatticePaths paths only.
+    OtherReadingPaths,
+  };
   CandidatesResult QueryCandidatesExImpl(const std::string& kana, const std::string& context,
                                          uint64_t now_epoch_sec, const std::atomic<bool>* cancel,
                                          uint32_t max_candidates, bool live,
                                          const InferenceTelemetry* telemetry,
                                          const TagBoosts* tag_boosts = nullptr,
                                          const MixedConversionOptions* mixed = nullptr,
-                                         bool lattice_allowed = true);
-  // QueryCandidatesEx; `lattice_allowed` false converts without the lattice.
+                                         LatticeUse lattice_use = LatticeUse::All);
+  // QueryCandidatesEx with `lattice_use` instead of all of the lattice.
   CandidatesResult QueryFilteredCandidates(const std::string& kana, const std::string& context,
                                            uint64_t now_epoch_sec, const std::atomic<bool>* cancel,
                                            uint32_t max_candidates, bool live,
                                            const InferenceTelemetry* telemetry,
                                            const TagBoosts* tag_boosts,
                                            const MixedConversionOptions* mixed,
-                                           bool lattice_allowed);
+                                           LatticeUse lattice_use);
+  // Whether `kana` as a whole is a word: an exact hit of the dictionary layers, the user
+  // dictionary or a confirmed auto-word, as QueryCandidatesExImpl looks them up.
+  bool ReadingIsAWord(const std::string& kana, uint64_t now_epoch_sec);
   // The lattice N-best of `kana` as candidates (docs/lattice-conversion-spec.md section 3.4),
   // with the search's status for the logs of section 3.6. A non-empty `remaining_reading` makes
   // them the candidates of `kana` as a first segment (segment-editing-spec section 5.3).

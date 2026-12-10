@@ -1314,7 +1314,12 @@ class DocumentContext final : public NoopContext, public ITfContextComposition {
       *result = TF_E_SYNCHRONOUS;
       return S_OK;
     }
-    if ((flags & TF_ES_READWRITE) == TF_ES_READWRITE && defer_write_callback) {
+    if ((flags & TF_ES_READWRITE) == TF_ES_READWRITE && refuse_sync_write && (flags & TF_ES_SYNC)) {
+      *result = TF_E_SYNCHRONOUS;
+      return S_OK;
+    }
+    if ((flags & TF_ES_READWRITE) == TF_ES_READWRITE &&
+        (defer_write_callback || refuse_sync_write)) {
       // Queued like TF_S_ASYNC; the test runs it later with RunDeferredWrite.
       session->AddRef();
       deferred_writes.push_back(session);
@@ -1382,6 +1387,9 @@ class DocumentContext final : public NoopContext, public ITfContextComposition {
   bool reject_write{false};
   // A sync write lock the document cannot grant now (TF_E_SYNCHRONOUS).
   bool lock_write{false};
+  // Word outside its own key callback: a sync write lock is refused
+  // (TF_E_SYNCHRONOUS) and any other write session is queued.
+  bool refuse_sync_write{false};
   bool skip_callback{false};
   bool skip_write_callback{false};
   bool defer_write_callback{false};
@@ -16239,6 +16247,128 @@ TEST(TsfTipCandidatePageTest, ClickOnTheSecondPageCommitsThatCandidate) {
   }
 }
 
+// DEV-2350 (tsf-deep-integration-spec §2.4.1): outside its own key callback,
+// Word refuses the sync write lock a commit asks for. The TIP then queues an
+// async session, which commits when Word runs it.
+namespace {
+
+// Word runs what it queued once it is idle again; whatever those sessions
+// ask for then runs at once.
+void RunQueuedSessions(DocumentPreeditHarness& h) {
+  h.context.refuse_sync_write = false;
+  while (!h.context.deferred_writes.empty()) ASSERT_EQ(h.context.RunDeferredWrites(), S_OK);
+}
+
+}  // namespace
+
+TEST(TsfTipDeferredCommitTest, ClickCommitsWhenTheQueuedSessionRuns) {
+  for (const bool legacy : {false, true}) {
+    SCOPED_TRACE(legacy);
+    DocumentPreeditHarness h;
+    OpenPagedWindow(h, legacy);
+    h.context.refuse_sync_write = true;
+    h.service.click_candidate_for_test(2);
+    ASSERT_EQ(h.context.document->text, Numbered(0));
+    ASSERT_TRUE(h.service.committing_);
+    EXPECT_FALSE(h.context.deferred_writes.empty());
+
+    RunQueuedSessions(h);
+    EXPECT_EQ(h.context.document->text, Numbered(2));
+    EXPECT_FALSE(h.service.committing_);
+    EXPECT_EQ(h.service.composition_, nullptr);
+    EXPECT_TRUE(h.service.preedit_kana_.empty());
+    EXPECT_EQ(h.service.input_state_for_test().kind(), azookey::core::InputStateKind::Idle);
+    EXPECT_FALSE(h.service.candidate_window_showing_for_test());
+    // The next Enter is the app's: no commit waits for it.
+    EXPECT_FALSE(ProbeTypoKey(h, VK_RETURN));
+    EXPECT_FALSE(h.Press(VK_RETURN));
+    EXPECT_EQ(h.context.document->text, Numbered(2));
+  }
+}
+
+// A key that comes before Word runs the queued session retries the commit
+// itself; the queued session then finds it done and writes nothing.
+TEST(TsfTipDeferredCommitTest, KeyBeforeTheQueuedSessionCommitsOnce) {
+  for (const bool legacy : {false, true}) {
+    SCOPED_TRACE(legacy);
+    DocumentPreeditHarness h;
+    OpenPagedWindow(h, legacy);
+    h.context.refuse_sync_write = true;
+    h.service.click_candidate_for_test(2);
+    ASSERT_TRUE(h.service.committing_);
+    ASSERT_FALSE(h.context.deferred_writes.empty());
+    const auto queued = std::exchange(h.context.deferred_writes, {});
+
+    h.context.refuse_sync_write = false;
+    ASSERT_TRUE(ProbeTypoKey(h, 'K'));
+    ASSERT_TRUE(h.Press('K'));
+    ASSERT_FALSE(h.service.committing_);
+    ASSERT_EQ(h.context.document->text, Numbered(2) + L"k");
+    const int writes = h.context.document->writes;
+    const int compositions = h.context.started_compositions;
+
+    h.context.deferred_writes = queued;
+    RunQueuedSessions(h);
+    EXPECT_EQ(h.context.document->text, Numbered(2) + L"k");
+    EXPECT_EQ(h.context.document->writes, writes);
+    EXPECT_EQ(h.context.started_compositions, compositions);
+    EXPECT_NE(h.service.composition_, nullptr);
+    ASSERT_TRUE(h.Press('A'));
+    EXPECT_EQ(h.context.document->text, Numbered(2) + L"か");
+  }
+}
+
+// DEV-2356 (tsf-deep-integration-spec §4.3): the commit of a focus loss waits,
+// and the app ends the composition with the text still there. The next key's
+// retry finds the text kept and writes nothing, so that key is typed.
+TEST(TsfTipDeferredCommitTest, FirstKeyAfterTheAppKeptTheEndedTextIsTyped) {
+  DocumentPreeditHarness h;
+  StartWindowWait(h);
+  AnswerWindow(h);
+  ASSERT_EQ(h.context.document->text, L"蚊");
+  h.context.lock_write = true;
+  EXPECT_EQ(h.service.OnSetFocus(FALSE), S_OK);
+  ASSERT_TRUE(h.service.committing_);
+  ASSERT_EQ(h.ExternallyTerminate(), S_OK);
+  ASSERT_EQ(h.context.document->text, L"蚊");
+  EXPECT_EQ(h.service.OnSetFocus(FALSE), S_OK);
+  ASSERT_TRUE(h.service.committing_);
+
+  h.context.lock_write = false;
+  h.context.document->start = 1;
+  h.context.document->end = 1;
+  EXPECT_TRUE(ProbeTypoKey(h, 'K'));
+  EXPECT_TRUE(h.Press('K'));
+  EXPECT_FALSE(h.service.committing_);
+  EXPECT_TRUE(h.Press('A'));
+  EXPECT_EQ(h.context.document->text, L"蚊か");
+  EXPECT_EQ(h.service.preedit_kana_, "か");
+}
+
+// The app cleared that text instead: the retry writes it back, and the key
+// that did so is consumed, as the focus restore's key is.
+TEST(TsfTipDeferredCommitTest, FirstKeyAfterTheAppClearedTheEndedTextIsConsumed) {
+  DocumentPreeditHarness h;
+  StartWindowWait(h);
+  AnswerWindow(h);
+  ASSERT_EQ(h.context.document->text, L"蚊");
+  h.context.lock_write = true;
+  EXPECT_EQ(h.service.OnSetFocus(FALSE), S_OK);
+  ASSERT_TRUE(h.service.committing_);
+  ASSERT_EQ(h.ExternallyTerminate(L""), S_OK);
+  ASSERT_EQ(h.context.document->text, L"");
+  EXPECT_EQ(h.service.OnSetFocus(FALSE), S_OK);
+  ASSERT_TRUE(h.service.committing_);
+
+  h.context.lock_write = false;
+  EXPECT_TRUE(ProbeTypoKey(h, 'K'));
+  EXPECT_TRUE(h.Press('K'));
+  EXPECT_FALSE(h.service.committing_);
+  EXPECT_EQ(h.context.document->text, L"蚊");
+  EXPECT_TRUE(h.service.preedit_kana_.empty());
+  EXPECT_FALSE(h.service.romaji_pending_for_test());
+}
+
 TEST(TsfTipCandidateExposureTest, CommitKeepsTheDrawnPageBeforeClosingTheWindow) {
   using azookey::tsf::CandidateWindow;
   ResetCandidateExposureTime reset_exposure_time;
@@ -17726,6 +17856,28 @@ TEST(TsfTipCommitFormTest, FunctionKeysCommitTheReadingInEachForm) {
       PressForm(h, item.key);
       ExpectCommitted(h, item.text);
     }
+  }
+}
+
+// DEV-2355 (tsf-deep-integration-spec §2.4.1): Word refuses the sync write
+// lock for F10, a system key, as it does outside its key callback. The form
+// commits when Word runs the queued session, and the next Enter is the app's.
+TEST(TsfTipDeferredCommitTest, F10CommitsWhenTheQueuedSessionRuns) {
+  for (const bool legacy : {false, true}) {
+    SCOPED_TRACE(legacy);
+    DocumentPreeditHarness h;
+    TypeKanji(h, legacy);
+    h.context.refuse_sync_write = true;
+    PressForm(h, VK_F10);
+    ASSERT_TRUE(h.service.committing_);
+    ASSERT_EQ(h.context.document->text, L"かんじ");
+
+    RunQueuedSessions(h);
+    ExpectCommitted(h, L"kanji");
+    EXPECT_FALSE(h.service.committing_);
+    EXPECT_FALSE(ProbeTypoKey(h, VK_RETURN));
+    EXPECT_FALSE(h.Press(VK_RETURN));
+    EXPECT_EQ(h.context.document->text, L"kanji");
   }
 }
 
@@ -21182,6 +21334,45 @@ TEST(TsfTipCommitUndoTest, CommitsThatRecordNoTarget) {
   }
 }
 
+// §9 (DEV-2351): with AZOOKEY_LOG_KEYS, a commit that records no target and a
+// target that is dropped each log the reason by name, never the text.
+TEST(TsfTipCommitUndoTest, KeyPathLogNamesWhyThereIsNoTarget) {
+  for (const bool keys : {true, false}) {
+    SCOPED_TRACE(keys);
+    ScopedKeyPathLog log(keys);
+    {
+      DocumentPreeditHarness h;
+      ConfigureUndoHarness(h);
+      h.service.set_text_edit_context_for_test(nullptr);
+      CommitKanaCandidate(h);
+      ASSERT_FALSE(h.service.commit_undo_target_for_test());
+    }
+    {
+      DocumentPreeditHarness h;
+      ConfigureUndoHarness(h);
+      CommitKanaCandidate(h);
+      ASSERT_TRUE(h.service.commit_undo_target_for_test());
+      EXPECT_FALSE(ProbeOnly(h, VK_LEFT));
+      ASSERT_FALSE(h.service.commit_undo_target_for_test());
+    }
+    const auto records = log.Records("key_path_commit_undo");
+    if (!keys) {
+      EXPECT_TRUE(records.empty());
+      continue;
+    }
+    ASSERT_EQ(records.size(), 2u);
+    EXPECT_EQ(CountContaining(records, R"("action":"not_recorded")"), 1u);
+    EXPECT_EQ(CountContaining(records, R"("reason":"not_text_edit_context")"), 1u);
+    EXPECT_EQ(CountContaining(records, R"("action":"dropped")"), 1u);
+    EXPECT_EQ(CountContaining(records, R"("reason":"other_key")"), 1u);
+    for (const auto& line : records) {
+      SCOPED_TRACE(line);
+      EXPECT_EQ(line.find("\xE3\x81\x8B\xE3\x81\xAA"), std::string::npos);  // かな
+      EXPECT_EQ(line.find("\xE4\xBB\xAE\xE5\x90\x8D"), std::string::npos);  // 仮名
+    }
+  }
+}
+
 // §3: the Ctrl+Backspace held down after the undo repeats into the put-back
 // input; the repeats are eaten, and a fresh press goes to the app again.
 TEST(TsfTipCommitUndoTest, RepeatOfTheUndoKeyIsEaten) {
@@ -22880,6 +23071,25 @@ TEST(TsfTipSegmentEditingTest, ClickWaitsForTheFirstSegmentsListAndThenCommitsIt
 
   AnswerLatestQuery(h, KakiCandidates());
   h.service.click_candidate_for_test(1);
+  EXPECT_EQ(h.context.document->text, L"夏季く");
+  ExpectRemainingKuAwaited(h);
+  ExpectFirstSegmentObserved(h, "夏季");
+}
+
+// DEV-2350: in Word the first segment's click commits when the queued session
+// runs, and the remaining reading then asks for its list (§6.2).
+TEST(TsfTipDeferredCommitTest, FirstSegmentClickCommitsWhenTheQueuedSessionRuns) {
+  DocumentPreeditHarness h;
+  ConfigureTypoHarness(h);
+  OpenKakiku(h);
+  ShrinkToKaki(h);
+  h.context.refuse_sync_write = true;
+  h.service.click_candidate_for_test(1);
+  ASSERT_TRUE(h.service.committing_);
+  ASSERT_EQ(h.context.document->text, L"柿く");
+
+  RunQueuedSessions(h);
+  EXPECT_FALSE(h.service.committing_);
   EXPECT_EQ(h.context.document->text, L"夏季く");
   ExpectRemainingKuAwaited(h);
   ExpectFirstSegmentObserved(h, "夏季");

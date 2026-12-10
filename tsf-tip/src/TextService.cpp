@@ -1849,7 +1849,7 @@ STDMETHODIMP TextService::Deactivate() try {
   // The forget record never crosses a focus or activation (legacy-parity-spec §7.2),
   // nor does the commit undo (commit-undo-spec §4.2, §7).
   last_learned_commit_pairs_.clear();
-  commit_undo_target_.reset();
+  DropCommitUndoTarget("deactivate");
   pending_undo_correction_.reset();
   core::EtwLogger::LogDeactivate(client_id_);
   local_settings_.Stop();
@@ -2453,6 +2453,22 @@ void TextService::LogKeyPathTerminatedCommit(std::string_view action,
                 {"match", SafeLogText(std::string(match))}});
   } catch (...) {
   }
+}
+
+void TextService::LogKeyPathCommitUndo(std::string_view action, std::string_view reason) noexcept {
+  if (!KeyPathLogging() || secure_input_.load(std::memory_order_relaxed)) return;
+  try {
+    RuntimeLog(azookey::logging::RuntimeLogLevel::Info, "key_path_commit_undo",
+               {{"action", SafeLogText(std::string(action))},
+                {"reason", SafeLogText(std::string(reason))}});
+  } catch (...) {
+  }
+}
+
+void TextService::DropCommitUndoTarget(std::string_view reason) noexcept {
+  if (!commit_undo_target_) return;
+  commit_undo_target_.reset();
+  LogKeyPathCommitUndo("dropped", reason);
 }
 
 // DEV-1845: what the TIP did when the app edited the composition. Only fixed
@@ -3061,7 +3077,7 @@ HRESULT TextService::HandleBracketKey(ITfContext* context, WPARAM key, LPARAM ke
       // A Backspace now erases the bracket, not the word committed before it.
       last_learned_commit_pairs_.clear();
       undo_target_.reset();
-      commit_undo_target_.reset();  // commit-undo-spec §4.1.
+      DropCommitUndoTarget("bracket");  // commit-undo-spec §4.1.
       if (active_context_ != context) {
         if (active_context_) active_context_->Release();
         active_context_ = context;
@@ -3613,10 +3629,16 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM l
         return S_OK;
       }
       if (SameComIdentity(context, active_context_)) {
+        // Spec §4.3 (DEV-2356): after the focus cleanup's retry, the key is
+        // consumed only when the TIP wrote back text the app had cleared, by
+        // the commit retried before it or by this cleanup. Text the app kept
+        // leaves the key to be typed.
+        const bool restored_before = std::exchange(terminated_text_restored_, false);
         const bool consume_after_retry = terminated_focus_cleanup_pending_;
         CleanupForLifecycleLoss(active_context_, /*release_active_context=*/false,
                                 LifecycleCleanupFailurePolicy::PreserveComposition);
-        if (!terminated_composition_surface_.empty() || consume_after_retry) {
+        const bool restored = std::exchange(terminated_text_restored_, false) || restored_before;
+        if (!terminated_composition_surface_.empty() || (consume_after_retry && restored)) {
           *eaten = TRUE;
           return S_OK;
         }
@@ -4027,7 +4049,7 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM l
       if (commit_hr != S_OK) return FAILED(commit_hr) ? commit_hr : S_OK;
       // The key starts the next composition, so the commit is no undo target
       // (commit-undo-spec §4.1).
-      commit_undo_target_.reset();
+      DropCommitUndoTarget("next_composition");
       // One retype at most: a commit that left the window shown must not loop.
       if (retyped) return S_OK;
       // The key was already tracked for typo and undo above.
@@ -4050,7 +4072,7 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM l
         HoldRetryWaitingKey(context, wParam, lParam);
         return S_OK;
       }
-      commit_undo_target_.reset();
+      DropCommitUndoTarget("next_composition");
       if (retyped) return S_OK;
       typo_test_key_context_ = context;
       typo_test_key_ = wParam;
@@ -4999,7 +5021,7 @@ STDMETHODIMP TextService::OnSetFocus(ITfDocumentMgr* pdimFocus, ITfDocumentMgr* 
     app_edit_key_passed_ = false;
     ResetTypoTracking();
     last_learned_commit_pairs_.clear();
-    commit_undo_target_.reset();
+    DropCommitUndoTarget("focus");
     pending_undo_correction_.reset();
     UnadviseTextEditSink();
     const bool log_key_path = KeyPathLogging();
@@ -5137,7 +5159,7 @@ STDMETHODIMP TextService::OnPushContext(ITfContext* pic) try {
   ClearReconversionState();
   last_learned_commit_pairs_.clear();
   // commit-undo-spec §4.2: a context push or pop drops the commit undo.
-  commit_undo_target_.reset();
+  DropCommitUndoTarget("context_push");
   pending_undo_correction_.reset();
   AdviseTextEditSink(pic);
   ClearCandidateStateForLifecycle();
@@ -5155,7 +5177,7 @@ STDMETHODIMP TextService::OnPopContext(ITfContext* pic) try {
   LogKeyPathContext("pop", pic);
   InvalidateCandidateExposure();
   // commit-undo-spec §4.2, whichever context leaves.
-  commit_undo_target_.reset();
+  DropCommitUndoTarget("context_pop");
   pending_undo_correction_.reset();
   if (pic && SameComIdentity(pic, text_edit_context_)) {
     UnadviseTextEditSink();
@@ -5261,6 +5283,7 @@ STDMETHODIMP TextService::OnCompositionTerminated(TfEditCookie ecWrite,
   ITfContext* pending_commit_context = commit_context_;
   if (pending_commit_context) pending_commit_context->AddRef();
   ClearTextStateForLifecycle();
+  terminated_text_restored_ = false;
   if (!terminated_surface.empty() && terminated_range) {
     terminated_composition_surface_ = std::move(terminated_surface);
     terminated_composition_previous_surface_ = std::move(previous_surface);
@@ -6036,10 +6059,43 @@ HRESULT TextService::RequestCommitEditSession(ITfContext* context) {
   const bool commit_completed =
       SUCCEEDED(hr) && SUCCEEDED(hr_session) && !committing_ && commit_surface_.empty();
   LogKeyPathCommitSession(hr, hr_session, commit_completed);
+  // tsf-deep-integration-spec §2.4.1: Word grants no sync lock outside its own
+  // key callback (a click) or for F10, and runs an async session later. The
+  // commit also waits for the next key, whichever comes first.
+  if (SUCCEEDED(hr) && hr_session == TF_E_SYNCHRONOUS && committing_) {
+    if (ITfEditSession* deferred = NewComBoundaryObject<EditSession>(this, context, true)) {
+      HRESULT hr_deferred = E_FAIL;
+      const HRESULT hr_request = context->RequestEditSession(
+          client_id_, deferred, TF_ES_ASYNC | TF_ES_READWRITE, &hr_deferred);
+      deferred->Release();
+      LogKeyPathCommitSession(hr_request, hr_deferred, /*completed=*/false);
+    }
+  }
   if (FAILED(hr)) return hr;
   if (FAILED(hr_session)) return hr_session;
   if (commit_completed) ClearCommitContext();
   return commit_completed ? S_OK : E_FAIL;
+}
+
+HRESULT TextService::FinishDeferredCommit(ITfContext* context) {
+  // The keys that waited for the retry are dropped, and the commit records no
+  // recent commit or undo target (commit-undo-spec §4.1).
+  retry_waiting_keys_.clear();
+  retry_waiting_drop_logged_ = false;
+  ClearCommitContext();
+  // Segment-editing-spec §6.2: the remaining reading asks for its list now.
+  if (completed_partial_commit_) return FinishPartialCommit(context);
+  preedit_kana_.clear();
+  romaji_.Reset();
+  live_display_reading_.clear();
+  live_display_surface_.clear();
+  live_display_segments_.clear();
+  live_display_auto_punctuation_ = false;
+  live_carries_.clear();
+  input_state_ = input_state_.Reset();
+  core_marked_surface_.clear();
+  ClearBatchState();
+  return S_OK;
 }
 
 void TextService::ClearCandidateStateForLifecycle() {
@@ -6665,7 +6721,7 @@ void TextService::CleanupForLifecycleLoss(ITfContext* context, bool release_acti
   recent_character_form_commit_.reset();
   // Nor a commit undo (commit-undo-spec §4.1, §4.2): the focus, off and
   // alphanumeric changes all come through here.
-  commit_undo_target_.reset();
+  DropCommitUndoTarget("lifecycle");
   pending_undo_correction_.reset();
   undo_key_repeat_guard_ = false;
   ClearReconversionState();
@@ -7366,7 +7422,7 @@ HRESULT TextService::CommitFirstSegment(ITfContext* context, std::string surface
   core_input_active_ = true;
   // commit-undo-spec §8: a partial commit records no undo target, and an
   // undo put back before it owes no "undo" (§7).
-  commit_undo_target_.reset();
+  DropCommitUndoTarget("partial_commit");
   pending_undo_correction_.reset();
   last_commit_undo_pair_.reset();
   recent_character_form_commit_.reset();
@@ -9020,7 +9076,8 @@ STDMETHODIMP TextService::OnEndEdit(ITfContext* context, TfEditCookie cookie,
   // edit may end before or after its target is recorded, so the mark is set
   // inside that edit session.
   const bool commit_edit = std::exchange(commit_end_edit_pending_, false);
-  if (!commit_edit && (!selection_status_read || changed)) commit_undo_target_.reset();
+  if (!commit_edit && (!selection_status_read || changed))
+    DropCommitUndoTarget(selection_status_read ? "selection_changed" : "selection_unread");
   if (!(commit_edit && after_tip_session) && reconversion_exposure_target_) {
     // A selection-only edit can select the exact committed range for reconversion.
     // A text edit (or an uninspectable edit) can replace it with unrelated text.
@@ -12566,7 +12623,7 @@ void TextService::FinishReconversionSelection(
   // (commit-undo-spec §4.1).
   last_learned_commit_pairs_.clear();
   undo_target_.reset();
-  commit_undo_target_.reset();
+  DropCommitUndoTarget("reconversion");
   if (correction && correction_context) {
     try {
       std::optional<std::string> target;
@@ -13314,8 +13371,8 @@ HRESULT WriteCompositionText(TfEditCookie ec, ITfComposition* composition, const
 
 }  // namespace
 
-EditSession::EditSession(TextService* service, ITfContext* context)
-    : service_(service), context_(context) {
+EditSession::EditSession(TextService* service, ITfContext* context, bool deferred_commit)
+    : service_(service), context_(context), deferred_commit_(deferred_commit) {
   if (context_) context_->AddRef();
 }
 
@@ -13348,6 +13405,19 @@ STDMETHODIMP EditSession::DoEditSession(TfEditCookie ec) {
       throw std::bad_alloc();
     }
 #endif
+    if (deferred_commit_) {
+      // tsf-deep-integration-spec §2.4.1: a commit the key retry, a lifecycle
+      // commit or a cleanup already finished or dropped is not written again.
+      ITfContext* waiting =
+          service_->commit_context_ ? service_->commit_context_ : service_->active_context_;
+      if (!service_->committing_ || !SameComIdentity(waiting, context_)) return S_OK;
+      ITfEditSession* commit = NewComBoundaryObject<EditSession>(service_, context_);
+      if (!commit) return E_OUTOFMEMORY;
+      const HRESULT commit_hr = commit->DoEditSession(ec);
+      commit->Release();
+      if (FAILED(commit_hr) || service_->committing_) return commit_hr;
+      return service_->FinishDeferredCommit(context_);
+    }
     // DEV-1845: the OnEndEdit that follows reports this session's own caret
     // move, which must not end the mark of an edit key.
     service_->tip_edit_session_ran_ = true;
@@ -13676,6 +13746,8 @@ STDMETHODIMP EditSession::DoEditSession(TfEditCookie ec) {
             restore_pending_commit();
             return write_hr;
           }
+          // DEV-2356: text the app cleared is back; text it kept was replaced.
+          if (terminated_text.empty() && !kept_range) service_->terminated_text_restored_ = true;
           // The replaced text is the terminated range from now on, so a later
           // pass over it (the lifecycle cleanup) finds the commit already there.
           if (kept_range) {
@@ -14088,14 +14160,26 @@ void TextService::RecordCommitUndoTarget(ITfContext* context, std::string readin
   auto exposure_id = std::exchange(last_commit_exposure_id_, std::nullopt);
   // §4.2 item 5: only the context the text edit sink watches reports a caret
   // move after the commit. A commit that left input behind is no target.
-  if (!context || reading.empty() || surface.empty() || committing_ || composition_ ||
-      !preedit_kana_.empty() || romaji_.HasPending() || !batch_raw_romaji_.empty() ||
-      !SameComIdentity(context, text_edit_context_))
+  // DEV-2351: each commit that records nothing logs why, by name only.
+  const std::string_view skipped =
+      !context                                                                       ? "no_context"
+      : reading.empty() || surface.empty()                                           ? "empty"
+      : committing_                                                                  ? "committing"
+      : composition_                                                                 ? "composition"
+      : !preedit_kana_.empty() || romaji_.HasPending() || !batch_raw_romaji_.empty() ? "input_left"
+      : !SameComIdentity(context, text_edit_context_) ? "not_text_edit_context"
+                                                      : std::string_view{};
+  if (!skipped.empty()) {
+    LogKeyPathCommitUndo("not_recorded", skipped);
     return;
+  }
   try {
     CommitUndoTarget target;
     target.surface = Utf8ToWide(surface);
-    if (target.surface.empty() || target.surface.size() > kMaxCommitUndoSurface) return;
+    if (target.surface.empty() || target.surface.size() > kMaxCommitUndoSurface) {
+      LogKeyPathCommitUndo("not_recorded", "surface_unusable");
+      return;
+    }
     Microsoft::WRL::ComPtr<ITfRange> committed;
     bool ran = false;
     const HRESULT hr = RunCommitUndoSession(
@@ -14105,7 +14189,10 @@ void TextService::RecordCommitUndoTarget(ITfContext* context, std::string readin
                                        committed);
         },
         ran);
-    if (hr != S_OK) return;
+    if (hr != S_OK) {
+      LogKeyPathCommitUndo("not_recorded", ran ? "caret_not_after_commit" : "read_session_not_run");
+      return;
+    }
     target.context = context;
     target.reading = std::move(reading);
     target.raw_romaji = std::move(raw_romaji);
@@ -14114,6 +14201,7 @@ void TextService::RecordCommitUndoTarget(ITfContext* context, std::string readin
     commit_undo_target_ = std::move(target);
   } catch (...) {
     // Without a target, Ctrl+Backspace stays the app's.
+    LogKeyPathCommitUndo("not_recorded", "failed");
   }
 }
 
@@ -14123,7 +14211,7 @@ void TextService::TrackCommitUndoKey(WPARAM key, LPARAM key_data) {
   if (!undo_key || (key_data & kKeyWasDown) == 0) undo_key_repeat_guard_ = false;
   // Ctrl+Backspace is decided by ClaimsCommitUndoKey; any other key comes
   // after the commit first, so the commit is no longer undone (§4.2 item 1).
-  if (!undo_key) commit_undo_target_.reset();
+  if (!undo_key) DropCommitUndoTarget("other_key");
 }
 
 bool TextService::ConsumesUndoKeyRepeat(ITfContext* context, WPARAM key, LPARAM key_data) const {
@@ -14134,17 +14222,27 @@ bool TextService::ConsumesUndoKeyRepeat(ITfContext* context, WPARAM key, LPARAM 
 bool TextService::ClaimsCommitUndoKey(ITfContext* context) {
   AZOOKEY_ASSERT_UI_THREAD();
   if (!commit_undo_target_) return false;
-  // §4.2 items 2-4. Item 6 is read in the edit session itself.
-  const bool usable =
-      context && SameComIdentity(context, commit_undo_target_->context.Get()) && keyboard_open_ &&
-      !alnum_mode_ && !azookey::tsf::IsContextKeyboardDisabled(context) && !composition_ &&
-      !committing_ && preedit_kana_.empty() && !romaji_.HasPending() && batch_raw_romaji_.empty() &&
-      !candidate_ui_.IsShowing() && !candidate_ui_.IsShowingPredictions() &&
-      !AwaitingCandidateWindow() && emoji_mode_ == EmojiMode::Inactive && !bracket_composition_ &&
-      !reconversion_list_ && !UnicodeInputActive() && terminated_composition_surface_.empty() &&
-      !final_punctuation_hold_ && !external_edit_end_pending_ && !discarding_first_key_composition_;
-  if (!usable) commit_undo_target_.reset();
-  return usable;
+  // §4.2 items 2-4. Item 6 is read in the edit session itself. DEV-2351: the
+  // first item that fails names the drop.
+  const std::string_view unusable =
+      !context || !SameComIdentity(context, commit_undo_target_->context.Get()) ? "other_context"
+      : !keyboard_open_ || alnum_mode_ || azookey::tsf::IsContextKeyboardDisabled(context)
+          ? "keyboard_off"
+      : composition_ || committing_ || !preedit_kana_.empty() || romaji_.HasPending() ||
+              !batch_raw_romaji_.empty()
+          ? "input_active"
+      : candidate_ui_.IsShowing() || candidate_ui_.IsShowingPredictions() ||
+              AwaitingCandidateWindow()
+          ? "candidate_window"
+      : emoji_mode_ != EmojiMode::Inactive || bracket_composition_ || reconversion_list_ ||
+              UnicodeInputActive()
+          ? "other_mode"
+      : !terminated_composition_surface_.empty() ? "terminated_composition"
+      : final_punctuation_hold_ || external_edit_end_pending_ || discarding_first_key_composition_
+          ? "pending_state"
+          : std::string_view{};
+  if (!unusable.empty()) DropCommitUndoTarget(unusable);
+  return unusable.empty();
 }
 
 HRESULT TextService::UndoLastCommit(ITfContext* context, uint32_t modifiers, BOOL* eaten) {

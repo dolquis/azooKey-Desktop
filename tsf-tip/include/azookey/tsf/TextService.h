@@ -311,6 +311,10 @@ class TextService final : public ITfTextInputProcessorEx,
   // TfGuidAtoms for DisplayAttributeKind, registered on first use.
   TfGuidAtom display_attribute_atoms_[kDisplayAttributeKindCount]{};
   bool terminated_focus_cleanup_pending_{false};
+  // DEV-2356 (tsf-deep-integration-spec §4.3): the TIP wrote back the text of
+  // the ended composition that the app had cleared. Only then does the key
+  // that finished the cleanup stay consumed.
+  bool terminated_text_restored_{false};
   // DEV-1637: the document that input typed before a document switch, and
   // never shown in the old one, moved to. The next key decides whether the
   // input continues there.
@@ -2105,6 +2109,9 @@ class TextService final : public ITfTextInputProcessorEx,
   void ClearTextStateForLifecycle();
   bool ActiveContextBelongsToDocumentMgr(ITfDocumentMgr* document_mgr) const;
   HRESULT RequestCommitEditSession(ITfContext* context);
+  // tsf-deep-integration-spec §2.4.1: what a commit the queued async session
+  // finished leaves to clean up, as the key retry does after its own commit.
+  HRESULT FinishDeferredCommit(ITfContext* context);
   bool RequestLifecycleCommitOrEndComposition(ITfContext* context,
                                               const std::string& shown_surface);
   std::string LifecycleShownSurface() const;
@@ -2197,6 +2204,10 @@ class TextService final : public ITfTextInputProcessorEx,
                       std::string_view commit = {}) noexcept;
   void LogKeyPathCommitSession(HRESULT hr, HRESULT hr_session, bool completed) noexcept;
   void LogKeyPathTerminatedCommit(std::string_view action, std::string_view match) noexcept;
+  // DEV-2351: why a commit recorded no undo target, or why the target went.
+  void LogKeyPathCommitUndo(std::string_view action, std::string_view reason) noexcept;
+  // Drops the commit undo target, if any, and logs the reason (§4.2).
+  void DropCommitUndoTarget(std::string_view reason) noexcept;
   void LogKeyPathExternalEdit(std::string_view trigger, bool range_empty,
                               std::string_view action) noexcept;
   void LogInputGateOnChange(const InputGateDecision& gate, bool secure) noexcept;
@@ -2364,7 +2375,9 @@ class TextService final : public ITfTextInputProcessorEx,
 
 class EditSession final : public ITfEditSession {
  public:
-  EditSession(TextService* service, ITfContext* context);
+  // `deferred_commit`: the async session asked for after a refused sync commit
+  // (tsf-deep-integration-spec §2.4.1), which only finishes that commit.
+  EditSession(TextService* service, ITfContext* context, bool deferred_commit = false);
 
   STDMETHODIMP QueryInterface(REFIID riid, void** ppvObj) override;
   STDMETHODIMP_(ULONG) AddRef() override;
@@ -2375,6 +2388,7 @@ class EditSession final : public ITfEditSession {
   LONG ref_count_{1};
   TextService* service_;
   ITfContext* context_;
+  bool deferred_commit_;
 };
 
 }  // namespace azookey::tsf

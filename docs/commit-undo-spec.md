@@ -110,7 +110,8 @@ TIP は、次の確定の edit session が済み、確定した文字列の直�
 - TIP がフォーカスの喪失、Deactivate、IME を Off にするキー、英数モードへの切替、TIP の外からの Off、アプリによる
   composition の終了で行った確定（`docs/tsf-deep-integration-spec.md` §2.4.1・§4.2・§4.3）。利用者が確定の直後に
   押したキーではないためである。
-- 確定の edit session が拒否され、次のキーで確定し直した確定（`docs/tsf-deep-integration-spec.md` §2.4.1）。
+- 確定の edit session が拒否され、次のキーで確定し直した確定と、後から走った edit session が済ませた確定
+  （`docs/tsf-deep-integration-spec.md` §2.4.1）。
 - 確定の直後に次の composition を始める確定（候補選択中の文字入力など。`docs/legacy-parity-spec.md` §1.2）と、
   部分確定そのもの。どちらも composition が残るので、§4.2 の条件 4 を満たさない。
 
@@ -290,6 +291,8 @@ secure の文脈（`docs/privacy-and-secure-input-spec.md` §5）でも、取り
 要求は、secure の読み入力中と同じに送る（同 §5 の制限を受ける）。
 
 取り消しの対象の読み・表層・生ローマ字は TIP の中だけに持ち、ログには出さない。§4.2 の契機で捨てる。
+§4.1 の確定で対象を記録しなかった理由と、§4.2 の契機で捨てた理由は、キーの経路のログ
+（`docs/debugging.md` の `key_path_commit_undo`）に理由名だけを出す。secure の文脈では出さない。
 
 ## 10. テスト計画
 

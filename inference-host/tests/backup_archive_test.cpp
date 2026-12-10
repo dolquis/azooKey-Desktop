@@ -358,6 +358,17 @@ TEST(BackupArchiveTest, RefusesToOverwriteExistingDestination) {
   EXPECT_EQ(ReadBytes(path), "keep");
 }
 
+// An empty file is still a file: the empty placeholder a save dialog leaves is refused and kept
+// as it was, so the settings app must not let a dialog create one (DEV-2359).
+TEST(BackupArchiveTest, RefusesAnEmptyFileAtTheDestinationAndKeepsIt) {
+  TempDir dir;
+  const auto path = dir.path() / "backup.zip";
+  WriteBytes(path, "");
+  EXPECT_EQ(WriteError(path, SampleItems()), BackupError::DestinationExists);
+  ASSERT_TRUE(fs::is_regular_file(path));
+  EXPECT_EQ(fs::file_size(path), 0u);
+}
+
 TEST(BackupArchiveTest, RejectsUnsafeDestinationPaths) {
   TempDir dir;
   EXPECT_EQ(WriteError("relative.zip", SampleItems()), BackupError::InvalidPath);

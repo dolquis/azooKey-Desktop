@@ -17,6 +17,11 @@ std::string LearningErrorResource(std::string_view error) {
   return "LearningError_" + std::string(error);
 }
 
+std::string ExportErrorResource(std::string_view error) {
+  if (error == "io") return "LearningExportError_io";
+  return LearningErrorResource(error);
+}
+
 std::string FormatLearningDate(uint64_t epoch_seconds) {
   if (epoch_seconds == 0) return {};
   const auto time = static_cast<std::time_t>(epoch_seconds);

@@ -75,6 +75,12 @@ static_assert(std::ranges::all_of(ipc::kAllLearningDataErrors, [](std::string_vi
 
 std::string LearningErrorResource(std::string_view error);
 
+// The string an ExportLearningData failure shows. "io" there nearly always means the archive
+// could not be written to the chosen folder (a folder Windows' Controlled Folder Access protects,
+// for one), so it gets "LearningExportError_io" rather than the import-minded "LearningError_io";
+// every other code shows what LearningErrorResource gives.
+std::string ExportErrorResource(std::string_view error);
+
 // Local date of a last-used time as "YYYY-MM-DD"; empty for 0 (never).
 std::string FormatLearningDate(uint64_t epoch_seconds);
 

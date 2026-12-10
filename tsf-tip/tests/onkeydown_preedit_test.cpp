@@ -16426,6 +16426,8 @@ TEST(TsfTipDeferredCommitTest, FirstKeyAfterTheAppClearedTheEndedTextIsConsumed)
 
 // The queued session of a refused click wrote the cleared text back before the
 // user returned. The first key's cleanup then writes nothing, so it is typed.
+// The key comes without OnTestKeyDown, whose own cleanup would end that state
+// before OnKeyDown sees it.
 TEST(TsfTipDeferredCommitTest, FirstKeyAfterTheQueuedSessionWroteTheTextBackIsTyped) {
   DocumentPreeditHarness h;
   OpenPagedWindow(h, /*legacy=*/false);
@@ -16443,7 +16445,6 @@ TEST(TsfTipDeferredCommitTest, FirstKeyAfterTheQueuedSessionWroteTheTextBackIsTy
   const auto end = static_cast<LONG>(h.context.document->text.size());
   h.context.document->start = end;
   h.context.document->end = end;
-  EXPECT_TRUE(ProbeTypoKey(h, 'K'));
   EXPECT_TRUE(h.Press('K'));
   EXPECT_TRUE(h.Press('A'));
   EXPECT_EQ(h.context.document->text, Numbered(2) + L"か");

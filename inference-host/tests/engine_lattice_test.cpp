@@ -478,7 +478,10 @@ TEST(EngineLattice, AFirstSegmentsCandidatesAreItsSurfacesBeforeTheRemainingRead
     EXPECT_EQ(first[i].surface.find("は"), std::string::npos) << first[i].surface;
   }
 
-  // Over 64 code points together: the first segment alone. Up to 64: still together.
+  // Up to 64 code points together: still together. Over 64: the first segment alone, which is
+  // searched without the alternative paths of section 3.5, so its candidates are those of the
+  // reading alone but for them. おきょう has no alternative path that its two paths do not
+  // already hold (AFirstSegmentSearchedAloneTakesNoAlternativePaths covers one that it has).
   const auto padded = [&](size_t total) {
     std::string padding;
     for (size_t i = 4 + 8; i < total; ++i) padding += "て";
@@ -617,6 +620,98 @@ TEST(EngineLattice, ARegisteredVerbConvertsConjugatedWithoutTheModel) {
   for (const auto& c : engine->QueryCandidates("ぐぐった", "", kNow))
     EXPECT_NE(c.surface, "ググった") << c.debug_info;
   engine->SetUserDictionary(nullptr);
+}
+
+// Section 3.5 (DEV-2365): the confirmed auto-words ぬこ (A), ぬ (B, C, D) and こてんき (x, y, z)
+// give kTiedReading ten paths of one cost, A天気 and the nine of B to Dz, which go by their
+// surface bytes (section 6.3), so the search alone would fill N = 8 with them. 転機 and テンキ
+// over the span of 天気 cost 2500 and 6000 more and take the last two places.
+const std::string kTiedReading = "ぬこてんき";
+
+void ObserveTiedPaths(azookey::learning::AutoWordStore& auto_words) {
+  ASSERT_TRUE(auto_words.Observe("A", "ぬこ", kNow, 1, true));
+  for (const auto* surface : {"B", "C", "D"})
+    ASSERT_TRUE(auto_words.Observe(surface, "ぬ", kNow, 1, true));
+  for (const auto* surface : {"x", "y", "z"})
+    ASSERT_TRUE(auto_words.Observe(surface, "こてんき", kNow, 1, true));
+}
+
+// The lattice candidates' surfaces and scores, in their order.
+std::vector<std::pair<std::string, double>> Ranked(const std::vector<Candidate>& candidates) {
+  std::vector<std::pair<std::string, double>> ranked;
+  for (const auto& c : LatticeCandidates(candidates)) ranked.emplace_back(c.surface, c.score);
+  return ranked;
+}
+
+const std::vector<std::pair<std::string, double>> kTiedRanked = {
+    {"A天気", 1.0}, {"Bx", 1.0}, {"By", 1.0},     {"Bz", 1.0},
+    {"Cx", 1.0},    {"Cy", 1.0}, {"A転機", 0.75}, {"Aテンキ", 0.4}};
+
+TEST(EngineLattice, TheLastTwoPathsGoThroughAnotherWordOfTheFirstPath) {
+  const LatticeDirectory directory("sudachi_lexicon", "lattice_core");
+  azookey::learning::AutoWordStore auto_words(directory.Path() / "auto_words.tsv",
+                                              &azookey::learning::test::Crypto());
+  ASSERT_NO_FATAL_FAILURE(ObserveTiedPaths(auto_words));
+  const auto engine = MakeEngine(NoLimitConfig(), directory.Path());
+  engine->SetAutoWordStore(&auto_words);
+
+  const auto candidates = engine->QueryCandidates(kTiedReading, "", kNow);
+  EXPECT_EQ(Ranked(candidates), kTiedRanked) << ::testing::PrintToString(Describe(candidates));
+  const auto lattice = LatticeCandidates(candidates);
+  for (size_t i = 0; i < lattice.size(); ++i) {
+    EXPECT_EQ(lattice[i].debug_info, std::string(kLatticePrefix) + std::to_string(i + 1));
+    EXPECT_EQ(lattice[i].reading, kTiedReading);
+  }
+}
+
+// Section 3.5: N below 8 takes no alternative paths. A learning store orders the window by
+// score, so A転機 (0.75) would come before the converter's candidates had N = 7 taken it.
+TEST(EngineLattice, FewerThanEightPathsTakeNoAlternativePaths) {
+  const LatticeDirectory directory("sudachi_lexicon", "lattice_core");
+  azookey::learning::AutoWordStore auto_words(directory.Path() / "auto_words.tsv",
+                                              &azookey::learning::test::Crypto());
+  ASSERT_NO_FATAL_FAILURE(ObserveTiedPaths(auto_words));
+  azookey::learning::LearningStore store(directory.Path() / "learning.tsv",
+                                         &azookey::learning::test::Crypto());
+  const auto engine = MakeEngine(NoLimitConfig(), directory.Path(), true, &store);
+  engine->SetAutoWordStore(&auto_words);
+  const auto has_alternative = [](const std::vector<Candidate>& candidates) {
+    return std::any_of(candidates.begin(), candidates.end(), [](const Candidate& c) {
+      return c.surface == "A転機" || c.surface == "Aテンキ";
+    });
+  };
+
+  const auto eight = engine->QueryCandidatesEx(kTiedReading, "", kNow, nullptr, 8).candidates;
+  EXPECT_TRUE(has_alternative(eight)) << ::testing::PrintToString(Describe(eight));
+  const auto seven = engine->QueryCandidatesEx(kTiedReading, "", kNow, nullptr, 7).candidates;
+  EXPECT_FALSE(has_alternative(seven)) << ::testing::PrintToString(Describe(seven));
+  const auto lattice = LatticeCandidates(seven);
+  EXPECT_EQ(lattice.size(), 7U) << ::testing::PrintToString(Describe(seven));
+  for (const auto& candidate : lattice) EXPECT_EQ(candidate.score, 1.0) << candidate.surface;
+}
+
+// Section 3.5: a first segment searched alone because its reading and the remaining one exceed
+// 64 code points together takes no alternative paths, unlike the same reading without the
+// remaining one.
+TEST(EngineLattice, AFirstSegmentSearchedAloneTakesNoAlternativePaths) {
+  const LatticeDirectory directory("sudachi_lexicon", "lattice_core");
+  azookey::learning::AutoWordStore auto_words(directory.Path() / "auto_words.tsv",
+                                              &azookey::learning::test::Crypto());
+  ASSERT_NO_FATAL_FAILURE(ObserveTiedPaths(auto_words));
+  const auto engine = MakeEngine(NoLimitConfig(), directory.Path());
+  engine->SetAutoWordStore(&auto_words);
+
+  const auto whole = QueryFirstSegment(*engine, kTiedReading, "");
+  EXPECT_EQ(Ranked(whole), kTiedRanked) << ::testing::PrintToString(Describe(whole));
+  std::string remaining;
+  for (size_t i = 0; i < 60; ++i) remaining += "て";
+  const auto alone = QueryFirstSegment(*engine, kTiedReading, remaining);
+  const std::vector<std::pair<std::string, double>> searched = {
+      {"A天気", 1.0}, {"Bx", 1.0}, {"By", 1.0}, {"Bz", 1.0},
+      {"Cx", 1.0},    {"Cy", 1.0}, {"Cz", 1.0}, {"Dx", 1.0}};
+  EXPECT_EQ(Ranked(alone), searched) << ::testing::PrintToString(Describe(alone));
+  for (const auto& candidate : LatticeCandidates(alone))
+    EXPECT_EQ(candidate.reading, kTiedReading) << candidate.surface;
 }
 
 #if !AZOOKEY_WITH_LLAMA_CPP
@@ -775,6 +870,35 @@ std::unique_ptr<InferenceEngine> MakeModelEngine(const EngineConfig& config,
   EXPECT_TRUE(engine->LoadModelWithResult(options).ok);
   engine->SetLatticeFallbackBudgetForTests(std::chrono::hours(1));
   return engine;
+}
+
+// Section 3.5 (DEV-2365) on a request the model fell back on (the mock generates nothing for
+// kTiedReading): the same last two paths as without the model.
+TEST(EngineLattice, AFallenBackRequestsLastTwoPathsGoThroughAnotherWord) {
+  const auto model = UniqueTempPath("azookey_engine_lattice_alternatives", ".gguf");
+  {
+    std::ofstream out(model, std::ios::binary);
+    out.write("GGUF\x03\x00\x00\x00", 8);
+  }
+  const LatticeDirectory directory("sudachi_lexicon", "lattice_core");
+  azookey::learning::AutoWordStore auto_words(directory.Path() / "auto_words.tsv",
+                                              &azookey::learning::test::Crypto());
+  ASSERT_NO_FATAL_FAILURE(ObserveTiedPaths(auto_words));
+  const auto engine = MakeEngine(NoLimitConfig(), directory.Path());
+  azookey::host::ModelLoadOptions options;
+  options.path = model.string();
+  options.mock_zenzai_candidates_for_tests = true;
+  ASSERT_TRUE(engine->LoadModelWithResult(options).ok);
+  engine->SetLatticeFallbackBudgetForTests(std::chrono::hours(1));
+  engine->SetAutoWordStore(&auto_words);
+
+  const auto candidates = engine->QueryCandidates(kTiedReading, "", kNow);
+  EXPECT_TRUE(std::any_of(candidates.begin(), candidates.end(), [](const Candidate& c) {
+    return c.debug_info.find("zenzai-degraded") != std::string::npos;
+  })) << ::testing::PrintToString(Describe(candidates));
+  EXPECT_EQ(Ranked(candidates), kTiedRanked) << ::testing::PrintToString(Describe(candidates));
+  std::error_code ec;
+  std::filesystem::remove(model, ec);
 }
 
 TEST(EngineLattice, DegradedModelFallbackIncludesConfirmedAutoWordNodes) {

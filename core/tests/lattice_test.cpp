@@ -9,6 +9,7 @@
 #include <chrono>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <tuple>
@@ -1031,6 +1032,299 @@ TEST(LatticeSearch, MarkedSearchFoldsMarksAndFollowsTheStops) {
   EXPECT_EQ(truncated.paths[0].cost, 600);
   ASSERT_TRUE(truncated.best_cost);
   EXPECT_EQ(*truncated.best_cost, 200);
+}
+
+LatticeResult SearchAlternatives(const Lattice& lattice, size_t max_paths, size_t alternative_paths,
+                                 LatticeLimits limits = {}) {
+  LatticeQuery query;
+  query.max_paths = max_paths;
+  query.alternative_paths = alternative_paths;
+  query.limits = std::move(limits);
+  return SearchLattice(lattice, query);
+}
+
+// Spec section 6.2 (DEV-2365): the last paths become the best paths through another word over
+// the span of an independent word of the first path, and a surface the search also found keeps
+// the search's path.
+TEST(LatticeSearch, AlternativePathsReplaceTheLastPaths) {
+  TestMatrix matrix(4, [](uint32_t, uint32_t) { return int16_t{0}; });
+  WordVocabulary vocabulary({{"あい", "甲", 2, 2, 0},
+                             {"あい", "乙", 2, 2, 5000},
+                             {"あい", "ay", 2, 2, 8000},
+                             {"あい", "ax", 2, 2, 9000},
+                             {"あ", "a", 2, 2, 100},
+                             {"あ", "b", 2, 2, 150},
+                             {"い", "x", 2, 2, 100},
+                             {"い", "y", 2, 2, 200},
+                             {"い", "z", 2, 2, 300}});
+  const ILatticeVocabulary* vocabularies[] = {&vocabulary};
+  const auto parameters = Parameters(matrix, {0, 0, 0, 30000});
+  Lattice lattice;
+  ASSERT_EQ(BuildLattice("あい", parameters, vocabularies, {}, lattice).status,
+            LatticeStatus::Complete);
+  const std::vector<Summary> exact = {
+      {0, "甲", {}}, {200, "ax", {1}}, {250, "bx", {1}}, {300, "ay", {1}}};
+  EXPECT_EQ(Summaries(SearchAlternatives(lattice, 4, 0)), exact);
+  // One: 乙 over the span of 甲 takes the last place.
+  const auto one = SearchAlternatives(lattice, 4, 1);
+  ASSERT_EQ(one.status, LatticeStatus::Complete);
+  EXPECT_FALSE(one.limited);
+  const std::vector<Summary> with_one = {
+      {0, "甲", {}}, {200, "ax", {1}}, {250, "bx", {1}}, {5000, "乙", {}}};
+  EXPECT_EQ(Summaries(one), with_one);
+  ASSERT_EQ(one.paths.size(), 4U);
+  ASSERT_EQ(one.paths[3].segments.size(), 1U);
+  EXPECT_EQ(one.paths[3].segments[0].head, 0U);
+  EXPECT_EQ(one.paths[3].words[0].word_class, LatticeWordClass::Independent);
+  // Two: the next alternative is the word ay at 8000, but the search found the surface ay at
+  // 300 as a and y, so that path stays; the paths after the first two go by cost.
+  const std::vector<Summary> with_two = {
+      {0, "甲", {}}, {200, "ax", {1}}, {300, "ay", {1}}, {5000, "乙", {}}};
+  EXPECT_EQ(Summaries(SearchAlternatives(lattice, 4, 2)), with_two);
+  // At most max_paths - 1: the first path stays, and the word ax keeps the search's ax.
+  EXPECT_EQ(Summaries(SearchAlternatives(lattice, 4, 10)), with_two);
+  EXPECT_EQ(Summaries(SearchAlternatives(lattice, 1, 1)), std::vector<Summary>{exact[0]});
+
+  // Constraints and head_only search as they do without alternatives.
+  for (const bool head_only : {false, true}) {
+    LatticeQuery query;
+    query.max_paths = 4;
+    query.head_only = head_only;
+    query.constraints.word_boundaries = {1};
+    const auto plain = SearchLattice(lattice, query);
+    ASSERT_EQ(plain.status, LatticeStatus::Complete);
+    query.alternative_paths = 2;
+    EXPECT_EQ(Summaries(SearchLattice(lattice, query)), Summaries(plain)) << head_only;
+    if (!head_only) {
+      const std::vector<Summary> split = {
+          {200, "ax", {1}}, {250, "bx", {1}}, {300, "ay", {1}}, {350, "by", {1}}};
+      EXPECT_EQ(Summaries(plain), split);
+    }
+  }
+  // So does marked_only: the alternative bx does not hold the marked a.
+  WordVocabulary marked_vocabulary({{"あ", "a", 2, 2, 100, LatticeWordClass::Independent,
+                                     LatticeScript::Other, kNoLatticePos, true},
+                                    {"あ", "b", 2, 2, 150},
+                                    {"い", "x", 2, 2, 100},
+                                    {"い", "y", 2, 2, 200},
+                                    {"い", "z", 2, 2, 300}});
+  const ILatticeVocabulary* marked_vocabularies[] = {&marked_vocabulary};
+  Lattice marked;
+  ASSERT_EQ(BuildLattice("あい", parameters, marked_vocabularies, {}, marked).status,
+            LatticeStatus::Complete);
+  const auto marked_plain = SearchMarked(marked, 3);
+  ASSERT_EQ(marked_plain.status, LatticeStatus::Complete);
+  const std::vector<Summary> through_a = {{200, "ax", {1}}, {300, "ay", {1}}, {400, "az", {1}}};
+  EXPECT_EQ(Summaries(marked_plain), through_a);
+  LatticeQuery marked_query;
+  marked_query.max_paths = 3;
+  marked_query.marked_only = true;
+  marked_query.alternative_paths = 2;
+  EXPECT_EQ(Summaries(SearchLattice(marked, marked_query)), through_a);
+}
+
+// Section 6.2: a search stopped at 64 x N complete paths still takes its alternatives.
+TEST(LatticeSearch, AlternativePathsFollowALimitedSearch) {
+  TestMatrix matrix(300, [](uint32_t, uint32_t) { return int16_t{0}; });
+  std::vector<Word> words;
+  for (uint16_t id = 1; id <= 200; ++id) words.push_back({"あ", "X", id, id, int16_t(id)});
+  words.push_back({"あ", "Y", 1, 1, 1000});
+  WordVocabulary vocabulary(words);
+  const ILatticeVocabulary* vocabularies[] = {&vocabulary};
+  Lattice lattice;
+  ASSERT_EQ(
+      BuildLattice("あ", Parameters(matrix, {0, 0, 0, 30000}), vocabularies, {}, lattice).status,
+      LatticeStatus::Complete);
+  ASSERT_TRUE(SearchAlternatives(lattice, 2, 0).limited);
+  const auto result = SearchAlternatives(lattice, 2, 1);
+  EXPECT_EQ(result.status, LatticeStatus::Complete);
+  EXPECT_TRUE(result.limited);
+  const std::vector<Summary> expected = {{1, "X", {}}, {1000, "Y", {}}};
+  EXPECT_EQ(Summaries(result), expected);
+}
+
+// Section 6.2: a stop that the backward search did not look at stops the pass for alternatives,
+// which leaves the search's paths as they are.
+TEST(LatticeSearch, AlternativePathsStopWithSection64) {
+  TestMatrix matrix(200, [](uint32_t, uint32_t) { return int16_t{0}; });
+  // 64 x N words X of one cost: A* settles X with its last take, so the limit ends the search
+  // right after it reports Settled, before it looks at a stop.
+  std::vector<Word> words;
+  for (uint16_t id = 1; id <= 128; ++id) words.push_back({"あ", "X", id, id, 1});
+  words.push_back({"あ", "Y", 1, 1, 1000});
+  WordVocabulary vocabulary(words);
+  const ILatticeVocabulary* vocabularies[] = {&vocabulary};
+  Lattice lattice;
+  ASSERT_EQ(
+      BuildLattice("あ", Parameters(matrix, {0, 0, 0, 30000}), vocabularies, {}, lattice).status,
+      LatticeStatus::Complete);
+  const std::vector<Summary> search = {{1, "X", {}}};
+  const std::vector<Summary> with_alternative = {{1, "X", {}}, {1000, "Y", {}}};
+  ASSERT_EQ(Summaries(SearchAlternatives(lattice, 2, 1)), with_alternative);
+  std::atomic<bool> flag{false};
+  LatticeLimits settled;
+  settled.cancel = &flag;
+  settled.on_stage = [&](LatticeStage reached) {
+    if (reached == LatticeStage::Settled) flag = true;
+  };
+  const auto without = SearchAlternatives(lattice, 2, 0, settled);
+  ASSERT_EQ(without.status, LatticeStatus::Complete);
+  ASSERT_TRUE(without.limited);
+  ASSERT_EQ(Summaries(without), search);
+  flag = false;
+  const auto stopped = SearchAlternatives(lattice, 2, 1, settled);
+  EXPECT_EQ(stopped.status, LatticeStatus::Complete);
+  EXPECT_TRUE(stopped.limited);
+  EXPECT_EQ(Summaries(stopped), search);
+}
+
+// Every BOS-to-EOS path with its nodes, in the section 6.3 order.
+struct NodePath {
+  Summary summary;
+  std::vector<uint32_t> word_bounds;
+  std::vector<std::tuple<uint16_t, uint16_t, uint16_t>> ids;
+  std::vector<uint32_t> nodes;
+};
+
+std::vector<NodePath> EnumerateNodePaths(const Lattice& lattice, const ConnectionMatrix& matrix) {
+  std::vector<NodePath> all;
+  const auto& nodes = lattice.Nodes();
+  std::vector<uint32_t> path;
+  std::function<void(uint32_t)> walk = [&](uint32_t position) {
+    if (position == lattice.Length()) {
+      NodePath full;
+      full.nodes = path;
+      uint16_t right = matrix.RightIndex(0);
+      for (size_t i = 0; i < path.size(); ++i) {
+        const auto& node = nodes[path[i]];
+        full.summary.cost += matrix.Cost(right, node.left_index) + node.cost;
+        right = node.right_index;
+        full.summary.surface.append(node.surface);
+        full.ids.emplace_back(node.left_id, node.right_id, node.pos);
+        if (i == 0) continue;
+        full.word_bounds.push_back(node.begin);
+        if (IsBoundary(nodes[path[i - 1]].word_class, node.word_class))
+          full.summary.segment_bounds.push_back(node.begin);
+      }
+      full.summary.cost += matrix.Cost(right, matrix.LeftIndex(0));
+      all.push_back(std::move(full));
+      return;
+    }
+    for (const auto index : lattice.BeginningAt(position)) {
+      path.push_back(index);
+      walk(nodes[index].end);
+      path.pop_back();
+    }
+  };
+  walk(0);
+  std::sort(all.begin(), all.end(), [](const NodePath& a, const NodePath& b) {
+    return std::tie(a.summary.cost, a.summary.surface, a.summary.segment_bounds, a.word_bounds,
+                    a.ids) < std::tie(b.summary.cost, b.summary.surface, b.summary.segment_bounds,
+                                      b.word_bounds, b.ids);
+  });
+  return all;
+}
+
+// Section 6.2 with alternatives, literally: the first max_paths - A ranked paths; then, cheapest
+// first, the best path through each other word over the span of an independent word of the
+// first path, where a surface among the ranked paths keeps that path; then the rest of the
+// ranked paths; all after the first max_paths - A by cost. nullopt when the best path through
+// such a word is not unique, which the search may break either way.
+std::optional<std::vector<Summary>> EnumerateAlternatives(const Lattice& lattice,
+                                                          const ConnectionMatrix& matrix,
+                                                          size_t max_paths,
+                                                          size_t alternative_paths) {
+  const auto all = EnumerateNodePaths(lattice, matrix);
+  std::vector<Summary> ranked;
+  std::set<std::string> seen;
+  for (const auto& path : all)
+    if (ranked.size() < max_paths && seen.insert(path.summary.surface).second)
+      ranked.push_back(path.summary);
+  const auto count = std::min(alternative_paths, max_paths - 1);
+  if (all.empty() || count == 0) return ranked;
+  const auto& nodes = lattice.Nodes();
+  std::vector<std::pair<Summary, std::vector<uint32_t>>> alternatives;
+  for (const auto word : all[0].nodes) {
+    const auto& node = nodes[word];
+    if (node.word_class != LatticeWordClass::Independent) continue;
+    for (uint32_t index = 0; index < nodes.size(); ++index) {
+      const auto& other = nodes[index];
+      if (other.begin != node.begin || other.end != node.end || other.surface == node.surface)
+        continue;
+      const NodePath* best = nullptr;
+      for (const auto& path : all) {
+        if (std::find(path.nodes.begin(), path.nodes.end(), index) == path.nodes.end()) continue;
+        if (best) {
+          if (path.summary.cost == best->summary.cost) return std::nullopt;
+          break;
+        }
+        best = &path;
+      }
+      if (best) alternatives.emplace_back(best->summary, best->nodes);
+    }
+  }
+  std::sort(alternatives.begin(), alternatives.end(), [](const auto& a, const auto& b) {
+    return std::tie(a.first.cost, a.first.surface, a.second) <
+           std::tie(b.first.cost, b.first.surface, b.second);
+  });
+  const auto keep = std::min(max_paths - count, ranked.size());
+  std::vector<Summary> result(ranked.begin(), ranked.begin() + keep);
+  std::set<std::string> taken;
+  for (const auto& summary : result) taken.insert(summary.surface);
+  size_t added = 0;
+  for (const auto& [summary, path] : alternatives) {
+    if (added == count) break;
+    if (!taken.insert(summary.surface).second) continue;
+    const auto same = std::find_if(ranked.begin() + keep, ranked.end(),
+                                   [&](const Summary& s) { return s.surface == summary.surface; });
+    result.push_back(same != ranked.end() ? *same : summary);
+    ++added;
+  }
+  for (size_t i = keep; i < ranked.size() && result.size() < max_paths; ++i)
+    if (taken.insert(ranked[i].surface).second) result.push_back(ranked[i]);
+  std::sort(result.begin() + keep, result.end(), [](const Summary& a, const Summary& b) {
+    return std::tie(a.cost, a.surface) < std::tie(b.cost, b.surface);
+  });
+  return result;
+}
+
+TEST(LatticeSearch, AlternativePathsMatchExhaustiveEnumeration) {
+  size_t compared = 0, changed = 0;
+  for (uint32_t seed = 1; seed <= 200; ++seed) {
+    Random random(seed * 7919);
+    // Fine-grained costs, so the best path through a word is rarely tied.
+    std::vector<int16_t> costs(36);
+    for (auto& cost : costs) cost = static_cast<int16_t>(random.Next(1000));
+    TestMatrix matrix(6,
+                      [&costs](uint32_t right, uint32_t left) { return costs[right * 6 + left]; });
+    ASSERT_TRUE(matrix.Parsed());
+    auto words = RandomWords(random);
+    for (auto& word : words) word.cost = static_cast<int16_t>(random.Next(2000));
+    WordVocabulary vocabulary(words);
+    const ILatticeVocabulary* vocabularies[] = {&vocabulary};
+    const auto reading = RandomKana(random, 2 + random.Next(4));
+    Lattice lattice;
+    ASSERT_EQ(BuildLattice(reading, Parameters(matrix, {0, 0, 100, 900}), vocabularies, {}, lattice)
+                  .status,
+              LatticeStatus::Complete);
+    for (const auto& [max_paths, alternative_paths] :
+         {std::pair<size_t, size_t>{3, 1}, {4, 2}, {8, 2}, {5, 4}}) {
+      const auto plain = Search(lattice, matrix, max_paths);
+      if (plain.limited) continue;
+      const auto expected =
+          EnumerateAlternatives(lattice, matrix.Matrix(), max_paths, alternative_paths);
+      if (!expected) continue;
+      const auto result = SearchAlternatives(lattice, max_paths, alternative_paths);
+      ASSERT_EQ(result.status, LatticeStatus::Complete) << "seed " << seed;
+      EXPECT_FALSE(result.limited) << "seed " << seed;
+      EXPECT_EQ(Summaries(result), *expected) << "seed " << seed << " N " << max_paths;
+      ++compared;
+      if (Summaries(result) != Summaries(plain)) ++changed;
+    }
+  }
+  EXPECT_GE(compared, 700U);
+  // Alternatives that the search's own paths do not already hold.
+  EXPECT_GE(changed, 30U);
 }
 
 }  // namespace

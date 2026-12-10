@@ -100,9 +100,12 @@ class Searcher {
   void Push(uint32_t parent, uint32_t list, uint32_t row, uint32_t column, int32_t carried);
   Chain ChainOf(uint32_t item) const;
   Chain ViterbiChain() const;
+  // Section 7.2: the path of `chain`; nullopt when a surface is not UTF-8 (spec 3.6).
+  std::optional<LatticePath> PathOf(const Chain& chain, int32_t cost) const;
   bool Emit(const Chain& chain, int32_t cost, LatticeResult& result);
   bool Flush(std::vector<Completed>& group, LatticeResult& result);
   void Backward(LatticeResult& result);
+  void Alternatives(LatticeResult& result);
 
   const Lattice& lattice_;
   const std::vector<LatticeNode>& nodes_;
@@ -136,6 +139,7 @@ class Searcher {
                       std::greater<>>
       heap_;
   std::set<std::string> emitted_;
+  Chain first_chain_;  // The nodes of the first path emitted.
   bool failed_{};
 };
 
@@ -347,16 +351,13 @@ Chain Searcher::ViterbiChain() const {
   return chain;
 }
 
-// Section 7.1 grouping and section 7.2 output. False when a surface is not UTF-8 (spec 3.6).
-bool Searcher::Emit(const Chain& chain, int32_t cost, LatticeResult& result) {
+// Section 7.1 grouping and section 7.2 output.
+std::optional<LatticePath> Searcher::PathOf(const Chain& chain, int32_t cost) const {
   LatticePath path;
   path.cost = cost;
   for (size_t i = 0; i < chain.size(); ++i) {
     const auto& node = nodes_[chain[i]];
-    if (!IsValidUtf8(node.surface)) {
-      failed_ = true;
-      return false;
-    }
+    if (!IsValidUtf8(node.surface)) return std::nullopt;
     const auto index = static_cast<uint32_t>(i);
     if (i == 0 || IsSegmentBoundary(PreviousOf(nodes_[chain[i - 1]].word_class), node.word_class))
       path.segments.push_back({node.begin, node.end, index, 0, kNoLatticeHead});
@@ -369,7 +370,18 @@ bool Searcher::Emit(const Chain& chain, int32_t cost, LatticeResult& result) {
     path.words.push_back({node.begin, node.end, std::string(node.surface), node.left_id,
                           node.right_id, node.pos, node.word_class});
   }
-  result.paths.push_back(std::move(path));
+  return path;
+}
+
+// False when a surface is not UTF-8, which fails the search (spec 3.6).
+bool Searcher::Emit(const Chain& chain, int32_t cost, LatticeResult& result) {
+  auto path = PathOf(chain, cost);
+  if (!path) {
+    failed_ = true;
+    return false;
+  }
+  if (result.paths.empty()) first_chain_ = chain;
+  result.paths.push_back(std::move(*path));
   return true;
 }
 
@@ -472,6 +484,114 @@ void Searcher::Backward(LatticeResult& result) {
   }
 }
 
+// Section 6.2: the last alternative_paths paths become, where they can, the best paths through
+// another word over the span of an independent word of the first path. A backward pass gives
+// each node the smallest cost from it to the sentence end and the node that follows it there.
+void Searcher::Alternatives(LatticeResult& result) {
+  const auto count = (std::min)(query_.alternative_paths, query_.max_paths - 1);
+  if (count == 0 || first_chain_.empty()) return;
+  std::vector<int32_t> rest(nodes_.size(), kUnreachable);
+  std::vector<uint32_t> next(nodes_.size(), UINT32_MAX);
+  using Best = std::pair<int32_t, uint32_t>;  // Cost, then the node, so ties pick alike.
+  std::vector<std::pair<uint16_t, Best>> lefts;
+  std::unordered_map<uint16_t, size_t> left_slots;
+  std::unordered_map<uint16_t, Best> rights;
+  for (auto position = length_; position > 0; --position) {
+    // Section 6.4: a stop leaves the search's paths without alternatives.
+    if (query_.limits.Stopped()) return;
+    if (position == length_) {
+      for (const auto index : lattice_.EndingAt(position))
+        rest[index] = matrix_.Cost(nodes_[index].right_index, end_left_);
+      continue;
+    }
+    lefts.clear();
+    left_slots.clear();
+    for (const auto index : lattice_.BeginningAt(position)) {
+      if (rest[index] == kUnreachable) continue;
+      const Best value{nodes_[index].cost + rest[index], index};
+      const auto [slot, inserted] = left_slots.emplace(nodes_[index].left_index, lefts.size());
+      if (inserted)
+        lefts.emplace_back(nodes_[index].left_index, value);
+      else
+        lefts[slot->second].second = (std::min)(lefts[slot->second].second, value);
+    }
+    rights.clear();
+    for (const auto index : lattice_.EndingAt(position)) {
+      const auto right = nodes_[index].right_index;
+      auto found = rights.find(right);
+      if (found == rights.end()) {
+        Best best{kUnreachable, UINT32_MAX};
+        for (const auto& [left, value] : lefts)
+          best = (std::min)(best, Best{matrix_.Cost(right, left) + value.first, value.second});
+        found = rights.emplace(right, best).first;
+      }
+      std::tie(rest[index], next[index]) = found->second;
+    }
+  }
+
+  struct Alternative {
+    int32_t cost{};
+    std::string surface;
+    Chain chain;
+  };
+  std::vector<Alternative> alternatives;
+  for (const auto word : first_chain_) {
+    const auto& node = nodes_[word];
+    if (node.word_class != LatticeWordClass::Independent) continue;
+    for (const auto index : lattice_.BeginningAt(node.begin)) {
+      const auto& other = nodes_[index];
+      if (other.end != node.end || other.surface == node.surface ||
+          forward_[index] == kUnreachable || rest[index] == kUnreachable)
+        continue;
+      Alternative alternative{forward_[index] + rest[index], {}, {}};
+      for (auto current = index; current != UINT32_MAX; current = back_[current])
+        alternative.chain.push_back(current);
+      std::reverse(alternative.chain.begin(), alternative.chain.end());
+      for (auto current = next[index]; current != UINT32_MAX; current = next[current])
+        alternative.chain.push_back(current);
+      for (const auto current : alternative.chain)
+        alternative.surface.append(nodes_[current].surface);
+      alternatives.push_back(std::move(alternative));
+    }
+  }
+  std::sort(alternatives.begin(), alternatives.end(),
+            [](const Alternative& a, const Alternative& b) {
+              return std::tie(a.cost, a.surface, a.chain) < std::tie(b.cost, b.surface, b.chain);
+            });
+
+  // The first max_paths - count paths stay; an alternative whose surface the search also found
+  // takes the search's path, which costs no more.
+  auto found = std::move(result.paths);
+  result.paths.clear();
+  std::vector<std::string> surfaces;
+  for (const auto& path : found) surfaces.push_back(path.Surface());
+  const auto keep = (std::min)(query_.max_paths - count, found.size());
+  std::set<std::string> taken(surfaces.begin(), surfaces.begin() + keep);
+  for (size_t i = 0; i < keep; ++i) result.paths.push_back(std::move(found[i]));
+  size_t added = 0;
+  for (const auto& alternative : alternatives) {
+    if (added == count) break;
+    if (taken.count(alternative.surface)) continue;
+    const auto same = std::find(surfaces.begin() + keep, surfaces.end(), alternative.surface);
+    if (same != surfaces.end()) {
+      result.paths.push_back(std::move(found[static_cast<size_t>(same - surfaces.begin())]));
+    } else {
+      auto path = PathOf(alternative.chain, alternative.cost);
+      if (!path) continue;  // Only the search's own paths fail it (spec 3.6).
+      result.paths.push_back(std::move(*path));
+    }
+    taken.insert(alternative.surface);
+    ++added;
+  }
+  for (size_t i = keep; i < found.size() && result.paths.size() < query_.max_paths; ++i)
+    if (taken.insert(surfaces[i]).second) result.paths.push_back(std::move(found[i]));
+  // Nothing after the first paths costs less than they do (section 6.3).
+  std::sort(result.paths.begin() + keep, result.paths.end(),
+            [](const LatticePath& a, const LatticePath& b) {
+              return std::make_pair(a.cost, a.Surface()) < std::make_pair(b.cost, b.Surface());
+            });
+}
+
 LatticeResult Searcher::Run() {
   LatticeResult result;
   length_ = lattice_.Length();
@@ -526,7 +646,11 @@ LatticeResult Searcher::Run() {
   if (failed_) {
     result.status = LatticeStatus::Failed;
     result.paths.clear();
+    return result;
   }
+  if (query_.alternative_paths > 0 && constraints.Empty() && !query_.head_only && !marked_ &&
+      result.status == LatticeStatus::Complete)
+    Alternatives(result);
   return result;
 }
 

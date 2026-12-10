@@ -707,7 +707,9 @@ TEST(HttpDownloaderTest, Sha256MismatchNeverPromotesPartFile) {
   ASSERT_TRUE(result.error.has_value());
   EXPECT_NE(result.error->find("SHA256"), std::string::npos) << *result.error;
   EXPECT_FALSE(std::filesystem::exists(destination));
-  EXPECT_TRUE(std::filesystem::exists(destination.wstring() + L".part"));
+  const auto part = ReadFile(destination.wstring() + L".part");
+  EXPECT_EQ(part, kFixture);
+  EXPECT_EQ(result.bytes_received, part.size());
 }
 
 TEST(HttpDownloaderTest, ResumesPartFileWithRangeAndPromotesOnlyAfterVerification) {
@@ -726,6 +728,7 @@ TEST(HttpDownloaderTest, ResumesPartFileWithRangeAndPromotesOnlyAfterVerificatio
 
   EXPECT_EQ(result.status, azookey::host::HttpDownloadStatus::Downloaded);
   EXPECT_TRUE(result.resumed);
+  EXPECT_EQ(result.bytes_received, kFixture.size() - kPrefixSize);
   EXPECT_EQ(ReadFile(destination), kFixture);
   EXPECT_FALSE(std::filesystem::exists(destination.wstring() + L".part"));
   EXPECT_NE(server.request().find("Range: bytes=7-"), std::string::npos);
@@ -1060,6 +1063,7 @@ TEST(HttpDownloaderTest, CancellationStopsDownloadWaitingForHeaders) {
       server, [&] { return azookey::host::HttpDownloader().Download(request); });
   ASSERT_TRUE(result) << "the download did not stop while waiting for the headers";
   EXPECT_FALSE(result->ok());
+  EXPECT_EQ(result->bytes_received, 0u);
   ASSERT_TRUE(result->error);
   EXPECT_NE(result->error->find("cancelled"), std::string::npos) << *result->error;
   EXPECT_FALSE(cancellation.called_from_another_thread());
@@ -1093,7 +1097,36 @@ TEST(HttpDownloaderTest, CancellationStopsDownloadWaitingMidBodyAndKeepsPart) {
   EXPECT_NE(result->error->find("cancelled"), std::string::npos) << *result->error;
   EXPECT_FALSE(cancellation.called_from_another_thread());
   EXPECT_EQ(ReadFile(destination), "existing-model");
-  EXPECT_EQ(ReadFile(destination.wstring() + L".part"), kFixture.substr(0, kSent));
+  const auto part = ReadFile(destination.wstring() + L".part");
+  EXPECT_EQ(part, kFixture.substr(0, kSent));
+  EXPECT_EQ(result->bytes_received, part.size());
+}
+
+TEST(HttpDownloaderTest, CancelledResumeCountsOnlyNewBytesWrittenToPart) {
+  WinsockScope winsock;
+  ASSERT_TRUE(winsock.ok());
+  TempDirectory temp;
+  LocalHttpServer server(std::string(kFixture), true);
+  ASSERT_TRUE(server.ok());
+  const auto destination = temp.path() / "model.gguf";
+  const auto part_path = destination.wstring() + L".part";
+  constexpr size_t kPrefixSize = 7;
+  WriteFile(part_path, kFixture.substr(0, kPrefixSize));
+
+  auto request = Request(server.url(), destination, std::string(kFixtureSha256));
+  bool wrote_chunk = false;
+  request.progress = [&](uint64_t, uint64_t) { wrote_chunk = true; };
+  request.cancelled = [&] { return wrote_chunk; };
+  const auto result = azookey::host::HttpDownloader().Download(request);
+
+  EXPECT_EQ(result.status, azookey::host::HttpDownloadStatus::Failed);
+  ASSERT_TRUE(result.error);
+  EXPECT_EQ(*result.error, "HTTP request cancelled");
+  EXPECT_FALSE(std::filesystem::exists(destination));
+  const auto part = ReadFile(part_path);
+  ASSERT_GT(part.size(), kPrefixSize);
+  EXPECT_EQ(part, kFixture.substr(0, part.size()));
+  EXPECT_EQ(result.bytes_received, part.size() - kPrefixSize);
 }
 
 // DEV-1842: FetchText stops the same way while waiting for the headers.

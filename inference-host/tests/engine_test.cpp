@@ -2335,6 +2335,36 @@ TEST(InferenceEngineTest, ExtendBeamSurfaceEndsTheBeamAtAControlMarker) {
   EXPECT_FALSE(other.control_marker);
 }
 
+TEST(InferenceEngineTest, ZenzaiConvertPreservesFullwidthUnderscoreAndAt) {
+  // An unloaded runtime with a mock fallback exercises both routes in either build.
+  ContextCapturingConverter fallback;
+  azookey::host::ZenzaiModelConverter converter(azookey::host::ZenzaiLoadResult{}, &fallback);
+  for (const std::string reading :
+       {"＿", "＠", "ひ＿", "＿＠", "かん＿", "だい3かい：かん「ひ・＿＠"}) {
+    SCOPED_TRACE(reading);
+    const auto candidates = converter.Convert(reading, {});
+    ASSERT_FALSE(candidates.empty());
+    EXPECT_EQ(candidates.size(), 1u);
+    EXPECT_EQ(candidates.front().surface, reading);
+    EXPECT_EQ(candidates.front().reading, reading);
+    EXPECT_EQ(candidates.front().source, azookey::core::CandidateSource::Heuristic);
+    EXPECT_FALSE(converter.last_error().has_value());
+  }
+
+  for (const std::string reading : {"ひ：", "ひ！", "ひー"}) {
+    SCOPED_TRACE(reading);
+    const auto candidates = converter.Convert(reading, {});
+    ASSERT_FALSE(candidates.empty());
+    EXPECT_EQ(candidates.front().surface, "候補1");
+  }
+
+  azookey::core::ConversionContext live;
+  live.live = true;
+  const auto live_candidates = converter.Convert("ひ＿", live);
+  ASSERT_FALSE(live_candidates.empty());
+  EXPECT_EQ(live_candidates.front().surface, "候補1");
+}
+
 TEST(InferenceEngineTest, ZenzaiConvertRejectsPrivateUseGenerationsDirectly) {
   if (ProbeOnlyGgufUnsupportedWithRealLlama()) {
     GTEST_SKIP() << "The minimal GGUF fixture is probe-only; real llama.cpp "

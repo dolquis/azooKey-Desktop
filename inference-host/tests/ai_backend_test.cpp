@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <string>
 #include <thread>
 #include <tuple>
@@ -57,6 +58,24 @@ TEST(AiBackendTest, CleanupCarriesRawInputAndHonorsContextPolicy) {
   request.auto_punctuation = true;
   EXPECT_TRUE(backend.Transform(request, options).ok);
   EXPECT_NE(body.find("Insert appropriate Japanese punctuation"), std::string::npos);
+}
+TEST(AiBackendTest, WaitsAtLeastRetryAfterBeforeResending) {
+  AiDeadline first_response;
+  AiDeadline retry_started;
+  unsigned calls = 0;
+  AiBackend backend([&](const auto&, const auto&, const auto*, auto) {
+    ++calls;
+    if (calls == 1u) {
+      first_response = std::chrono::steady_clock::now();
+      return AiHttpResponse{429, {}, AiErrorClass::None, 1};
+    }
+    retry_started = std::chrono::steady_clock::now();
+    return AiHttpResponse{200, Reply(R"({"result":"retried"})")};
+  });
+  const auto result = backend.Transform(Cleanup(), Remote());
+  ASSERT_TRUE(result.ok);
+  ASSERT_EQ(calls, 2u);
+  EXPECT_GE(retry_started - first_response, std::chrono::seconds(1));
 }
 TEST(AiBackendTest, RetryAfterBeyondBudgetPreservesFailure) {
   for (auto [status, expected] :

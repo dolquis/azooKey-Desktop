@@ -9,6 +9,7 @@
 #include "azookey/host/HttpSession.h"
 // clang-format on
 
+#include <algorithm>
 #include <array>
 #include <condition_variable>
 #include <memory>
@@ -40,6 +41,30 @@ struct InternetCloser {
   void operator()(void* handle) const { WinHttpCloseHandle(handle); }
 };
 using Internet = std::unique_ptr<void, InternetCloser>;
+unsigned QueryRetryAfterSeconds(HINTERNET request) {
+  constexpr wchar_t kHeader[] = L"Retry-After";
+  DWORD size = 0;
+  if (WinHttpQueryHeaders(request, WINHTTP_QUERY_CUSTOM, kHeader, WINHTTP_NO_OUTPUT_BUFFER, &size,
+                          WINHTTP_NO_HEADER_INDEX) ||
+      GetLastError() != ERROR_INSUFFICIENT_BUFFER) {
+    return 0;
+  }
+  std::wstring value(size / sizeof(wchar_t), L'\0');
+  if (!WinHttpQueryHeaders(request, WINHTTP_QUERY_CUSTOM, kHeader, value.data(), &size,
+                           WINHTTP_NO_HEADER_INDEX)) {
+    return 0;
+  }
+  // The returned byte count excludes the terminating NUL.
+  value.resize(size / sizeof(wchar_t));
+  unsigned seconds = 0;
+  for (const wchar_t digit : value) {
+    if (digit < L'0' || digit > L'9') return 0;
+    // Keep checking the rest of the value after reaching the retry delay cap.
+    seconds = std::min(seconds * 10u + static_cast<unsigned>(digit - L'0'), 120u);
+  }
+  return seconds;
+}
+
 std::wstring Wide(const std::string& text) {
   const int size = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(),
                                        static_cast<int>(text.size()), nullptr, 0);
@@ -214,11 +239,7 @@ AiHttpResponse PostAiHttp(const AiBackendOptions& options, const std::string& bo
   }
   response.status = status;
   response.error = AiErrorClass::None;
-  DWORD retry = 0, retry_size = sizeof(retry);
-  if (WinHttpQueryHeaders(operation.request, WINHTTP_QUERY_RETRY_AFTER | WINHTTP_QUERY_FLAG_NUMBER,
-                          WINHTTP_HEADER_NAME_BY_INDEX, &retry, &retry_size,
-                          WINHTTP_NO_HEADER_INDEX))
-    response.retry_after_seconds = retry;
+  response.retry_after_seconds = QueryRetryAfterSeconds(operation.request);
   if (status != 200) {
     // Provider bodies can echo input or credentials; only record bounded metadata.
     if (logger) {

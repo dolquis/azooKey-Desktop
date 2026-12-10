@@ -646,6 +646,28 @@ TEST(AiHttpTest, HttpFailuresRemainStatusesAndDoNotExposeProviderBodies) {
     EXPECT_TRUE(result.body.empty());
   }
 }
+TEST(AiHttpTest, ReadsRetryAfterDelaySecondsFromLoopback) {
+  WinsockScope winsock;
+  ASSERT_TRUE(winsock.ok());
+  for (const auto& [value, expected] :
+       {std::pair{"2", 2u}, std::pair{"0002", 2u}, std::pair{"0", 0u},
+        std::pair{"99999999999999999999", 120u}, std::pair{"121x", 0u}, std::pair{"-2", 0u},
+        std::pair{"", 0u}, std::pair{"Fri, 31 Dec 1999 23:59:59 GMT", 0u}}) {
+    SCOPED_TRACE(value);
+    HoldingHttpServer server(std::string("HTTP/1.1 429 Too Many Requests\r\nRetry-After: ") +
+                             value + "\r\nContent-Length: 0\r\n\r\n");
+    ASSERT_TRUE(server.ok());
+    azookey::host::AiBackendOptions options;
+    const auto url = server.url();
+    options.endpoint = std::string(url.begin(), url.end());
+    options.api_key = "test-only-placeholder";
+    const auto result = azookey::host::PostAiHttp(
+        options, "{}", nullptr, std::chrono::steady_clock::now() + std::chrono::seconds(3));
+    EXPECT_EQ(result.status, 429u);
+    EXPECT_EQ(result.error, azookey::host::AiErrorClass::None);
+    EXPECT_EQ(result.retry_after_seconds, expected);
+  }
+}
 // DEV-2178: the default transport logs to the logger the Host passes, which
 // writes under the Host's logs directory (`--data-root` moves it).
 TEST(AiHttpTest, DefaultTransportLogsToTheGivenLogger) {

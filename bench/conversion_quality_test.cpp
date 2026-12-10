@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "ConversionQuality.h"
+#include "TypoLearnedSnapshot.h"
 #include "azookey/ipc/Json.h"
 
 namespace azookey::bench {
@@ -448,6 +449,214 @@ TEST(ConversionQualityTest, TypoModesPassRawKeysAndCountCorrectionsInFirstPlace)
   EXPECT_FALSE(RunConversionQualityEvaluation(options, query, &error));
   EXPECT_EQ(error, "--typo-mode must be off, suggest, rank or aggressive");
 #endif
+}
+
+// DEV-2233 (spec section 7): the empty-store run writes the snapshot of the expected words'
+// patterns, and a learned-store run splits the typo cases by whether the store learned theirs.
+TEST(ConversionQualityTest, LearnedTypoStoreWritesSnapshotsAndSplitsTypoCases) {
+#if !defined(_WIN32)
+  GTEST_SKIP() << "SHA-256 uses Windows CNG and NFKC uses the Windows Normaliz API";
+#else
+  ScopedDirectory directory("azookey-conversion-quality-typo-snapshot");
+  const auto data = directory.path() / "bench" / "data" / "typo_eval.jsonl";
+  WriteBytes(data,
+             "{\"id\":\"t1\",\"raw_keys\":\"taberi\",\"observed_reading\":\"たべり\","
+             "\"intended_reading\":\"たべる\",\"expected_surface\":\"食べる\","
+             "\"typo_type\":\"adjacent_key\",\"category\":[\"typo\"],\"provenance\":\"authored\"}\n"
+             "{\"id\":\"t2\",\"raw_keys\":\"kaidai\",\"observed_reading\":\"かいだい\","
+             "\"intended_reading\":\"かいさい\",\"expected_surface\":\"開催\","
+             "\"typo_type\":\"adjacent_key\",\"category\":[\"typo\"],\"provenance\":\"authored\"}\n"
+             "{\"id\":\"c1\",\"raw_keys\":\"taberu\",\"observed_reading\":\"たべる\","
+             "\"intended_reading\":\"たべる\",\"expected_surface\":\"食べる\",\"typo_type\":null,"
+             "\"category\":[\"typo_clean\"],\"provenance\":\"authored\"}\n");
+  const auto query = [](const std::string& input, const std::string&, const std::string&) {
+    const auto candidate = [&input](std::string surface) {
+      core::Candidate made;
+      made.surface = std::move(surface);
+      made.reading = input;
+      return made;
+    };
+    const auto word = [](std::string surface, std::string reading, std::string observed,
+                         std::string intended, bool shown) {
+      return TypoWordObservation{std::move(surface),  std::move(reading),  "adjacent_key",
+                                 std::move(observed), std::move(intended), shown};
+    };
+    CandidateQueryResult result;
+    if (input == "たべり") {
+      result.candidates = {candidate("たべり"), candidate("食べる")};
+      // The shown word of the intended reading wins over an unshown one of another reading.
+      result.typo_words = {word("食べる", "たべれ", "i_sub_e", "e_sub_i", false),
+                           word("食べる", "たべる", "i_sub_u", "u_sub_i", true)};
+    } else if (input == "かいだい") {
+      result.candidates = {candidate("解題")};
+      result.typo_words = {word("開催", "かいさい", "d_sub_s", "s_sub_d", false)};
+    } else {
+      result.candidates = {candidate("食べる")};
+      result.typo_words = {word("食べり", "たべり", "u_sub_i", "i_sub_u", false)};
+    }
+    return result;
+  };
+  ConversionQualityOptions options;
+  options.eval_path = data;
+  options.output_path = directory.path() / "build.json";
+  options.iterations = 1;
+  options.typo_mode = "rank";
+  options.typo_snapshot_build_path = directory.path() / "snapshot.jsonl";
+  options.typo_snapshot_reference_epoch_sec = 1'800'000'000;
+  std::string error;
+  ASSERT_TRUE(RunConversionQualityEvaluation(options, query, &error)) << error;
+  const auto snapshot = ReadTypoSnapshot(options.typo_snapshot_build_path);
+  EXPECT_EQ(snapshot.reference_epoch_sec, 1'800'000'000u);
+  EXPECT_EQ(snapshot.eval_dataset_sha256, EvaluationDatasetSha256(data));
+  ASSERT_EQ(snapshot.rows.size(), 2u);  // the clean case gives no row
+  EXPECT_EQ(snapshot.rows[0].id, "t1");
+  EXPECT_EQ(snapshot.rows[0].observed_pattern, "i_sub_u");
+  EXPECT_EQ(snapshot.rows[0].corrected_reading, "たべる");
+  EXPECT_TRUE(snapshot.rows[0].reachable);
+  EXPECT_EQ(snapshot.rows[1].id, "t2");
+  EXPECT_FALSE(snapshot.rows[1].reachable);
+  // The empty-store result carries the defaults of the new keys.
+  auto text = ReadText(options.output_path);
+  const auto built = ipc::json::Parse(text);
+  ASSERT_TRUE(built && built->IsObject());
+  EXPECT_EQ(built->FindObject("config")->at("typo_learning").AsString(), "none");
+  EXPECT_EQ(built->FindObject("config")->at("typo_guards").AsString(), "default");
+  EXPECT_EQ(built->FindObject("by_subset")->find("typo_learned"),
+            built->FindObject("by_subset")->end());
+
+  // A baseline kept before the keys existed counts as the empty store with the default guards.
+  // The keys sort last in config, so each follows a comma.
+  for (const std::string key : {",\"typo_guards\":\"default\"", ",\"typo_learning\":\"none\""}) {
+    const auto at = text.find(key);
+    ASSERT_NE(at, std::string::npos) << key;
+    text.erase(at, key.size());
+  }
+  WriteBytes(directory.path() / "baseline.json", text);
+  options.typo_snapshot_build_path.clear();
+  options.output_path = directory.path() / "empty.json";
+  options.baseline_path = directory.path() / "baseline.json";
+  EXPECT_TRUE(RunConversionQualityEvaluation(options, query, &error)) << error;
+  options.typo_guards = "min_count=1;ranking=0.7;top=0.9";
+  EXPECT_FALSE(RunConversionQualityEvaluation(options, query, &error));
+  EXPECT_EQ(error, "baseline is incompatible: typo_guards");
+  options.typo_guards = "default";
+  options.baseline_path.clear();
+
+  options.typo_snapshot = true;
+  options.learning_state = "sha256:" + std::string(64, 'b');
+  options.typo_learning = "snapshot=sha256:x;rows=reachable";
+  options.typo_learned_pattern_keys = {TypoPatternKey("adjacent_key", "i_sub_u", "u_sub_i")};
+  options.typo_learned_case_ids = {"t1"};
+  options.output_path = directory.path() / "learned.json";
+  options.per_case_path = directory.path() / "learned.jsonl";
+  ASSERT_TRUE(RunConversionQualityEvaluation(options, query, &error)) << error;
+  const auto learned = ipc::json::Parse(ReadText(options.output_path));
+  ASSERT_TRUE(learned && learned->IsObject());
+  EXPECT_EQ(learned->FindObject("config")->at("typo_learning").AsString(),
+            "snapshot=sha256:x;rows=reachable");
+  EXPECT_DOUBLE_EQ(learned->FindObject("summary")->at("typo_store_hit_cases").AsNumber(), 1.0);
+  const auto& subsets = *learned->FindObject("by_subset");
+  const auto& learned_subset = subsets.at("typo_learned").AsObject();
+  EXPECT_DOUBLE_EQ(learned_subset.at("n").AsNumber(), 1.0);
+  EXPECT_DOUBLE_EQ(learned_subset.at("typo_correction_top5_accuracy").AsNumber(), 1.0);
+  EXPECT_DOUBLE_EQ(learned_subset.at("typo_correction_top1_accuracy").AsNumber(), 0.0);
+  const auto& unlearned_subset = subsets.at("typo_unlearned").AsObject();
+  EXPECT_DOUBLE_EQ(unlearned_subset.at("n").AsNumber(), 1.0);
+  EXPECT_DOUBLE_EQ(unlearned_subset.at("typo_correction_top5_accuracy").AsNumber(), 0.0);
+  const auto per_case = ReadText(options.per_case_path);
+  EXPECT_NE(per_case.find("\"id\":\"t1\",\"intended_reading\":\"たべる\","), std::string::npos);
+  EXPECT_NE(per_case.find("\"typo_learned\":true"), std::string::npos);
+  EXPECT_NE(per_case.find("\"typo_learned\":false"), std::string::npos);
+  EXPECT_NE(per_case.find("\"typo_store_hit\":true"), std::string::npos);
+
+  // A store none of whose patterns any hypothesis makes measures nothing it claims to.
+  options.typo_learned_pattern_keys = {TypoPatternKey("adjacent_key", "q_sub_w", "w_sub_q")};
+  EXPECT_FALSE(RunConversionQualityEvaluation(options, query, &error));
+  EXPECT_EQ(error, "no case met a pattern of the typo snapshot");
+  options.typo_mode = "suggest";
+  EXPECT_FALSE(RunConversionQualityEvaluation(options, query, &error));
+  EXPECT_EQ(error,
+            "--typo-snapshot, --typo-snapshot-build and --typo-min-* require --eval and "
+            "--typo-mode rank or aggressive");
+#endif
+}
+
+TEST(ConversionQualityTest, ValidatesTheLearnedTypoStoreOptions) {
+  ConversionQualityOptions options;
+  options.eval_path = "typo_eval.jsonl";
+  options.typo_mode = "rank";
+  const auto rejects = [](const ConversionQualityOptions& candidate, bool personal_eval,
+                          const std::string& message) {
+    try {
+      ValidateTypoLearningOptions(candidate, personal_eval);
+      ADD_FAILURE() << "accepted: " << message;
+    } catch (const std::invalid_argument& ex) {
+      EXPECT_EQ(std::string(ex.what()), message);
+    }
+  };
+  const std::string needs_rank =
+      "--typo-snapshot, --typo-snapshot-build and --typo-min-* require --eval and "
+      "--typo-mode rank or aggressive";
+
+  // The empty store with no option, and a learned store in rank or aggressive, pass.
+  EXPECT_NO_THROW(ValidateTypoLearningOptions(options, false));
+  auto learned = options;
+  learned.typo_snapshot = true;
+  learned.typo_learn_given = true;
+  EXPECT_NO_THROW(ValidateTypoLearningOptions(learned, false));
+  learned.typo_mode = "aggressive";
+  EXPECT_NO_THROW(ValidateTypoLearningOptions(learned, false));
+
+  // --typo-learn-* without a snapshot.
+  auto learn_only = options;
+  learn_only.typo_learn_given = true;
+  rejects(learn_only, false, "--typo-learn-* require --typo-snapshot");
+
+  // A snapshot, a build or a guard override outside rank and aggressive, without --eval, or
+  // with --personal-eval.
+  auto guards = options;
+  guards.typo_guard_override = true;
+  guards.typo_min_confidence_for_ranking = 0.7;
+  guards.typo_min_confidence_for_top_candidate = 0.9;
+  EXPECT_NO_THROW(ValidateTypoLearningOptions(guards, false));
+  auto build = options;
+  build.typo_snapshot_build_path = "snapshot.jsonl";
+  EXPECT_NO_THROW(ValidateTypoLearningOptions(build, false));
+  for (const auto& candidate : {learned, guards, build}) {
+    for (const std::string mode : {"off", "suggest"}) {
+      auto other_mode = candidate;
+      other_mode.typo_mode = mode;
+      rejects(other_mode, false, needs_rank);
+    }
+    auto no_eval = candidate;
+    no_eval.eval_path.clear();
+    rejects(no_eval, false, needs_rank);
+    rejects(candidate, true, needs_rank);
+  }
+
+  // A snapshot and a build at once.
+  auto both = learned;
+  both.typo_snapshot_build_path = "snapshot.jsonl";
+  rejects(both, false, "--typo-snapshot-build runs on the empty store");
+
+  // The confidence thresholds keep 0 < ranking < top <= 1.
+  const std::string order =
+      "--typo-min-confidence-ranking and --typo-min-confidence-top must keep "
+      "0 < ranking < top <= 1";
+  for (const auto& [ranking, top] :
+       {std::pair{0.9, 0.9}, std::pair{0.95, 0.9}, std::pair{0.0, 0.9}, std::pair{0.7, 1.01}}) {
+    auto bad = guards;
+    bad.typo_min_confidence_for_ranking = ranking;
+    bad.typo_min_confidence_for_top_candidate = top;
+    rejects(bad, false, order);
+  }
+  auto edge = guards;
+  edge.typo_min_confidence_for_top_candidate = 1.0;
+  EXPECT_NO_THROW(ValidateTypoLearningOptions(edge, false));
+  // The thresholds are read only with an override.
+  auto unread = options;
+  unread.typo_min_confidence_for_ranking = 0.95;
+  EXPECT_NO_THROW(ValidateTypoLearningOptions(unread, false));
 }
 
 }  // namespace

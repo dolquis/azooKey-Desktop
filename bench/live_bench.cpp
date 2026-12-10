@@ -1,15 +1,18 @@
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -20,6 +23,7 @@
 #include "IpcBenchmark.h"
 #include "PersonalEval.h"
 #include "TemporaryLearningFile.h"
+#include "TypoLearnedSnapshot.h"
 #include "azookey/core/DoubleArrayTrie.h"
 #include "azookey/core/LatticeDictionary.h"
 #include "azookey/core/LatticeSearch.h"
@@ -62,7 +66,12 @@ void PrintUsage(const char* exe) {
          " [--nll on|off] [--decode-stats JSONL] [--dict-dir DIR [--lattice on|off]]"
          " [--lattice-with-model K [--lattice-band best|lowest]] [--first-clause-probe]"
          " [--nll-breaker product|per-request]"
-         " [--profile TEXT | --profile-file PATH]\n"
+         " [--profile TEXT | --profile-file PATH]"
+         " [--typo-snapshot JSONL [--typo-learn-accepts N] [--typo-learn-rejects N]"
+         " [--typo-learn-age-days N] [--typo-learn-rows reachable|all]"
+         " [--typo-learn-split all|half] [--typo-learn-count pattern|row]]"
+         " [--typo-snapshot-build JSONL] [--typo-min-count N]"
+         " [--typo-min-confidence-ranking X] [--typo-min-confidence-top X]\n"
       << "       " << exe
       << " --personal-eval --output JSON [--learning PATH] [--settings PATH] [--max-cases N]"
          " [--per-case JSONL --include-personal-text] [--baseline JSON] [--backend cpu|cuda]"
@@ -85,6 +94,10 @@ void PrintUsage(const char* exe) {
          "--nll-breaker per-request closes the NLL breaker before every request, so a request "
          "over the budget does not switch NLL off for the next ones (the default, product, keeps "
          "the shipped breaker); it needs --nll on. "
+         "--typo-snapshot learns the typo store from a snapshot of bench/data at its reference "
+         "time and converts at that time; --typo-snapshot-build writes one from an empty-store "
+         "run; --typo-min-* override the correction's guards for measurement; all of them need "
+         "--typo-mode rank or aggressive. "
          "--personal-eval "
          "evaluates your own learning store, read without changing it, and writes aggregates "
          "only; --profile places a bench-only Zenzai profile in the prompt and needs --model.\n";
@@ -108,6 +121,19 @@ size_t ParseCount(const std::string& value, const char* name) {
   } catch (const std::exception&) {
     throw std::invalid_argument(std::string(name) + " must be a non-negative integer");
   }
+}
+
+std::string ReadText(const std::filesystem::path& path) {
+  std::ifstream input(path, std::ios::binary);
+  if (!input.is_open()) throw std::runtime_error("failed to open " + path.string());
+  return std::string(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
+}
+
+// The --typo-learn-* counts and --typo-min-count: 0 to 1000, far above any warm-up.
+uint32_t ParseTypoCount(const std::string& value, const char* name) {
+  const auto count = ParseCount(value, name);
+  if (count > 1000) throw std::invalid_argument(std::string(name) + " must be 1000 or less");
+  return static_cast<uint32_t>(count);
 }
 
 const char* CandidateSourceName(azookey::core::CandidateSource source) {
@@ -301,9 +327,12 @@ azookey::logging::RuntimeLoggerOptions TraceLoggerOptions(const std::filesystem:
 azookey::host::InferenceEngine::CandidatesResult QueryCandidates(
     azookey::host::InferenceEngine& engine, const std::string& kana, const std::string& context,
     uint64_t now_epoch_sec, uint32_t max_candidates, azookey::logging::RuntimeLogger* bench_logger,
-    uint64_t& request_id, const std::string& backend, const std::string& raw_keys = {}) {
+    uint64_t& request_id, const std::string& backend, const std::string& raw_keys = {},
+    bool capture_typo_words = false) {
   azookey::host::MixedConversionOptions options;
   options.raw_keys = raw_keys;
+  // Only reports the hypothesis words; the candidates stay as they are.
+  options.capture_typo_words = capture_typo_words;
   const auto* mixed = raw_keys.empty() ? nullptr : &options;
   if (!bench_logger) {
     return engine.QueryCandidatesEx(kana, context, now_epoch_sec, nullptr, max_candidates, false,
@@ -375,6 +404,14 @@ int main(int argc, char** argv) {
   std::optional<size_t> max_cases;
   std::optional<std::string> profile;
   std::filesystem::path profile_file;
+  // DEV-2233 (conversion-quality-benchmark-spec section 7): the learned typo store, and the
+  // section 12.11 guards overridden for measurement.
+  std::filesystem::path typo_snapshot_path;
+  azookey::bench::TypoLearnPlan typo_learn_plan;
+  bool typo_learn_given = false;
+  std::optional<uint32_t> typo_min_count;
+  std::optional<double> typo_min_confidence_ranking;
+  std::optional<double> typo_min_confidence_top;
   std::set<std::string, std::less<>> seen_options;
   // A personal run or a profile may put private words on the command line, so an unknown
   // token is reported by position only (spec section 15.7).
@@ -483,6 +520,59 @@ int main(int argc, char** argv) {
         if (value != "product" && value != "per-request")
           throw std::invalid_argument("--nll-breaker must be product or per-request");
         nll_breaker_per_request = value == "per-request";
+      } else if (arg == "--typo-snapshot") {
+        const auto value = RequireValue(argc, argv, i, "--typo-snapshot");
+        if (value.empty()) throw std::invalid_argument("--typo-snapshot requires a non-empty path");
+        typo_snapshot_path = azookey::bench::Utf8Path(value);
+      } else if (arg == "--typo-snapshot-build") {
+        const auto value = RequireValue(argc, argv, i, "--typo-snapshot-build");
+        if (value.empty())
+          throw std::invalid_argument("--typo-snapshot-build requires a non-empty path");
+        quality_options.typo_snapshot_build_path = azookey::bench::Utf8Path(value);
+      } else if (arg == "--typo-learn-accepts") {
+        typo_learn_plan.accepts = ParseTypoCount(
+            RequireValue(argc, argv, i, "--typo-learn-accepts"), "--typo-learn-accepts");
+        typo_learn_given = true;
+      } else if (arg == "--typo-learn-rejects") {
+        typo_learn_plan.rejects = ParseTypoCount(
+            RequireValue(argc, argv, i, "--typo-learn-rejects"), "--typo-learn-rejects");
+        typo_learn_given = true;
+      } else if (arg == "--typo-learn-age-days") {
+        typo_learn_plan.age_days = ParseTypoCount(
+            RequireValue(argc, argv, i, "--typo-learn-age-days"), "--typo-learn-age-days");
+        typo_learn_given = true;
+      } else if (arg == "--typo-learn-rows") {
+        const auto value = RequireValue(argc, argv, i, "--typo-learn-rows");
+        if (value != "reachable" && value != "all")
+          throw std::invalid_argument("--typo-learn-rows must be reachable or all");
+        typo_learn_plan.rows = value == "all" ? azookey::bench::TypoLearnRows::All
+                                              : azookey::bench::TypoLearnRows::Reachable;
+        typo_learn_given = true;
+      } else if (arg == "--typo-learn-split") {
+        const auto value = RequireValue(argc, argv, i, "--typo-learn-split");
+        if (value != "all" && value != "half")
+          throw std::invalid_argument("--typo-learn-split must be all or half");
+        typo_learn_plan.split = value == "half" ? azookey::bench::TypoLearnSplit::Half
+                                                : azookey::bench::TypoLearnSplit::All;
+        typo_learn_given = true;
+      } else if (arg == "--typo-learn-count") {
+        const auto value = RequireValue(argc, argv, i, "--typo-learn-count");
+        if (value != "pattern" && value != "row")
+          throw std::invalid_argument("--typo-learn-count must be pattern or row");
+        typo_learn_plan.count = value == "row" ? azookey::bench::TypoLearnCount::Row
+                                               : azookey::bench::TypoLearnCount::Pattern;
+        typo_learn_given = true;
+      } else if (arg == "--typo-min-count") {
+        typo_min_count =
+            ParseTypoCount(RequireValue(argc, argv, i, "--typo-min-count"), "--typo-min-count");
+        if (*typo_min_count == 0) throw std::invalid_argument("--typo-min-count must be positive");
+      } else if (arg == "--typo-min-confidence-ranking") {
+        typo_min_confidence_ranking =
+            ParseDouble(RequireValue(argc, argv, i, "--typo-min-confidence-ranking"),
+                        "--typo-min-confidence-ranking");
+      } else if (arg == "--typo-min-confidence-top") {
+        typo_min_confidence_top = ParseDouble(
+            RequireValue(argc, argv, i, "--typo-min-confidence-top"), "--typo-min-confidence-top");
       } else if (hide_arguments) {
         throw std::invalid_argument("unknown option at argument " + std::to_string(i));
       } else {
@@ -542,6 +632,29 @@ int main(int argc, char** argv) {
         quality_options.typo_mode != "rank" && quality_options.typo_mode != "aggressive") {
       throw std::invalid_argument("--typo-mode must be off, suggest, rank or aggressive");
     }
+    quality_options.typo_snapshot = !typo_snapshot_path.empty();
+    quality_options.typo_learn_given = typo_learn_given;
+    quality_options.typo_guard_override =
+        typo_min_count || typo_min_confidence_ranking || typo_min_confidence_top;
+    const azookey::host::EngineConfig typo_defaults;
+    quality_options.typo_min_confidence_for_ranking =
+        typo_min_confidence_ranking.value_or(typo_defaults.typo_min_confidence_for_ranking);
+    quality_options.typo_min_confidence_for_top_candidate =
+        typo_min_confidence_top.value_or(typo_defaults.typo_min_confidence_for_top_candidate);
+    azookey::bench::ValidateTypoLearningOptions(quality_options, personal_eval);
+    if (!quality_options.typo_snapshot_build_path.empty() &&
+        (SamePath(quality_options.typo_snapshot_build_path, output_path) ||
+         SamePath(quality_options.typo_snapshot_build_path, quality_options.per_case_path) ||
+         SamePath(quality_options.typo_snapshot_build_path, quality_options.eval_path) ||
+         SamePath(quality_options.typo_snapshot_build_path, baseline_path))) {
+      throw std::invalid_argument("--typo-snapshot-build must differ from input and result paths");
+    }
+    // The snapshot is bundled data: no result may write over it.
+    if (quality_options.typo_snapshot &&
+        (SamePath(typo_snapshot_path, output_path) ||
+         SamePath(typo_snapshot_path, quality_options.per_case_path))) {
+      throw std::invalid_argument("--output and --per-case must differ from --typo-snapshot");
+    }
     if (!quality_run && (!quality_options.per_case_path.empty() ||
                          quality_options.category != "all" || quality_options.typo_mode != "off")) {
       throw std::invalid_argument("conversion-quality options require --eval");
@@ -577,6 +690,7 @@ int main(int argc, char** argv) {
          SamePath(decode_stats_path, quality_options.eval_path) ||
          SamePath(decode_stats_path, baseline_path) ||
          SamePath(decode_stats_path, trace_output_path) ||
+         SamePath(decode_stats_path, typo_snapshot_path) ||
          SamePath(decode_stats_path, azookey::bench::Utf8Path(quality_options.model)))) {
       throw std::invalid_argument("--decode-stats must differ from input and result paths");
     }
@@ -591,6 +705,7 @@ int main(int argc, char** argv) {
          SamePath(trace_output_path, quality_options.per_case_path) ||
          SamePath(trace_output_path, quality_options.eval_path) ||
          SamePath(trace_output_path, baseline_path) ||
+         SamePath(trace_output_path, typo_snapshot_path) ||
          SamePath(trace_output_path, azookey::bench::Utf8Path(quality_options.model)))) {
       throw std::invalid_argument("--trace-output must differ from input and result paths");
     }
@@ -693,21 +808,82 @@ int main(int argc, char** argv) {
   // Keep store and engine after learning_file: engine shutdown flushes learning,
   // and the atomic writer would recreate the directory if cleanup ran first.
   azookey::learning::LearningStore store(learning_file->Path());
-  // Spec section 7: a mode other than off corrects with an empty typo store beside the temporary
-  // learning file (learning_state "empty"). Nothing records a typo, so it writes no file.
+  // Spec section 7: a mode other than off corrects with a typo store beside the temporary
+  // learning file, empty (learning_state "empty") or learned from --typo-snapshot at the
+  // snapshot's reference time, which every query then converts at.
   std::optional<azookey::learning::TypoLearningStore> typo_store;
+  std::optional<uint64_t> fixed_now;
   if (quality_options.typo_mode != "off") {
     typo_store.emplace(learning_file->Path().parent_path() / "typo_corrections.tsv");
     const auto now = static_cast<uint64_t>(
         std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()));
-    if (typo_store->Load(now).mode != azookey::learning::TypoLearningMode::V2) {
+    std::optional<azookey::bench::TypoLearnedStore> learned;
+    std::string snapshot_sha256;
+    if (quality_options.typo_snapshot) {
+      try {
+        // One read: the recorded SHA names the very text that was parsed.
+        const auto text = ReadText(typo_snapshot_path);
+        snapshot_sha256 = azookey::learning::Sha256Hex(text);
+        const auto snapshot = azookey::bench::ParseTypoSnapshot(text);
+        // The rows name cases of one evaluation file; another would split the cases wrongly.
+        if (snapshot.eval_dataset_sha256 !=
+            azookey::bench::EvaluationDatasetSha256(quality_options.eval_path)) {
+          throw std::runtime_error("the typo snapshot was built from other evaluation data");
+        }
+        learned = azookey::bench::PlanTypoLearnedStore(snapshot, typo_learn_plan);
+        fixed_now = snapshot.reference_epoch_sec;
+        for (const auto& row : snapshot.rows) {
+          if (row.observed_pattern.find('+') != std::string::npos)
+            quality_options.typo_two_edit_case_ids.insert(row.id);
+        }
+      } catch (const std::exception& ex) {
+        std::cerr << ex.what() << std::endl;
+        return 2;
+      }
+      quality_options.learning_state = learned->learning_state;
+      quality_options.typo_learning =
+          "snapshot=sha256:" + snapshot_sha256 + ";" + learned->description;
+      quality_options.typo_learned_pattern_keys = learned->learned_pattern_keys;
+      quality_options.typo_learned_case_ids = learned->learned_case_ids;
+    }
+    if (!quality_options.typo_snapshot_build_path.empty())
+      quality_options.typo_snapshot_reference_epoch_sec = now;
+    if (typo_store->Load(fixed_now.value_or(now)).mode != azookey::learning::TypoLearningMode::V2) {
       std::cerr << "cannot start an empty typo store" << std::endl;
       return 2;
+    }
+    if (learned && !azookey::bench::RecordTypoLearnedStore(*typo_store, *learned)) {
+      std::cerr << "the typo store refused an event of the snapshot" << std::endl;
+      return 2;
+    }
+    if (learned) {
+      std::cout << "typo_snapshot " << learned->description
+                << " learned_cases=" << learned->learned_case_ids.size()
+                << " learning_state=" << learned->learning_state << std::endl;
     }
   }
   azookey::host::EngineConfig engine_config;
   // The engine's own default is suggest; the bench converts with the mode it records.
   engine_config.typo_correction_mode = quality_options.typo_mode;
+  if (typo_min_count) engine_config.typo_min_count = *typo_min_count;
+  if (typo_min_confidence_ranking)
+    engine_config.typo_min_confidence_for_ranking = *typo_min_confidence_ranking;
+  if (typo_min_confidence_top)
+    engine_config.typo_min_confidence_for_top_candidate = *typo_min_confidence_top;
+  if (typo_min_count || typo_min_confidence_ranking || typo_min_confidence_top) {
+    // The shortest text that reads back as the same double, so two guards differ in the key
+    // exactly when they differ.
+    const auto exact = [](double value) {
+      char buffer[32];
+      const auto [end, error] = std::to_chars(buffer, buffer + sizeof(buffer), value);
+      if (error != std::errc{}) throw std::runtime_error("cannot format a typo guard");
+      return std::string(buffer, end);
+    };
+    quality_options.typo_guards =
+        "min_count=" + std::to_string(engine_config.typo_min_count) +
+        ";ranking=" + exact(engine_config.typo_min_confidence_for_ranking) +
+        ";top=" + exact(engine_config.typo_min_confidence_for_top_candidate);
+  }
   engine_config.backend = quality_options.backend == "cuda" ? azookey::host::BackendKind::Cuda
                                                             : azookey::host::BackendKind::Cpu;
   engine_config.model_path = quality_options.model;
@@ -825,17 +1001,22 @@ int main(int argc, char** argv) {
     const azookey::bench::CandidateQuery query =
         [&engine, &request_id, &trace_logger, &quality_options, &decode_stats, &decode_stats_call,
          &probe, &probe_queries, &probe_whole_ms, &probe_first_ms, &probe_sum_ms,
-         &probe_first_deadline, nll_breaker_per_request](
+         &probe_first_deadline, nll_breaker_per_request, fixed_now](
             const std::string& input, const std::string& context, const std::string& raw_keys) {
           if (nll_breaker_per_request) engine.ResetNllBreakerForBench();
-          const auto now = static_cast<uint64_t>(
-              std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()));
+          // A learned store converts at the snapshot's reference time (section 12.9 recency).
+          const auto now = fixed_now.value_or(static_cast<uint64_t>(
+              std::chrono::system_clock::to_time_t(std::chrono::system_clock::now())));
+          // Only a learned store or a snapshot build reads the hypothesis words; any other run
+          // keeps the engine's default path and its latency.
+          const bool capture =
+              quality_options.typo_snapshot || !quality_options.typo_snapshot_build_path.empty();
           const auto start = std::chrono::steady_clock::now();
           auto result = QueryCandidates(
               engine, input, context, now,
               static_cast<uint32_t>(azookey::bench::kConversionQualityCandidateLimit),
               trace_logger ? &*trace_logger : nullptr, request_id, quality_options.backend,
-              raw_keys);
+              raw_keys, capture);
           const auto latency_ms =
               std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start)
                   .count();
@@ -877,8 +1058,30 @@ int main(int argc, char** argv) {
                          << '\n';
             if (!decode_stats) throw std::runtime_error("cannot write decode stats output");
           }
+          // Shown as the Host's FilterTypoWords decides it, within the candidates the bench reads.
+          const size_t shown_limit = (std::min)(result.candidates.size(),
+                                                azookey::bench::kConversionQualityCandidateLimit);
+          std::vector<azookey::bench::TypoWordObservation> typo_words;
+          typo_words.reserve(result.typo_words.size());
+          for (auto& word : result.typo_words) {
+            azookey::bench::TypoWordObservation observed;
+            observed.shown = std::any_of(
+                result.candidates.begin(),
+                result.candidates.begin() + static_cast<std::ptrdiff_t>(shown_limit),
+                [&](const azookey::core::Candidate& candidate) {
+                  return candidate.surface == word.surface && candidate.reading == word.reading &&
+                         candidate.source == word.source;
+                });
+            observed.surface = std::move(word.surface);
+            observed.reading = std::move(word.reading);
+            observed.typo_type = std::move(word.typo_type);
+            observed.observed_pattern = std::move(word.observed_pattern);
+            observed.intended_pattern = std::move(word.intended_pattern);
+            typo_words.push_back(std::move(observed));
+          }
           azookey::bench::CandidateQueryResult output(std::move(result.candidates));
           output.corrected_reading = std::move(result.corrected_reading);
+          output.typo_words = std::move(typo_words);
           return output;
         };
     const bool ok = personal_eval ? azookey::bench::RunPersonalEvaluation(

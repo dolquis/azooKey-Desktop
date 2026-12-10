@@ -11,7 +11,8 @@ import subprocess
 COMPATIBLE_KEYS = (
     "model_sha256", "backend", "decode", "beam_width", "n_best",
     "max_new_tokens", "prompt_template_version", "thread_count", "batch_size",
-    "typo_correction_mode", "learning_state", "dictionary_bundle_sha256", "lattice",
+    "typo_correction_mode", "learning_state", "typo_learning", "typo_guards",
+    "dictionary_bundle_sha256", "lattice",
     "lattice_with_model", "nll", "nll_breaker", "first_clause_probe", "eval_source",
     "profile_sha256", "category_filter", "eval_dataset_sha256",
 )
@@ -19,6 +20,7 @@ COMPATIBLE_KEYS = (
 COMPATIBLE_KEY_DEFAULTS = {
     "nll": "off", "lattice_with_model": "off", "nll_breaker": "product",
     "first_clause_probe": "off", "eval_source": "bundled", "profile_sha256": "none",
+    "typo_learning": "none", "typo_guards": "default",
 }
 _MISSING = object()
 METRICS = ("top1_accuracy", "top5_accuracy", "exact_match_rate",

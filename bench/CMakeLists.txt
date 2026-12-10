@@ -15,7 +15,8 @@ if(WIN32)
   target_link_libraries(azookey_benchmark_result PRIVATE shell32)
 endif()
 
-add_library(azookey_conversion_quality STATIC ConversionQuality.cpp PersonalEval.cpp)
+add_library(azookey_conversion_quality STATIC
+  ConversionQuality.cpp PersonalEval.cpp TypoLearnedSnapshot.cpp)
 target_include_directories(azookey_conversion_quality PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(azookey_conversion_quality
   PUBLIC azookey_core azookey_learning
@@ -125,6 +126,14 @@ if(AZOOKEY_BUILD_TESTS)
   )
   azookey_discover_tests(conversion_quality_tests)
 
+  # DEV-2233: the learned typo store of conversion-quality-benchmark-spec section 7.
+  add_executable(typo_learned_snapshot_tests typo_learned_snapshot_test.cpp)
+  target_link_libraries(typo_learned_snapshot_tests
+    PRIVATE azookey_conversion_quality azookey_learning GTest::gtest_main
+            azookey_project_options azookey_project_warnings
+  )
+  azookey_discover_tests(typo_learned_snapshot_tests)
+
   # M74 personal regression bench (conversion-quality-benchmark-spec section 15.9).
   add_executable(personal_eval_tests personal_eval_test.cpp)
   target_link_libraries(personal_eval_tests
@@ -223,6 +232,15 @@ if(AZOOKEY_BUILD_TESTS)
                      "-DDECODE_STATS_PATH=${CMAKE_CURRENT_BINARY_DIR}/conversion-quality-decode-stats.jsonl"
                      -P "${CMAKE_CURRENT_SOURCE_DIR}/AssertDecodeStatsOutput.cmake")
     set_tests_properties(azookey_conversion_quality_decode_stats PROPERTIES TIMEOUT 10)
+    # DEV-2233: a learned typo snapshot of other evaluation data, or a missing one, exits 2.
+    add_test(NAME azookey_conversion_quality_typo_snapshot_rejected
+             COMMAND "${CMAKE_COMMAND}"
+                     "-DBENCH_EXE=$<TARGET_FILE:azookey_bench>"
+                     "-DEVAL_DATA=${CMAKE_CURRENT_SOURCE_DIR}/data/conversion_quality_smoke.jsonl"
+                     "-DSNAPSHOT=${CMAKE_CURRENT_SOURCE_DIR}/data/typo_learned_snapshot.jsonl"
+                     "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/typo-snapshot-rejected"
+                     -P "${CMAKE_CURRENT_SOURCE_DIR}/AssertTypoSnapshotRejected.cmake")
+    set_tests_properties(azookey_conversion_quality_typo_snapshot_rejected PROPERTIES TIMEOUT 10)
     # --dict-dir reads the dictbuild fixture; --lattice on and off run on the same dictionaries.
     add_dependencies(azookey_bench dictionary_fixtures)
     add_test(NAME azookey_conversion_quality_dict_dir

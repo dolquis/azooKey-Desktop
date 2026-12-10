@@ -12,6 +12,13 @@
 [評価仕様 §4・§11](../../docs/conversion-quality-benchmark-spec.md) に従います。
 `conversion_quality_smoke.jsonl` は CTest 用の小さな入力で、フル評価の入力とは別です。
 
+`typo_learned_snapshot.jsonl` は評価ケースではなく、`typo_eval.jsonl` を学習済みの打ち間違えストアで評価するときの
+スナップショットです（[評価仕様 §7](../../docs/conversion-quality-benchmark-spec.md#7-cli)）。
+`typo_eval.jsonl` の typo ケースごとに、正解の表層を書く補正の語のパターンを持ちます。読みと表層は
+`typo_eval.jsonl` のケースと、補正が作った仮説の読みから来ます。`typo_eval.jsonl` か補正の仮説の作り方を変えたら、
+受け入れ構成（同 §7）の `--typo-mode rank` に `--typo-snapshot-build bench/data/typo_learned_snapshot.jsonl` を
+付けて作り直してください。見出しの `eval_dataset_sha256` が評価データと合わないと、`--typo-snapshot` は止まります。
+
 `model_comparison_supplement_eval.jsonl` は、モデルを比べる評価
 （[推論仕様 §2.4.3](../../docs/zenzai-inference-spec.md)）で `kana_kanji_eval.jsonl` に足す入力です。
 `docs/copilot-pc-backend-spec.md` §4.2 の 20 入力（`p42_*`）と、数字・記号を含む読み（`numsym_*`）を

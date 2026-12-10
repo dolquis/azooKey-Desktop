@@ -1541,11 +1541,29 @@ M48 §6 の `promptPrefixByApp` と同じ段階的廃止ポリシー。
 - 校正は係数の数値のみを動かし、本表の不変条件・式の形・モード別の rank cap
   （§12.11）は固定する。SQLite/TSV スキーマ（§12.8）を変える結果が出た場合は
   M55 範囲外とし別 M で扱う。
-- M52 ベンチは空の学習ストアで採るので、学習済みのパターンにだけ効く定数はベンチで校正できない。
-  該当するのは `accept_weight` / `reject_weight` / `B_rec` / `B_app` / `P_reject`、
-  `minConfidenceForTopCandidate`、warm-up の `typo_min_count`（§12.11）。これらは表の既定を使う。
+- 学習済みのパターンにだけ効く定数は、空の学習ストアで採る M52 ベンチでは効かない。該当するのは
+  `accept_weight` / `reject_weight` / `B_rec` / `B_app` / `P_reject`、`minConfidenceForTopCandidate`、warm-up の
+  `typo_min_count`（§12.11）。これらは、§12.9.1 の `RecordPatternEvent` で採用と拒否を入れたストアを
+  `azookey_bench --typo-snapshot`（`conversion-quality-benchmark-spec.md` §7）で固定して測る。`B_app` は、ベンチが
+  `app_name` を渡さないので測らない。DEV-2233 の測定（受け入れ構成、評価データの 39 行・27 パターンを学習）の結果から、
+  表の既定を据え置く。
+  - `rank` では、どの採用・拒否・経過日数でも top1、FP 率、clean の行は空のストアと変わらなかった。top5 は空のストアの
+    44% に対し、採用だけのストアで 45〜46%（`minConfidenceForRanking` を超えると 46%）だった。学習させる行は空のストアで
+    正解が top5 に入る行なので、伸びは順位の上昇と、合算したパターンが他の行に効く分に限られる。拒否が採用を上回る
+    ストア（採用 3・拒否 4）では、§12.10 の拒否の減点で、空のストアで出ていた正解まで外れて 18% に下がった。これは
+    拒否されたパターンを上げない設計どおりの効きとして、既定の判断には含めない。
+  - `aggressive` では、パターンごとに `minConfidenceForTopCandidate` をまたぐか（採用 8 回の直後で 0.909）どうかで
+    結果が分かれた。全パターンに同じ回数を入れたストアでは、どの値でもまたいだかどうかの 2 通りの結果だけが出た。
+    値を動かしても、先頭に出るまでの採用回数が変わるだけである。
+  - `typo_min_count` は `minConfidenceForRanking` と同時にまたがり（採用 2 回の直後で 0.690）、単独の効きは分離していない。
   運用での校正は、`typo_accept` / `typo_reject` を記録する経路（§12.9.1）で行う。
-  空のストアには v1 の組も個人パターンも無く、`rank` で補正の候補が第一候補にならないので、`rank` の
+- **aggressive の先頭化による clean の押し出し（既知の制約）**: 抽象化したパターン（§12.9）は、学習した打ち間違いの
+  読みだけでなく、正しく打った読みにも当たる。`minConfidenceForTopCandidate` を超えたパターンの仮説は、元の第一候補が
+  `S_STRONG` に届かない一般語なら、その前に出る。先頭に出た語は変換し直さない（下の箇条）ので辞書の語のまま出て、
+  変換し直しで枠に入っていた正解が top5 から外れることもある。DEV-2233 の測定では、採用 8 回の `aggressive` で clean の
+  top1 が 94% から 52% に、typo の top5 が 44% から 34% に下がった。`typo_overcorrection_rate` は clean の正解が
+  候補から消えた行だけを数えるので、この押し出しを数えない。先頭化のガードは DEV-2406 で扱う。
+- 空のストアには v1 の組も個人パターンも無く、`rank` で補正の候補が第一候補にならないので、`rank` の
   `typo_false_positive_rate` は変換の候補が 0 件の読みを除いて 0 となる。FP 率を指標とする定数（`S_WEAK`、`G_GAP`、`LEN_MIN`、
   `minConfidenceForRanking`）も、ベンチの FP 率では校正できない。
 - **長い入力（既知の制約）**: 仮説は打った読み全体に対して作り（§12.4.1）、`HYP_MAX_READING` / `HYP_MAX_KEYS` を超える
@@ -1562,8 +1580,9 @@ M48 §6 の `promptPrefixByApp` と同じ段階的廃止ポリシー。
   答えたとき（`zenzai-degraded`、`zenzai-deadline-fallback`）も失敗として扱う。aggressive で先頭に出た語は変換し
   直さず、変換の第一候補の後ろの最初の語を枠の先頭とする。変換の候補が無いときは、先頭（先頭に出た語があればその後ろ）の語を枠の先頭とする。先頭に出た語も `maxReadingHypotheses` の語数に数える。
 - M55 の受け入れでは `typo_correction_top5_accuracy` の目標を 40% とする（roadmap M55）。M55 は合格基準 v1
-  （`conversion-quality-benchmark-spec.md` §9）の 85% の例外で、85% は M53〜M57 完了時点の目標として残す。残りは別
-  Issue（Zenzai の NLL による読みの仮説の順位付け、学習済みストアでの評価）で扱う。
+  （`conversion-quality-benchmark-spec.md` §9）の 85% の例外で、85% は M53〜M57 完了時点の目標として残す。学習済みストアでの評価
+  （DEV-2233、上の箇条）では学習による伸びが最大 2 ポイント（採用だけのストア。拒否が勝つストアでは下がる）だったので、残りは Zenzai の NLL による読みの仮説の順位付け
+  （DEV-2308）で扱う。`aggressive` の clean の押し出しは DEV-2406 で扱う。
 - 変換し直しは第一候補だけを読むので、Zenzai には 1 候補（単一の beam）を求め、元の変換と同じ instruction profile を
   渡す。時間予算の打ち切りで beam が途中で切れたとき（`unfinished`）も失敗として扱う。受け入れ構成
   （`conversion-quality-benchmark-spec.md` §7）の `rank` での DEV-2234 の採取（2 回）では、変換し直しの 1 回分が遅延に

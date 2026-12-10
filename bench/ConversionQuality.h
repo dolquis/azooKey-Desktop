@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <functional>
 #include <iosfwd>
+#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -58,6 +59,27 @@ struct ConversionQualityOptions {
   std::string nll{"off"};
   // SHA-256 of the bench-only Zenzai profile (spec section 15.5), "none" without one.
   std::string profile_sha256{"none"};
+  // Spec section 7, the learned typo store (DEV-2233). typo_learning describes how the snapshot
+  // became the store ("none" with the empty store); typo_guards the overridden section 12.11
+  // thresholds ("default" without an override). A result without a key counts as these values.
+  std::string typo_learning{"none"};
+  std::string typo_guards{"default"};
+  // With a snapshot: the pattern keys (TypoPatternKey) the store learned, the typo rows whose
+  // pattern it learned, and the rows whose pattern holds two edits.
+  bool typo_snapshot{false};
+  std::set<std::string, std::less<>> typo_learned_pattern_keys;
+  std::set<std::string, std::less<>> typo_learned_case_ids;
+  std::set<std::string, std::less<>> typo_two_edit_case_ids;
+  // --typo-snapshot-build: the snapshot this empty-store run writes, and its reference time.
+  std::filesystem::path typo_snapshot_build_path;
+  uint64_t typo_snapshot_reference_epoch_sec{};
+  // What ValidateTypoLearningOptions checks: whether any --typo-learn-* was given, and whether
+  // --typo-min-* overrode the section 12.11 thresholds, with the two confidence thresholds the
+  // engine then uses (the override, or the engine default for the one not given).
+  bool typo_learn_given{false};
+  bool typo_guard_override{false};
+  double typo_min_confidence_for_ranking{};
+  double typo_min_confidence_for_top_candidate{};
   // The personal bench writes --per-case only when the user allowed it (spec section 15.7).
   bool include_personal_text{false};
   size_t beam_width{1};
@@ -74,6 +96,17 @@ struct ConversionQualityOptions {
 // 5-2), the mark the TIP renders as a suggestion.
 inline constexpr std::string_view kTypoCorrectionDebugInfo = "typo-correction";
 
+// A word of a reading hypothesis the correction found (InferenceEngine::CandidatesResult::
+// TypoWord). shown: the conversion's candidates hold it, as the Host's FilterTypoWords keeps it.
+struct TypoWordObservation {
+  std::string surface;
+  std::string reading;
+  std::string typo_type;
+  std::string observed_pattern;
+  std::string intended_pattern;
+  bool shown{false};
+};
+
 struct CandidateQueryResult {
   CandidateQueryResult() = default;
   // Implicit, so a query that only has candidates can return them as they are.
@@ -84,6 +117,8 @@ struct CandidateQueryResult {
   // Non-empty when the conversion ran on a corrected reading instead of the given one (the v1
   // pair under aggressive, InferenceEngine::CandidatesResult::corrected_reading).
   std::string corrected_reading;
+  // Under rank and aggressive, the words of the reading hypotheses.
+  std::vector<TypoWordObservation> typo_words;
 };
 
 // Called with the reading, the left context and the case's raw_keys (empty for a case without
@@ -151,6 +186,10 @@ std::string DictionaryBundleSha256(const std::filesystem::path& directory);
 bool ContainsKatakana(const std::string& text);
 // The floor(fraction x (n - 1))-th of the n sorted values, 0 when empty (spec section 8).
 double LatencyPercentile(std::vector<double> values, double fraction);
+
+// Spec section 7: throws std::invalid_argument when the learned typo store options do not fit the
+// run. The bench calls it before it starts the engine; both evaluations call it again.
+void ValidateTypoLearningOptions(const ConversionQualityOptions& options, bool personal_eval);
 
 bool RunConversionQualityEvaluation(const ConversionQualityOptions& options,
                                     const CandidateQuery& query, std::string* error);

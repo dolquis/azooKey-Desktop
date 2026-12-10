@@ -24,6 +24,7 @@
 #include <psapi.h>
 #endif
 
+#include "TypoLearnedSnapshot.h"
 #include "azookey/ipc/Json.h"
 
 namespace azookey::bench {
@@ -53,6 +54,9 @@ struct EvaluatedCase {
   size_t rank{0};
   bool reading_fidelity{false};
   bool typo_corrected{false};
+  // The last query's hypothesis words, and whether one holds a pattern of the learned store.
+  std::vector<TypoWordObservation> typo_words;
+  bool typo_store_hit{false};
   double latency_ms{0.0};
 };
 
@@ -282,7 +286,8 @@ j::Array CandidateSurfaces(const std::vector<core::Candidate>& candidates) {
   return values;
 }
 
-j::Object SerializePerCase(const EvaluatedCase& result) {
+j::Object SerializePerCase(const EvaluatedCase& result,
+                           const ConversionQualityOptions* options = nullptr) {
   j::Object output;
   output.emplace("candidates", j::Value(CandidateSurfaces(result.candidates)));
   output.emplace("category", j::Value(result.source.categories.front()));
@@ -302,6 +307,16 @@ j::Object SerializePerCase(const EvaluatedCase& result) {
     output.emplace("typo_corrected", j::Value(result.typo_corrected));
     output.emplace("typo_type", result.source.typo_type ? j::Value(*result.source.typo_type)
                                                         : j::Value(j::Null{}));
+    if (options && options->typo_snapshot) {
+      // Section 8.1: only with a learned store, so an empty-store per-case file stays as it was.
+      output.emplace("typo_store_hit", j::Value(result.typo_store_hit));
+      if (result.source.typo_type) {
+        output.emplace("typo_learned",
+                       j::Value(options->typo_learned_case_ids.contains(result.source.id)));
+        output.emplace("typo_two_edits",
+                       j::Value(options->typo_two_edit_case_ids.contains(result.source.id)));
+      }
+    }
   } else {
     output.emplace("acceptable_match", j::Value(result.match.acceptable_match));
     output.emplace("input", j::Value(result.source.input));
@@ -503,6 +518,8 @@ std::vector<std::string> IncompatibleBaselineKeys(const j::Value& baseline,
       "profile_sha256",
       "category_filter",
       "eval_dataset_sha256",
+      "typo_guards",
+      "typo_learning",
   };
   // Keys added after results were first kept: a result without one took the value below
   // (spec section 14.1). Every other key must be present on both sides.
@@ -517,6 +534,8 @@ std::vector<std::string> IncompatibleBaselineKeys(const j::Value& baseline,
     if (key == "first_clause_probe") return j::Value("off");
     if (key == "eval_source") return j::Value("bundled");
     if (key == "profile_sha256") return j::Value("none");
+    if (key == "typo_guards") return j::Value("default");
+    if (key == "typo_learning") return j::Value("none");
     return std::nullopt;
   };
   for (const auto* key : compatible_keys) {
@@ -585,7 +604,7 @@ size_t AcceptedRank(const std::vector<core::Candidate>& candidates, const Evalua
   return 0;
 }
 
-void ValidateRunOptions(const ConversionQualityOptions& options) {
+void ValidateRunOptions(const ConversionQualityOptions& options, bool personal_eval) {
   if (options.iterations == 0) throw std::invalid_argument("--iterations must be greater than 0");
   if (options.n_best == 0 || options.n_best > kConversionQualityCandidateLimit) {
     throw std::invalid_argument("n_best must be between 1 and 5");
@@ -595,6 +614,7 @@ void ValidateRunOptions(const ConversionQualityOptions& options) {
       options.typo_mode != "aggressive") {
     throw std::invalid_argument("--typo-mode must be off, suggest, rank or aggressive");
   }
+  ValidateTypoLearningOptions(options, personal_eval);
 }
 
 // Queries the case options.iterations times, keeping the last candidates and the median latency.
@@ -627,8 +647,39 @@ EvaluatedCase EvaluateCase(EvaluationCase item, const ConversionQualityOptions& 
   result.typo_corrected = !last.corrected_reading.empty() ||
                           (!result.candidates.empty() &&
                            result.candidates.front().debug_info == kTypoCorrectionDebugInfo);
+  result.typo_words = std::move(last.typo_words);
+  result.typo_store_hit =
+      options.typo_snapshot &&
+      std::any_of(result.typo_words.begin(), result.typo_words.end(), [&](const auto& word) {
+        return options.typo_learned_pattern_keys.contains(
+            TypoPatternKey(word.typo_type, word.observed_pattern, word.intended_pattern));
+      });
   result.latency_ms = latencies[latencies.size() / 2];
   return result;
+}
+
+// The snapshot row of a typo case: the hypothesis word that writes the expected surface, shown
+// first, then the one of the intended reading. nullopt when no hypothesis wrote it.
+std::optional<TypoSnapshotRow> SnapshotRow(const EvaluatedCase& result) {
+  const TypoWordObservation* best = nullptr;
+  const auto rank = [&](const TypoWordObservation& word) {
+    return (word.shown ? 2 : 0) + (word.reading == result.source.intended_reading ? 1 : 0);
+  };
+  for (const auto& word : result.typo_words) {
+    if (word.surface != result.source.expected) continue;
+    if (!best || rank(word) > rank(*best)) best = &word;
+  }
+  if (!best) return std::nullopt;
+  TypoSnapshotRow row;
+  row.id = result.source.id;
+  row.observed_reading = result.source.observed_reading;
+  row.corrected_reading = best->reading;
+  row.selected_surface = best->surface;
+  row.typo_type = best->typo_type;
+  row.observed_pattern = best->observed_pattern;
+  row.intended_pattern = best->intended_pattern;
+  row.reachable = best->shown;
+  return row;
 }
 
 j::Object SerializeCategories(const std::map<std::string, Aggregate>& by_category) {
@@ -647,6 +698,15 @@ j::Object SerializeSubsets(const Aggregate& katakana) {
   j::Object subsets_json;
   subsets_json.emplace("katakana", j::Value(std::move(katakana_json)));
   return subsets_json;
+}
+
+// The section 6.2 typo accuracies of the typo cases in `typo` (spec section 8, learned store).
+j::Object SerializeTypoSubset(const Aggregate& typo) {
+  j::Object output;
+  output.emplace("n", j::Value(static_cast<uint64_t>(typo.typo_count)));
+  output.emplace("typo_correction_top1_accuracy", j::Value(Ratio(typo.typo_top1, typo.typo_count)));
+  output.emplace("typo_correction_top5_accuracy", j::Value(Ratio(typo.typo_top5, typo.typo_count)));
+  return output;
 }
 
 j::Object BuildConfig(const ConversionQualityOptions& options, std::string_view eval_source,
@@ -678,6 +738,8 @@ j::Object BuildConfig(const ConversionQualityOptions& options, std::string_view 
   config.emplace("prompt_template_version", j::Value(options.prompt_template_version));
   config.emplace("thread_count", j::Value(options.thread_count));
   config.emplace("typo_correction_mode", j::Value(options.typo_mode));
+  config.emplace("typo_guards", j::Value(options.typo_guards));
+  config.emplace("typo_learning", j::Value(options.typo_learning));
   return config;
 }
 
@@ -860,13 +922,40 @@ CandidateMatchMetrics EvaluateCandidateMatch(const std::string& top1, const std:
   return result;
 }
 
+void ValidateTypoLearningOptions(const ConversionQualityOptions& options, bool personal_eval) {
+  if (options.typo_learn_given && !options.typo_snapshot) {
+    throw std::invalid_argument("--typo-learn-* require --typo-snapshot");
+  }
+  // Only rank and aggressive read the patterns (typo-correction-learning-spec section 12.11),
+  // and a personal run has no typo cases to learn from.
+  const bool hypotheses = options.typo_mode == "rank" || options.typo_mode == "aggressive";
+  if ((options.typo_snapshot || !options.typo_snapshot_build_path.empty() ||
+       options.typo_guard_override) &&
+      (personal_eval || options.eval_path.empty() || !hypotheses)) {
+    throw std::invalid_argument(
+        "--typo-snapshot, --typo-snapshot-build and --typo-min-* require --eval and "
+        "--typo-mode rank or aggressive");
+  }
+  if (options.typo_snapshot && !options.typo_snapshot_build_path.empty()) {
+    throw std::invalid_argument("--typo-snapshot-build runs on the empty store");
+  }
+  // Section 12.16 keeps 0 < ranking < top <= 1 whatever the measurement tries.
+  const double ranking = options.typo_min_confidence_for_ranking;
+  const double top = options.typo_min_confidence_for_top_candidate;
+  if (options.typo_guard_override && !(ranking > 0.0 && ranking < top && top <= 1.0)) {
+    throw std::invalid_argument(
+        "--typo-min-confidence-ranking and --typo-min-confidence-top must keep "
+        "0 < ranking < top <= 1");
+  }
+}
+
 bool RunConversionQualityEvaluation(const ConversionQualityOptions& options,
                                     const CandidateQuery& query, std::string* error) {
   try {
     if (options.eval_path.empty()) throw std::invalid_argument("--eval is required");
     if (options.output_path.empty())
       throw std::invalid_argument("--output is required with --eval");
-    ValidateRunOptions(options);
+    ValidateRunOptions(options, false);
     auto cases = LoadCases(options.eval_path, options.category);
     std::vector<EvaluatedCase> evaluated;
     evaluated.reserve(cases.size());
@@ -874,6 +963,11 @@ bool RunConversionQualityEvaluation(const ConversionQualityOptions& options,
     std::map<std::string, Aggregate> by_category;
     // Cases whose expected surface holds katakana (lattice-conversion-spec section 10.2).
     Aggregate katakana;
+    // With a learned typo store: the typo cases whose pattern it learned and the others.
+    Aggregate typo_learned;
+    Aggregate typo_unlearned;
+    size_t typo_store_hits = 0;
+    TypoSnapshot built;
     for (auto& item : cases) {
       auto result = EvaluateCase(std::move(item), options, query);
       const bool typo_clean = result.source.typo && !result.source.typo_type.has_value();
@@ -884,17 +978,51 @@ bool RunConversionQualityEvaluation(const ConversionQualityOptions& options,
           Add(&katakana, result, true, options.typo_mode);
         }
       }
+      if (options.typo_snapshot) {
+        typo_store_hits += result.typo_store_hit ? 1 : 0;
+        if (result.source.typo_type) {
+          Add(options.typo_learned_case_ids.contains(result.source.id) ? &typo_learned
+                                                                       : &typo_unlearned,
+              result, false, options.typo_mode);
+        }
+      }
+      if (!options.typo_snapshot_build_path.empty() && result.source.typo_type) {
+        if (auto row = SnapshotRow(result)) built.rows.push_back(std::move(*row));
+      }
       evaluated.push_back(std::move(result));
+    }
+    // A snapshot whose patterns no hypothesis makes any more (the correction changed) would
+    // measure the empty store under the learned store's name.
+    if (options.typo_snapshot && typo_store_hits == 0) {
+      throw std::runtime_error("no case met a pattern of the typo snapshot");
     }
 
     auto summary_json = SerializeMetrics(summary, true);
     summary_json.emplace("memory_peak_mb", j::Value(PeakMemoryMb()));
+    if (options.typo_snapshot) {
+      summary_json.emplace("typo_store_hit_cases",
+                           j::Value(static_cast<uint64_t>(typo_store_hits)));
+    }
     auto categories_json = SerializeCategories(by_category);
-    auto config = BuildConfig(options, "bundled", EvaluationDatasetSha256(options.eval_path));
+    const auto dataset_sha256 = EvaluationDatasetSha256(options.eval_path);
+    auto config = BuildConfig(options, "bundled", dataset_sha256);
+
+    auto subsets_json = SerializeSubsets(katakana);
+    if (options.typo_snapshot) {
+      subsets_json.emplace("typo_learned", j::Value(SerializeTypoSubset(typo_learned)));
+      subsets_json.emplace("typo_unlearned", j::Value(SerializeTypoSubset(typo_unlearned)));
+    }
+
+    if (!options.typo_snapshot_build_path.empty()) {
+      built.reference_epoch_sec = options.typo_snapshot_reference_epoch_sec;
+      built.eval_dataset_sha256 = dataset_sha256;
+      if (built.rows.empty()) throw std::runtime_error("no typo case gave a snapshot row");
+      WriteFile(options.typo_snapshot_build_path, SerializeTypoSnapshot(built));
+    }
 
     j::Object root;
     root.emplace("by_category", j::Value(categories_json));
-    root.emplace("by_subset", j::Value(SerializeSubsets(katakana)));
+    root.emplace("by_subset", j::Value(std::move(subsets_json)));
     root.emplace("diff_vs_baseline", j::Value(BaselineDiff(options.baseline_path, config,
                                                            summary_json, categories_json)));
     root.emplace("config", j::Value(std::move(config)));
@@ -906,7 +1034,7 @@ bool RunConversionQualityEvaluation(const ConversionQualityOptions& options,
     if (!options.per_case_path.empty()) {
       std::ostringstream jsonl;
       for (const auto& result : evaluated) {
-        jsonl << j::Stringify(j::Value(SerializePerCase(result))) << '\n';
+        jsonl << j::Stringify(j::Value(SerializePerCase(result, &options))) << '\n';
       }
       WriteFile(options.per_case_path, jsonl.str());
     }
@@ -928,7 +1056,7 @@ bool RunPersonalEvaluation(const ConversionQualityOptions& options,
       throw std::invalid_argument(
           "--per-case requires --include-personal-text with --personal-eval");
     }
-    ValidateRunOptions(options);
+    ValidateRunOptions(options, true);
     // Spec section 15.5: no category filter, whatever the caller left in the options.
     auto personal_options = options;
     personal_options.category = "all";

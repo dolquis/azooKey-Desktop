@@ -679,9 +679,7 @@ LearningImportResult InferenceEngine::ImportLearningData(
 
       saved = SaveLearningDataLocked();
       if (typo_merged) {
-        // While writes are suspended the import stays in memory and the
-        // response says io (typo-correction-learning-spec section 12.12.2).
-        saved = !typo_writes_suspended_ && SaveTypoStoreLocked() && saved;
+        saved = SaveTypoStoreLocked() && saved;
       }
       if (detail::LearningStoreSelected(selected, LearningDataStore::AutoWord) &&
           auto_word_store_) {

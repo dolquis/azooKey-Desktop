@@ -150,8 +150,8 @@ class TypoLearningStore {
   // the migration from the v1 store or the v1 backup. `now_epoch_sec` stamps
   // the .corrupt-<epoch> copy.
   TypoLearningLoadResult Load(uint64_t now_epoch_sec);
-  // Applies the retention limits and writes the whole database. False when
-  // the store is Blocked, writes are suspended, or the write failed.
+  // Applies the retention limits and persists the store. Returns false when
+  // the store is Blocked or the write fails.
   bool Save(uint64_t now_epoch_sec);
 
   TypoLearningMode mode() const { return mode_; }
@@ -159,10 +159,8 @@ class TypoLearningStore {
   TypoStoreOrigin origin() const;
   const TypoLearningPaths& paths() const { return paths_; }
 
-  // While suspended (secure input), the store neither learns nor saves what it
-  // learned: observations and pattern events are refused and Save writes
-  // nothing. Forgetting and resetting record no input and still write; the
-  // database they save holds what memory holds (section 12.12.2).
+  // While learning is suspended, observations and pattern events are refused.
+  // Saving, forgetting, resetting and importing still work (section 12.12.2).
   void SetWritesSuspended(bool suspended) { writes_suspended_ = suspended; }
   bool writes_suspended() const { return writes_suspended_; }
 

@@ -192,6 +192,30 @@ HRESULT CreateFormat(IDWriteFactory* factory, UINT dpi, DWRITE_WORD_WRAPPING wra
   return format->SetTrimming(&trimming, sign.Get());
 }
 
+HRESULT CreateHealthBannerLayout(IDWriteFactory* factory, IDWriteTextFormat* format,
+                                 const std::wstring& text, FLOAT width, FLOAT height,
+                                 IDWriteTextLayout** layout) {
+  if (text.empty() || width <= 0.0f || height <= 0.0f) return E_INVALIDARG;
+  const auto length = static_cast<UINT32>(text.size());
+  const HRESULT hr = factory->CreateTextLayout(text.c_str(), length, format, width, height, layout);
+  if (FAILED(hr)) return hr;
+
+  constexpr wchar_t kEmojiPresentationSelector = L'\uFE0F';
+  for (UINT32 pos = 1; pos < length; ++pos) {
+    if (text[pos] != kEmojiPresentationSelector) continue;
+    UINT32 start = pos - 1;
+    // DirectWrite takes UTF-16 offsets. Keep both surrogates of the base character.
+    if (IS_LOW_SURROGATE(text[start])) {
+      if (start == 0 || !IS_HIGH_SURROGATE(text[start - 1])) continue;
+      --start;
+    } else if (IS_HIGH_SURROGATE(text[start]) || text[start] == kEmojiPresentationSelector) {
+      continue;
+    }
+    (*layout)->SetFontFamilyName(L"Segoe UI Emoji", {start, pos - start + 1});
+  }
+  return hr;
+}
+
 // One drawing pass: fills, a frame, and text with color fonts (native-ui-spec §3.4).
 class Painter {
  public:
@@ -231,9 +255,13 @@ class Painter {
                                           static_cast<FLOAT>(rect.right - rect.left),
                                           static_cast<FLOAT>(rect.bottom - rect.top), &layout)))
       return;
+    Text(layout.Get(), rect, color);
+  }
+
+  void Text(IDWriteTextLayout* layout, const RECT& rect, COLORREF color) {
     brush_->SetColor(ToColorF(color));
     context_->DrawTextLayout(
-        D2D1::Point2F(static_cast<FLOAT>(rect.left), static_cast<FLOAT>(rect.top)), layout.Get(),
+        D2D1::Point2F(static_cast<FLOAT>(rect.left), static_cast<FLOAT>(rect.top)), layout,
         brush_.Get(), D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | D2D1_DRAW_TEXT_OPTIONS_CLIP);
   }
 
@@ -419,6 +447,15 @@ UINT CandidateWindow::DpiForMonitor(HMONITOR monitor, HWND fallback_hwnd) {
 }
 
 #ifdef AZOOKEY_TSF_TESTING
+namespace testing {
+
+HRESULT CreateHealthBannerLayoutForTest(IDWriteFactory* factory, IDWriteTextFormat* format,
+                                        const std::wstring& text, IDWriteTextLayout** layout) {
+  return CreateHealthBannerLayout(factory, format, text, 400.0f, 100.0f, layout);
+}
+
+}  // namespace testing
+
 // static
 CandidateWindow::LayoutMetricsForTest CandidateWindow::ComputeLayoutMetricsForTest(UINT dpi) {
   const LayoutMetrics metrics = ComputeLayoutMetrics(dpi);
@@ -576,12 +613,11 @@ int CandidateWindow::MeasureText(const std::wstring& text) const {
 }
 
 int CandidateWindow::MeasureWrappedLines(const std::wstring& text, int width) const {
-  if (!text_style_ || text.empty() || width <= 0) return 1;
+  if (!text_style_) return 1;
   ComPtr<IDWriteTextLayout> layout;
   DWRITE_TEXT_METRICS measured{};
-  if (FAILED(text_style_->factory->CreateTextLayout(
-          text.c_str(), static_cast<UINT32>(text.size()), text_style_->wrapped.Get(),
-          static_cast<FLOAT>(width), 100000.0f, &layout)) ||
+  if (FAILED(CreateHealthBannerLayout(text_style_->factory.Get(), text_style_->wrapped.Get(), text,
+                                      static_cast<FLOAT>(width), 100000.0f, &layout)) ||
       FAILED(layout->GetMetrics(&measured)))
     return 1;
   return std::max(1, static_cast<int>(measured.lineCount));
@@ -605,9 +641,8 @@ int CandidateWindow::HealthBannerTextBottom(int width) const {
   if (!text_style_) return rows_bottom;
   const std::wstring text = BannerText(health_state_);
   ComPtr<IDWriteTextLayout> layout;
-  if (text.empty() ||
-      FAILED(text_style_->factory->CreateTextLayout(
-          text.c_str(), static_cast<UINT32>(text.size()), text_style_->wrapped.Get(),
+  if (FAILED(CreateHealthBannerLayout(
+          text_style_->factory.Get(), text_style_->wrapped.Get(), text,
           static_cast<FLOAT>(std::max(1, width - metrics_.horizontal_padding * 2)), 100000.0f,
           &layout)))
     return rows_bottom;
@@ -1381,7 +1416,13 @@ void CandidateWindow::DrawContent(ID2D1DeviceContext* context, int width, int he
     text_rc.bottom = HealthBannerTextBottom(width);
     // The box holds exactly three of the font's lines, so a longer text ends in
     // an ellipsis instead of a fourth line squeezed into the rows' height.
-    paint.Text(BannerText(health_state_), style.wrapped.Get(), text_rc, theme_.info_text);
+    ComPtr<IDWriteTextLayout> layout;
+    if (SUCCEEDED(CreateHealthBannerLayout(
+            style.factory.Get(), style.wrapped.Get(), BannerText(health_state_),
+            static_cast<FLOAT>(text_rc.right - text_rc.left),
+            static_cast<FLOAT>(text_rc.bottom - text_rc.top), &layout))) {
+      paint.Text(layout.Get(), text_rc, theme_.info_text);
+    }
     // Framed buttons, so they read as something to press (native-ui-spec §4.1).
     const RECT details_rc = HealthDetailsButtonRect(width);
     paint.Outline(details_rc, theme_.border);

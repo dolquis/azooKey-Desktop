@@ -9,6 +9,13 @@
 #include "azookey/tsf/CandidateWindow.h"
 
 namespace azookey::tsf {
+namespace testing {
+
+HRESULT CreateHealthBannerLayoutForTest(IDWriteFactory* factory, IDWriteTextFormat* format,
+                                        const std::wstring& text, IDWriteTextLayout** layout);
+
+}  // namespace testing
+
 namespace {
 
 class ScopedPerMonitorDpi {
@@ -1505,6 +1512,47 @@ TEST(CandidateWindowScrollTest, FewCandidatesHaveNoPositionRow) {
   // Rows, then the notice row; nothing in between.
   EXPECT_EQ(window.footer_top_for_test(), 4 * 24);
   window.Destroy();
+}
+
+TEST(CandidateWindowHealthBannerTest, UsesEmojiFontForVariationSelectorRanges) {
+  Microsoft::WRL::ComPtr<IDWriteFactory> factory;
+  ASSERT_TRUE(SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+                                            reinterpret_cast<IUnknown**>(factory.GetAddressOf()))));
+  constexpr wchar_t kBodyFont[] = L"Segoe UI";
+  constexpr wchar_t kEmojiFont[] = L"Segoe UI Emoji";
+  Microsoft::WRL::ComPtr<IDWriteTextFormat> format;
+  ASSERT_TRUE(SUCCEEDED(factory->CreateTextFormat(
+      kBodyFont, nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+      DWRITE_FONT_STRETCH_NORMAL, 16.0f, L"ja-JP", &format)));
+
+  // A warning with FE0F, a bare warning, and a supplementary base with FE0F.
+  const std::wstring text = L"⚠\xFE0F 文 ⚠ 🔒\xFE0F 終";
+  Microsoft::WRL::ComPtr<IDWriteTextLayout> layout;
+  ASSERT_TRUE(SUCCEEDED(
+      testing::CreateHealthBannerLayoutForTest(factory.Get(), format.Get(), text, &layout)));
+
+  const auto expect_range = [&](UINT32 position, const wchar_t* family, UINT32 start,
+                                UINT32 length) {
+    SCOPED_TRACE(position);
+    wchar_t actual_family[LF_FACESIZE]{};
+    DWRITE_TEXT_RANGE range{};
+    ASSERT_TRUE(SUCCEEDED(layout->GetFontFamilyName(position, actual_family, LF_FACESIZE, &range)));
+    EXPECT_STREQ(actual_family, family);
+    EXPECT_EQ(range.startPosition, start);
+    if (start + length == text.size()) {
+      // DirectWrite can report an open-ended final range.
+      EXPECT_GE(static_cast<uint64_t>(range.startPosition) + range.length, text.size());
+    } else {
+      EXPECT_EQ(range.length, length);
+    }
+  };
+  expect_range(0, kEmojiFont, 0, 2);
+  expect_range(1, kEmojiFont, 0, 2);
+  expect_range(5, kBodyFont, 2, 5);
+  expect_range(7, kEmojiFont, 7, 3);
+  expect_range(8, kEmojiFont, 7, 3);
+  expect_range(9, kEmojiFont, 7, 3);
+  expect_range(11, kBodyFont, 10, 2);
 }
 
 TEST(CandidateWindowHealthBannerTest, SizesScaleAt96And144And192Dpi) {

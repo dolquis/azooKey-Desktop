@@ -1283,7 +1283,6 @@ void TypoLearningStore::RedoUnverifiedMigration(uint64_t now, TypoLearningLoadRe
 }
 
 bool TypoLearningStore::Save(uint64_t now_epoch_sec) {
-  if (writes_suspended_) return false;
   switch (mode_) {
     case TypoLearningMode::Blocked:
       return false;

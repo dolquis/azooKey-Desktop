@@ -82,6 +82,10 @@ Microsoft Learn の事実は
 設定アプリは左側の `NavigationView` でペインを切り替える。ペインは 2 つの群（`NavigationViewItemHeader`
 で見出しを付ける）と、フッターの 1 つに分ける。
 
+`NavigationView` の `PaneDisplayMode` は `Auto` とし、既定の幅のしきい値に従ってナビを畳む。
+学習ペインの表は列に最小幅を持たせ、内容列の幅に収まらないときは表を横スクロールできるようにする。
+内容列の幅が狭いときは、「検索」ボタンを検索欄の下に配置する。
+
 - 「設定」群: `settings.json` のキーを編集するペイン。変えた値は保存バーで保存するまで書かない。
 - 「データとツール」群: Host への IPC で操作し、その場で反映するペイン。保存の対象を持たず、保存バーを出さない。
 - フッター（`NavigationView.FooterMenuItems`）: 「バージョン」。`autoUpdate` の 3 キーを持ち、保存バーを出す。

@@ -395,22 +395,11 @@ void InferenceEngine::SetTypoStore(learning::TypoLearningStore* store) {
 }
 
 void InferenceEngine::SetTypoWritesSuspended(bool suspended) {
-  uint64_t flush_interval_sec = 0;
-  {
-    std::lock_guard<std::mutex> lock(state_mutex_);
-    flush_interval_sec = config_.learning_flush_interval_sec;
-  }
   bool pending = false;
   {
     std::lock_guard<std::mutex> typo_lock(typo_store_mutex_);
-    const bool lifted = typo_writes_suspended_ && !suspended;
     typo_writes_suspended_ = suspended;
     if (typo_store_) typo_store_->SetWritesSuspended(suspended);
-    // What was observed before the suspension waits for it to lift. The flush
-    // worker saves it after the interval; with interval 0, which the worker
-    // never schedules, the lift saves it at once. Only the lift does: every
-    // UpdateConfig calls this, and a failed save waits for the next trigger.
-    if (lifted && flush_interval_sec == 0) (void)SaveTypoStoreLocked();
     pending = TypoSavePendingLocked();
   }
   if (pending) ScheduleTypoFlush();
@@ -3509,10 +3498,9 @@ bool InferenceEngine::SaveTypoStoreLocked() {
   // The detached deletion snapshot includes the pending observations. Writing
   // the published DB here could overwrite that snapshot before publication.
   if (typo_deletion_writing_) return true;
-  // While writes are suspended the observations wait in memory for the
-  // suspension to lift (typo-correction-learning-spec section 12.12.2); the
-  // refused write is not a failure.
-  if (!typo_store_ || typo_unsaved_observations_ == 0 || typo_writes_suspended_) return true;
+  // Suspension stops new learning, so observations already in memory still
+  // follow the regular save path (typo-correction-learning-spec section 12.12.2).
+  if (!typo_store_ || typo_unsaved_observations_ == 0) return true;
   // A store that could not be loaded stops saving until the Host restarts
   // (typo-correction-learning-spec section 12.8); typo_store_load reported it,
   // and its observations stay in memory without a retry or a warning each time.
@@ -3559,7 +3547,7 @@ bool InferenceEngine::FlushTypoStore() {
 
 bool InferenceEngine::TypoSavePendingLocked() const {
   return !typo_deletion_writing_ && typo_store_ && typo_unsaved_observations_ > 0 &&
-         !typo_writes_suspended_ && !typo_store_->save_blocked();
+         !typo_store_->save_blocked();
 }
 
 void InferenceEngine::ScheduleTypoFlush() {

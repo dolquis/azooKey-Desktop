@@ -6227,7 +6227,7 @@ TEST_F(DispatcherTest, ObserveTypoFollowsLearnPersonalPatterns) {
 // typo-correction-learning-spec section 12.12.2: every UpdateConfig carries
 // the published privacy_mode_secure to the typo store, including the secure an
 // unreadable settings.json publishes (fail closed).
-TEST_F(DispatcherTest, UpdateConfigSuspendsTypoWritesWhilePrivacyIsSecure) {
+TEST_F(DispatcherTest, UpdateConfigSuspendsTypoLearningWhilePrivacyIsSecure) {
   const auto settings_path = temp_directory.File("azookey_dispatcher_typo_secure.json");
   const auto write_settings = [&](const char* text) {
     std::ofstream out(settings_path, std::ios::binary | std::ios::trunc);
@@ -6236,12 +6236,27 @@ TEST_F(DispatcherTest, UpdateConfigSuspendsTypoWritesWhilePrivacyIsSecure) {
   write_settings(R"({"privacy":{"mode":"normal"}})");
   azookey::host::SettingsStore settings_store(settings_path);
   ASSERT_EQ(settings_store.Load().status, azookey::host::SettingsLoadStatus::Loaded);
-  azookey::host::Dispatcher target(&engine, &scheduler, &user_dict, DefaultDispatcherConfig(),
-                                   &settings_store);
   const auto typo_path = temp_directory.File("azookey_dispatcher_typo_secure.tsv");
   azookey::learning::TypoLearningStore typo(typo_path, &azookey::learning::test::Crypto());
   ASSERT_EQ(typo.Load(0).mode, azookey::learning::TypoLearningMode::V2);
-  engine.SetTypoStore(&typo);
+  azookey::host::EngineConfig engine_config;
+  engine_config.learning_flush_every_n = 100;
+  engine_config.learning_flush_interval_sec = 3600;
+  azookey::learning::LearningStore target_store(temp_directory.File("typo_secure_learning.tsv"),
+                                                &azookey::learning::test::Crypto());
+  azookey::host::InferenceEngine target_engine(std::make_unique<azookey::core::SimpleConverter>(),
+                                               &target_store, engine_config);
+  target_engine.SetTypoStore(&typo);
+  azookey::host::Dispatcher target(&target_engine, &scheduler, &user_dict,
+                                   DefaultDispatcherConfig(), &settings_store);
+  const auto now = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(
+                                             std::chrono::system_clock::now().time_since_epoch())
+                                             .count());
+  ASSERT_TRUE(target_engine.ObserveTypo("こんちには", "こんにちは", now));
+  ASSERT_TRUE(target_engine.ObserveTypo("ありがおう", "ありがとう", now));
+  azookey::learning::TypoLearningStore reloaded(typo_path, &azookey::learning::test::Crypto());
+  ASSERT_EQ(reloaded.Load(now).mode, azookey::learning::TypoLearningMode::V2);
+  ASSERT_EQ(reloaded.ReadingPairs().size(), 1u);
   uint64_t id = 7201;
   const auto update = [&](const char* text) {
     write_settings(text);
@@ -6250,15 +6265,16 @@ TEST_F(DispatcherTest, UpdateConfigSuspendsTypoWritesWhilePrivacyIsSecure) {
 
   update(R"({"privacy":{"mode":"secure"}})");
   EXPECT_TRUE(typo.writes_suspended());
+  EXPECT_FALSE(target_engine.ObserveTypo("おはよお", "おはよう", now));
+  EXPECT_TRUE(target_engine.FlushLearningStore());
+  ASSERT_EQ(reloaded.Load(now).mode, azookey::learning::TypoLearningMode::V2);
+  EXPECT_EQ(reloaded.ReadingPairs().size(), 2u);
   update(R"({"privacy":{"mode":"normal"}})");
   EXPECT_FALSE(typo.writes_suspended());
   update("{ not json");
   EXPECT_TRUE(typo.writes_suspended());
   update(R"({"privacy":{"mode":"normal"}})");
   EXPECT_FALSE(typo.writes_suspended());
-
-  engine.SetTypoStore(nullptr);
-  std::remove(settings_path.c_str());
 }
 
 // D-010 (typo-correction-learning-spec section 12.8): the Host reports a typo

@@ -1002,8 +1002,9 @@ On → Off で何を確定するかは、Off にした操作で決まる。
 TIP は有効化のときに言語バー項目（`ITfLangBarItemButton`）を 1 つ追加し、無効化で削除する。
 Windows 8 以降のタスクバーの入力インジケーターは、`TF_LANGBARITEMINFO.guidItem` が `GUID_LBI_INPUTMODE`
 の項目だけを IME のモードアイコンとして表示する（Microsoft Learn「Custom Input Method Editor (IME)
-requirements」「TF_LANGBARITEMINFO」）。Windows の「デスクトップ言語バーを使用する」を有効にすると、
-同じ項目が浮動言語バーにも出る。別のツールバーやトレイ常駐アプリは作らない。
+requirements」「TF_LANGBARITEMINFO」）。Windows 8 以降では `GUID_LBI_INPUTMODE` の項目は
+タスクバーの入力インジケーター専用である。浮動言語バーへの入力モード項目の表示は対象外とする。
+別のツールバーやトレイ常駐アプリは作らない。
 
 - 項目: `clsidService` は TIP の CLSID、`guidItem` は `GUID_LBI_INPUTMODE`、スタイルは
   `TF_LBI_STYLE_BTN_BUTTON | TF_LBI_STYLE_SHOWNINTRAY`。本体は `tsf-tip/src/LangBarInputModeItem.cpp`。

@@ -581,6 +581,107 @@ TEST(ConversionQualityTest, LearnedTypoStoreWritesSnapshotsAndSplitsTypoCases) {
 #endif
 }
 
+// DEV-2308 (neural-reranker-nll-spec section B13): a --typo-hyp-nll run records its key, counts
+// where the intended reading's word stood among the typo cases' hypothesis words, and writes the
+// per-case ranks; a run without it writes neither, and the two runs are not compatible.
+TEST(ConversionQualityTest, TypoHypothesisNllRunReportsTheIntendedWordsRanks) {
+#if !defined(_WIN32)
+  GTEST_SKIP() << "SHA-256 uses Windows CNG and NFKC uses the Windows Normaliz API";
+#else
+  ScopedDirectory directory("azookey-conversion-quality-typo-hyp-nll");
+  const auto data = directory.path() / "bench" / "data" / "typo_eval.jsonl";
+  WriteBytes(data,
+             "{\"id\":\"t1\",\"raw_keys\":\"taberi\",\"observed_reading\":\"たべり\","
+             "\"intended_reading\":\"たべる\",\"expected_surface\":\"食べる\","
+             "\"typo_type\":\"adjacent_key\",\"category\":[\"typo\"],\"provenance\":\"authored\"}\n"
+             "{\"id\":\"t2\",\"raw_keys\":\"kaidai\",\"observed_reading\":\"かいだい\","
+             "\"intended_reading\":\"かいさい\",\"expected_surface\":\"開催\","
+             "\"typo_type\":\"adjacent_key\",\"category\":[\"typo\"],\"provenance\":\"authored\"}\n"
+             "{\"id\":\"c1\",\"raw_keys\":\"taberu\",\"observed_reading\":\"たべる\","
+             "\"intended_reading\":\"たべる\",\"expected_surface\":\"食べる\",\"typo_type\":null,"
+             "\"category\":[\"typo_clean\"],\"provenance\":\"authored\"}\n");
+  bool observe = false;
+  const auto query = [&observe](const std::string& input, const std::string&, const std::string&) {
+    core::Candidate first;
+    first.surface = "候補";
+    first.reading = input;
+    CandidateQueryResult result;
+    result.candidates = {first};
+    if (!observe) return result;
+    using Word = TypoHypothesisNllDiagnostic::Word;
+    TypoHypothesisNllDiagnostic diagnostic;
+    if (input == "たべり") {
+      // たべる is the third eligible word, and NLL puts it first.
+      diagnostic.reason = "applied";
+      diagnostic.latency_ms = 12.0;
+      diagnostic.words = {Word{"たべれ", false, false, true, true},
+                          Word{"たばり", false, false, true, true},
+                          Word{"たべる", false, false, true, true}};
+      diagnostic.reordered = {2, 0, 1};
+    } else if (input == "かいだい") {
+      diagnostic.reason = "budget_exceeded";
+      diagnostic.latency_ms = 31.0;
+      diagnostic.words = {Word{"かいさい", true, false, false, false}};
+    } else {
+      diagnostic.reason = "no_target";
+      diagnostic.words = {Word{"たべり", false, false, true, true}};
+    }
+    result.typo_hyp_nll = std::move(diagnostic);
+    return result;
+  };
+  ConversionQualityOptions options;
+  options.eval_path = data;
+  options.iterations = 1;
+  options.typo_mode = "rank";
+  options.output_path = directory.path() / "off.json";
+  std::string error;
+  ASSERT_TRUE(RunConversionQualityEvaluation(options, query, &error)) << error;
+  const auto off = ipc::json::Parse(ReadText(options.output_path));
+  ASSERT_TRUE(off && off->IsObject());
+  EXPECT_EQ(off->FindObject("config")->at("typo_hyp_nll").AsString(), "off");
+  EXPECT_EQ(off->AsObject().find("typo_hyp_nll"), off->AsObject().end());
+
+  observe = true;
+  options.typo_hyp_nll = "typed;n=8;budget=30";
+  options.output_path = directory.path() / "on.json";
+  options.per_case_path = directory.path() / "on.jsonl";
+  ASSERT_TRUE(RunConversionQualityEvaluation(options, query, &error)) << error;
+  const auto on = ipc::json::Parse(ReadText(options.output_path));
+  ASSERT_TRUE(on && on->IsObject());
+  EXPECT_EQ(on->FindObject("config")->at("typo_hyp_nll").AsString(), "typed;n=8;budget=30");
+  const auto* block = on->FindObject("typo_hyp_nll");
+  ASSERT_NE(block, nullptr);
+  // The clean case is not counted.
+  EXPECT_DOUBLE_EQ(block->at("n").AsNumber(), 2.0);
+  const auto& reasons = block->at("reasons").AsObject();
+  EXPECT_DOUBLE_EQ(reasons.at("applied").AsNumber(), 1.0);
+  EXPECT_DOUBLE_EQ(reasons.at("budget_exceeded").AsNumber(), 1.0);
+  EXPECT_EQ(reasons.find("no_target"), reasons.end());
+  const auto& intended = block->at("intended").AsObject();
+  EXPECT_DOUBLE_EQ(intended.at("eligible_top3").AsNumber(), 1.0);
+  EXPECT_DOUBLE_EQ(intended.at("eligible_any").AsNumber(), 1.0);
+  EXPECT_DOUBLE_EQ(intended.at("shown").AsNumber(), 1.0);
+  EXPECT_DOUBLE_EQ(intended.at("none").AsNumber(), 0.0);
+  const auto& applied = block->at("applied_intended").AsObject();
+  EXPECT_DOUBLE_EQ(applied.at("n").AsNumber(), 1.0);
+  EXPECT_DOUBLE_EQ(applied.at("first_before").AsNumber(), 0.0);
+  EXPECT_DOUBLE_EQ(applied.at("first_after").AsNumber(), 1.0);
+  EXPECT_DOUBLE_EQ(applied.at("rank_up").AsNumber(), 1.0);
+  EXPECT_DOUBLE_EQ(block->at("latency_p95_ms").AsNumber(), 12.0);
+  const auto per_case = ReadText(options.per_case_path);
+  EXPECT_NE(per_case.find("\"typo_hyp_nll\":{\"intended_eligible_rank\":3,"
+                          "\"intended_target_rank_after\":1,\"intended_target_rank_before\":3,"),
+            std::string::npos);
+
+  // Not comparable with the run without it.
+  options.baseline_path = directory.path() / "off.json";
+  options.output_path = directory.path() / "against_off.json";
+  options.per_case_path.clear();
+  EXPECT_FALSE(RunConversionQualityEvaluation(options, query, &error));
+  EXPECT_EQ(error, "baseline is incompatible: typo_hyp_nll");
+#endif
+}
+
 TEST(ConversionQualityTest, ValidatesTheLearnedTypoStoreOptions) {
   ConversionQualityOptions options;
   options.eval_path = "typo_eval.jsonl";

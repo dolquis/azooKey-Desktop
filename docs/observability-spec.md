@@ -130,6 +130,14 @@ TIP は `AZOOKEY_LOG=1` のとき、TIP の生成ごとに `event=tip_created` �
 更新の確認の `update_check` と固定 `reason` は `sideload-packaging-spec.md` §6.1 で、更新の通知の
 `update_notification` と固定 `reason`、更新のダウンロードの `update_fetch` と固定 `reason` は
 同 §6.3 で定義する。
+打ち間違えの仮説の語を NLL で並べ替える経路（`docs/neural-reranker-nll-spec.md` §B13）は、
+`component=host`、`level=info`、`event=typo_hyp_nll` を、仮説の語ができた要求ごとに 1 件書く。
+フィールドは `request_id`（IPC 要求に紐付くとき）、`reason`、`targets`（採点の対象にした語の数）、
+`reordered`（並べ替えで位置が変わった語の数）、`latency_ms` に限る。
+`reason` の値は `applied`、`no_target`、`budget_exceeded`、`infer_error`、`invalid_score`、`secure_mode`、
+`model_not_loaded` のいずれかとする。読みと表層は載せない。
+`HYP_NLL_ENABLED` が無効のとき、要求が並べ替えを求めないとき、Fast レーン（`copilot-pc-backend-spec.md` §6.2）のとき、
+cancel されたときは書かない。
 
 実装は自前の軽量 JSON Lines ロガーを第一候補とする（依存最小主義）。
 `spdlog` 採用はビルド依存の増加に見合うかを評価したうえで判断し、本仕様の

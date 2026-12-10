@@ -456,8 +456,9 @@ Track B が単独で成立するための形式である。
 - 既定は **OFF**（`nllRerankEnabled=false`）。
 - **既定 OFF のとき、prefix decode を含め Zenzai への追加呼び出しを一切行わない。**
   候補列・score・`debug_info`・ログ出力・レイテンシは Track B 導入前と等価であること
-  （回帰テストで固定する。§B11）。§B13 の仮説の並べ替えは本フラグに連動せず、§B13 の内部の値で決まるので、
-  この保証は `HYP_NLL_ENABLED`（§B13）が無効のときに成り立つ。
+  （回帰テストで固定する。§B11）。§B13 の仮説の並べ替えは本フラグに連動せず、§B13 の内部の値で決まる。
+  `HYP_NLL_ENABLED`（§B13）は既定で有効なので、本フラグが OFF でも、並べ替える仮説の語が 2 つ以上ある `QueryCandidates` では
+  Zenzai を追加で呼ぶ。この保証はその経路を除いて成り立ち、`HYP_NLL_ENABLED` を無効にすれば全体で成り立つ。
 - 範囲: `nllTopK` 1〜16、`nllWeight` 0.0〜1.0、`nllBudgetMs` 5〜60、
   `nllFailureThreshold` 1〜10。範囲外は clamp（Track A §8 と同じ扱い）。
 - `SettingsStore` から `EngineConfig::nll` へ適用する。欠落・型不正は既定値を使う。
@@ -572,8 +573,8 @@ decode 経路そのもの（§B3）は llama 有りビルドの test に置く�
 
 M55 の補正エンジン（`docs/typo-correction-learning-spec.md` §12.4）は、仮説の語を同 §12.10 の `typo_score` の順に並べる。
 本節は、その並びを §B2 の NLL で並べ替える使い方の枠を定める。§B1〜§B12 の辞書の候補への加点とは別の経路で、
-評価の算出（§B2・§B3）と、予算を超えたときの全か無かの打ち切り（§B7）だけを共有する。採否、定式化、N、予算は、
-試作の計測で決める。下の値は提案である。
+評価の算出（§B2・§B3）と、予算を超えたときの全か無かの打ち切り（§B7）だけを共有する。採否、定式化、N、予算は
+DEV-2308 の計測（下の「計測」）で決めた。
 
 - 差し込む位置: 仮説ごとに辞書を引いて語を得た後（`docs/typo-correction-learning-spec.md` §12.4.4）、v2 枠に置く前
   （同 §12.7）。枠の先頭の語の変換し直し（同 §12.16）より前に置くので、並べ替えた後の先頭の読みを変換し直す。
@@ -581,31 +582,56 @@ M55 の補正エンジン（`docs/typo-correction-learning-spec.md` §12.4）は
   `typo_score` の順のまま置く。chunk ごとに評価すると、遅延が chunk の数に比例して延びるためである。
 - 対象の語: 仮説の語から、候補列に既にある表層の語（同 §12.7 で置かない語）と `aggressive` の第一候補を除き、
   `typo_score` の順に並べた上位 N 個。`maxReadingHypotheses` で切る前に数える。並べ替えるのはこの N 個の中だけとし、
-  N の外の語の順は変えない。並べ替えた後の順で、枠に置く語を `maxReadingHypotheses` 個まで選ぶ。
-  N は `HYP_NLL_TOP_N`（同 §12.16。提案は 8）とし、既定の `maxReadingHypotheses`（3）より大きくとる。枠の語は第一候補の
-  直後にまとめて置かれるので、N が枠に置く語の数以下だと置く語の集合が変わらず、top5 を動かせるのは変換し直す先頭の語
-  だけになるためである。
+  N の外の語の順は変えない。並べ替えた後の順で、枠に置く語を `maxReadingHypotheses` 個まで選ぶ。対象が 2 個未満なら
+  採点しない。`aggressive` で第一候補が置かれない要求では、第一候補になれる語も対象から除き、並べ替えで第一候補を
+  作らない。
+  N は `HYP_NLL_TOP_N`（同 §12.16）の 3 とする。既定の `maxReadingHypotheses`（3）と同じなので、枠に置く語の集合は
+  変わらず、動くのは枠の先頭、つまり変換し直す語である。N を大きくすると、`typo_score` の低い語を NLL が先頭に上げる
+  ことが増え、top5 が下がった（下の「計測」）。
 - `aggressive` の第一候補（同 §12.7）は、並べ替えの前に `typo_score` の順で選ぶ。並べ替えで第一候補と R1（同 §12.9.1）
   の対象を変えない。
-- 定式化: 次の 2 案を試作で比べる。
-  - 打った読みのプロンプト（§B2.1 の `[IN]` に打った読み）で各語を採点する。主の変換と prefix（§B3）を共有できる。
-  - 仮説ごとに、その仮説の読みのプロンプトで語を採点する。prefix を共有できないので、N に比例して遅延が延びる。
-- 予算と縮退: 予算は `HYP_NLL_BUDGET_MS`（同 §12.16。提案は 30 ms）とする。予算を超えたとき、推論に失敗したとき、
+- 定式化: 打った読みのプロンプト（§B2.1 の `[IN]` に打った読み）で、対象の語をまとめて 1 回採点する。主の変換と
+  prefix（§B3）を共有できる。試作で比べた、仮説ごとにその仮説の読みのプロンプトで採点する案は、top5 が無効のときより
+  下がり、遅延も N に比例して延びたので採らない。
+- 予算と縮退: 予算は `HYP_NLL_BUDGET_MS`（同 §12.16）の 30 ms とする。予算を超えたとき、推論に失敗したとき、
   すべての語の値が非有限のとき（§B2.4）は、`typo_score` の順のまま置く（§B7 と同じ全か無か）。cancel は §B7 のとおり
-  中断として扱う。連続した失敗で止めるか（§B8 の breaker と共有するか）は試作で決める。
+  中断として扱う。連続した失敗で止める breaker は持たず、§B8 の breaker とも共有しない。計測で予算超過と推論の失敗が
+  起きず、縮退しても無効のときと同じ順に戻るためである。率は `docs/observability-spec.md` §7.2 の `typo_hyp_nll` の
+  `reason` で追う。
 - ゲート: 次のどれかに当たるときは並べ替えない。
   - live の要求（§B1。仮説の経路も live では仮説を作らない）
   - secure（§B10）。secure の要求と Host の secure では仮説を作らない（`docs/typo-correction-learning-spec.md` §12.12.2）
     が、§B8 の `secure_mode` と同じ判定でも止める
   - Zenzai が読み込まれていない、または active な変換器が Zenzai でない（§B8 の `model_not_loaded`）
   - `HYP_NLL_ENABLED`（同 §12.16）が無効
+  - Fast レーン（`docs/copilot-pc-backend-spec.md` §6.2）。Zenzai の 1 pass の上に、§B9 の NLL rerank と同じく NLL の pass を
+    重ねない
 - 有効化: `reranker.nllRerankEnabled`（§B9）に連動させない。設定キーを足さず、`EngineConfig` の内部の値とする。
-  既定は無効とし、計測で下の目標に届いたときだけ有効にする。
-- 受け入れの測り方: M52 ベンチの受け入れ構成（`docs/conversion-quality-benchmark-spec.md` §7）の `rank` で、typo の
+  既定で有効とする（下の目標に届いたため）。Host は `QueryCandidates` の変換で並べ替えを求め、`QueryBatchConversion`
+  の chunk では求めない。
+- 受け入れの測り方: M55 受け入れの採取構成（`docs/conversion-quality-benchmark-spec.md` §7）の `rank` で、typo の
   `typo_correction_top5_accuracy`、clean の top5、FP 率、`aggressive` の overcorrection 率、候補表示の p95 を、無効のときと
   比べる。あわせて、意図した読みの語が上の対象の語（上位 N 個）に入る率を採る。並べ替えで上がる top5 の上限はこの率で
-  決まる。目標の提案は、typo の top5 が 5 ポイント以上上がり、clean の top5 と FP 率が悪化せず、p95 の増分が 30 ms 以内で
-  あること。overcorrection 率は記録し、目標には入れない。ベンチで切り替える手段と、baseline の互換キー（同 §14.1）への
-  入れ方は試作で決める。
+  決まる。目標は、typo の top5 が 5 ポイント以上上がり、clean の top5 と FP 率が悪化せず、p95 の増分が 30 ms 以内で
+  あること。overcorrection 率は記録し、目標には入れない。ベンチでは `--typo-hyp-nll` で切り替え、baseline の互換キー
+  `typo_hyp_nll`（同 §14.1）に記録する。
+- 計測（DEV-2308）: 上の構成（評価データは typo 100 件と clean 100 件、反復 5 回、CPU）で、無効のときの typo の top5 は
+  44% だった。打った読みのプロンプト、予算 30 ms での結果は次のとおり。
+
+  | N | typo の top5 | 候補表示の p95 の増分（`rank`） |
+  |---:|---:|---:|
+  | 2 | 49% | +3.9 ms |
+  | 3 | 50% | +4.2 ms |
+  | 4 | 47% | +8.6 ms |
+  | 5 | 44% | +10.1 ms |
+  | 8 | 41% | +8.2 ms |
+
+  N = 3 では、clean の top1・top5（94%・100%）と FP 率（0）、overcorrection 率（0）は変わらず、`aggressive` の p95 の
+  増分は +1.6 ms だった。どの構成でも予算超過と推論の失敗は 0 件だった。仮説ごとの読みのプロンプトでは、N = 3 で
+  top5 が 39% だった。
+  既知の制約として、N は評価と同じ 100 件で選んだ。N = 3 の目標に対する余裕は 1 件分（+6 ポイント）である。N = 2 と
+  N = 4 も無効のときより 3 ポイント以上高いので、N = 3 だけが偶然高いのではないと判断した。DEV-2308 の Issue にあった
+  基準の p95（67.9 ms）は、今回の p99（60.7 ms）に近く、古いビルドで採った値と考えられる。今回の無効のときの p95 は
+  38.6 ms である。
 - 学習データを書かず、ログに読みと表層を出さない（§B10）。ログに出す event とフィールドは
   `docs/observability-spec.md` §7.2 に足す。

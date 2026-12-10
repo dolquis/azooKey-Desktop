@@ -71,7 +71,9 @@ void PrintUsage(const char* exe) {
          " [--typo-learn-age-days N] [--typo-learn-rows reachable|all]"
          " [--typo-learn-split all|half] [--typo-learn-count pattern|row]]"
          " [--typo-snapshot-build JSONL] [--typo-min-count N]"
-         " [--typo-min-confidence-ranking X] [--typo-min-confidence-top X]\n"
+         " [--typo-min-confidence-ranking X] [--typo-min-confidence-top X]"
+         " [--typo-hyp-nll off|typed|hypothesis [--typo-hyp-nll-top-n N]"
+         " [--typo-hyp-nll-budget-ms MS]]\n"
       << "       " << exe
       << " --personal-eval --output JSON [--learning PATH] [--settings PATH] [--max-cases N]"
          " [--per-case JSONL --include-personal-text] [--baseline JSON] [--backend cpu|cuda]"
@@ -98,6 +100,11 @@ void PrintUsage(const char* exe) {
          "time and converts at that time; --typo-snapshot-build writes one from an empty-store "
          "run; --typo-min-* override the correction's guards for measurement; all of them need "
          "--typo-mode rank or aggressive. "
+         "--typo-hyp-nll orders the typo hypothesis words by Zenzai NLL (neural-reranker-nll-spec "
+         "section B13) under the typed reading's prompt or each hypothesis's own, over the best "
+         "--typo-hyp-nll-top-n (1 to 16, default 3) within --typo-hyp-nll-budget-ms (5 to 60, "
+         "default 30); it needs --model and --typo-mode rank or aggressive. off, the default, "
+         "keeps the typo_score order, which the Host's QueryCandidates does not (typed, 3, 30). "
          "--personal-eval "
          "evaluates your own learning store, read without changing it, and writes aggregates "
          "only; --profile places a bench-only Zenzai profile in the prompt and needs --model.\n";
@@ -323,17 +330,20 @@ azookey::logging::RuntimeLoggerOptions TraceLoggerOptions(const std::filesystem:
 }
 
 // `raw_keys` (typo-correction-learning-spec section 12.13) goes to the engine as a Host request's
-// does; empty passes no options, so the reading alone makes the M55 hypotheses.
+// does; empty passes no options, so the reading alone makes the M55 hypotheses. `typo_hyp_nll`
+// opts the request in to the hypothesis words' NLL ordering (neural-reranker-nll-spec section
+// B13), as a Host QueryCandidates request would, and passes the options whatever raw_keys holds.
 azookey::host::InferenceEngine::CandidatesResult QueryCandidates(
     azookey::host::InferenceEngine& engine, const std::string& kana, const std::string& context,
     uint64_t now_epoch_sec, uint32_t max_candidates, azookey::logging::RuntimeLogger* bench_logger,
     uint64_t& request_id, const std::string& backend, const std::string& raw_keys = {},
-    bool capture_typo_words = false) {
+    bool capture_typo_words = false, bool typo_hyp_nll = false) {
   azookey::host::MixedConversionOptions options;
   options.raw_keys = raw_keys;
   // Only reports the hypothesis words; the candidates stay as they are.
   options.capture_typo_words = capture_typo_words;
-  const auto* mixed = raw_keys.empty() ? nullptr : &options;
+  options.typo_hypothesis_nll = typo_hyp_nll;
+  const auto* mixed = raw_keys.empty() && !typo_hyp_nll ? nullptr : &options;
   if (!bench_logger) {
     return engine.QueryCandidatesEx(kana, context, now_epoch_sec, nullptr, max_candidates, false,
                                     nullptr, nullptr, mixed);
@@ -412,6 +422,10 @@ int main(int argc, char** argv) {
   std::optional<uint32_t> typo_min_count;
   std::optional<double> typo_min_confidence_ranking;
   std::optional<double> typo_min_confidence_top;
+  // DEV-2308 (neural-reranker-nll-spec section B13): the hypothesis words' NLL ordering.
+  std::optional<azookey::host::TypoHypothesisNllPrompt> typo_hyp_nll;
+  std::optional<uint32_t> typo_hyp_nll_top_n;
+  std::optional<int32_t> typo_hyp_nll_budget_ms;
   std::set<std::string, std::less<>> seen_options;
   // A personal run or a profile may put private words on the command line, so an unknown
   // token is reported by position only (spec section 15.7).
@@ -573,6 +587,29 @@ int main(int argc, char** argv) {
       } else if (arg == "--typo-min-confidence-top") {
         typo_min_confidence_top = ParseDouble(
             RequireValue(argc, argv, i, "--typo-min-confidence-top"), "--typo-min-confidence-top");
+      } else if (arg == "--typo-hyp-nll") {
+        const auto value = RequireValue(argc, argv, i, "--typo-hyp-nll");
+        if (value == "typed") {
+          typo_hyp_nll = azookey::host::TypoHypothesisNllPrompt::TypedReading;
+        } else if (value == "hypothesis") {
+          typo_hyp_nll = azookey::host::TypoHypothesisNllPrompt::HypothesisReading;
+        } else if (value == "off") {
+          typo_hyp_nll.reset();
+        } else {
+          throw std::invalid_argument("--typo-hyp-nll must be off, typed or hypothesis");
+        }
+      } else if (arg == "--typo-hyp-nll-top-n") {
+        const auto count =
+            ParseCount(RequireValue(argc, argv, i, "--typo-hyp-nll-top-n"), "--typo-hyp-nll-top-n");
+        if (count < 1 || count > 16)
+          throw std::invalid_argument("--typo-hyp-nll-top-n must be 1 to 16");
+        typo_hyp_nll_top_n = static_cast<uint32_t>(count);
+      } else if (arg == "--typo-hyp-nll-budget-ms") {
+        const auto ms = ParseCount(RequireValue(argc, argv, i, "--typo-hyp-nll-budget-ms"),
+                                   "--typo-hyp-nll-budget-ms");
+        if (ms < 5 || ms > 60)
+          throw std::invalid_argument("--typo-hyp-nll-budget-ms must be 5 to 60");
+        typo_hyp_nll_budget_ms = static_cast<int32_t>(ms);
       } else if (hide_arguments) {
         throw std::invalid_argument("unknown option at argument " + std::to_string(i));
       } else {
@@ -683,6 +720,16 @@ int main(int argc, char** argv) {
     }
     if (nll_breaker_per_request && (personal_eval || !nll_enabled.value_or(false))) {
       throw std::invalid_argument("--nll-breaker per-request requires --eval and --nll on");
+    }
+    if ((typo_hyp_nll_top_n || typo_hyp_nll_budget_ms) && !typo_hyp_nll) {
+      throw std::invalid_argument(
+          "--typo-hyp-nll-top-n and --typo-hyp-nll-budget-ms require --typo-hyp-nll");
+    }
+    if (typo_hyp_nll &&
+        (personal_eval || quality_options.eval_path.empty() || quality_options.model.empty() ||
+         (quality_options.typo_mode != "rank" && quality_options.typo_mode != "aggressive"))) {
+      throw std::invalid_argument(
+          "--typo-hyp-nll requires --eval, --model and --typo-mode rank or aggressive");
     }
     if (!decode_stats_path.empty() &&
         (SamePath(decode_stats_path, output_path) ||
@@ -888,6 +935,19 @@ int main(int argc, char** argv) {
                                                             : azookey::host::BackendKind::Cpu;
   engine_config.model_path = quality_options.model;
   if (nll_enabled) engine_config.nll.enabled = *nll_enabled;
+  if (typo_hyp_nll) {
+    auto& hyp = engine_config.typo_hypothesis_nll;
+    hyp.enabled = true;
+    hyp.prompt = *typo_hyp_nll;
+    if (typo_hyp_nll_top_n) hyp.top_n = *typo_hyp_nll_top_n;
+    if (typo_hyp_nll_budget_ms) hyp.budget_ms = *typo_hyp_nll_budget_ms;
+    // Spec section 14.1: the formulation, N and the budget the run used.
+    quality_options.typo_hyp_nll =
+        std::string(*typo_hyp_nll == azookey::host::TypoHypothesisNllPrompt::TypedReading
+                        ? "typed"
+                        : "hypothesis") +
+        ";n=" + std::to_string(hyp.top_n) + ";budget=" + std::to_string(hyp.budget_ms);
+  }
   // lattice-conversion-spec section 10.1: A and B differ only in the lattice's internal switch.
   engine_config.lattice.enabled = *lattice_enabled;
   if (lattice_with_model) {
@@ -982,6 +1042,14 @@ int main(int argc, char** argv) {
     std::string error;
     uint64_t request_id = 0;
     uint64_t decode_stats_call = 0;
+    // DEV-2308: the last request's observation of the hypothesis words' NLL ordering.
+    std::optional<azookey::host::TypoHypothesisNllObservation> hyp_nll_observed;
+    if (typo_hyp_nll) {
+      engine.SetTypoHypothesisNllObserverForBench(
+          [&hyp_nll_observed](const azookey::host::TypoHypothesisNllObservation& observed) {
+            hyp_nll_observed = observed;
+          });
+    }
     std::optional<FirstClauseProbe> probe;
     if (first_clause_probe) {
       try {
@@ -1001,9 +1069,11 @@ int main(int argc, char** argv) {
     const azookey::bench::CandidateQuery query =
         [&engine, &request_id, &trace_logger, &quality_options, &decode_stats, &decode_stats_call,
          &probe, &probe_queries, &probe_whole_ms, &probe_first_ms, &probe_sum_ms,
-         &probe_first_deadline, nll_breaker_per_request, fixed_now](
-            const std::string& input, const std::string& context, const std::string& raw_keys) {
+         &probe_first_deadline, nll_breaker_per_request, fixed_now, &hyp_nll_observed,
+         hyp_nll = typo_hyp_nll.has_value()](const std::string& input, const std::string& context,
+                                             const std::string& raw_keys) {
           if (nll_breaker_per_request) engine.ResetNllBreakerForBench();
+          hyp_nll_observed.reset();
           // A learned store converts at the snapshot's reference time (section 12.9 recency).
           const auto now = fixed_now.value_or(static_cast<uint64_t>(
               std::chrono::system_clock::to_time_t(std::chrono::system_clock::now())));
@@ -1016,7 +1086,7 @@ int main(int argc, char** argv) {
               engine, input, context, now,
               static_cast<uint32_t>(azookey::bench::kConversionQualityCandidateLimit),
               trace_logger ? &*trace_logger : nullptr, request_id, quality_options.backend,
-              raw_keys, capture);
+              raw_keys, capture, hyp_nll);
           const auto latency_ms =
               std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start)
                   .count();
@@ -1082,6 +1152,16 @@ int main(int argc, char** argv) {
           azookey::bench::CandidateQueryResult output(std::move(result.candidates));
           output.corrected_reading = std::move(result.corrected_reading);
           output.typo_words = std::move(typo_words);
+          if (hyp_nll_observed) {
+            azookey::bench::TypoHypothesisNllDiagnostic diagnostic;
+            diagnostic.reason = std::move(hyp_nll_observed->reason);
+            diagnostic.latency_ms = hyp_nll_observed->latency_ms;
+            for (auto& word : hyp_nll_observed->words)
+              diagnostic.words.push_back(
+                  {std::move(word.reading), word.shown, word.lead, word.eligible, word.target});
+            diagnostic.reordered = std::move(hyp_nll_observed->reordered);
+            output.typo_hyp_nll = std::move(diagnostic);
+          }
           return output;
         };
     const bool ok = personal_eval ? azookey::bench::RunPersonalEvaluation(

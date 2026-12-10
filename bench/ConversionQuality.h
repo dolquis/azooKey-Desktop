@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <functional>
 #include <iosfwd>
+#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
@@ -64,6 +65,9 @@ struct ConversionQualityOptions {
   // thresholds ("default" without an override). A result without a key counts as these values.
   std::string typo_learning{"none"};
   std::string typo_guards{"default"};
+  // DEV-2308 (neural-reranker-nll-spec section B13): "off", or "<typed|hypothesis>;n=<N>;budget=
+  // <ms>" of --typo-hyp-nll. A result without the key counts as off.
+  std::string typo_hyp_nll{"off"};
   // With a snapshot: the pattern keys (TypoPatternKey) the store learned, the typo rows whose
   // pattern it learned, and the rows whose pattern holds two edits.
   bool typo_snapshot{false};
@@ -107,6 +111,22 @@ struct TypoWordObservation {
   bool shown{false};
 };
 
+// What the hypothesis words' NLL ordering did on the query (InferenceEngine's
+// TypoHypothesisNllObservation): the words in typo_score order and the targets as NLL put them.
+struct TypoHypothesisNllDiagnostic {
+  std::string reason;
+  double latency_ms{};
+  struct Word {
+    std::string reading;
+    bool shown{};
+    bool lead{};
+    bool eligible{};
+    bool target{};
+  };
+  std::vector<Word> words;
+  std::vector<size_t> reordered;  // indices of `words`
+};
+
 struct CandidateQueryResult {
   CandidateQueryResult() = default;
   // Implicit, so a query that only has candidates can return them as they are.
@@ -119,6 +139,8 @@ struct CandidateQueryResult {
   std::string corrected_reading;
   // Under rank and aggressive, the words of the reading hypotheses.
   std::vector<TypoWordObservation> typo_words;
+  // With --typo-hyp-nll, on a query that made hypothesis words.
+  std::optional<TypoHypothesisNllDiagnostic> typo_hyp_nll;
 };
 
 // Called with the reading, the left context and the case's raw_keys (empty for a case without

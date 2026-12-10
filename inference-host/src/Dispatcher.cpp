@@ -1398,6 +1398,8 @@ std::optional<ipc::Envelope> Dispatcher::HandleQueryCandidates(const ipc::Envelo
     plain.capture_typo_words = typo_generation.has_value();
     plain.typo_hypotheses_suggestions_only =
         profile_name && core::EqualAsciiAppName(*profile_name, "code");
+    // neural-reranker-nll-spec section B13: NLL orders the hypothesis words of a request.
+    plain.typo_hypothesis_nll = true;
     if (!parsed->secure) plain.raw_keys = parsed->raw_keys;
     const auto* conversion = first_segment          ? &first_segment_options
                              : IsInlineSplit(split) ? &as_typed

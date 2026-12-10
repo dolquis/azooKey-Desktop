@@ -6534,6 +6534,53 @@ TEST_F(DispatcherTest, CodeProfileKeepsStrongTypoHypothesesInTheSuggestionFrame)
   }
 }
 
+// neural-reranker-nll-spec section B13 (DEV-2308): the ordering is on by default and a
+// QueryCandidates request asks for it, so it gets past the "disabled" gate. Without Zenzai it
+// stops at the next gates and keeps the typo_score order.
+TEST_F(DispatcherTest, AQueryCandidatesRequestAsksForTheTypoHypothesisNllOrder) {
+  const azookey::host::EngineConfig defaults;
+  EXPECT_TRUE(defaults.typo_hypothesis_nll.enabled);
+  EXPECT_EQ(defaults.typo_hypothesis_nll.top_n, 3u);
+  EXPECT_EQ(defaults.typo_hypothesis_nll.budget_ms, 30);
+  EXPECT_EQ(defaults.typo_hypothesis_nll.prompt,
+            azookey::host::TypoHypothesisNllPrompt::TypedReading);
+
+  azookey::learning::TypoLearningStore typo(temp_directory.File("hyp_nll_typo.tsv"),
+                                            &azookey::learning::test::Crypto());
+  ASSERT_EQ(typo.Load(0).mode, azookey::learning::TypoLearningMode::V2);
+  azookey::host::InferenceEngine typo_engine(std::make_unique<azookey::core::SimpleConverter>(),
+                                             nullptr, {});
+  typo_engine.SetTypoStore(&typo);
+  typo_engine.SetUserDictionary(&user_dict);
+  // The typed reading has no word of its own, so the correction activates (section 12.5).
+  azookey::learning::UserWord word;
+  word.word = "電気";
+  word.ruby = "でんき";
+  ASSERT_TRUE(typo_engine.AddUserWord(word));
+  std::vector<std::string> reasons;
+  typo_engine.SetTypoHypothesisNllObserverForBench(
+      [&reasons](const azookey::host::TypoHypothesisNllObservation& observed) {
+        reasons.push_back(observed.reason);
+      });
+  const auto settings_path = temp_directory.File("hyp_nll_typo.json");
+  azookey::host::SettingsStore hyp_settings(settings_path);
+  azookey::host::Dispatcher target(&typo_engine, &scheduler, &user_dict, DefaultDispatcherConfig(),
+                                   &hyp_settings);
+  std::ofstream(settings_path, std::ios::binary | std::ios::trunc)
+      << R"({"privacy":{"mode":"normal"},"typoCorrection":{"mode":"rank"}})";
+  ASSERT_TRUE(target.Dispatch(MakeReq(1, ipc::MessageType::UpdateConfig, "{}")));
+  ASSERT_EQ(typo_engine.config().typo_correction_mode, "rank");
+
+  ipc::QueryCandidatesRequest request;
+  request.reading = "てんき";
+  request.secure = false;
+  const auto response = target.Dispatch(
+      MakeReq(2, ipc::MessageType::QueryCandidates, ipc::BuildQueryCandidatesRequest(request)));
+  ASSERT_TRUE(response);
+  ASSERT_FALSE(reasons.empty());
+  for (const auto& reason : reasons) EXPECT_NE(reason, "disabled");
+}
+
 class DispatcherTypoLearningTest : public DispatcherTest {
  protected:
   static constexpr const char* kTyped = "てんき";

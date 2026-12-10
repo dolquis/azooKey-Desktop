@@ -42,7 +42,7 @@ enum class SwitchOutcome {
 
 // Microsoft Japanese IME, the preferred landing place.
 inline constexpr CLSID kMicrosoftJapaneseImeClsid = {
-    0x03b5835f, 0xf03c, 0x411b, {0x9c, 0xe2, 0xaa, 0x23, 0xe1, 0x17, 0x1e, 0x22}};
+    0x03b5835f, 0xf03c, 0x411b, {0x9c, 0xe2, 0xaa, 0x23, 0xe1, 0x17, 0x1e, 0x36}};
 
 // Rank of a candidate (lower is better); nullopt when unusable.
 inline std::optional<int> RankTarget(const ProfileEntry& entry, const CLSID& own_clsid) {

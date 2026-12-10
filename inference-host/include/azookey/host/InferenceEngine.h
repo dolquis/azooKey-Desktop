@@ -607,11 +607,12 @@ class InferenceEngine {
   //   kana's by more than kAmbiguousReadingModelMargin, followed by kana's first
   //   kAmbiguousReadingTypedKept candidates whose surfaces it lacks; otherwise
   //   kana's.
-  // - Otherwise (no model) kana's candidates come back, followed by the
-  //   alternative's dictionary candidates whose surfaces kana's lack. These are
-  //   the words of its dictionaries (DEV-2101), and when neither reading is a
-  //   word as a whole, its first kAmbiguousReadingLatticePaths lattice paths
-  //   (DEV-2366: naibugenninn gets 内部原因).
+  // - Otherwise (no model, or a reading the model fell back on) kana's
+  //   candidates come back, followed by the alternative's dictionary candidates
+  //   whose surfaces kana's lack. These are the words of its dictionaries
+  //   (DEV-2101), and when neither reading is a word as a whole, its first
+  //   kAmbiguousReadingLatticePaths lattice paths (DEV-2366: naibugenninn gets
+  //   内部原因), which stage 1 gives it with no model or once the model fell back.
   // `mixed` (M55 raw_keys) applies to kana's conversion only. The alternative is converted
   // without it (its deadline aside), without the M55 reading hypotheses and with no more of the
   // lattice than those first paths of stage 1.

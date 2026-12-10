@@ -2148,7 +2148,8 @@ InferenceEngine::CandidatesResult InferenceEngine::QueryAmbiguousCandidatesEx(
   MixedConversionOptions other_options;
   other_options.capture_exposure_features = compared.capture_exposure_features;
   other_options.nll_privacy_secure = compared.nll_privacy_secure || compared.secure;
-  // lattice-conversion-spec section 3.2: the request's own deadline bounds its lattice too.
+  // The request's own deadline bounds the alternative's conversion too, its lattice included
+  // (lattice-conversion-spec section 3.2).
   other_options.deadline = compared.deadline;
   auto other = QueryFilteredCandidates(*alternative, context, now_epoch_sec, cancel, max_candidates,
                                        false, telemetry, tag_boosts, &other_options, other_lattice);
@@ -2563,8 +2564,8 @@ InferenceEngine::CandidatesResult InferenceEngine::QueryCandidatesExImpl(
   auto* nll_zenzai = dynamic_cast<ZenzaiModelConverter*>(converter.get());
   const bool nll_scores = nll && !convert_failed && nll_zenzai && nll_zenzai->runtime_loaded() &&
                           !nll_zenzai->last_error() && !nll_zenzai->last_fell_back_at_deadline();
-  if (stage1_allowed && using_model_converter &&
-      LatticeApplies(config.lattice, !model_fell_back) && request_time_left()) {
+  if (stage1_allowed && using_model_converter && LatticeApplies(config.lattice, !model_fell_back) &&
+      request_time_left()) {
     // Section 3.2: not the converter's spent budget but 15 ms from here, within the request's
     // own deadline and under its cancel.
     auto deadline =
@@ -2573,9 +2574,9 @@ InferenceEngine::CandidatesResult InferenceEngine::QueryCandidatesExImpl(
             std::chrono::nanoseconds(lattice_fallback_budget_ns_.load(std::memory_order_relaxed)));
     if (request_deadline) deadline = (std::min)(deadline, *request_deadline);
     std::lock_guard<std::mutex> lock(state_mutex_);
-    lattice = LatticeCandidatesLocked(kana, remaining_reading,
-                                      stage1_paths(effective_max_candidates), cancel, deadline,
-                                      lattice_status.emplace());
+    lattice =
+        LatticeCandidatesLocked(kana, remaining_reading, stage1_paths(effective_max_candidates),
+                                cancel, deadline, lattice_status.emplace());
   }
   // user-dictionary-pos-spec section 5.2: the model answered (it neither fell back nor threw),
   // so the path through a conjugating user dictionary word is added under the same timing as a

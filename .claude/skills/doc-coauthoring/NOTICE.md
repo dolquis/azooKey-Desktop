@@ -15,13 +15,13 @@ upstream license.
     Upstream reference: https://www.apache.org/licenses/LICENSE-2.0
 
 Placement and modifications:
-- This is a Claude-authored workflow skill (it launches `Task` sub-agents for reader
+- This is a Claude-authored workflow skill (it launches `Agent` sub-agents for reader
   testing and uses Claude editing tools such as `str_replace`). It is vendored into
   Claude Code locations only — `.claude/skills/` and the personal `~/.claude/skills/` —
   and is intentionally NOT placed in the Codex `.agents/skills/` tree, where those
   Claude-specific instructions do not apply.
 - The `SKILL.md` body is redistributed unmodified.
 - The `.claude/skills/` copy's frontmatter grants
-  `allowed-tools: Read, Edit, Write, Grep, Glob, Task` so the drafting and sub-agent
-  reader-testing stages work under Claude Code. The `~/.claude/skills/` copy preserves
-  the upstream frontmatter (unrestricted).
+  `allowed-tools: Read, Edit, Write, Grep, Glob, Agent` so the drafting and sub-agent
+  reader-testing stages work under Claude Code. `scripts/vendor-shared-skills.sh --user`
+  copies this directory to `~/.claude/skills/`, so that copy carries the same grant.

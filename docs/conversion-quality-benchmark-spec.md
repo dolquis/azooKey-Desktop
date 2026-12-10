@@ -427,6 +427,13 @@ azookey_bench.exe --eval bench/data/kana_kanji_eval.jsonl \
 | `--typo-mode <mode>` | typo 補正モード（`off` / `suggest` / `rank` / `aggressive`、既定 `off`）。`config.typo_correction_mode` に記録（§14.1 互換キー） |
 | `--personal-eval` | 利用者の学習ストアで評価する個人回帰ベンチ（M74）。使えるオプションと出力の制約は §15.5・§15.7 |
 | `--profile <text>` / `--profile-file <path>` | bench 専用の Zenzai のプロファイル（M74）。§4 の評価データでも使える。詳細は §15.5。`config.profile_sha256` に記録（§14.1 互換キー） |
+| `--typo-snapshot <jsonl>` | 学習済みの打ち間違えストアで評価する（下記）。`config.learning_state` と `config.typo_learning` に記録（§14.1 互換キー） |
+| `--typo-learn-accepts <N>` / `--typo-learn-rejects <M>` / `--typo-learn-age-days <D>` | 学習させるパターンごと（`--typo-learn-count row` では行ごと）の採用と拒否の回数（既定 3 / 0）と、基準時刻から何日前に記録するか（既定 0）。`--typo-snapshot` が要る |
+| `--typo-learn-rows reachable\|all` | 学習させる行。`reachable`（既定）は空のストアで正解の語が候補に出た行だけ、`all` は仮説が正解の語を作った行すべて |
+| `--typo-learn-split all\|half` | `half` は、選んだ行のパターンをキーの順に並べて 1 つおきに学習させる。学習した行と学習していない行（汎化）を分けて測る |
+| `--typo-learn-count pattern\|row` | `pattern`（既定）はパターンごとに回数を数える。`row` は行ごとに数え、同じパターンの行の回数を合算する |
+| `--typo-snapshot-build <jsonl>` | 空のストアの評価に加え、typo ケースごとに、正解の表層を書く仮説の語のパターンをスナップショットに書き出す |
+| `--typo-min-count <N>` / `--typo-min-confidence-ranking <X>` / `--typo-min-confidence-top <X>` | 計測のために `docs/typo-correction-learning-spec.md` §12.11 の閾値を上書きする。`0 < ranking < top <= 1` を求める。`config.typo_guards` に記録（§14.1 互換キー） |
 
 **typo 評価のモード指定（マイルストーン別運用）**: §6.2 の typo 補正指標は
 補正が有効なモードでのみ意味を持つ。ただし**補正有効モード `suggest` /
@@ -452,6 +459,30 @@ azookey_bench.exe --eval bench/data/kana_kanji_eval.jsonl \
   エンジンに渡して変換する。ケースに `raw_keys`（§4.3）があれば、Host の候補照会と同じく
   補正仮説の入力として渡す。v1 の `auto_replace` は bench のモードとして受け付けない
   （`aggressive` を指定する）。
+
+**学習済みの打ち間違えストアでの評価**: 空のストアでは、学習したパターンにだけ効く経路（第一候補に置く判定、
+warm-up を過ぎたパターンによる補正、拒否の減点、複数の行が 1 つのパターンに合算される経路）を通らない
+（`docs/typo-correction-learning-spec.md` §12.16）。これらは `--typo-snapshot` で、固定したスナップショットから
+学習させたストアで測る。`--typo-snapshot`、`--typo-snapshot-build`、`--typo-min-*` は `--eval` と
+`--typo-mode rank` か `aggressive` を求める。
+
+- スナップショット（`bench/data/typo_learned_snapshot.jsonl`）は `--typo-snapshot-build` で作る。1 行目は見出し
+  （`format`、`version`、基準時刻 `reference_epoch_sec`、作った評価データの `eval_dataset_sha256`）である。2 行目からは
+  typo ケース 1 つにつき 1 行で、正解の表層を書く仮説の語の表層、仮説の読み、`typo_type`、
+  `docs/typo-correction-learning-spec.md` §12.12.1 のパターン、候補に出たか（`reachable`）を持つ。語とパターンは
+  Host が採用を記録するときと同じく、エンジンの仮説（`InferenceEngine` が返す読みの仮説の語）からとる。評価データの
+  `typo_type` は使わない。仮説が正解の表層を作らなかったケースは行を持たない。正解の表層を書く語が複数あれば、
+  候補に出た語を先に、次に意図した読みの語を選ぶ。
+- 評価では、スナップショットからイベント列を作り、Host の記録（同 §12.9.1）と同じ形で、基準時刻から
+  `--typo-learn-age-days` 日前の時刻に `TypoLearningStore::RecordPatternEvent` で入れる。`app_name` と
+  `left_context_hash` は NULL とする。すべての照会は基準時刻で行う。§12.9 の confidence は照会の時刻で決まるためである。
+  評価データの `eval_dataset_sha256` がスナップショットと違うときは止める。
+- 通常の学習ストアは空のままとする。Host は採用した補正の語を補正後の読みでも通常の学習に入れる（同 §12.9.1）が、
+  この評価はその効果を含まない。
+- 出力の `by_subset` に、学習したパターンの typo ケース（`typo_learned`）と、それ以外の typo ケース（`typo_unlearned`）の
+  件数 `n` と `typo_correction_top1_accuracy`、`typo_correction_top5_accuracy` を足す。`summary.typo_store_hit_cases` は、
+  読みの仮説の語のどれかが学習したパターンを持ったケースの数である。これが 0 のときは、スナップショットが今の補正と
+  合わず、空のストアと同じ値を学習済みの値として出すことになるので、エラーで止める。
 
 ## 8. 出力 JSON 形式
 
@@ -604,6 +635,8 @@ azookey_bench.exe --eval bench/data/kana_kanji_eval.jsonl \
 | `cer` / `nfkc_cer` | §6.1.2 の per-case CER（1.0 超あり得る、クランプなし） |
 | `reading_fidelity` | 第一候補の読みが入力読みと一致（通常変換ケース） |
 | `typo_corrected` | typo 系で第一候補が補正の候補か（補正が置いた候補か、補正後の読みで変換した結果。§4.3.1 の `typo_false_positive_rate` の分子。`--typo-mode off` では常に false） |
+| `typo_store_hit` | `--typo-snapshot` のときの typo 系のみ。読みの仮説の語（候補に出なかった語を含む）のどれかのパターンを、学習したストアが持つか |
+| `typo_learned` / `typo_two_edits` | `--typo-snapshot` のときの typo ケース（`typo_type` が null でない行）のみ。その行のスナップショットのパターンをストアが学習したか、そのパターンが 2 編集か |
 | `latency_ms` | 当該ケースの計測 latency（`--iterations` 指定時は中央値） |
 
 - per-case JSONL は集計を持たない（集計は §8 の `--output` 側の正典）。
@@ -854,7 +887,13 @@ baseline 採取・比較時に以下の**決定的入力（互換キー）**を�
   モードは候補集合を変える（§4.3.1 は `aggressive` で overcorrection を定義）。
   bench は既定 `off`。モードを変えた採取は互換キー差として baseline 再採取が必要）
 - `learning_state`（`empty` または固定スナップショットの SHA。学習状態が
-  混ざると user_adapt 以外の再現性が壊れる）
+  混ざると user_adapt 以外の再現性が壊れる）。§7 の `--typo-snapshot` では `sha256:<hex>` とし、bench が
+  ストアに入れたイベント列の正準テキスト（基準時刻と、各イベントの採用・拒否、`typo_type`、2 つのパターン、読み、
+  表層、時刻）の SHA-256 をとる。暗号化したストアのバイト列はとらない（再現しないため）
+- `typo_learning`（§7 の `--typo-snapshot` のスナップショットの SHA-256 と、`--typo-learn-*` の値、学習したパターンと
+  イベントの数。スナップショットが無いときは `none`。このキーを持たない結果は `none` として扱う）
+- `typo_guards`（§7 の `--typo-min-*` で上書きした `typo_min_count` と 2 つの confidence の閾値。上書きしないときは
+  `default`。このキーを持たない結果は `default` として扱う）
 - `dictionary_bundle_sha256`（`--dict-dir` で読んだ同梱辞書の内容ハッシュ。読まないときは `none`。
   `.azdic` のファイル名をバイト昇順に並べ、`ファイル名(UTF-8) + 0x00 + ファイル生バイト列` を連結した全体の
   SHA-256 とする。lattice_core の補正項（`docs/lattice-conversion-spec.md` §5.2）も含むので、校正し直すと
@@ -910,7 +949,7 @@ baseline 採取・比較時に以下の**決定的入力（互換キー）**を�
   （既定 N ≥ 30）で採取し p50/p95/p99 は複数実行の中央値で報告する。
 - baseline は §14.1 の**互換キー**（`model_sha256` / `backend` / `decode` /
   `beam_width` / `n_best` / `max_new_tokens` / `prompt_template_version` /
-  `thread_count` / `batch_size` / `typo_correction_mode` / `learning_state` /
+  `thread_count` / `batch_size` / `typo_correction_mode` / `learning_state` / `typo_learning` / `typo_guards` /
   `dictionary_bundle_sha256` / `lattice` / `lattice_with_model` / `nll` / `nll_breaker` / `first_clause_probe` / `eval_source` / `profile_sha256` /
   `category_filter` / `eval_dataset_sha256` / `version`）の組ごとに固定する。
   **diff_vs_baseline は互換キーが一致するときのみ有効**で、`build_id` 差

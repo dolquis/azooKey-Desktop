@@ -15,7 +15,8 @@ if(WIN32)
   target_link_libraries(azookey_benchmark_result PRIVATE shell32)
 endif()
 
-add_library(azookey_conversion_quality STATIC ConversionQuality.cpp PersonalEval.cpp)
+add_library(azookey_conversion_quality STATIC
+  ConversionQuality.cpp PersonalEval.cpp TypoLearnedSnapshot.cpp)
 target_include_directories(azookey_conversion_quality PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(azookey_conversion_quality
   PUBLIC azookey_core azookey_learning
@@ -124,6 +125,14 @@ if(AZOOKEY_BUILD_TESTS)
             azookey_project_options azookey_project_warnings
   )
   azookey_discover_tests(conversion_quality_tests)
+
+  # DEV-2233: the learned typo store of conversion-quality-benchmark-spec section 7.
+  add_executable(typo_learned_snapshot_tests typo_learned_snapshot_test.cpp)
+  target_link_libraries(typo_learned_snapshot_tests
+    PRIVATE azookey_conversion_quality azookey_learning GTest::gtest_main
+            azookey_project_options azookey_project_warnings
+  )
+  azookey_discover_tests(typo_learned_snapshot_tests)
 
   # M74 personal regression bench (conversion-quality-benchmark-spec section 15.9).
   add_executable(personal_eval_tests personal_eval_test.cpp)

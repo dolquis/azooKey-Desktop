@@ -98,6 +98,19 @@ bool Exists(const std::filesystem::path& path, bool& exists) {
   return !ec || detail::ReportPersistenceFailure("stat", ec);
 }
 
+bool RemoveMigrationFile(const std::filesystem::path& path) {
+  std::error_code ec;
+  const auto status = std::filesystem::symlink_status(path, ec);
+  if (ec == std::errc::no_such_file_or_directory) return true;
+  if (ec) return detail::ReportPersistenceFailure("stat", ec);
+  if (!std::filesystem::exists(status)) return true;
+  if (!std::filesystem::is_regular_file(status)) {
+    return detail::ReportPersistenceFailure("migration-leftover-type");
+  }
+  std::filesystem::remove(path, ec);
+  return !ec || detail::ReportPersistenceFailure("migration-leftover-remove", ec);
+}
+
 // Hold the source open against writers and renames through the final delete.
 // The .enc mutex only coordinates new versions; an older process can still
 // write the plaintext path without taking it.
@@ -267,6 +280,18 @@ std::filesystem::path EncryptedPathFor(const std::filesystem::path& plain_path) 
   auto path = plain_path;
   path += ".enc";
   return path;
+}
+
+bool RemovePlaintextMigrationLeftovers(const std::filesystem::path& plain_path) {
+  if (plain_path.filename().empty()) return false;
+  bool encrypted = false;
+  if (!Exists(EncryptedPathFor(plain_path), encrypted)) return false;
+  auto backup = plain_path;
+  backup += ".bak";
+  // Without ciphertext, a surviving plaintext can be migrated again. With
+  // ciphertext, a surviving plaintext still needs its matching backup to save.
+  if (encrypted) return RemoveMigrationFile(plain_path) && RemoveMigrationFile(backup);
+  return RemoveMigrationFile(backup) && RemoveMigrationFile(plain_path);
 }
 
 ProtectedFileSource ReadProtectedText(const std::filesystem::path& plain_path,

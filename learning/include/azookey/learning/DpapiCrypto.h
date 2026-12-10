@@ -41,6 +41,10 @@ ProtectedFileSource ReadProtectedText(const std::filesystem::path& plain_path,
 bool MigratePlaintextFile(const std::filesystem::path& plain_path, std::string_view text,
                           const ByteCrypto& crypto);
 
+// Full reset only. The caller serializes this with writes to the store.
+// Removes the exact plaintext and .bak paths in the M34 deletion order.
+bool RemovePlaintextMigrationLeftovers(const std::filesystem::path& plain_path);
+
 // Refuses to overwrite undecipherable ciphertext or unmigrated plaintext.
 // retry_budget bounds the transient-conflict retries of the final atomic write.
 bool WriteProtectedText(const std::filesystem::path& plain_path, std::string_view text,

@@ -131,6 +131,7 @@ class LearningStore {
   // Restores the rows after a failed full reset. Call after the empty save attempt.
   void RestoreAfterFailedFullReset(LearningStore&& before);
   bool dirty() const;
+  const std::filesystem::path& legacy_path() const { return path_; }
   std::filesystem::path v2_path() const { return LearningStoreV2PathFor(path_); }
   // Number of (reading, surface, app_name) rows.
   size_t size() const;

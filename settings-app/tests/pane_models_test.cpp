@@ -333,6 +333,20 @@ TEST(LearningPaneModelTest, IpcLearningErrorsHaveDedicatedMessages) {
   }
 }
 
+// An export that fails with io could not write to the chosen folder, which Controlled Folder
+// Access causes for "Documents", so it gets its own string; the shared io string speaks of import.
+TEST(LearningPaneModelTest, ExportIoErrorPointsAtTheDestinationFolder) {
+  using azookey::settings::ExportErrorResource;
+  using azookey::settings::LearningErrorResource;
+  EXPECT_EQ(ExportErrorResource("io"), "LearningExportError_io");
+  const auto value = ResourceValue("LearningExportError_io");
+  EXPECT_NE(value.find("別のフォルダー"), std::string::npos);
+  EXPECT_NE(value.find("「フォルダー アクセスの制御」"), std::string::npos);
+  for (const auto code : {"destination_exists", "invalid_path", "blocked", "brand_new"}) {
+    EXPECT_EQ(ExportErrorResource(code), LearningErrorResource(code)) << code;
+  }
+}
+
 // invalid_path also stands for a network location and a link (learning-data-management-spec
 // section 5), so its strings say so rather than only asking for an absolute path.
 TEST(LearningPaneModelTest, InvalidPathSaysThatNetworkLocationsAndLinksAreRefused) {

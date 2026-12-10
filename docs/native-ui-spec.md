@@ -168,7 +168,8 @@ rt->EndDraw();
 文字は `DrawTextLayout` / `DrawText` に `D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT` を付けて描く。
 本文のフォントに無い絵文字は DirectWrite のフォントフォールバックが Segoe UI Emoji を選び、
 COLR のカラーグリフとしてフルカラーで描かれる。
-絵文字を含むかどうかで描き分けず、DWrite-GDI interop のビットマップ経由の描画も使わない。
+劣化バナーの本文では、本文のフォントに字形がある文字でも、FE0F が付いた範囲は Segoe UI Emoji で描く。
+描画経路は文字列によらず共通とし、DWrite-GDI interop のビットマップ経由の描画は使わない。
 
 ```cpp
 context->DrawTextLayout(origin, layout.Get(), brush.Get(),

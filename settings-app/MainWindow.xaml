@@ -3,7 +3,7 @@
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
     <NavigationView x:Name="SettingsNavigationView"
-                    PaneDisplayMode="Left"
+                    PaneDisplayMode="Auto"
                     IsBackButtonVisible="Collapsed"
                     IsSettingsVisible="False"
                     SelectionChanged="SettingsNavigationView_SelectionChanged"

@@ -107,6 +107,7 @@ InferenceEngine::ForgetOutcome InferenceEngine::ForgetLearningEntry(LearningData
       return ForgetOutcome::NotFound;
     }
     case LearningDataStore::Typo: {
+      ClearTypoLearning();
       std::unique_lock typo_lock(typo_store_mutex_);
       if (!typo_store_) return ForgetOutcome::NotFound;
       // The v1 fallback uses the synchronous store API under the typo lock.
@@ -119,6 +120,8 @@ InferenceEngine::ForgetOutcome InferenceEngine::ForgetLearningEntry(LearningData
         }
         return typo_store_->ForgetReadingPair(entry->reading, entry->surface, stores.now_epoch_sec);
       }();
+      if (typo_lock.owns_lock()) typo_lock.unlock();
+      ClearTypoLearning();
       switch (result) {
         case learning::TypoForgetResult::Removed:
           return ForgetOutcome::Forgotten;
@@ -227,10 +230,39 @@ learning::TypoForgetResult InferenceEngine::DeleteTypoV2(std::unique_lock<std::m
 }
 
 InferenceEngine::ForgetOutcome InferenceEngine::ForgetLearningPair(const std::string& reading,
-                                                                   const std::string& surface) {
+                                                                   const std::string& surface,
+                                                                   const Dispatcher* connection) {
   std::lock_guard history_lock(learning_history_mutex_);
   if (!store_) return ForgetOutcome::NotFound;
-  return ForgetPairSnapshot(*store_, reading, surface);
+  std::string corrected;
+  uint64_t generation = 0;
+  const auto matches = [&](const auto& row) {
+    return row.typed_reading == reading && row.word.surface == surface;
+  };
+  {
+    std::lock_guard state_lock(state_mutex_);
+    if (const auto it = typo_connections_.find(connection); it != typo_connections_.end()) {
+      const auto& words = it->second.current.words;
+      if (const auto word = std::find_if(words.rbegin(), words.rend(), matches);
+          word != words.rend()) {
+        corrected = word->word.reading;
+        generation = it->second.generation;
+      }
+    }
+  }
+  if (corrected.empty()) return ForgetPairSnapshot(*store_, reading, surface);
+  const auto outcome = ForgetPairSnapshot(*store_, corrected, surface, reading);
+  // A failed M7 write must be retryable with the same corrected key. A privacy
+  // change during the write may already have discarded the record.
+  if (outcome != ForgetOutcome::SaveFailed) {
+    std::lock_guard state_lock(state_mutex_);
+    if (const auto it = typo_connections_.find(connection);
+        it != typo_connections_.end() && it->second.generation == generation) {
+      std::erase_if(it->second.current.words,
+                    [&](const auto& row) { return matches(row) && row.word.reading == corrected; });
+    }
+  }
+  return outcome;
 }
 
 InferenceEngine::LearningSnapshots InferenceEngine::SnapshotLearningStoresLocked() {
@@ -274,9 +306,9 @@ void InferenceEngine::PublishLearningSnapshotsLocked(LearningSnapshots& snapshot
 // M7 file. The M7 removal is attempted even when the v2 store has no such pair:
 // a pair learned only before v2, or one whose earlier M7 removal failed, is
 // still there, and a retry must be able to finish it.
-InferenceEngine::ForgetOutcome InferenceEngine::ForgetPairSnapshot(learning::LearningStore& store,
-                                                                   const std::string& reading,
-                                                                   const std::string& surface) {
+InferenceEngine::ForgetOutcome InferenceEngine::ForgetPairSnapshot(
+    learning::LearningStore& store, const std::string& reading, const std::string& surface,
+    std::optional<std::string_view> exposure_reading) {
   LearningSnapshots snapshots;
   learning::LearningStore* selected = nullptr;
   learning::RerankerTraceStore* exposure_trace = nullptr;
@@ -308,7 +340,8 @@ InferenceEngine::ForgetOutcome InferenceEngine::ForgetPairSnapshot(learning::Lea
     legacy_ok = selected && selected->RemoveFromLegacyFile(reading, surface, &legacy_removed);
     saved = SaveLearningSnapshots(snapshots);
     if (exposure_trace)
-      exposure_saved = exposure_trace->Forget(reading, surface, &exposure_removed);
+      exposure_saved =
+          exposure_trace->Forget(exposure_reading.value_or(reading), surface, &exposure_removed);
   } catch (...) {
     std::scoped_lock lock(state_mutex_, english_mutex_);
     learning_erasure_in_progress_ = false;
@@ -382,7 +415,12 @@ InferenceEngine::TrendingIngestOutcome InferenceEngine::IngestTrendingWords(
 
 InferenceEngine::ResetOutcome InferenceEngine::ResetLearningStore(LearningDataStore store) {
   std::unique_lock history_lock(learning_history_mutex_);
-  if (store == LearningDataStore::Learning) return ResetLearningChannels();
+  ClearTypoLearning();
+  if (store == LearningDataStore::Learning) {
+    const auto outcome = ResetLearningChannels();
+    ClearTypoLearning();
+    return outcome;
+  }
   switch (store) {
     case LearningDataStore::Learning:
       break;  // Handled above, including the converter history reset.
@@ -391,19 +429,22 @@ InferenceEngine::ResetOutcome InferenceEngine::ResetLearningStore(LearningDataSt
       if (!typo_store_) return ResetOutcome::Unavailable;
       if (typo_store_->mode() == learning::TypoLearningMode::V2) {
         const auto result = DeleteTypoV2(std::move(typo_lock), nullptr, WallClockEpochSec());
+        ClearTypoLearning();
         return result == learning::TypoForgetResult::Removed ? ResetOutcome::Reset
                                                              : ResetOutcome::SaveFailed;
       }
       const bool reset = typo_store_->ResetAll(WallClockEpochSec());
       InvalidateTypoPatternIndexLocked();
-      if (!reset) return ResetOutcome::SaveFailed;
       // The unsaved observations went with the rest.
-      typo_unsaved_observations_ = 0;
-      return ResetOutcome::Reset;
+      if (reset) typo_unsaved_observations_ = 0;
+      typo_lock.unlock();
+      ClearTypoLearning();
+      return reset ? ResetOutcome::Reset : ResetOutcome::SaveFailed;
     }
     case LearningDataStore::AutoWord: {
       if (!auto_word_store_) return ResetOutcome::Unavailable;
       if (!auto_word_store_->ResetAndSave()) return ResetOutcome::SaveFailed;
+      ClearTypoLearning();
       // DEV-1600: the English dictionary's runtime additions derive from the
       // rows just erased. Raised after the save, so an upsert for a word
       // confirmed before the reset is cancelled (RegisterConfirmedEnglishWord).
@@ -452,6 +493,7 @@ InferenceEngine::ResetOutcome InferenceEngine::ResetLearningStore(LearningDataSt
   snapshot->Clear();
   if (!snapshot->Save()) return ResetOutcome::SaveFailed;
   std::scoped_lock lock(state_mutex_);
+  ClearTypoLearningLocked();
   *user_dict_ = std::move(*snapshot);
   indexed_user_dict_ = nullptr;
   RefreshDictionaryLocked();

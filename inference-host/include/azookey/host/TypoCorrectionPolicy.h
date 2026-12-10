@@ -100,7 +100,8 @@ std::optional<size_t> PlaceTypoHypothesisWords(std::vector<core::Candidate>& can
                                                std::vector<TypoHypothesisWord> words,
                                                TypoCorrectionMode mode, double top1_strength,
                                                const TypoGuards& guards, size_t max_words,
-                                               bool suggestions_only = false);
+                                               bool suggestions_only = false,
+                                               bool* placed_lead = nullptr);
 
 // The section 12.12.1 observed_pattern and intended_pattern of a hypothesis's edits; nullopt when
 // learning::AbstractTypoEdits refuses them.

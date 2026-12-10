@@ -336,14 +336,14 @@ InferenceEngine::InferenceEngine(std::unique_ptr<core::IConverter> converter,
 
 InferenceEngine::~InferenceEngine() {
   WaitForModelPreload();
+  std::thread flush_thread;
   {
     std::lock_guard<std::mutex> lock(state_mutex_);
     learning_flush_stop_ = true;
+    flush_thread = std::move(learning_flush_thread_);
   }
   learning_flush_cv_.notify_all();
-  if (learning_flush_thread_.joinable()) {
-    learning_flush_thread_.join();
-  }
+  if (flush_thread.joinable()) flush_thread.join();
   // Give a transient save failure two bounded retries before shutdown ends.
   for (int attempt = 0; attempt < 3; ++attempt) {
     {
@@ -388,6 +388,7 @@ void InferenceEngine::SetTypoStore(learning::TypoLearningStore* store) {
     (void)SaveTypoStoreLocked();
   }
   std::scoped_lock lock(state_mutex_, typo_store_mutex_);
+  ClearTypoLearningLocked();
   typo_store_ = store;
   if (store) store->SetWritesSuspended(typo_writes_suspended_);
   InvalidateTypoPatternIndexLocked();
@@ -400,7 +401,8 @@ void InferenceEngine::SetTypoStore(learning::TypoLearningStore* store) {
 void InferenceEngine::SetTypoWritesSuspended(bool suspended) {
   bool pending = false;
   {
-    std::lock_guard<std::mutex> typo_lock(typo_store_mutex_);
+    std::scoped_lock lock(state_mutex_, typo_store_mutex_);
+    if (suspended) ClearTypoLearningLocked();
     typo_writes_suspended_ = suspended;
     if (typo_store_) typo_store_->SetWritesSuspended(suspended);
     pending = TypoSavePendingLocked();
@@ -609,13 +611,18 @@ std::vector<std::string> ReleasedEnglishKeys(const std::vector<std::string>& rea
 
 bool InferenceEngine::CommitEnglishObservation(const std::string& raw_romaji,
                                                const std::string& surface, uint64_t now_epoch_sec,
-                                               const std::string& observation_id) {
+                                               const std::string& observation_id,
+                                               const Dispatcher* connection) {
   std::lock_guard history_lock(learning_history_mutex_);
   {
     // Without an English store the id must not be consumed: a later resend
     // after the store is attached still has to be recorded.
-    std::lock_guard<std::mutex> lock(english_mutex_);
-    if (!english_store_) return false;
+    std::scoped_lock lock(english_mutex_, state_mutex_);
+    if (!english_store_) {
+      if (!applied_observation_id_set_.contains(observation_id))
+        (void)BeginTypoCommitLocked(connection, observation_id);
+      return false;
+    }
   }
   double alpha = 0.0;
   size_t max_records = 0;
@@ -623,6 +630,7 @@ bool InferenceEngine::CommitEnglishObservation(const std::string& raw_romaji,
   {
     std::lock_guard<std::mutex> lock(state_mutex_);
     if (!NoteObservationIdLocked(observation_id)) return false;
+    (void)BeginTypoCommitLocked(connection, observation_id);
     alpha = config_.learning_alpha;
     max_records = config_.learning_max_records;
     min_weight = config_.learning_min_weight;
@@ -1839,6 +1847,7 @@ std::optional<HealthTransition> InferenceEngine::ApplyHealthEvent(HealthEvent ev
 std::optional<HealthTransition> InferenceEngine::ApplyHealthEventLocked(HealthEvent event) {
   const auto from = health_.state();
   const auto transition = health_.Apply(event);
+  if (transition && transition->to == HealthState::SafeMode) ClearTypoLearningLocked();
   if (transition && (from == HealthState::SafeMode || transition->to == HealthState::SafeMode))
     SyncExposurePolicyLocked();
   if (runtime_logger_) {
@@ -1861,6 +1870,7 @@ std::optional<HealthTransition> InferenceEngine::ApplyHealthEventLocked(HealthEv
 void InferenceEngine::RestoreHealthState(HealthState state) {
   std::lock_guard<std::mutex> lock(state_mutex_);
   health_ = HealthStateMachine(state);
+  if (state == HealthState::SafeMode) ClearTypoLearningLocked();
   SyncExposurePolicyLocked();
   if (runtime_logger_) {
     runtime_logger_->Log(
@@ -2853,20 +2863,34 @@ InferenceEngine::CandidatesResult InferenceEngine::QueryCandidatesExImpl(
           word.evidence.reading_similarity =
               TypoReadingSimilarity(hypothesis.edit_distance, *reading_length,
                                     CountCodepoints(hypothesis.reading).value_or(*reading_length));
+          if (mixed && mixed->capture_typo_words && hypothesis.typo_type) {
+            if (auto pattern = AbstractCorrectionEdits(hypothesis.edits)) {
+              out.typo_words.push_back(
+                  {word.candidate.surface, hypothesis.reading, word.candidate.source,
+                   std::move(pattern->observed), std::move(pattern->intended),
+                   std::string(correction::TypoTypeName(*hypothesis.typo_type))});
+            }
+          }
           words.push_back(std::move(word));
         }
       }
       // Where PlaceTypoHypothesisWords put the frame's first word: after the first candidate, or
       // at the front when the conversion had none, and never an aggressive lead.
       std::optional<size_t> frame_head;
+      bool placed_lead = false;
       if (!canceled()) {
         const bool suggestions_only = mixed && mixed->typo_hypotheses_suggestions_only;
         // A code profile's frame must follow a candidate that survives the final filters.
         if (suggestions_only && !words.empty())
           DropUnusableConversionCandidates(result, requested_kana, mixed->english_ranges);
-        frame_head =
-            PlaceTypoHypothesisWords(result, std::move(words), typo_mode, top1_strength, guards,
-                                     config.typo_max_reading_hypotheses, suggestions_only);
+        frame_head = PlaceTypoHypothesisWords(result, std::move(words), typo_mode, top1_strength,
+                                              guards, config.typo_max_reading_hypotheses,
+                                              suggestions_only, &placed_lead);
+        if (placed_lead) {
+          for (auto& word : out.typo_words)
+            word.first =
+                word.surface == result.front().surface && word.reading == result.front().reading;
+        }
       }
       // Section 12.16 (DEV-2150 plan X): convert the reading of the frame's first word once and
       // put that conversion's first candidate before it, with its reading and label, unless the
@@ -2921,6 +2945,17 @@ InferenceEngine::CandidatesResult InferenceEngine::QueryCandidatesExImpl(
           candidate.rerank_signals.is_typo_corrected = head->rerank_signals.is_typo_corrected;
           candidate.rerank_signals.candidate_length =
               core::ComputeCandidateLength(candidate.surface);
+          const auto word =
+              std::find_if(out.typo_words.begin(), out.typo_words.end(), [&](const auto& item) {
+                return item.surface == head->surface && item.reading == reading;
+              });
+          if (word != out.typo_words.end()) {
+            auto again_word = *word;
+            again_word.surface = candidate.surface;
+            again_word.source = candidate.source;
+            again_word.first = false;
+            out.typo_words.push_back(std::move(again_word));
+          }
           result.insert(result.begin() + static_cast<std::ptrdiff_t>(at), std::move(candidate));
           // Keep to typo_max_reading_hypotheses words, a lead included, as placed above.
           size_t marked = 0;
@@ -2989,6 +3024,12 @@ InferenceEngine::CandidatesResult InferenceEngine::QueryCandidatesExImpl(
   if (effective_max_candidates > 0 && result.size() > effective_max_candidates) {
     result.resize(effective_max_candidates);
   }
+  std::erase_if(out.typo_words, [&](const auto& word) {
+    return std::none_of(result.begin(), result.end(), [&](const auto& candidate) {
+      return candidate.debug_info == kTypoCorrectionMark && candidate.surface == word.surface &&
+             candidate.reading == word.reading && candidate.source == word.source;
+    });
+  });
   out.candidates = std::move(result);
   return out;
 }
@@ -3219,7 +3260,8 @@ AiTransformResult InferenceEngine::TransformLocal(const AiTransformRequest& requ
 }
 
 bool InferenceEngine::CommitSegmentsObservation(
-    const ipc::CommitSegmentsObservationRequest& request, uint64_t now_epoch_sec) {
+    const ipc::CommitSegmentsObservationRequest& request, uint64_t now_epoch_sec,
+    const Dispatcher* connection, bool record_typo_patterns) {
   const auto english = [](const ipc::ObservedSegment& segment) {
     return IsEnglishObservation(segment.reading, segment.chosen.tag);
   };
@@ -3239,34 +3281,55 @@ bool InferenceEngine::CommitSegmentsObservation(
   }
   std::lock_guard history_lock(learning_history_mutex_);
   std::shared_ptr<core::IConverter> converter;
+  learning::AutoWordStore* mining_store = nullptr;
+  uint32_t mining_min_count = 0;
+  bool mining_auto_register = false;
+  bool flush_patterns = false;
+  std::vector<std::pair<std::string, std::string>> mined_words;
   double alpha = 0.0;
   size_t max_records = 0;
   double min_weight = 0.0;
   {
     std::unique_lock state_lock(state_mutex_, std::defer_lock);
     std::unique_lock converter_lock(converter_call_mutex_, std::defer_lock);
-    std::lock(state_lock, converter_lock);
+    std::unique_lock typo_lock(typo_store_mutex_, std::defer_lock);
+    if (connection) {
+      std::lock(state_lock, converter_lock, typo_lock);
+      if (health_.state() == HealthState::SafeMode) return false;
+    } else {
+      std::lock(state_lock, converter_lock);
+    }
     if (!NoteObservationIdLocked(request.observation_id)) return false;
+    auto* typo_commit = BeginTypoCommitLocked(connection, request.observation_id);
+    std::vector<std::string> corrected_readings(request.segments.size());
+    const auto app_name = request.app ? request.app->process_name : std::string();
+    std::string left_context = request.left_context;
     alpha = config_.learning_alpha;
     max_records = config_.learning_max_records;
     min_weight = config_.learning_min_weight;
-    if (store_) {
-      // Each segment's left context is the committed text plus the segments
-      // before it (user-learning-enhancement-spec section 8.1).
-      const auto app_name = request.app ? request.app->process_name : std::string();
-      std::string left_context = request.left_context;
-      for (const auto& segment : request.segments) {
+    // Each segment's left context includes the preceding committed segments.
+    for (size_t i = 0; i < request.segments.size(); ++i) {
+      const auto& segment = request.segments[i];
+      if (!segment.is_auto_punctuation && !english(segment)) {
         const auto context_hash = learning::ContextHash(left_context);
-        left_context += segment.chosen.surface;
-        if (!segment.is_auto_punctuation && !english(segment)) {
-          store_->ObserveEvent({segment.reading, segment.chosen.surface, app_name,
-                                learning::LearningEventType::Commit, context_hash},
-                               config_.learning_alpha, now_epoch_sec);
-          core::EtwLogger::LogLearningObserve(segment.reading.size(),
+        auto& corrected = corrected_readings[i];
+        corrected = MatchTypoCommitLocked(connection, typo_commit, segment.reading, segment.chosen,
+                                          segment.shown, context_hash, now_epoch_sec,
+                                          record_typo_patterns, flush_patterns);
+        const auto& learned_reading = corrected.empty() ? segment.reading : corrected;
+        if (store_) {
+          const auto event = corrected.empty() ? learning::LearningEventType::Commit
+                                               : learning::LearningEventType::TypoAccept;
+          store_->ObserveEvent(
+              {learned_reading, segment.chosen.surface, app_name, event, context_hash}, alpha,
+              now_epoch_sec);
+          core::EtwLogger::LogLearningObserve(learned_reading.size(),
                                               segment.chosen.surface.size());
         }
       }
+      left_context += segment.chosen.surface;
     }
+    if (typo_lock.owns_lock()) typo_lock.unlock();
     converter = active_converter_;
     const auto finish_observation = [&] {
       converter_lock.unlock();
@@ -3275,9 +3338,20 @@ bool InferenceEngine::CommitSegmentsObservation(
     try {
       core::ConversionContext context;
       context.preceding_text = request.left_context;
-      for (const auto& segment : request.segments) {
+      for (size_t i = 0; i < request.segments.size(); ++i) {
+        const auto& segment = request.segments[i];
         if (!segment.is_auto_punctuation && !english(segment)) {
-          converter->Commit(core::Candidate{segment.chosen.surface, segment.reading, 1.0,
+          const auto& corrected = corrected_readings[i];
+          const auto& learned_reading = corrected.empty() ? segment.reading : corrected;
+          if (!corrected.empty() && auto_word_store_ && config_.auto_word_mining_enabled &&
+              IsMiningCandidateLocked(corrected, segment.chosen.surface) &&
+              !converter->Contains(corrected, segment.chosen.surface)) {
+            mining_store = auto_word_store_;
+            mining_min_count = config_.auto_word_min_count;
+            mining_auto_register = config_.auto_word_auto_register;
+            mined_words.emplace_back(segment.chosen.surface, corrected);
+          }
+          converter->Commit(core::Candidate{segment.chosen.surface, learned_reading, 1.0,
                                             core::CandidateSource::UserDictionary, "commit"},
                             context);
         }
@@ -3289,6 +3363,13 @@ bool InferenceEngine::CommitSegmentsObservation(
       throw;
     }
     finish_observation();
+  }
+  if (flush_patterns) (void)FlushTypoStore();
+  if (mining_store) {
+    for (const auto& [word, reading] : mined_words)
+      mining_store->Observe(word, reading, now_epoch_sec, mining_min_count, mining_auto_register);
+    if (!mining_store->Save() && runtime_logger_)
+      runtime_logger_->Log(logging::RuntimeLogLevel::Warn, "auto_word_store_save_failed", {});
   }
   // M60 section 6.4: English segments go to the English channel only.
   if (std::any_of(request.segments.begin(), request.segments.end(), english) || !rejected.empty()) {
@@ -3344,37 +3425,54 @@ bool InferenceEngine::IsMiningCandidateLocked(const std::string& reading,
   return true;
 }
 
-bool InferenceEngine::CommitObservation(const std::string& reading, const std::string& surface,
-                                        uint64_t now_epoch_sec, const std::string& observation_id,
-                                        const std::string& app_name,
-                                        const std::string& left_context,
-                                        const ipc::CommitObservationRequest* exposure,
-                                        const std::string* payload, std::string_view client_id) {
+bool InferenceEngine::CommitObservation(
+    const std::string& reading, const std::string& surface, uint64_t now_epoch_sec,
+    const std::string& observation_id, const std::string& app_name, const std::string& left_context,
+    const ipc::CommitObservationRequest* exposure, const std::string* payload,
+    std::string_view client_id, const Dispatcher* connection,
+    const ipc::CommitObservationRequest* observation, bool record_typo_patterns) {
   std::unique_lock history_lock(learning_history_mutex_);
   const auto context_hash = learning::ContextHash(left_context);
   std::shared_ptr<core::IConverter> converter;
   learning::AutoWordStore* auto_word_store = nullptr;
   uint32_t auto_word_min_count = 0;
   bool auto_word_auto_register = false;
+  bool flush_patterns = false;
   const char* exposure_skipped = nullptr;
+  std::string corrected;
   {
     std::unique_lock state_lock(state_mutex_, std::defer_lock);
     std::unique_lock converter_lock(converter_call_mutex_, std::defer_lock);
-    std::lock(state_lock, converter_lock);
+    std::unique_lock typo_lock(typo_store_mutex_, std::defer_lock);
+    if (connection) {
+      std::lock(state_lock, converter_lock, typo_lock);
+      if (health_.state() == HealthState::SafeMode) return false;
+    } else {
+      std::lock(state_lock, converter_lock);
+    }
     // A resend after a pipe drop must not re-apply an observation the Host
     // already recorded, so the dedupe check gates both the learning store and
     // the converter's own commit history.
     if (!NoteObservationIdLocked(observation_id)) return false;
+    auto* typo_commit = BeginTypoCommitLocked(connection, observation_id);
+    if (observation) {
+      corrected = MatchTypoCommitLocked(connection, typo_commit, reading, observation->chosen,
+                                        observation->shown, context_hash, now_epoch_sec,
+                                        record_typo_patterns, flush_patterns);
+    }
+    if (typo_lock.owns_lock()) typo_lock.unlock();
+    const auto& effective_reading = corrected.empty() ? reading : corrected;
     if (store_) {
-      store_->ObserveEvent(
-          {reading, surface, app_name, learning::LearningEventType::Commit, context_hash},
-          config_.learning_alpha, now_epoch_sec);
-      core::EtwLogger::LogLearningObserve(reading.size(), surface.size());
+      const auto event = corrected.empty() ? learning::LearningEventType::Commit
+                                           : learning::LearningEventType::TypoAccept;
+      store_->ObserveEvent({effective_reading, surface, app_name, event, context_hash},
+                           config_.learning_alpha, now_epoch_sec);
+      core::EtwLogger::LogLearningObserve(effective_reading.size(), surface.size());
     }
     // M36-A: decide here, while the dictionary index is held, whether this
     // commit looks like an unknown word.
     if (auto_word_store_ && config_.auto_word_mining_enabled &&
-        IsMiningCandidateLocked(reading, surface)) {
+        IsMiningCandidateLocked(effective_reading, surface)) {
       auto_word_store = auto_word_store_;
       auto_word_min_count = config_.auto_word_min_count;
       auto_word_auto_register = config_.auto_word_auto_register;
@@ -3390,10 +3488,11 @@ bool InferenceEngine::CommitObservation(const std::string& reading, const std::s
       if (store_) NoteLearningMutationLocked(now_epoch_sec);
     };
     try {
-      if (auto_word_store && converter->Contains(reading, surface)) auto_word_store = nullptr;
-      converter->Commit(
-          core::Candidate{surface, reading, 1.0, core::CandidateSource::UserDictionary, "commit"},
-          core::ConversionContext{});
+      if (auto_word_store && converter->Contains(effective_reading, surface))
+        auto_word_store = nullptr;
+      converter->Commit(core::Candidate{surface, effective_reading, 1.0,
+                                        core::CandidateSource::UserDictionary, "commit"},
+                        core::ConversionContext{});
     } catch (...) {
       finish_observation();
       throw;
@@ -3402,6 +3501,7 @@ bool InferenceEngine::CommitObservation(const std::string& reading, const std::s
     if (exposure && payload)
       exposure_skipped = RecordExposureLocked(*exposure, *payload, client_id);
   }
+  if (flush_patterns) (void)FlushTypoStore();
   if (exposure_skipped) LogExposureSkipped(exposure_skipped);
   if (auto_word_store) {
     // Deliberately outside both engine mutexes: Save() writes a temp file,
@@ -3411,8 +3511,9 @@ bool InferenceEngine::CommitObservation(const std::string& reading, const std::s
     // has its own mutex, so it needs no help from ours.
     // Read before the save that may confirm the word (DEV-1600).
     const auto english_epoch = english_registration_epoch_.load();
-    const bool promoted = auto_word_store->Observe(surface, reading, now_epoch_sec,
-                                                   auto_word_min_count, auto_word_auto_register);
+    const bool promoted =
+        auto_word_store->Observe(surface, corrected.empty() ? reading : corrected, now_epoch_sec,
+                                 auto_word_min_count, auto_word_auto_register);
     const bool saved = auto_word_store->Save();
     if (!saved && runtime_logger_) {
       runtime_logger_->Log(logging::RuntimeLogLevel::Warn, "auto_word_store_save_failed", {});
@@ -3443,28 +3544,258 @@ bool InferenceEngine::NoteObservationIdLocked(const std::string& observation_id)
   return true;
 }
 
-bool InferenceEngine::CommitCorrection(const std::string& reading,
-                                       const std::string& rejected_surface,
-                                       const std::optional<std::string>& selected_surface,
-                                       uint64_t now_epoch_sec, const std::string& observation_id,
-                                       const std::string& app_name, const std::string& left_context,
-                                       const ipc::CommitCorrectionRequest* exposure) {
+std::optional<uint64_t> InferenceEngine::BeginTypoCapture(const Dispatcher* connection) {
+  std::lock_guard lock(state_mutex_);
+  if (learning_flush_stop_ || !typo_store_) return std::nullopt;
+  // A typo store can supply corrections even without a kana store. Start the
+  // worker on demand so those replies still expire and typo saves can run.
+  if (!learning_flush_thread_.joinable()) {
+    learning_flush_thread_ = std::thread([this] {
+      core::ReserveCurrentThreadStack();
+      LearningFlushWorker();
+    });
+  }
+  auto [it, inserted] = typo_connections_.try_emplace(connection);
+  if (inserted) it->second.generation = ++next_typo_capture_generation_;
+  return it->second.generation;
+}
+
+void InferenceEngine::PublishTypoWords(const Dispatcher* connection, uint64_t generation,
+                                       const std::string& reading,
+                                       std::vector<CandidatesResult::TypoWord> words) {
+  constexpr auto kTypoWordsLifetime = std::chrono::minutes(5);
+  constexpr size_t kMaxCachedTypoReadings = 64;
+  std::lock_guard lock(state_mutex_);
+  const auto it = typo_connections_.find(connection);
+  if (it == typo_connections_.end() || it->second.generation != generation ||
+      health_.state() == HealthState::SafeMode)
+    return;
+
+  auto& candidates = it->second.candidates;
+  const auto now = std::chrono::steady_clock::now();
+  while (!candidates.empty() && candidates.front().expires <= now) candidates.pop_front();
+  std::erase_if(candidates, [&](const auto& entry) { return entry.typed_reading == reading; });
+  if (!words.empty()) {
+    candidates.push_back({reading, std::move(words), now + kTypoWordsLifetime});
+    if (candidates.size() > kMaxCachedTypoReadings) candidates.pop_front();
+  }
+  learning_flush_cv_.notify_one();
+}
+
+void InferenceEngine::ClearTypoConnection(const Dispatcher* connection) {
+  std::lock_guard lock(state_mutex_);
+  if (typo_connections_.erase(connection)) learning_flush_cv_.notify_one();
+}
+
+void InferenceEngine::ClearTypoLearning() {
+  std::lock_guard lock(state_mutex_);
+  ClearTypoLearningLocked();
+}
+
+void InferenceEngine::ClearTypoLearningLocked() {
+  if (typo_connections_.empty()) return;
+  typo_connections_.clear();
+  learning_flush_cv_.notify_one();
+}
+
+void InferenceEngine::NoteUnlearnedTypoCommit(const Dispatcher* connection,
+                                              const std::string& observation_id) {
+  std::lock_guard history_lock(learning_history_mutex_);
+  std::lock_guard lock(state_mutex_);
+  if (!applied_observation_id_set_.contains(observation_id))
+    (void)BeginTypoCommitLocked(connection, observation_id);
+}
+
+void InferenceEngine::PruneExpiredTypoWordsLocked(std::chrono::steady_clock::time_point now) {
+  for (auto& [connection, state] : typo_connections_) {
+    while (!state.candidates.empty() && state.candidates.front().expires <= now)
+      state.candidates.pop_front();
+  }
+}
+
+std::optional<std::chrono::steady_clock::time_point> InferenceEngine::TypoWordsExpiryLocked()
+    const {
+  std::optional<std::chrono::steady_clock::time_point> due;
+  for (const auto& [connection, state] : typo_connections_) {
+    if (!state.candidates.empty() && (!due || state.candidates.front().expires < *due))
+      due = state.candidates.front().expires;
+  }
+  return due;
+}
+
+InferenceEngine::TypoCommit* InferenceEngine::BeginTypoCommitLocked(
+    const Dispatcher* connection, const std::string& observation_id) {
+  const auto it = typo_connections_.find(connection);
+  if (it == typo_connections_.end()) return nullptr;
+  auto& state = it->second;
+  state.previous = std::move(state.current);
+  state.current = {};
+  state.current.observation_id = observation_id;
+  return &state.current;
+}
+
+std::optional<int64_t> InferenceEngine::RecordTypoPatternLocked(
+    const CandidatesResult::TypoWord& word, const std::string& typed_reading,
+    const std::string& context_hash, uint64_t now_epoch_sec, learning::TypoPatternOutcome outcome,
+    bool record_patterns, bool& flush_patterns) {
+  if (!record_patterns || !typo_store_ || config_.typo_correction_mode == "off") return {};
+  learning::TypoPatternEvent event;
+  event.observed_pattern = word.observed_pattern;
+  event.intended_pattern = word.intended_pattern;
+  event.typo_type = word.typo_type;
+  event.observed_reading = typed_reading;
+  event.corrected_reading = word.reading;
+  event.selected_surface = word.surface;
+  // The independent app-name consent setting is outside DEV-2307.
+  event.left_context_hash = context_hash.substr(2);  // SQLite uses hex without the 0x prefix.
+  event.outcome = outcome;
+  event.now_epoch_sec = now_epoch_sec;
+  const auto id = typo_store_->RecordPatternEvent(event);
+  if (!id) return {};
+
+  InvalidateTypoPatternIndexLocked();
+  const auto now = std::chrono::steady_clock::now();
+  const auto interval = std::chrono::seconds(config_.learning_flush_interval_sec);
+  const bool burst_start =
+      typo_unsaved_observations_ == 0 &&
+      (!last_successful_typo_save_steady_ || now - *last_successful_typo_save_steady_ >= interval);
+  ++typo_unsaved_observations_;
+  typo_last_observation_epoch_sec_ = now_epoch_sec;
+  if (TypoSavePendingLocked()) {
+    const auto every_n = config_.learning_flush_every_n;
+    if (burst_start || interval == std::chrono::seconds::zero() ||
+        (every_n > 0 && typo_unsaved_observations_ >= every_n)) {
+      // The caller saves after releasing the conversion locks. The worker
+      // also covers an observation whose converter throws after recording.
+      flush_patterns = true;
+      typo_flush_due_steady_ = now;
+    } else if (!typo_flush_due_steady_) {
+      typo_flush_due_steady_ = now + interval;
+    }
+    learning_flush_cv_.notify_one();
+  }
+  if (runtime_logger_) {
+    runtime_logger_->Log(
+        logging::RuntimeLogLevel::Info, "typo_pattern_event",
+        {{"event_type", logging::RuntimeLogSafeText(outcome == learning::TypoPatternOutcome::Accept
+                                                        ? "typo_accept"
+                                                        : "typo_reject")},
+         {"count", uint64_t{1}}});
+  }
+  return id;
+}
+
+std::string InferenceEngine::MatchTypoCommitLocked(const Dispatcher* connection, TypoCommit* commit,
+                                                   const std::string& reading,
+                                                   const ipc::CandidateField& chosen,
+                                                   const std::vector<ipc::CandidateField>& shown,
+                                                   const std::string& context_hash,
+                                                   uint64_t now_epoch_sec, bool record_patterns,
+                                                   bool& flush_patterns) {
+  if (!commit) return {};
+  const auto& cache = typo_connections_.at(connection).candidates;
+  const auto now = std::chrono::steady_clock::now();
+  const auto reply = std::find_if(cache.begin(), cache.end(), [&](const auto& row) {
+    return row.typed_reading == reading && row.expires > now;
+  });
+  if (reply == cache.end()) return {};
+
+  const auto matches = [](const auto& word, const ipc::CandidateField& candidate) {
+    return word.surface == candidate.surface && word.reading == candidate.reading;
+  };
+  const auto accepted = std::find_if(reply->words.begin(), reply->words.end(),
+                                     [&](const auto& word) { return matches(word, chosen); });
+  if (const auto lead =
+          std::find_if(reply->words.begin(), reply->words.end(),
+                       [&](const auto& word) {
+                         return word.first && !matches(word, chosen) &&
+                                std::any_of(shown.begin(), shown.end(),
+                                            [&](const auto& row) { return matches(word, row); });
+                       });
+      lead != reply->words.end()) {
+    if (auto id = RecordTypoPatternLocked(*lead, reading, context_hash, now_epoch_sec,
+                                          learning::TypoPatternOutcome::Reject, record_patterns,
+                                          flush_patterns))
+      commit->r1_patterns.push_back(*id);
+  }
+  if (accepted == reply->words.end()) return {};
+  const auto id = RecordTypoPatternLocked(*accepted, reading, context_hash, now_epoch_sec,
+                                          learning::TypoPatternOutcome::Accept, record_patterns,
+                                          flush_patterns);
+  auto committed_word = *accepted;
+  if (!id) {
+    committed_word.observed_pattern.clear();
+    committed_word.intended_pattern.clear();
+    committed_word.typo_type.clear();
+  }
+  commit->words.push_back({reading, std::move(committed_word), id});
+  return accepted->reading;
+}
+
+std::string InferenceEngine::MatchTypoCorrectionLocked(
+    const Dispatcher* connection, const std::string& reading, const std::string& surface, bool undo,
+    const std::optional<std::string>& target_observation_id, const std::string& context_hash,
+    uint64_t now_epoch_sec, bool record_patterns, bool& flush_patterns) {
+  const auto it = typo_connections_.find(connection);
+  if (it == typo_connections_.end() || (!undo && !target_observation_id)) return reading;
+  auto& state = it->second;
+  for (auto* commit : {&state.current, &state.previous}) {
+    const bool previous = commit == &state.previous;
+    if (previous && !undo) break;
+    if (target_observation_id && *target_observation_id != commit->observation_id) continue;
+    // Backspace targets the last segment when the same pair appears twice.
+    const auto matched =
+        std::find_if(commit->words.rbegin(), commit->words.rend(), [&](const auto& row) {
+          return !row.correction_matched && row.word.surface == surface &&
+                 (!undo || row.typed_reading == reading);
+        });
+    if (matched == commit->words.rend()) continue;
+    matched->correction_matched = true;
+    if (matched->pattern_id &&
+        (!previous || std::find(state.current.r1_patterns.begin(), state.current.r1_patterns.end(),
+                                *matched->pattern_id) == state.current.r1_patterns.end())) {
+      (void)RecordTypoPatternLocked(matched->word, matched->typed_reading, context_hash,
+                                    now_epoch_sec, learning::TypoPatternOutcome::Reject,
+                                    record_patterns, flush_patterns);
+    }
+    return matched->word.reading;
+  }
+  return reading;
+}
+
+bool InferenceEngine::CommitCorrection(
+    const std::string& reading, const std::string& rejected_surface,
+    const std::optional<std::string>& selected_surface, uint64_t now_epoch_sec,
+    const std::string& observation_id, const std::string& app_name, const std::string& left_context,
+    const ipc::CommitCorrectionRequest* exposure, const Dispatcher* connection,
+    const std::optional<std::string>& target_observation_id, bool record_typo_patterns) {
   std::lock_guard history_lock(learning_history_mutex_);
   const auto context_hash = learning::ContextHash(left_context);
   std::shared_ptr<core::IConverter> converter;
   const char* exposure_skipped = nullptr;
+  bool flush_patterns = false;
   {
     std::unique_lock state_lock(state_mutex_, std::defer_lock);
     std::unique_lock converter_lock(converter_call_mutex_, std::defer_lock);
-    std::lock(state_lock, converter_lock);
+    std::unique_lock typo_lock(typo_store_mutex_, std::defer_lock);
+    if (connection) {
+      std::lock(state_lock, converter_lock, typo_lock);
+      if (health_.state() == HealthState::SafeMode) return false;
+    } else {
+      std::lock(state_lock, converter_lock);
+    }
     if (!NoteObservationIdLocked(observation_id)) return false;
+    const auto rejected_reading = MatchTypoCorrectionLocked(
+        connection, reading, rejected_surface, !selected_surface, target_observation_id,
+        context_hash, now_epoch_sec, record_typo_patterns, flush_patterns);
+    if (typo_lock.owns_lock()) typo_lock.unlock();
     if (store_) {
       if (selected_surface) {
         store_->ObserveEvent({reading, *selected_surface, app_name,
                               learning::LearningEventType::CorrectionAccept, context_hash},
                              config_.learning_alpha, now_epoch_sec);
       }
-      store_->ObserveEvent({reading, rejected_surface, app_name,
+      store_->ObserveEvent({rejected_reading, rejected_surface, app_name,
                             learning::LearningEventType::CorrectionReject, context_hash},
                            config_.learning_alpha, now_epoch_sec);
       core::EtwLogger::LogLearningObserve(
@@ -3492,6 +3823,7 @@ bool InferenceEngine::CommitCorrection(const std::string& reading,
     finish_observation();
     if (exposure) exposure_skipped = RecordExposureCorrectionLocked(*exposure);
   }
+  if (flush_patterns) (void)FlushTypoStore();
   if (exposure_skipped) LogExposureSkipped(exposure_skipped);
   return true;
 }
@@ -3660,19 +3992,23 @@ void InferenceEngine::RecordUserDictionaryFailureLocked(const char* error) {
 }
 
 void InferenceEngine::LearningFlushWorker() {
+  constexpr auto no_deadline = (std::chrono::steady_clock::time_point::max)();
   std::unique_lock<std::mutex> lock(state_mutex_);
   const auto exposure_expiry = [this]() -> std::optional<std::chrono::steady_clock::time_point> {
     if (exposures_.empty() || exposure_clock_for_tests_) return std::nullopt;
     return exposures_.front().expires;
   };
   while (!learning_flush_stop_) {
-    if (!exposure_clock_for_tests_) PruneExpiredExposuresLocked(std::chrono::steady_clock::now());
+    const auto now = std::chrono::steady_clock::now();
+    if (!exposure_clock_for_tests_) PruneExpiredExposuresLocked(now);
+    PruneExpiredTypoWordsLocked(now);
     // learning-data-management-spec §15: the persona is computed at startup (the store
     // is loaded before the engine) and again every kPersonaRefreshInterval.
-    const auto persona_due = persona_computed_steady_
-                                 ? *persona_computed_steady_ + kPersonaRefreshInterval
-                                 : std::chrono::steady_clock::now();
-    if (std::chrono::steady_clock::now() >= persona_due) {
+    const auto persona_due =
+        store_
+            ? (persona_computed_steady_ ? *persona_computed_steady_ + kPersonaRefreshInterval : now)
+            : no_deadline;
+    if (store_ && now >= persona_due) {
       RefreshPersonaLocked();
       continue;
     }
@@ -3689,21 +4025,28 @@ void InferenceEngine::LearningFlushWorker() {
     }
     const auto typo_due = typo_flush_due_steady_;
     const auto exposure_due = exposure_expiry();
-    const auto wake_due = (std::min)(
-        {persona_due, typo_due.value_or(persona_due), exposure_due.value_or(persona_due)});
+    const auto typo_words_due = TypoWordsExpiryLocked();
+    const auto wake_due =
+        (std::min)({persona_due, typo_due.value_or(no_deadline), exposure_due.value_or(no_deadline),
+                    typo_words_due.value_or(no_deadline)});
     const auto schedule_changed = [&] {
       return learning_flush_stop_ || typo_flush_due_steady_ != typo_due ||
-             exposure_expiry() != exposure_due;
+             exposure_expiry() != exposure_due || TypoWordsExpiryLocked() != typo_words_due;
     };
 
     if (learning_erasure_in_progress_ || !store_ || !store_->dirty() ||
         config_.learning_flush_interval_sec == 0 ||
         !first_unsaved_observation_steady_.has_value()) {
-      learning_flush_cv_.wait_until(lock, wake_due, [&]() {
+      const auto ready = [&] {
         return schedule_changed() || (!learning_erasure_in_progress_ && store_ && store_->dirty() &&
                                       config_.learning_flush_interval_sec > 0 &&
                                       first_unsaved_observation_steady_.has_value());
-      });
+      };
+      if (wake_due == no_deadline) {
+        learning_flush_cv_.wait(lock, ready);
+      } else {
+        learning_flush_cv_.wait_until(lock, wake_due, ready);
+      }
       continue;
     }
 

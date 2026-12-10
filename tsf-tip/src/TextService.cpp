@@ -5439,14 +5439,28 @@ void TextService::AdviseCompositionMouseSink(ITfContext* context, ITfRange* rang
   UnadviseCompositionMouseSink();
   attributed_segments_ = std::move(segments);
   if (!context || !range) return;
+  const auto log_failure = [](std::string_view event, HRESULT hr) noexcept {
+    try {
+      RuntimeLog(azookey::logging::RuntimeLogLevel::Warn, event,
+                 {{"hresult", static_cast<int64_t>(hr)}});
+    } catch (...) {
+      // Diagnostic logging is best-effort.
+    }
+  };
   ITfMouseTracker* tracker = nullptr;
-  if (FAILED(context->QueryInterface(IID_ITfMouseTracker, reinterpret_cast<void**>(&tracker))) ||
-      !tracker) {
+  const HRESULT query_hr =
+      context->QueryInterface(IID_ITfMouseTracker, reinterpret_cast<void**>(&tracker));
+  if (FAILED(query_hr)) {
+    log_failure("composition_mouse_tracker_query_failed", query_hr);
     return;
   }
+  if (!tracker) return;
   DWORD cookie = 0;
-  if (FAILED(tracker->AdviseMouseSink(range, static_cast<ITfMouseSink*>(this), &cookie))) {
+  const HRESULT advise_hr =
+      tracker->AdviseMouseSink(range, static_cast<ITfMouseSink*>(this), &cookie);
+  if (FAILED(advise_hr)) {
     tracker->Release();
+    log_failure("composition_mouse_sink_advise_failed", advise_hr);
     return;
   }
   mouse_tracker_ = tracker;

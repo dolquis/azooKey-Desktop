@@ -355,6 +355,9 @@ class TextService final : public ITfTextInputProcessorEx,
 
 #ifdef AZOOKEY_TSF_TESTING
   bool candidate_window_show_pending_for_test();
+  void advise_composition_mouse_sink_for_test(ITfContext* context, ITfRange* range) {
+    AdviseCompositionMouseSink(context, range);
+  }
   void set_bracket_settings_for_test(const core::BracketSettings& settings) {
     local_settings_.SetForTest(settings);
   }

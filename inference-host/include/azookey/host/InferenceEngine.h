@@ -780,9 +780,10 @@ class InferenceEngine {
   // The lattice N-best of `kana` as candidates (docs/lattice-conversion-spec.md section 3.4),
   // with the search's status for the logs of section 3.6. A non-empty `remaining_reading` makes
   // them the candidates of `kana` as a first segment (segment-editing-spec section 5.3).
+  // `alternative_paths` is the search's LatticeQuery::alternative_paths (section 6.2).
   std::vector<core::Candidate> LatticeCandidatesLocked(
       const std::string& kana, const std::string& remaining_reading, size_t max_paths,
-      const std::atomic<bool>* cancel,
+      size_t alternative_paths, const std::atomic<bool>* cancel,
       std::optional<std::chrono::steady_clock::time_point> deadline,
       core::LatticeStatus& status) const;
   // Logs the static layers whose CONN the lattice does not use (section 3.6): `layer` only,

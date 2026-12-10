@@ -71,6 +71,11 @@ struct LatticeQuery {
   // user-dictionary-pos-spec section 5.2 in the state; the result's best_cost holds the
   // smallest cost of any path. Constraints and head_only reject such a search.
   bool marked_only{};
+  // Spec section 6.2: up to this many of the max_paths paths (at most max_paths - 1) are the
+  // best paths through another word over the span of an independent word of the first path. The
+  // first max_paths - alternative_paths paths stay those of section 6.2. Constraints, head_only
+  // and marked_only search without them.
+  size_t alternative_paths{};
 };
 
 struct LatticeResult {

@@ -619,6 +619,48 @@ TEST(EngineLattice, ARegisteredVerbConvertsConjugatedWithoutTheModel) {
   engine->SetUserDictionary(nullptr);
 }
 
+// Section 3.5 (DEV-2365): the confirmed auto-words ぬこ (A), ぬ (B, C, D) and こてんき (x, y, z)
+// give kTiedReading ten paths of one cost, A天気 and the nine of B to Dz, which go by their
+// surface bytes (section 6.3), so the search alone would fill N = 8 with them. 転機 and テンキ
+// over the span of 天気 cost 2500 and 6000 more and take the last two places.
+const std::string kTiedReading = "ぬこてんき";
+
+void ObserveTiedPaths(azookey::learning::AutoWordStore& auto_words) {
+  ASSERT_TRUE(auto_words.Observe("A", "ぬこ", kNow, 1, true));
+  for (const auto* surface : {"B", "C", "D"})
+    ASSERT_TRUE(auto_words.Observe(surface, "ぬ", kNow, 1, true));
+  for (const auto* surface : {"x", "y", "z"})
+    ASSERT_TRUE(auto_words.Observe(surface, "こてんき", kNow, 1, true));
+}
+
+// The lattice candidates' surfaces and scores, in their order.
+std::vector<std::pair<std::string, double>> Ranked(const std::vector<Candidate>& candidates) {
+  std::vector<std::pair<std::string, double>> ranked;
+  for (const auto& c : LatticeCandidates(candidates)) ranked.emplace_back(c.surface, c.score);
+  return ranked;
+}
+
+const std::vector<std::pair<std::string, double>> kTiedRanked = {
+    {"A天気", 1.0}, {"Bx", 1.0}, {"By", 1.0},     {"Bz", 1.0},
+    {"Cx", 1.0},    {"Cy", 1.0}, {"A転機", 0.75}, {"Aテンキ", 0.4}};
+
+TEST(EngineLattice, TheLastTwoPathsGoThroughAnotherWordOfTheFirstPath) {
+  const LatticeDirectory directory("sudachi_lexicon", "lattice_core");
+  azookey::learning::AutoWordStore auto_words(directory.Path() / "auto_words.tsv",
+                                              &azookey::learning::test::Crypto());
+  ASSERT_NO_FATAL_FAILURE(ObserveTiedPaths(auto_words));
+  const auto engine = MakeEngine(NoLimitConfig(), directory.Path());
+  engine->SetAutoWordStore(&auto_words);
+
+  const auto candidates = engine->QueryCandidates(kTiedReading, "", kNow);
+  EXPECT_EQ(Ranked(candidates), kTiedRanked) << ::testing::PrintToString(Describe(candidates));
+  const auto lattice = LatticeCandidates(candidates);
+  for (size_t i = 0; i < lattice.size(); ++i) {
+    EXPECT_EQ(lattice[i].debug_info, std::string(kLatticePrefix) + std::to_string(i + 1));
+    EXPECT_EQ(lattice[i].reading, kTiedReading);
+  }
+}
+
 #if !AZOOKEY_WITH_LLAMA_CPP
 constexpr std::string_view kLatticeModelPrefix = "lattice-model;rank=";
 
@@ -775,6 +817,35 @@ std::unique_ptr<InferenceEngine> MakeModelEngine(const EngineConfig& config,
   EXPECT_TRUE(engine->LoadModelWithResult(options).ok);
   engine->SetLatticeFallbackBudgetForTests(std::chrono::hours(1));
   return engine;
+}
+
+// Section 3.5 (DEV-2365) on a request the model fell back on (the mock generates nothing for
+// kTiedReading): the same last two paths as without the model.
+TEST(EngineLattice, AFallenBackRequestsLastTwoPathsGoThroughAnotherWord) {
+  const auto model = UniqueTempPath("azookey_engine_lattice_alternatives", ".gguf");
+  {
+    std::ofstream out(model, std::ios::binary);
+    out.write("GGUF\x03\x00\x00\x00", 8);
+  }
+  const LatticeDirectory directory("sudachi_lexicon", "lattice_core");
+  azookey::learning::AutoWordStore auto_words(directory.Path() / "auto_words.tsv",
+                                              &azookey::learning::test::Crypto());
+  ASSERT_NO_FATAL_FAILURE(ObserveTiedPaths(auto_words));
+  const auto engine = MakeEngine(NoLimitConfig(), directory.Path());
+  azookey::host::ModelLoadOptions options;
+  options.path = model.string();
+  options.mock_zenzai_candidates_for_tests = true;
+  ASSERT_TRUE(engine->LoadModelWithResult(options).ok);
+  engine->SetLatticeFallbackBudgetForTests(std::chrono::hours(1));
+  engine->SetAutoWordStore(&auto_words);
+
+  const auto candidates = engine->QueryCandidates(kTiedReading, "", kNow);
+  EXPECT_TRUE(std::any_of(candidates.begin(), candidates.end(), [](const Candidate& c) {
+    return c.debug_info.find("zenzai-degraded") != std::string::npos;
+  })) << ::testing::PrintToString(Describe(candidates));
+  EXPECT_EQ(Ranked(candidates), kTiedRanked) << ::testing::PrintToString(Describe(candidates));
+  std::error_code ec;
+  std::filesystem::remove(model, ec);
 }
 
 TEST(EngineLattice, DegradedModelFallbackIncludesConfirmedAutoWordNodes) {

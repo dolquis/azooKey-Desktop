@@ -73,6 +73,9 @@ constexpr size_t kPredictionDisplayLimit = 5;
 // back (the 32 code point p95 of section 9), N, and the debug_info of its candidates.
 constexpr auto kLatticeFallbackBudget = std::chrono::milliseconds(15);
 constexpr size_t kLatticeMaxPaths = 8;
+// Section 3.5 (DEV-2365): of a stage 1 search of the whole reading with N = kLatticeMaxPaths,
+// the last paths that are the best paths through another word of a span of the first path.
+constexpr size_t kLatticeAlternativePaths = 2;
 constexpr std::string_view kLatticeDebugPrefix = "lattice;rank=";
 // Stage 2 (section 3.3, DEV-2102): the debug_info of its candidates, and the step between ranks
 // in its band.
@@ -1057,10 +1060,12 @@ void InferenceEngine::LogLatticeConnectionsLocked(std::optional<learning::LayerI
 
 std::vector<core::Candidate> InferenceEngine::LatticeCandidatesLocked(
     const std::string& kana, const std::string& remaining_reading, size_t max_paths,
-    const std::atomic<bool>* cancel, std::optional<std::chrono::steady_clock::time_point> deadline,
+    size_t alternative_paths, const std::atomic<bool>* cancel,
+    std::optional<std::chrono::steady_clock::time_point> deadline,
     core::LatticeStatus& status) const {
   core::LatticeQuery query;
   query.max_paths = max_paths;
+  query.alternative_paths = alternative_paths;
   query.limits.cancel = cancel;
   query.limits.deadline = deadline;
   // segment-editing-spec section 5.3: a first segment's request searches the first segment and
@@ -2274,6 +2279,13 @@ InferenceEngine::CandidatesResult InferenceEngine::QueryCandidatesExImpl(
                ? (std::min)(paths, kAmbiguousReadingLatticePaths)
                : paths;
   };
+  // Section 3.5 (DEV-2365): only the whole typed reading's search with N = 8 takes alternative
+  // paths; not live conversion, another reading or a first segment.
+  const auto stage1_alternatives = [&](size_t paths, const std::string& remaining) {
+    return lattice_use == LatticeUse::All && paths == kLatticeMaxPaths && remaining.empty()
+               ? kLatticeAlternativePaths
+               : size_t{0};
+  };
 
   if (canceled()) return {};
 
@@ -2390,10 +2402,11 @@ InferenceEngine::CandidatesResult InferenceEngine::QueryCandidatesExImpl(
     // section, under the request's cancel and deadline only.
     if (stage1_allowed && !using_model_converter && LatticeApplies(config.lattice, false) &&
         request_time_left()) {
-      lattice = LatticeCandidatesLocked(
-          kana, remaining_reading,
-          stage1_paths(EffectiveMaxCandidates(config.max_candidates, max_candidates)), cancel,
-          request_deadline, lattice_status.emplace());
+      const auto paths =
+          stage1_paths(EffectiveMaxCandidates(config.max_candidates, max_candidates));
+      lattice = LatticeCandidatesLocked(kana, remaining_reading, paths,
+                                        stage1_alternatives(paths, remaining_reading), cancel,
+                                        request_deadline, lattice_status.emplace());
     }
     // Not for live conversion (and so not for reconversion) or another reading (DEV-2101), not
     // with the lattice switched off (lattice_core then counts as unusable), and only up to 64
@@ -2573,10 +2586,11 @@ InferenceEngine::CandidatesResult InferenceEngine::QueryCandidatesExImpl(
         std::chrono::duration_cast<std::chrono::steady_clock::duration>(
             std::chrono::nanoseconds(lattice_fallback_budget_ns_.load(std::memory_order_relaxed)));
     if (request_deadline) deadline = (std::min)(deadline, *request_deadline);
+    const auto paths = stage1_paths(effective_max_candidates);
     std::lock_guard<std::mutex> lock(state_mutex_);
-    lattice =
-        LatticeCandidatesLocked(kana, remaining_reading, stage1_paths(effective_max_candidates),
-                                cancel, deadline, lattice_status.emplace());
+    lattice = LatticeCandidatesLocked(kana, remaining_reading, paths,
+                                      stage1_alternatives(paths, remaining_reading), cancel,
+                                      deadline, lattice_status.emplace());
   }
   // user-dictionary-pos-spec section 5.2: the model answered (it neither fell back nor threw),
   // so the path through a conjugating user dictionary word is added under the same timing as a
@@ -2624,7 +2638,7 @@ InferenceEngine::CandidatesResult InferenceEngine::QueryCandidatesExImpl(
             LatticeCandidatesLocked(kana, kNoRemainingReading,
                                     (std::min)(config.lattice.with_model_paths,
                                                LatticePathCount(effective_max_candidates, live)),
-                                    cancel, deadline, lattice_status.emplace());
+                                    0, cancel, deadline, lattice_status.emplace());
       }
       // Just below the model's first candidate leaves the slot right under it to the path
       // through a conjugated user dictionary word; the other band starts under the model's lowest.

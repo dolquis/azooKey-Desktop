@@ -271,7 +271,8 @@ TIP は環境変数を TIP の生成時に読むので、設定より前から�
   保留を残したこと、`resolve` の `commit` はその確定が済んだか（`completed`）、アプリが edit session を
   走らせず後の session に残ったか（`pending`）、失敗したか（`failed`）。
 - `event=key_path_commit`: 確定の edit session の結果（`mode` = `ran` / `refused` / `queued` /
-  `not_run` / `request_failed`、`hr`、`completed`）。
+  `not_run` / `request_failed`、`hr`、`completed`）。`TF_E_SYNCHRONOUS` の `refused` に続く `queued` は、
+  代わりに要求した非同期の session（`docs/tsf-deep-integration-spec.md` §2.4.1）。
 - `event=key_path_terminated_commit`: アプリが終了した composition の range が空のときの確定
   （`range_empty` は常に `true`）。`action` = `restored`（書き戻した）/ `replaced_kept_text`（range の
   直後に残っていた文字列を置き換えた）/ `discarded`（編集のキーをアプリへ渡した直後の終了で、書き戻さなかった）。`match` は TIP が最後に書いた文字列と range の前後の比較で、
@@ -284,13 +285,26 @@ TIP は環境変数を TIP の生成時に読むので、設定より前から�
   変わった）、`range_empty`（そのときの range が空か）、`action` = `discarded`（入力を捨てた）/
   `replaced_kept_text` / `replaced`（残っていた文字列を確定の文字列に置き換えた）/ `kept_app_text`
   （アプリが書いた文字列を残した）。
+- `event=key_path_commit_undo`: 確定の取り消し（`docs/commit-undo-spec.md`）の対象を記録しなかった
+  （`action=not_recorded`）か、捨てた（`action=dropped`）ときの理由名（`reason`）。`not_recorded` は
+  `no_context` / `empty` / `committing` / `composition` / `input_left` / `not_text_edit_context` /
+  `surface_unusable` / `read_session_not_run`（確かめる読み取りの session が走らなかった）/
+  `caret_not_after_commit`（選択が空でないか、その直前が確定した文字列でない）/ `failed`。`dropped` は
+  `other_key` / `selection_changed` / `selection_unread`（確定の後の `OnEndEdit` で選択の変化を読めなかった）/
+  `focus` / `context_push` / `context_pop` / `deactivate` / `lifecycle` / `next_composition` / `bracket` /
+  `partial_commit` / `reconversion`、Ctrl+Backspace の時点で同 §4.2 の条件 2〜4 を満たさなかったときは
+  `other_context` / `keyboard_off` / `input_active` / `candidate_window` / `other_mode` /
+  `terminated_composition` / `pending_state`。同期の書き込みを拒否された確定（`key_path_commit` の
+  `refused`）は、次のキーか非同期の session で確定し直しても対象を記録せず、このログも出さない。
+  一括入力や絵文字検索など、取り消しの対象にしない確定も出さない。そのときは `key_path_commit` を見る。
 
 打鍵した文字、読み、表層、キーコードは出力しない。IME が切れている間、
 アプリが入力を無効にした context、secure の入力欄（`privacy.secureApps` など）の打鍵は、
 キーごとではなく、フォーカスした文書と理由（`closed` / `alnum` / `keyboard_disabled` /
 `secure`）の組ごとに 1 件だけ、`once_per_document=true` で記録する。この記録と secure 中の
 `key_path_focus` / `key_path_context` は長さを含まず、secure 中は `key_path_preedit`・
-`key_path_hold`・`key_path_commit`・`key_path_terminated_commit`・`key_path_external_edit` も出さない。キーごとの経路を採るときは、対象アプリを secure の設定から外して再現する。
+`key_path_hold`・`key_path_commit`・`key_path_terminated_commit`・`key_path_external_edit`・
+`key_path_commit_undo` も出さない。キーごとの経路を採るときは、対象アプリを secure の設定から外して再現する。
 収集後は `AZOOKEY_LOG_KEYS` も削除する。
 
 ### 再変換の候補の確定を収集する

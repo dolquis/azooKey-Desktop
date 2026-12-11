@@ -25,6 +25,7 @@ Reason: <!-- 例: 内部の整理だけで、Skill が挙げるファイル名�
 - [ ] Spec docs updated
 - [ ] README update not needed
 - [ ] No documentation impact
+- [ ] Searched for renamed/removed names (terms: ) / N/A
 - [ ] docs/README.md index updated (new/renamed docs, moved to archive)
 - [ ] docs-lint run (`python3 scripts/docs-lint.py --baseline .docs-lint-baseline.json`); no growth over the baseline
 - [ ] Stale spec text removed (status words, superseded "現状" notes made true by this change)

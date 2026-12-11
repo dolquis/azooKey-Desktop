@@ -20,7 +20,7 @@ Claude 側は両者に `disallowedTools: Edit, Write, NotebookEdit` を要求し
 
 | agent | 区分 | origin | 取り込み revision | 権限 | Codex 側 |
 |---|---|---|---|---|---|
-| `diff-auditor` | shared | `dolquis/agent-ops` | `9851ba3` | read-only（Claude 側の `disallowedTools` と `hooks.PreToolUse`、guard も origin から取り込む） | あり |
+| `diff-auditor` | shared | `dolquis/agent-ops` | `76e65460af81e75211f764585f225cdea7017185` | read-only（Claude 側の `disallowedTools` と `hooks.PreToolUse`、guard も origin から取り込む） | あり |
 | `spec-drift-checker` | repo | この repo | 本 repo で作成 | read-only | あり |
 | `windows-build-runner` | repo | この repo | 本 repo で作成 | build-write | あり |
 | `quality-gate-runner` | repo | この repo | 本 repo で作成 | read-only | あり |

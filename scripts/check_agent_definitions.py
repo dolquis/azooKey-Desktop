@@ -15,6 +15,9 @@ Always-on checks (category in brackets):
   as one-sided; a one-sided agent must not have the other file; an agent with
   no file at all is a finding; agent files that the config does not list are
   findings, and so is a config with no agents unless it says `agents = {}`.
+  Subfolders of the two default directories, and nested `.claude/agents/` and
+  `.codex/agents/` anywhere under the root, are searched too: a file there is
+  a finding unless a `claude`, `codex` or `copies` path in the config names it.
 - [name] / [description] / [body] the frontmatter `name`, the TOML `name` and
   the config key agree; the two descriptions agree after strip; the Claude body
   and `developer_instructions` agree after the `[body]` normalisation.
@@ -59,8 +62,9 @@ Checks the config turns on:
   as `tsf-tip`) is a path, not a Skill.
 - [manifest] the agent names in the first column of a Markdown table in
   `[manifest].path` equal the agents in the config.
-- [codex-config] `[codex_config].path` parses and selected `[agents]` keys have
-  the right types; `sandbox_private_desktop` is rejected as unsupported.
+- [codex-config] `[codex_config].path` parses, `windows` is a table when
+  present and selected `[agents]` keys have the right types;
+  `sandbox_private_desktop` is rejected as unsupported.
 
 Exit status: 0 when clean (warnings may still be printed), 1 on any finding,
 2 on a setup error: the config is missing, cannot be read or parsed, has an
@@ -73,6 +77,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 import re
 import sys
@@ -565,6 +570,8 @@ def check_codex_config(root: Path, config: dict) -> list[Finding]:
             if key in agents and (not isinstance(agents[key], str) or not agents[key].strip()):
                 findings.append(Finding("codex-config", location, f"[agents].{key} は空でない文字列が必要"))
     windows = codex.get("windows", {})
+    if not isinstance(windows, dict):
+        findings.append(Finding("codex-config", location, "windows は table が必要"))
     if "sandbox_private_desktop" in codex or (isinstance(windows, dict) and "sandbox_private_desktop" in windows):
         findings.append(Finding("codex-config", location, "sandbox_private_desktop は未対応の設定"))
     return findings
@@ -574,7 +581,7 @@ def agent_paths(name: str, root: Path, config: dict) -> tuple[Path, Path]:
     spec = config.get("agents", {}).get(name, {})
     claude = spec.get("claude", f"{layout(config, 'claude_dir')}/{name}.md")
     codex = spec.get("codex", f"{layout(config, 'codex_dir')}/{name}.toml")
-    return root / claude, root / codex
+    return Path(os.path.normpath(root / claude)), Path(os.path.normpath(root / codex))
 
 
 def check_agent(name: str, root: Path, config: dict, roots: set[str] | None) -> list[Finding]:
@@ -642,19 +649,92 @@ def discover(root: Path, config: dict) -> set[str]:
     return names
 
 
+PRUNED_DIRS = frozenset({".git", "node_modules"})
+CONFIG_DIRS = frozenset({".claude", ".codex"})
+
+
+def discover_nested(root: Path, config: dict) -> set[Path]:
+    """Agent files the default top-level scan does not name.
+
+    Subfolders of the two default directories, plus every `.claude/agents/` and
+    `.codex/agents/` (and their subfolders) anywhere under the root. The walk
+    follows symlinked directories unless the target is outside the root or is
+    already on the path being walked (a loop), and does not enter `.git`,
+    `node_modules`, `.claude/worktrees` or any dot directory other than
+    `.claude` and `.codex`.
+    """
+    real_root = root.resolve()
+    tops = {Path(os.path.normpath(root / layout(config, "claude_dir"))): "*.md",
+            Path(os.path.normpath(root / layout(config, "codex_dir"))): "*.toml"}
+    found: set[Path] = set()
+
+    def walk(directory: Path, pattern: str | None, chain: frozenset[Path]) -> None:
+        try:
+            entries = sorted(os.scandir(directory), key=lambda entry: entry.name)
+        except OSError:
+            return
+        for entry in entries:
+            path = directory / entry.name
+            try:
+                is_dir, is_file = entry.is_dir(), entry.is_file()
+            except OSError:
+                continue
+            if is_file:
+                if (pattern and path.match(pattern) and path.name not in NON_AGENT_FILES
+                        and path.parent not in tops):
+                    found.add(path)
+                continue
+            if not is_dir:
+                continue
+            child_pattern = pattern
+            if pattern is None:
+                if path in tops:
+                    child_pattern = tops[path]
+                elif entry.name == "agents" and directory.name in CONFIG_DIRS:
+                    child_pattern = "*.md" if directory.name == ".claude" else "*.toml"
+                elif entry.name in PRUNED_DIRS or (entry.name.startswith(".") and entry.name not in CONFIG_DIRS):
+                    continue
+                elif entry.name == "worktrees" and directory.name == ".claude":
+                    continue
+            real = Path(os.path.realpath(path))
+            if real in chain or not (real == real_root or real_root in real.parents):
+                continue
+            walk(path, child_pattern, chain | {real})
+
+    walk(Path(os.path.normpath(root)), None, frozenset({real_root}))
+    # A layout directory under a pruned name (for example `.agents/claude`) is still scanned.
+    for top, pattern in tops.items():
+        if top.is_dir():
+            walk(top, pattern, frozenset({real_root, Path(os.path.realpath(top))}))
+    return found
+
+
+def configured_paths(root: Path, config: dict) -> set[Path]:
+    """Every file the config points at: each agent's two paths and its copies."""
+    paths: set[Path] = set()
+    for name, spec in config.get("agents", {}).items():
+        paths.update(agent_paths(name, root, config))
+        paths.update(Path(os.path.normpath(root / copy)) for copy in spec.get("copies", []))
+    return paths
+
+
 def check(root: Path, config: dict) -> list[Finding]:
     agents = config.get("agents")
     findings: list[Finding] = []
     configured = set(agents or {})
     for name in sorted(discover(root, config) - configured):
         findings.append(Finding("pair", name, "agent ファイルがあるが設定の [agents] に無い"))
+    # Matched by path, not by stem: a file in a subfolder may share its stem with a configured agent.
+    for path in sorted(discover_nested(root, config) - configured_paths(root, config)):
+        findings.append(Finding("pair", relative(path, root),
+                                "サブフォルダの agent ファイルが設定の claude / codex / copies のパスに無い"))
     if agents is None and not findings:
         findings.append(Finding("pair", "[agents]", "検査対象の agent が 0 件（意図的なら agents = {} と明示する）"))
-    copies = {copy for spec in (agents or {}).values() for copy in spec.get("copies", [])}
+    copies = {Path(os.path.normpath(copy)).as_posix() for spec in (agents or {}).values() for copy in spec.get("copies", [])}
     for name in sorted(configured):
         claude_path, codex_path = agent_paths(name, root, config)
-        default_claude = root / layout(config, "claude_dir") / f"{name}.md"
-        default_codex = root / layout(config, "codex_dir") / f"{name}.toml"
+        default_claude = Path(os.path.normpath(root / layout(config, "claude_dir") / f"{name}.md"))
+        default_codex = Path(os.path.normpath(root / layout(config, "codex_dir") / f"{name}.toml"))
         for default, chosen in ((default_claude, claude_path), (default_codex, codex_path)):
             if default != chosen and default.is_file() and relative(default, root) not in copies:
                 findings.append(Finding("pair", relative(default, root), f"上書き先 {relative(chosen, root)} と別にあり、copies にも無い"))

@@ -866,7 +866,7 @@ M 番号は通し連番だが、各 M の「前提」から決まる順序では
 - **変更対象**: `inference-host/include/azookey/host/BackendSelector.h` と
   `inference-host/src/BackendSelector.cpp`（`auto` の解決。優先順位の適用は
   `inference-host/src/main.cpp`）、`inference-host/src/InferenceEngine.cpp`（エンジン分岐）、
-  `inference-host/src/WinMlBackend.cpp`（新規、ONNX Runtime GenAI + Windows ML。
+  `inference-host/src/WinMlBackend.cpp`（新規、ONNX Runtime GenAI + Windows ML。 <!-- lint:allow path -->
   DirectML が sustained engineering 化したため旧 `DirectMlBackend.cpp` /
   `QnnBackend.cpp` の個別 SDK 実装は採らず、EP は Windows ML の自動配信に委ねる）。
 - **受け入れ条件**:
@@ -2550,7 +2550,7 @@ Host の分割器（spec §6）が、生ローマ字の上の混合ラティス�
     MIT/Apache/BSD は参照のみで複製不可、コピーレフト・来歴不透明は使用不可）
   - `bench/data/DATA-LICENSE.md`（spec §13.4 の CC0 専用宣言。`bench/data/` を
     CC0 として再配布する根拠）が存在する。`authored` 以外の `provenance` を含む
-    場合は `bench/data/PROVENANCE.json`（spec §13.3）も存在し各出典に対応する
+    場合は `bench/data/PROVENANCE.json`（spec §13.3）も存在し各出典に対応する <!-- lint:allow path -->
   - baseline が spec §14 の安定性基準（決定的採取・精度系の再実行差 ≤ 0.2pp）
     を満たす
 - **参照仕様**: `docs/conversion-quality-benchmark-spec.md`
@@ -2581,7 +2581,7 @@ Host の分割器（spec §6）が、生ローマ字の上の混合ラティス�
   M36-B の trending→AutoWordStore とは別経路。`docs/auto-word-registration-spec.md`
   §14.10）。未完了時は当該 layer を無効化して受け入れる。
 - **変更対象**: `learning/src/DictionaryStore.cpp`、
-  `learning/src/DictionaryImporter.cpp`（新規）、
+  `learning/src/DictionaryImporter.cpp`（新規）、 <!-- lint:allow path -->
   `inference-host/src/DictionaryCandidateProvider.cpp`、
   `learning/src/AutoWordStore.cpp`（M36-A から移行）、
   `core/src/DoubleArrayTrie.cpp`（物理層 trie と `.azdic` リーダ。spec §15.2/§15.4）、
@@ -2717,7 +2717,7 @@ Host の分割器（spec §6）が、生ローマ字の上の混合ラティス�
   欠けると acceptance を満たせない。
   学習データ収集（§6）は M54 / M55 の出力を使い、効果は M52 ベンチで固定した baseline と比べる。
 - **変更対象**: `reranker/`（新規ディレクトリ）、
-  `reranker/include/azookey/reranker/TinyReranker.h`、`reranker/src/TinyRerankerOnnx.cpp`、
+  `reranker/include/azookey/reranker/TinyReranker.h`、`reranker/src/TinyRerankerOnnx.cpp`、 <!-- lint:allow path -->
   `models/tiny_reranker.onnx`（新規アセット）、
   ONNX Runtime の取り込み（`CMakeLists.txt` の取得と pin、MSI への `onnxruntime.dll` の同梱、
   `THIRD_PARTY_LICENSES`。方式は `docs/neural-reranker-spec.md` §7.3）、
@@ -2742,8 +2742,8 @@ Host の分割器（spec §6）が、生ローマ字の上の混合ラティス�
   M24（R2 の GPU / NPU の EP）。CPU EP が `docs/modernbert-ja-scoring-spec.md` §6.3 の計測ゲートに
   合格した場合は、M24 を待たずに CPU EP で成り立つ。根拠は
   [`docs/decisions/2026-11-20-onnx-runtime-for-reranker.md`](../docs/decisions/2026-11-20-onnx-runtime-for-reranker.md)。
-- **変更対象**: `reranker/include/azookey/reranker/ModernBertScorer.h`、
-  `reranker/src/ModernBertScorerOnnx.cpp`、
+- **変更対象**: `reranker/include/azookey/reranker/ModernBertScorer.h`、 <!-- lint:allow path -->
+  `reranker/src/ModernBertScorerOnnx.cpp`、 <!-- lint:allow path -->
   `models/modernbert-ja-70m/`（新規アセット。repo と MSI には置かず、既定パスへダウンロードする。spec §6）、
   `inference-host/src/Dispatcher.cpp`（ambiguity 判定で起動制御）、
   `docs/modernbert-ja-scoring-spec.md`。

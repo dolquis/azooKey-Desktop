@@ -69,7 +69,7 @@ bench の commit ヘッダーは Git の HEAD・参照先と override の変更�
 branch 切替、detached HEAD、linked worktree、packed ref からの更新でも、
 次のビルドで記録する commit を更新する。
 bench を含む場合に限り、出力が `[1/1] Refreshing benchmark commit header` の
-1 行だけで、build directory の既存の `bench/generated/BenchmarkCommit.h` が現在の HEAD または
+1 行だけで、build directory の既存の `bench/generated/BenchmarkCommit.h` が現在の HEAD または <!-- lint:allow path -->
 有効な `AZOOKEY_BENCH_GIT_COMMIT` override と一致する場合も許可する。
 ヘッダーの欠落・不一致や、コンパイル・リンクなどの追加作業があれば拒否する。
 dry-run の前に `ninja -t deps` の依存ログを走査し、この checkout と build directory の
@@ -163,7 +163,7 @@ MSBuild が読まないファイル（`settings-app/Assets/` の README など�
 target の再ビルドで解消する。tlog が無ければ入力を決められないので拒否する。
 `-IncludeDiagnostics`（既定は無効）を指定すると、WPR profile
 `diagnostics/azookey-diagnostics.wprp`、ETW manifest `diagnostics/etw/AzooKey.man`、
-同じ build directory の `diagnostics/etw/azookey_etw_manifest.dll` を、それぞれ同じ
+同じ build directory の `diagnostics/etw/azookey_etw_manifest.dll` を、それぞれ同じ <!-- lint:allow path -->
 相対パスで zip に追加する。role は `wpr-profile`、`etw-manifest`、`etw-resource-dll`
 とし、他の同梱物と同様にコピー後の SHA-256 を記録する。
 ETW DLL の鮮度は専用に検査する。DLL、manifest、ETW の CMake 定義、CMake cache、

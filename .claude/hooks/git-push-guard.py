@@ -37,6 +37,15 @@ anything else it cannot vouch for to the normal permission flow.
   the hook does not vet (including git steps whose options run programs or write files). The settings deny / ask / allow rules decide, then a human prompt or the auto
   mode classifier.
 
+PowerShell tool (`tool_name` `PowerShell`, same `tool_input.command`; matcher `Bash|PowerShell`):
+the same analysis, but never `allow`, so an ordinary push stays silent and the settings
+rules and a human decide. deny and ask come out as above. A push text the analysis cannot
+settle, with a mark of a form that hides it (`$`, a backtick, `{}` / `()`, a here-string, a path-qualified
+git, `iex`, `Invoke-Expression`, `Start-Process`, another shell), asks. Not seen: a push
+built from string pieces (`$g='gi'+'t'`), an alias (`Set-Alias g git`). `&(Get-Command git) push` asks, because of the parentheses.
+A mention in a quoted string (`Write-Output "git push origin main"`) is silent unless a
+mark above is in the line (`"cost $5"` asks).
+
 A git alias that expands to push is not detected. `scripts/tests/test_git_push_guard.py`
 pins the allow / deny / ask / no-opinion table.
 """
@@ -507,6 +516,33 @@ def decide(command: str, git: RunGit) -> Decision | None:
     return decisions[0]
 
 
+POWERSHELL_HIDING = re.compile(
+    r"""[$`(){}]|@['"]|[\\/]git(?:\.exe)?\b|\b(?:iex|invoke-expression|start-process|invoke-command|icm"""
+    r"""|powershell|pwsh|cmd|bash|wsl)\b""",
+    re.IGNORECASE,
+)
+
+
+def decide_powershell(command: str, git: RunGit) -> Decision | None:
+    """PowerShell tool: the Bash analysis, but never `allow`.
+
+    deny and ask stand as the Bash analysis gives them (the tokens `git push ...`, `;`,
+    `&&` and a leading call operator `&` read the same). An ordinary push is left silent,
+    so the settings rules and a human decide. A push text the analysis could not settle,
+    together with a mark of a form that hides it (`$`, a backtick, a here-string, a
+    path-qualified git, `iex`, `Start-Process`, another shell), asks. A push built from
+    string pieces, an alias or an unmarked call is not seen.
+    """
+    # PowerShell command names are case-insensitive (`GIT push`, `Git.exe push`).
+    command = re.sub(r"\bgit(?:\.exe)?\b", lambda match: match.group(0).lower(), command, flags=re.IGNORECASE)
+    if not looks_like_push(command):
+        return None
+    result = decide(command, git)
+    if result is None:
+        return ("ask", "PowerShell の push を解析しきれない") if POWERSHELL_HIDING.search(command) else None
+    return None if result[0] == "allow" else result
+
+
 def make_git(cwd: str | None) -> RunGit:
     def git(arguments: list) -> Optional[str]:
         try:
@@ -537,7 +573,8 @@ def main() -> int:
         payload = json.load(sys.stdin)
     except (json.JSONDecodeError, ValueError):
         return 0
-    if not isinstance(payload, dict) or payload.get("tool_name") != "Bash":
+    tool_name = payload.get("tool_name") if isinstance(payload, dict) else None
+    if tool_name not in {"Bash", "PowerShell"}:
         return 0
     tool_input = payload.get("tool_input")
     command = tool_input.get("command") if isinstance(tool_input, dict) else None
@@ -545,7 +582,8 @@ def main() -> int:
         return 0
     cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) else None
     try:
-        result = decide(command, make_git(cwd))
+        decider = decide_powershell if tool_name == "PowerShell" else decide
+        result = decider(command, make_git(cwd))
     except Exception:  # noqa: BLE001 - an internal failure leaves the call to normal permissions
         return 0
     if result:

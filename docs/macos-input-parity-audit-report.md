@@ -2,7 +2,7 @@
 kind: reference
 ---
 
-<!-- lint:allow-file line-ref,section,status -->
+<!-- lint:allow-file status -->
 <!-- 本ファイルは作成日時点の監査スナップショットであり、更新しない前提の記録である。 -->
 
 # macOS 版との入力体験パリティ監査レポート
@@ -108,7 +108,7 @@ Mac 版のローマ字表、AZIK 表、かな表、`firstClauseResults`、`forge
 - **Windows**: `core/src/InputState.cpp` の `StartConversion` は候補窓用の `QueryCandidates` を出して Composing（または Previewing）のまま応答を待つ。その間の Enter は `CommitAsIs` で読みを確定する。既定はライブ変換 OFF なので、ひらがなが確定する。
 - **spec**: `docs/legacy-parity-spec.md` §1.2 と §1.5.4 は「候補が未到着のうちは Selecting へ遷移しない。Enter は `CommitPreeditAsIs`」と定め、理由を M10 の挙動の保存としている。誤確定になるという体験面の判断は書かれていない。
 - **TIP 側の保留**: 無い。句読点の確定待ち（`BeginFinalPunctuationHold`）はライブ変換 OFF では効かない。応答の通知は PostMessage で届くので、応答が先に届いていれば後の Enter より先に処理される。誤確定が起きるのは、応答の到着か 750ms の期限の早いほうまでの間に Enter を押したときに限られる。
-- **影響**: 「kanji → Space → Enter」を窓要求の往復時間より速く打つと、Mac は「漢字」、Windows は「かんじ」を確定する。待ち時間は「直前の打鍵の要求の残り（期限 150ms）＋窓要求そのもの」になる。窓要求に近い実測は `docs/zenzai-inference-spec.md` の i7-12700KF・CPU で p50 10〜40ms、p95 47〜66ms（候補 5 件、NLL なしの条件）で、設計目標は p50 < 80ms、p95 < 180ms（`docs/dev-infrastructure-spec.md`）である。`docs/dev-infrastructure-spec.md` §8.5.2 は、窓要求が CPU だけの機械やバッテリ駆動では 150ms を超えると書いている。
+- **影響**: 「kanji → Space → Enter」を窓要求の往復時間より速く打つと、Mac は「漢字」、Windows は「かんじ」を確定する。待ち時間は「直前の打鍵の要求の残り（期限 150ms）＋窓要求そのもの」になる。窓要求に近い実測は `docs/zenzai-inference-spec.md` の i7-12700KF・CPU で p50 10〜40ms、p95 47〜66ms（候補 5 件、NLL なしの条件）で、設計目標は p50 < 80ms、p95 < 180ms（`docs/dev-infrastructure-spec.md`）である。`docs/dev-infrastructure-spec.md` §8.5.2 は、窓要求が CPU だけの機械やバッテリ駆動では 150ms を超えると書いている。 <!-- lint:allow section -->
 - **重大度の見立て**: 高速な機械では、画面を見ずに Space→Enter を続けて打つ人に限られるので中（推測）。CPU だけの機械やバッテリ駆動では頻度が上がるので高。
 - **対応の選択肢**: (a) 応答待ちの Enter を保留し、応答の到着か期限切れで第 1 候補を確定する（句読点の確定待ち `BeginFinalPunctuationHold` が前例になる）。(b) 現状を維持し、§1.5.4 に体験面の判断と理由を書く。
 
@@ -128,7 +128,7 @@ Mac 版のローマ字表、AZIK 表、かな表、`firstClauseResults`、`forge
 | P-05 | ライブ変換の既定が違い、ライブ OFF での Space の段数も違う。Mac はライブ OFF の 1 回目の Space で窓を出さずに先頭候補を表示し、2 回目で窓を開く。Windows は 1 回目で窓を開くので、次候補へ進むのが 1 打早い | 既定値は意図した差（legacy 差は未記載）。Space の段数は記録のない差 | `BoolConfigItem.swift` `LiveConversion` 既定 true、`InputState.swift` composing の `.space` → `enterFirstCandidatePreviewMode` | `settings/mvp-settings.schema.json` `liveConversion` 既定 false、`InputState::StartConversion` | 既定値は sideload spec にあるが Mac と違う理由は無い | 既定を true にする / false の理由と Space の段数を §1.2 に書く |
 | P-06 | 日本語モードで読みが無いときの Space が半角になる。Mac の既定は全角で、Shift+Space は半角、`TypeHalfSpace` で反転する。Shift+Space の半角は Mac と同じで、違うのは Shift なしの Space だけ。Windows には全角空白を入れる経路が無い | 記録のない差 | `UserAction.swift` の Space、`TypeHalfSpace` 既定 false | `UserActionMap.cpp` の `kSpace` は Idle で `nullopt` | なし | 全角スペースの設定を足して既定を決める（MS-IME の既定も全角） / 結論を spec に書く |
 | P-07 | 読み入力中・候補選択中に、未定義の Ctrl 組合せ（Ctrl+A/C/V/X/Z など）、予測窓が無いときの Tab、↓、→、候補選択中の `0`、PageUp/PageDown が、composition を残したままアプリへ渡る。TIP は素通りした後に composition を確定しない。Mac は入力中これらを消費するか動作に使う（未定義の Ctrl は消費、Tab は予測の受理か消費、↓ は窓を開く、→ ← ↑ は消費、`0` は確定して入力を続ける）。Mac の Ctrl+S は AI が無効（既定）ならアプリへ渡るので、ここでは差にならない | 記録のない差（素通しは spec にあるが、そのとき composition をどうするかは書かれていない） | `InputState.swift` の `.control` + `.unknown` の consume、composing の `.tab` / `.navigation`、selecting の `.number(.zero)` | `TextService::OnTestKeyDown` の Ctrl 判定と Tab 判定、`UserActionMap.cpp` の矢印・数字 | `legacy-parity-spec.md` §1.4 の補足と §1.5.3 | 読み入力中は消費する / §1.4 に legacy との差と composition の扱いを書く |
-| P-08 | Space を押して候補を待つ間にもう一度 Space を押すと、要求をやり直す。Mac の「2 回目の Space で次候補」はどの経路でも消える。1 回目の窓要求が送信済みなら、窓が出るのも遅れる。一括変換とリライター経路には再送抑止があるが、2 回目の Space を消費するだけで次候補へは進まない。core 経路には再送抑止が無い。Space、Space、Enter と速く打つと、やり直しの待ち中の Enter になり P-03 と重なる | 記録のない差 | 同期処理 | `InputState::StartConversion` の再実行、`TextService::PostQueryCandidates` → `CancelInflightWindowQueryLocked` | `dev-infrastructure-spec.md` §8.5.2 は窓要求の Cancel だけを定める | 待ち中の Next/Prev を数えて応答時に選択位置を進める / 最低でも再送をやめる |
+| P-08 | Space を押して候補を待つ間にもう一度 Space を押すと、要求をやり直す。Mac の「2 回目の Space で次候補」はどの経路でも消える。1 回目の窓要求が送信済みなら、窓が出るのも遅れる。一括変換とリライター経路には再送抑止があるが、2 回目の Space を消費するだけで次候補へは進まない。core 経路には再送抑止が無い。Space、Space、Enter と速く打つと、やり直しの待ち中の Enter になり P-03 と重なる | 記録のない差 | 同期処理 | `InputState::StartConversion` の再実行、`TextService::PostQueryCandidates` → `CancelInflightWindowQueryLocked` | `dev-infrastructure-spec.md` §8.5.2 は窓要求の Cancel だけを定める | 待ち中の Next/Prev を数えて応答時に選択位置を進める / 最低でも再送をやめる <!-- lint:allow section --> |
 | P-09 | 部分確定と文節の伸縮が通常変換に無い。Mac は候補列の先頭に先頭文節の候補を並べ、Enter や → で選択中の候補が覆う部分だけを確定して残りを続ける。Shift+←→ と Ctrl+I/O で区切りを動かせる。Windows の通常変換は読み全体を確定し、文節を扱えるのは既定 OFF の一括変換だけ | 意図した差（根拠は弱い）。注記: DEV-2036 で範囲に入れた（候補選択中の先頭文節の伸縮と部分確定を `segment-editing-spec.md` と roadmap M66 に定めた。全文節を並べて注目を移す型はスコープ外） | `SegmentsManager.swift` の候補の並びと `editSegment`、`InputState.swift` の `basedOnSubmitCandidate` | `InputState.cpp` の Selecting の Commit、`TextService` の文節移動は一括変換のみ | roadmap のスコープ外「文節エディット機能（上流計画）」。legacy に既にある部分確定と `editSegment` は名指ししていない | 「通常変換は読み全体、文節は一括変換」と spec に結論を書く / 部分確定を入れる |
 | P-10 | 候補の並びと補助候補が違う。Mac は先頭で ↑ を押すと英数・全角英数・半角カナ・カタカナ・ひらがなの候補を出す。Windows の既定では TIP 側の補助候補が無い（カタカナはリライター ON のときだけ末尾、英字は M60 で opt-in） | 記録のない差 | `SegmentsManager.swift` の補助候補 | `TextService` の候補の組立て | `candidate-rewriter-spec.md` §18.5 は Windows 側だけを定める | 補助候補の既定を決めて spec に書く |
 | P-11 | 候補窓は全候補を 1 枚に並べ、スクロールもページ送りも無い。PageUp/PageDown はアプリへ渡る。数字で選べるのは 1〜9 件目だけで、10 件目以降は Space か ↓ で辿る。TIP の上限は 9 件だが、既定でも「nn＋母音」の曖昧な読み（DEV-1734）では最大 12 件ほどになる（Host の結合処理を静的に読んだ結果）。リライターや英単語候補を ON にするとさらに増える。幅は 400px で頭打ちになり、長い候補は省略記号で切れる。Mac は 9 行表示とスクロールで、数字は表示中の 9 行の中で選ぶ。窓は候補に合わせて広がる。PageUp/PageDown のページ移動は upstream の #394 で入ったもので、`legacy/` には無い | ページ送りは意図した差（根拠は弱い）、数字で選べない候補と幅は記録のない差。注記: DEV-2037 で範囲に入れた（9 件ずつのページ、ページ内の数字、PageUp / PageDown を `legacy-parity-spec.md` §1.4・`native-ui-spec.md` §4.1 と roadmap M68 に定めた。幅は含めない） | `CandidateView.swift`、upstream `9406e344` | `CandidateWindow.cpp`、`TextService.h` の `max_candidates_`、`inference-host/src/InferenceEngine.cpp` の `QueryAmbiguousCandidatesEx` | `legacy-parity-spec.md` §1.6.2 は karukan との比較でページ送りを先送りし、legacy のスクロールには触れていない。`native-ui-spec.md` §4.1 は幅を定める | ページ送りかスクロールを入れる / 件数と幅の上限と数字選択の範囲を結論として書く |
@@ -141,7 +141,7 @@ Mac 版のローマ字表、AZIK 表、かな表、`firstClauseResults`、`forge
 | P-20 | 設定キー `inputMode`（hiragana / alnum_half / alnum_full）が文字入力に効かない。カッコ補完と `:` トリガの判定にしか使われず、alnum_full にしても英字は全角にならず、起動時の入力モードにもならない。設定アプリの表示名は「起動時の入力モード」で、利用者に誤った期待を与える。Host も値を読むが使わない | spec と実装の不一致 | 相当なし | `TextService` の `alnum_mode_` は実行時のトグルでだけ変わる | `bracket-pairing-spec.md` §4.4 は定義を legacy-parity-spec に委ねるが、同 spec に `inputMode` は無い。§4.7 は用途をカッコに限る。`tsf-deep-integration-spec.md` §4.2 はオフ→オンでひらがなに初期化すると定める | キーの名前と表示名をカッコ補完用に直す / 起動時のモードとして実装する |
 | P-21 | 選択テキストの AI 変換（英数・かなのダブルタップ）が TIP に無い。core の状態機械はあるが、ダブルタップの検出も `TransformSelectedText` の IPC も無い。spec §4 の割当も Mac と違う（Mac のダブルタップは同じ窓で初期プロンプトだけを変える。spec はかなを「言い換え」の別機能とする。spec の英数キー `VK_OEM_AUTO` は半角/全角キーで、判定間隔は Mac の 0.5 秒に対して 300ms）。Mac のプロンプト窓はプレビューを確かめてから適用する 2 段だが、spec のダイアログは 1 段 | 欠落（M16）＋ spec が Mac と食い違う | `azooKeyMacInputController+SelectedTextTransform.swift`、`PromptInput/*` | `TextService::MapTipKey` が `StartAlnumDouble` / `StartKanaDouble` を落とす | `legacy-parity-spec.md` §4、roadmap M16 | M16 の着手前に §4 の割当・キー・間隔・UI の段階を決め直す |
 | P-22 | 学習の忘却のキー・状態・対象が違う。Mac は Ctrl+Delete（Backspace）で、候補選択中に選択中の候補の記憶を消す。Windows は Ctrl+Shift+Backspace で、入力していないときに直近に確定した組を消す。確定前の候補を忘れさせる手段が無い | 意図した差（legacy 差は未記載） | `UserAction.swift` の Delete、`SegmentsManager.forgetMemory` | `UserActionMap.cpp` の Ctrl+Shift+Back、`TextService::ForgetLastCommit` | `legacy-parity-spec.md` §7 | §7 に legacy との差を書く |
-| P-23 | ユーザー辞書を設定アプリから追加できない。Mac は GUI で追加・編集・削除・書き出しができ、既定で「あずーきー → azooKey」が入っている。Windows の追加手段は開発者向け CLI だけで、v1.0 の「ユーザー辞書を編集」ボタンも設定アプリに無い | v1.0 のボタンは spec と実装の不一致。フル GUI は欠落（v1.x）。注記: DEV-2033 で、同じタブの品詞の欄とほかの IME の辞書の取り込みの導線を `user-dictionary-pos-spec.md` §8 と roadmap M71 に定めた（Mac は品詞を持たず、取り込めるのは macOS のユーザ辞書〔テキスト置換〕だけ） | `UserDictionaryEditorWindow.swift` | `settings-app/` の画面 | `sideload-packaging-spec.md` §3.7 | ボタンを置く / spec の v1.0 範囲を直す |
+| P-23 | ユーザー辞書を設定アプリから追加できない。Mac は GUI で追加・編集・削除・書き出しができ、既定で「あずーきー → azooKey」が入っている。Windows の追加手段は開発者向け CLI だけで、v1.0 の「ユーザー辞書を編集」ボタンも設定アプリに無い | v1.0 のボタンは spec と実装の不一致。フル GUI は欠落（v1.x）。注記: DEV-2033 で、同じタブの品詞の欄とほかの IME の辞書の取り込みの導線を `user-dictionary-pos-spec.md` §8 と roadmap M71 に定めた（Mac は品詞を持たず、取り込めるのは macOS のユーザ辞書〔テキスト置換〕だけ） | `UserDictionaryEditorWindow.swift` | `settings-app/` の画面 | `sideload-packaging-spec.md` §3.7 | ボタンを置く / spec の v1.0 範囲を直す <!-- lint:allow section --> |
 | P-24 | 字種の巡回の出力が違う。Mac は打った綴りそのものを出す（大小も打鍵どおり）。Windows はかなからヘボン式の綴りを作り直して大文字にする | 意図した差 | `SegmentsManager.swift` の英数候補 | `core/src/CharacterFormCycle.cpp` | `tsf-deep-integration-spec.md` §3.4 | なし（記録どおり） |
 | P-25 | Shift+英字を日本語モードで打つと、Windows はかなにする（`Apple` →「あっpぇ」。大文字は英語候補のためにだけ保持する）。Mac は表に規則が無ければ大文字のまま残す（推測。表が repo 外） | 記録のない差（Mac 側は推測） | `UserAction.swift` の keyMap | `core/src/RomajiKanaConverter.cpp` | なし | Mac 側を実機で確かめてから決める |
 
@@ -223,7 +223,7 @@ Windows 独自のキーとして、半角/全角、`VK_IME_ON` / `VK_IME_OFF`、
 | 確定をアプリが拒否した間の打鍵 | 16 個まで保持して再生する。17 個目以降とフォーカス喪失時は捨てる | 意図した差（`tsf-deep-integration-spec.md` §2.4.1） | — |
 | Space の後の Enter・数字・文字 | Enter は読みを確定、数字は素通り、文字は読みに足す | 意図した差 | P-01、P-03 |
 | Space の後の Space | 要求をやり直す | 記録のない差 | P-08 |
-| 窓要求が 750ms を超える | 打鍵ごとの応答とローカル候補で窓を開き、遅れた応答は捨てる | 意図した差（`dev-infrastructure-spec.md` §8.5.2） | — |
+| 窓要求が 750ms を超える | 打鍵ごとの応答とローカル候補で窓を開き、遅れた応答は捨てる | 意図した差（`dev-infrastructure-spec.md` §8.5.2） | — <!-- lint:allow section --> |
 | ライブ変換の連続打鍵 | 最後に表示した応答のまま変換済みの部分が止まる | 意図した差 | P-15 |
 | UI スレッドの待ち、アプリへの同期問い合わせ | Host を UI スレッドで待たない。左文脈の読み取りは 1 打鍵 1 回 | 同等 | — |
 
@@ -259,7 +259,7 @@ Windows 独自の機能で、既定で ON のまま素の打鍵結果を変え�
 | S-05 | `tsf-deep-integration-spec.md` §8 | UI-less で予測を Suggestion UI へ渡す予定を書くが、§8 を実装範囲に含む milestone が roadmap に無い | P-17 |
 | S-06 | `legacy-parity-spec.md` §4.1 | 英数キーを `VK_OEM_AUTO`（0xF3、`tsf-deep-integration-spec.md` §3.1 では半角/全角）とし、判定間隔を 300ms（Mac は 0.5 秒）、かなのダブルタップを言い換えの別機能とする。いずれも Mac と食い違う | P-21 |
 | S-07 | `bracket-pairing-spec.md` §4.4・§4.7、設定アプリの表示名 | §4.4 は `inputMode` の定義を legacy-parity-spec に委ねるが、同 spec に定義が無い。設定アプリは「起動時の入力モード」と表示するが、文字入力にも起動時のモードにも効かない | P-20 |
-| S-08 | `sideload-packaging-spec.md` §3.7 | v1.0 の「ユーザー辞書を編集」ボタンが設定アプリに無い | P-23 |
+| S-08 | `sideload-packaging-spec.md` §3.7 | v1.0 の「ユーザー辞書を編集」ボタンが設定アプリに無い | P-23 <!-- lint:allow section --> |
 | S-09 | `native-ui-spec.md` §5.1・§5.2・§6 | フェードイン、選択の移動アニメ、UIA イベント、ハイコントラスト用フォントの実装が見つからない | P-33 |
 | S-10 | `legacy-parity-spec.md` §5.4 | カスタム表の書き出しスクリプトの記述があるが、`scripts/` に無い（Phase 7 の予定として書かれている）。カスタム表が内蔵表の促音・`-` の処理を通らないことが書かれていない | P-18 |
 

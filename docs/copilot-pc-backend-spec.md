@@ -1007,7 +1007,7 @@ M27 の受け入れ条件の定義の正典は [`plans/windows-port-roadmap.md`]
 > **更新（M24 決定、§4.3 が正典）**: 既定方針は **Windows ML（R2）経由で QNN EP を
 > 自動利用**することであり、**QNN SDK を直接同梱しない**（EP は Windows Update 配信）。
 > 以下の QNN SDK 直叩き構成は、Windows ML / QNN EP が要件を満たさないと判明した場合
-> にのみ検討する fallback（非既定）として残す。`inference-host/src/QnnBackend.cpp` も
+> にのみ検討する fallback（非既定）として残す。`inference-host/src/QnnBackend.cpp` も <!-- lint:allow path -->
 > その場合に限る新規ファイルであり、既定実装は `WinMlBackend.cpp`（§4.4）とする。
 
 QNN SDK を直接使う場合（非既定・fallback）：
@@ -1017,7 +1017,7 @@ QNN SDK を直接使う場合（非既定・fallback）：
 - バイナリ配布時は QNN ランタイム DLL を MSIX に同梱（§8.3 の「非バンドル」方針の例外と
   なるため、この fallback 採用時は §1.6 の配布表も更新する）
 
-`inference-host/src/QnnBackend.cpp`（非既定。M27 が QNN SDK 直叩きの fallback を採るときに新設する予定）：
+`inference-host/src/QnnBackend.cpp`（非既定。M27 が QNN SDK 直叩きの fallback を採るときに新設する予定）： <!-- lint:allow path -->
 
 ```cpp
 class QnnBackend : public IBackend {
@@ -1063,7 +1063,7 @@ public:
 
 ### 11.1 TypingTempoTracker
 
-`tsf-tip/src/TypingTempoTracker.h`（M24 の横断項目で新設する）。
+`tsf-tip/src/TypingTempoTracker.h`（M24 の横断項目で新設する）。 <!-- lint:allow path -->
 
 ```cpp
 class TypingTempoTracker {

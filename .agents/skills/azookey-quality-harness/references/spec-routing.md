@@ -6,6 +6,7 @@
 |---|---|---|---|
 | latency smoke と IPC ベンチ | `docs/build-ci-spec.md` §4.5、`docs/debugging.md`「Bench」 | `bench/live_bench.cpp`、`bench/IpcBenchmark.cpp`（target `azookey_bench`） | `azookey_bench_smoke`（CTest の `add_test`、p95 上限付き） |
 | 変換品質評価（top-k、MRR、typo） | `docs/conversion-quality-benchmark-spec.md` §4〜§10、§14 | `bench/ConversionQuality.cpp`、`bench/data/conversion_quality_smoke.jsonl` | `conversion_quality_tests`、`azookey_conversion_quality_smoke` |
+| 学習済みの打ち間違えストアでの評価（`--typo-snapshot`、`--typo-learn-*`、`--typo-min-*`） | `docs/conversion-quality-benchmark-spec.md` §7、`docs/typo-correction-learning-spec.md` §12.16 | `bench/TypoLearnedSnapshot.cpp`、`bench/live_bench.cpp`、`bench/data/typo_learned_snapshot.jsonl` | `typo_learned_snapshot_tests`、`conversion_quality_tests` |
 | 結果 JSON と baseline 比較 | `docs/conversion-quality-benchmark-spec.md` §8、§14、`docs/build-ci-spec.md` §4.5 | `bench/BenchmarkResult.cpp`、`bench/BenchmarkCommandLine.cpp` | `benchmark_result_tests` |
 | 個人回帰ベンチ（`--personal-eval`。学習ストアを読み取り専用で評価ケースにする） | `docs/conversion-quality-benchmark-spec.md` §15 | `bench/PersonalEval.cpp`、`bench/live_bench.cpp`、`bench/ConversionQuality.cpp` | `personal_eval_tests`、`azookey_personal_eval_smoke` |
 | bench 用一時学習ファイル | `docs/conversion-quality-benchmark-spec.md` §3 | `bench/TemporaryLearningFile.cpp` | `temporary_learning_file_tests` |

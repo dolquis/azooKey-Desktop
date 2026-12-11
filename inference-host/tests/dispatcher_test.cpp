@@ -6579,6 +6579,17 @@ TEST_F(DispatcherTest, AQueryCandidatesRequestAsksForTheTypoHypothesisNllOrder) 
   ASSERT_TRUE(response);
   ASSERT_FALSE(reasons.empty());
   for (const auto& reason : reasons) EXPECT_NE(reason, "disabled");
+
+  // A QueryBatchConversion chunk keeps the typo_score order: it does not ask.
+  reasons.clear();
+  ipc::QueryBatchConversionRequest batch;
+  batch.reading = "てんき";
+  batch.secure = false;
+  const auto batched = target.Dispatch(MakeReq(3, ipc::MessageType::QueryBatchConversion,
+                                               ipc::BuildQueryBatchConversionRequest(batch)));
+  ASSERT_TRUE(batched);
+  ASSERT_FALSE(reasons.empty());
+  for (const auto& reason : reasons) EXPECT_EQ(reason, "disabled");
 }
 
 class DispatcherTypoLearningTest : public DispatcherTest {

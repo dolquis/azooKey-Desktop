@@ -2922,11 +2922,19 @@ InferenceEngine::CandidatesResult InferenceEngine::QueryCandidatesExImpl(
             std::vector<std::string> surfaces;
             for (const auto index : plan.targets)
               surfaces.push_back(words[index].candidate.surface);
-            std::lock_guard<std::mutex> hyp_nll_lock(converter_call_mutex_);
             // Section B8 model_not_loaded: the request was not converted by a loaded Zenzai.
-            if (!typo_hypothesis_nll_for_tests_ && !(using_model_converter && !model_fell_back &&
-                                                     nll_zenzai && nll_zenzai->runtime_loaded())) {
+            // Whether Zenzai converted it is known without the lock; whether it is still loaded is
+            // not.
+            const bool zenzai_converted = typo_hypothesis_nll_for_tests_ ||
+                                          (using_model_converter && !model_fell_back && nll_zenzai);
+            std::optional<std::lock_guard<std::mutex>> hyp_nll_lock;
+            if (zenzai_converted) hyp_nll_lock.emplace(converter_call_mutex_);
+            if (!zenzai_converted ||
+                (!typo_hypothesis_nll_for_tests_ && !nll_zenzai->runtime_loaded())) {
               observed.reason = "model_not_loaded";
+            } else if (expired()) {
+              // Waiting for the converter spent the budget: nothing is scored.
+              observed.reason = "budget_exceeded";
             } else {
               const auto score = [&](const std::string& reading,
                                      std::span<const std::string> scored) {

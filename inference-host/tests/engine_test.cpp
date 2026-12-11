@@ -5642,6 +5642,80 @@ TEST(EngineTypoCorrectionTest, TheHypothesisNllFallsBackToTheTypoScoreOrder) {
   EXPECT_EQ(unloaded.observed->reason, "model_not_loaded");
 }
 
+// Section B13: under aggressive the lead is chosen before the reordering, so a reordering that
+// applies leaves the first candidate and the typo word marked first as they are without it.
+TEST(EngineTypoCorrectionTest, TheHypothesisNllOrderKeepsTheAggressiveLead) {
+  // てんき's third hypothesis reading gets a word, so that two wait behind 電気's lead, for one
+  // place: the reordering changes which of them the frame holds.
+  std::vector<std::string> extra_readings;
+  for (const auto& hypothesis : azookey::correction::GenerateReadingHypotheses({"てんき", ""}))
+    if (hypothesis.source == azookey::correction::HypothesisSource::TypoCorrection &&
+        hypothesis.reading != "でんき" && hypothesis.reading != "てんぎ" &&
+        std::find(extra_readings.begin(), extra_readings.end(), hypothesis.reading) ==
+            extra_readings.end())
+      extra_readings.push_back(hypothesis.reading);
+  ASSERT_GE(extra_readings.size(), 1u);
+  extra_readings.resize(1);
+
+  struct Outcome {
+    std::string front;
+    std::vector<std::string> marked_first;
+    std::vector<std::string> labelled;  // the section 12.7 suggestions, in order
+    std::optional<azookey::host::TypoHypothesisNllObservation> observed;
+  };
+  const auto run = [&](bool enabled) {
+    auto cfg = HypothesisNllConfig();
+    cfg.typo_correction_mode = "aggressive";
+    cfg.typo_max_reading_hypotheses = 2;
+    cfg.typo_hypothesis_nll.enabled = enabled;
+    TypoHypothesisEngine f(cfg);
+    azookey::learning::UserWord extra_word;
+    extra_word.word = "甲語";
+    extra_word.ruby = extra_readings.front();
+    EXPECT_TRUE(f.engine->AddUserWord(extra_word));
+    LearnDenki(f, 8);
+    Outcome outcome;
+    f.engine->SetTypoHypothesisNllObserverForBench(
+        [&outcome](const azookey::host::TypoHypothesisNllObservation& observed) {
+          outcome.observed = observed;
+        });
+    // The lowest NLL for the last target: the reordering turns the typo_score order around.
+    f.engine->SetTypoHypothesisNllForTests([](const std::string&,
+                                              std::span<const std::string> surfaces,
+                                              const azookey::core::ConversionContext&) {
+      azookey::host::NllEvaluation evaluation;
+      for (size_t i = 0; i < surfaces.size(); ++i)
+        evaluation.scores.push_back(static_cast<double>(surfaces.size() - i));
+      return evaluation;
+    });
+    azookey::host::MixedConversionOptions options;
+    options.typo_hypothesis_nll = true;
+    options.capture_typo_words = true;
+    const auto result = f.engine->QueryCandidatesEx("てんき", "", kNowBase, nullptr, 0, false,
+                                                    nullptr, nullptr, &options);
+    if (!result.candidates.empty()) outcome.front = result.candidates.front().surface;
+    for (const auto& c : result.candidates)
+      if (c.debug_info == "typo-correction") outcome.labelled.push_back(c.surface);
+    for (const auto& word : result.typo_words)
+      if (word.first) outcome.marked_first.push_back(word.surface);
+    return outcome;
+  };
+
+  const auto off = run(false);
+  const auto on = run(true);
+  EXPECT_EQ(off.front, "電気");
+  EXPECT_EQ(off.marked_first, (std::vector<std::string>{"電気"}));
+  ASSERT_TRUE(on.observed.has_value());
+  ASSERT_EQ(on.observed->reason, "applied");
+  ASSERT_EQ(on.observed->reordered.size(), 2u);
+  auto typo_score_order = on.observed->reordered;
+  std::sort(typo_score_order.begin(), typo_score_order.end());
+  EXPECT_NE(on.observed->reordered, typo_score_order);  // the reordering moved the words
+  EXPECT_EQ(on.front, off.front);
+  EXPECT_EQ(on.marked_first, off.marked_first);
+  EXPECT_NE(on.labelled, off.labelled);  // the frame holds the other word
+}
+
 // Sections 12.5 and 12.10 (DEV-2150): dict_best and s1_strength follow the score of the typed
 // reading's word. A weak user word lets the hypotheses in, and one below S_STRONG lets a
 // confident pattern lead under aggressive.

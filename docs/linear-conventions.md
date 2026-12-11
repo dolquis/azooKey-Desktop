@@ -2,7 +2,7 @@
   SHARED CORE — Agent / Linear 運用規約（管制塔モデル）
   この「共有コア」は全リポジトリで同一内容をミラーする。
   個別 repo で直接編集しない。編集は origin（後述）で行い、各 repo へ伝播する。
-  version: 0.14  updated: 2026-12-06
+  version: 0.15  updated: 2026-12-10
   改訂履歴は origin の git log を正典とし、本ヘッダには追記しない。
   上書き型で日付を持たない器へ履歴を手書きすると、§7.2 が禁じている
   手書きキャッシュそのものになるためである。
@@ -14,7 +14,7 @@
 # Linear 管制塔モデル 運用規約（Shared Core）
 
 Dev チーム配下の全プロジェクトで共通の、Linear 運用ルール。
-**詳細仕様・ロードマップ・本規約の正典は GitHub repo docs。Linear ドキュメントはそのミラー。**
+**詳細仕様・ロードマップ・本規約の正典は GitHub repo docs。Linear Documents に仕様や規約の写しは置かず、正典への案内と、共有してよい調査・検討資料の原文だけを置く（§1）。**
 
 このファイルは、全 repo で同一内容をミラーする「共有コア」（§1–§12）と、各 repo だけが書き換える「Project Delta」（§13）で構成される。共有コアは origin で 1 回編集し、各 repo へ同一内容を伝播する（個別 repo で直接編集しない）。
 
@@ -25,8 +25,23 @@ Dev チーム配下の全プロジェクトで共通の、Linear 運用ルール
 - **Linear = 管制塔**: 状態・優先度・進捗・親子関係・依存・担当エージェント・「次に AI へ渡す Issue」のルーティング。
 - **GitHub = 正典(source of truth)**: 実装規約・ビルド/テスト手順・詳細仕様・ロードマップ、そして本運用規約。
 - **Repository docs**: `AGENTS.md` / `README.md` / `docs/*` / `ROADMAP`（または `WORKFLOW.md`。repo に存在する場合）。
+- **Linear Documents = 調査の根拠**: 文献調査、比較、仮説、実験結果の解釈、採用しなかった案。原文を Linear に置いてよい。
 
 原則: Linear に仕様を複製しない。詳細は GitHub 正典を参照する。
+
+### 1.1 Linear Documents に置くもの
+
+Linear Documents の調査・検討資料は、仕様としての効力も承認としての効力も持たない。実装者が従うのは GitHub 正典で、調査資料の記述と食い違うときは正典を取る。
+
+調査の結論を採用するときは、結論・根拠・検証条件を GitHub 正典（spec、ADR、roadmap）へ書き、元の調査資料を Issue から辿れるようにする。調査資料へのリンクだけを正典に置いて、結論を資料の中に残さない。
+
+Linear Documents に置くのは、次の 3 点をすべて満たす資料だけとする。
+
+1. **共有してよい**。各 repo のデータ取扱規則（§13 または repo の `AGENTS.md`）と Human Gate が本節より優先する。実データ、個人情報、credential、契約上外へ出せない情報は置かない。
+2. **実装者が守る契約ではない**。守らせたい内容（仕様、手順、規約、受入条件）は GitHub 正典に書く。
+3. **調査と契約が混ざっていない**。1 本の資料に両方があるなら分け、契約の側を GitHub へ移す。
+
+規約や仕様を Linear から案内したいときは、正典へのリンクと 1〜2 行の説明だけを置く（§9）。
 
 ---
 
@@ -101,7 +116,7 @@ Linear は cycle の終了時に未完了 Issue を次の cycle へ自動で繰�
 3. **`type:tracking` を Cycle に入れない**。束ね Issue は 1 週間で閉じないため、scope と burndown の両方を歪める。追跡は Project とラベルで行い、Cycle には子の implementation Issue を入れる。
 4. **外部要因で止まっているものは Cycle から外す**。第三者の返答、他者のリリース、ベンダーの回答を待つ Issue は、こちらの帯域を消費しないまま未完了として積み上がる。そのうち PR がマージ済みの課題は Merged に残さず、Todo / Backlog に戻して blockedBy を張る（§3.1）。
 5. **人間ゲートは、その週に人間が処理すると決めたものだけ入れる**。`gate:human-required` は AI 側から動かせないため、入れっぱなしにすると滞留の芯になる。
-6. **`[Recurring] ... control tower audit`（§11）を Cycle に入れない**。週次トリガで回し、scope に数えない。
+6. **定期起票される監査 Issue（§11）を Cycle に入れない**。週次・月次の起票で回し、scope に数えない。
 7. **同時に進める Project は 3 つまで**。残りは Cycle の外に置き、Project の Status Update に止めている理由と再開条件を書く（§12）。
 8. **PR がマージされたら In Progress に留めない**（§3.1 の残作業や外部待ちがある課題は、同節の置き場に置く）。マージ → Merged（Merged state を持たない間は In Review）→ 検証メモ記載 → Done（§7.1.3。Merged を省略できる条件は §7.1.3-5）。`Refs` / `Part of` などの非クローズ参照でも、PR を開いたときの遷移（チームの workflow 設定による。Dev では In Review）は自動で起きる。マージ時の遷移は起きないため、Merged へは手で動かす。状態を動かさずに関連だけを示すには `related to` を使う。検出は origin（`dolquis/agent-ops`）の `scripts/linear-audit.py`（§11）が持つ。
 9. **止めるときにアーカイブを使わない**。アーカイブした Issue は通常ビュー・Cycle・Project の集計から消えるため、状態の正典が Linear であるという前提が崩れる。取り下げは `Canceled`、続けるが今は動かさないものは Backlog へ戻し、いずれも理由をコメントに書く（team に停止用の状態を設けるならそれを使う）。未完了のままアーカイブされた Issue の検出は origin（`dolquis/agent-ops`）の `scripts/linear-audit.py` が持つ。
@@ -302,6 +317,7 @@ GitHub docs remain canonical.
 
 - GitHub roadmap の詳細を Linear docs にコピーしない。
 - Linear docs を仕様(spec)として扱わない。
+- 規約・仕様の写しを Linear Documents として置かない。案内したいときは正典へのリンクと 1〜2 行の説明に留める（§1.1）。
 - 人間ゲート Issue を手動確認なしでクローズしない。
 - 実機・署名など人間判断が必要な作業を AI 判断だけで Done にしない。
 - Migrated 作業で GitHub Issue リンクを省略しない。
@@ -316,7 +332,7 @@ GitHub docs remain canonical.
 
 ## 10. Control Tower Views（推奨ビュー）
 
-各プロジェクトで以下のフィルタビューを用意する（Project でスコープ）:
+以下のフィルタビューを team `Dev` の共有ビューとして 1 組だけ持つ。プロジェクトごとに複製せず、Project は表示のグループ化かフィルタの追加で分ける:
 
 - **Ready for Claude Design**: `agent:claude-design` + Backlog/Todo
 - **Ready for Claude Review**: `agent:claude-review` + Todo/In Review
@@ -326,6 +342,8 @@ GitHub docs remain canonical.
 - **Needs Human Verification**: `gate:human-required`（+ not Done。旧 `type:human-gate` も読む）
 - **In Review**: status In Review（open PR のレビュー・マージ待ち。open PR の無い課題が現れたら §11 で再分類する）
 - **Merged / Needs Verification Memo**: status Merged（マージ済みで検証メモだけを待つ。残作業や外部待ちのある課題の置き場は §3.1。滞留は検証メモ債務として §11 で点検する）
+- **Stale In Progress**: status In Progress + 最終更新から 7 日以上（`type:tracking` と定期起票される監査 Issue を除く。§3.1 の置き場に合わない滞留を §11 で再分類する）
+- **Unscheduled High Priority**: priority Urgent / High + Cycle 未設定 + Backlog〜In Review（Merged、Done、Canceled、Duplicate を除く。Cycle へ入れるか、優先度を下げるかを §3.2 に従って決める）
 - **Missing Metadata**: repo / area / agent ラベル欠落、または Migrated Issue の GitHub リンク欠落（移行期の旧 repo/area ラベルと `gate:human-required` / 旧 `type:human-gate` 人間専任タスクの `agent:*` 免除を考慮）
 
 Codex Candidate（`agent:codex-*` 候補）と Delegated to Codex（delegate 済み・実行）は絶対に混ぜない。`delegate = Codex` が見えたら必ずレビュー対象にする。
@@ -334,14 +352,25 @@ Codex Candidate（`agent:codex-*` 候補）と Delegated to Codex（delegate 済
 
 ---
 
-## 11. Recurring Control Tower Audit（週次・統一チェックリスト）
+## 11. Recurring Control Tower Audit（定期監査・統一チェックリスト）
 
-各プロジェクトに `[Recurring] Linear control tower audit — <PROJECT>` を 1 件持つ
-（`type:review` + `agent:claude-review` + `repo:*`。この recurring audit Issue 自体は `area:*` 免除）。チェック項目:
+監査 Issue は Linear の Recurring Issues（Team 設定）で定期起票する。プロジェクトごとの恒久 Issue は持たない。開いたままの 1 件へ結果を書き足す形は、その Issue 自体が滞留として監査に掛かり、どの回の結果かも読めなくなるためである。
 
-- [ ] Project 未設定の Issue
+| 系列 | 周期 | 範囲 | その回に行うこと |
+| -- | -- | -- | -- |
+| 週次監査 | 毎週月曜 | team `Dev` 全体で 1 系列 | origin の `scripts/linear-audit.py` を実行して `CONFIRMED` を処置し、続けて本節のチェック項目を確認する。Status Update が 14 日を超えた Project は更新する（§12） |
+| 配布差分監査 | 毎月 1 日 | origin の配布物を持つ全 product repo で 1 系列 | origin の `scripts/vendor-linear-conventions.sh --check`、`scripts/vendor-shared-skills.sh --check`、`scripts/vendor-docs-governance.sh --check` を各 repo に対して実行し、基準コミット、差分、意図した例外を記録する |
+
+- 各回の結果は、その回に起票された Issue のコメントに残し、処置が済んだら Done にする。前の回の Issue へ書き足さない。
+- 起票テンプレートの本文に本節のチェック項目を写さない。実行するスクリプトと本節への参照だけを書く（写しは §7.2 の手書きキャッシュになる）。
+- 自動化するのは起票までとする。自動完了と、AI への自動 assign / delegate は設定しない（§2.1）。
+- ラベルは `type:review` + `agent:claude-review` + `repo:agent-ops` とする（監査の手順とスクリプトを持つ origin の repo に寄せる）。この監査 Issue は複数の Project と領域にまたがるため、Project の設定と `area:*` を免除する。
+
+週次監査のチェック項目:
+
+- [ ] Project 未設定の Issue（定期起票される監査 Issue 自体を除く）
 - [ ] `repo:` ラベル欠落（Phase 4 完了までは repo 固有の旧 repo ラベルも有効）
-- [ ] `area:*` ラベル欠落（Phase 4 完了までは repo 固有の旧 `area_*` ラベルも有効。recurring audit Issue 自体を除く）
+- [ ] `area:*` ラベル欠落（Phase 4 完了までは repo 固有の旧 `area_*` ラベルも有効。定期起票される監査 Issue 自体を除く）
 - [ ] `agent:` ラベル欠落（`gate:human-required` または旧 `type:human-gate` の人間専任タスクを除く）
 - [ ] Migrated なのに GitHub リンク欠落
 - [ ] 人間確認が要るのに `gate:human-required` 欠落
@@ -450,9 +479,11 @@ Health は Linear の health フィールドで設定し、本文に重ねて書
 - STAGE_MAP: `plans/windows-port-roadmap.md` の M-number / Phase 定義を正典とする（例: M0, M1, M2... と Phase 1〜7 + 独立トラック）。Linear 側へ転記する場合も roadmap の milestone 名を使う。
 - VERIFY_ENV_LABELS: `env:vm`、`env:dev-machine`（label group `env`、単一選択）。`gate:human-required` の実機検証に、実施してよい環境を 1 つ付ける。`env:vm` は checkpoint で巻き戻せる Hyper-V VM でだけ行う課題、`env:dev-machine` は Windows の開発機で行ってよい課題を表す（VM で行ってもよい）。判定基準は `docs/handoff/dev-machine-verification.md` §2・§3 が正典で、迷ったら `env:vm` とする。実機検証でない人間ゲートには付けない。
 
-週次監査の項目は共有コア §11 が持つ。本節から除いた repo 固有の監査項目の理由と事故の記録、管制塔改善パイロットの経緯は [`decisions/2026-12-03-linear-audit-delta-history.md`](decisions/2026-12-03-linear-audit-delta-history.md) にある。
+週次監査の定期起票と点検項目は共有コア §11 に従う。本節から除いた repo 固有の監査項目の理由と事故の記録、管制塔改善パイロットの経緯は [`decisions/2026-12-03-linear-audit-delta-history.md`](decisions/2026-12-03-linear-audit-delta-history.md) にある。
 
 `type:tracking` に `agent:codex-*` を付けない。
+
+競合製品の比較調査と、製品どうしの順位付けは、公開 repo に置かず Linear Documents に置く（この repo は public）。互換性や仕様の説明に要る範囲で、他の IME の名前、挙動、検証条件を repo に書くことは妨げない。
 
 ### 関連 Issue の塊と PR
 

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -102,6 +103,56 @@ class SubagentStopTest(unittest.TestCase):
     def test_second_round_passes(self) -> None:
         result = self.stop("Findings only. " * 60, active=True)
         self.assertEqual((result.returncode, result.stdout), (0, ""))
+
+
+def run_without_utf8(payload: dict, overrides: dict[str, str], *options: str) -> tuple[int, str]:
+    """Run the hook with a non-UTF-8 setting and read the raw pipes as UTF-8."""
+    env = {key: value for key, value in os.environ.items() if key not in ("PYTHONIOENCODING", "PYTHONUTF8")}
+    result = subprocess.run(
+        [sys.executable, str(HOOK), *options], input=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        capture_output=True, env={**env, **overrides}, check=False,
+    )
+    return result.returncode, result.stdout.decode("utf-8")
+
+
+class NonUtf8LocaleTest(unittest.TestCase):
+    # What Windows Python 3.14 and older give a hook's pipes on a Japanese system.
+    CP932_PIPES = {"PYTHONIOENCODING": "cp932:surrogateescape"}
+
+    def stop(self, message: str, return_format_doc: str) -> tuple[int, str]:
+        payload = {"hook_event_name": "SubagentStop", "last_assistant_message": message}
+        return run_without_utf8(payload, self.CP932_PIPES, "--return-format-doc", return_format_doc)
+
+    def test_japanese_markers_are_read_from_stdin(self) -> None:
+        self.assertEqual(self.stop(FULL_REPORT, RETURN_DOC), (0, ""))
+
+    def test_non_ascii_feedback_is_written_as_utf8(self) -> None:
+        # "é" does not exist in cp932.
+        return_format_doc = RETURN_DOC + " é"
+        returncode, stdout = self.stop("Findings only. " * 60, return_format_doc)
+        self.assertEqual(returncode, 0)
+        output = json.loads(stdout)
+        self.assertEqual(list(output), ["hookSpecificOutput"])
+        self.assertEqual(sorted(output["hookSpecificOutput"]), ["additionalContext", "hookEventName"])
+        self.assertIn(return_format_doc, output["hookSpecificOutput"]["additionalContext"])
+
+    def test_japanese_branch_name_is_read_from_git(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            for arguments in (
+                ("init", "-q"),
+                ("-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false",
+                 "commit", "-q", "--allow-empty", "-m", "initial"),
+                ("switch", "-q", "-c", "機能/確認"),
+            ):
+                subprocess.run(["git", *arguments], cwd=directory, capture_output=True, check=True)
+            # LC_ALL=C without coercion makes the locale encoding ASCII on Linux;
+            # Windows ignores it and keeps the ANSI code page.
+            returncode, stdout = run_without_utf8(
+                {"hook_event_name": "SubagentStart", "cwd": directory},
+                {"PYTHONUTF8": "0", "LC_ALL": "C", "PYTHONCOERCECLOCALE": "0"},
+            )
+        self.assertEqual(returncode, 0)
+        self.assertIn("branch 機能/確認、", json.loads(stdout)["hookSpecificOutput"]["additionalContext"])
 
 
 class BadInputTest(unittest.TestCase):

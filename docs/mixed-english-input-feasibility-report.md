@@ -2,7 +2,7 @@
 kind: reference
 ---
 
-<!-- lint:allow-file line-ref,section,status -->
+<!-- lint:allow-file status -->
 <!-- 本ファイルは作成日時点の調査スナップショットであり、更新しない前提の記録である。 -->
 
 # 日英混在ローマ字入力の自動変換 実現可能性調査
@@ -124,7 +124,7 @@ M63-0 の spec で、レイテンシとカスタム表の扱いを根拠に決�
 
 ライブ変換は打鍵ごとに走る。分割候補ごとに Zenzai を回すと推論回数が増える。分割候補の上限、
 確定済みの区間を再計算しない増分処理、予算超過時に M60 相当の候補注入へ落とす打ち切りを
-spec で定める必要がある。ライブ変換の待ち時間は `docs/dev-infrastructure-spec.md` §8.5.2 の timeout 表
+spec で定める必要がある。ライブ変換の待ち時間は `docs/dev-infrastructure-spec.md` §8.5.2 の timeout 表 <!-- lint:allow section -->
 （150ms。client が打ち切る）が正典で、Zenzai 1 変換の予算（`docs/zenzai-inference-spec.md` §8）より短い。
 
 ### 4.6 辞書

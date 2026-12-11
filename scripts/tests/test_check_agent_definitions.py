@@ -186,6 +186,93 @@ class PairTests(CheckerTestCase):
         self.write(".claude/agents/MANIFEST.md", "# manifest\n")
         self.assertClean()
 
+    def test_unlisted_files_in_subfolders_are_reported(self) -> None:
+        # `reviewer` shares its stem with the configured agent; a name-set comparison would hide it.
+        # A Markdown file without frontmatter `name` is treated like one at the top level.
+        for path, text in ((".claude/agents/team/extra.md", claude_text("extra")),
+                           (".claude/agents/team/reviewer.md", claude_text()),
+                           (".claude/agents/team/deep/notes.md", "# notes\n"),
+                           (".codex/agents/team/extra.toml", codex_text("extra")),
+                           (".codex/agents/team/reviewer.toml", codex_text())):
+            with self.subTest(path=path):
+                self.write(path, text)
+                self.assertFinding(f"pair: {path}: サブフォルダの agent ファイル")
+                (self.root / path).unlink()
+
+    def test_subfolder_files_named_by_the_config_pass(self) -> None:
+        for name in ("MANIFEST.md", "README.md"):
+            self.write(f".claude/agents/team/{name}", "# not an agent\n")
+        self.write(".claude/agents/team/reviewer.md", claude_text())
+        self.write(".codex/agents/team/reviewer.toml", codex_text())
+        self.write(".claude/agents/copy/reviewer.md", claude_text())
+        for path in (".claude/agents/reviewer.md", ".codex/agents/reviewer.toml"):
+            (self.root / path).unlink()
+        self.config(CONFIG.replace(
+            'write_boundary = "read-only"\n',
+            'write_boundary = "read-only"\nclaude = ".claude/agents/team/reviewer.md"\n'
+            'codex = ".codex/agents/team/reviewer.toml"\ncopies = [".claude/agents/copy/reviewer.md"]\n'))
+        self.assertClean()
+
+    def test_subfolders_follow_the_layout_directories(self) -> None:
+        self.write("defs/claude/team/extra.md", claude_text("extra"))
+        self.config(CONFIG + '\n[layout]\nclaude_dir = "defs/claude"\n')
+        self.assertFinding("pair: defs/claude/team/extra.md: サブフォルダの agent ファイル")
+
+    def test_nested_config_directories_are_searched(self) -> None:
+        for path, text in (("pkg/.claude/agents/extra.md", claude_text("extra")),
+                           ("pkg/sub/.codex/agents/extra.toml", codex_text("extra")),
+                           ("pkg/.claude/agents/team/extra.md", claude_text("extra"))):
+            with self.subTest(path=path):
+                self.write(path, text)
+                self.assertFinding(f"pair: {path}: サブフォルダの agent ファイル")
+                (self.root / path).unlink()
+
+    def test_pruned_directories_are_not_searched(self) -> None:
+        for path in (".git/x/.claude/agents/a.md", "node_modules/p/.claude/agents/a.md",
+                     ".claude/worktrees/w/.claude/agents/a.md", ".venv/.claude/agents/a.md",
+                     ".serena/.codex/agents/a.toml"):
+            self.write(path, claude_text("a"))
+        self.assertClean()
+
+    def test_dotdot_in_config_paths_is_normalised(self) -> None:
+        self.write(".claude/agents/team/reviewer.md", claude_text())
+        self.write(".codex/agents/team/reviewer.toml", codex_text())
+        for path in (".claude/agents/reviewer.md", ".codex/agents/reviewer.toml"):
+            (self.root / path).unlink()
+        self.config(CONFIG.replace(
+            'write_boundary = "read-only"\n',
+            'write_boundary = "read-only"\nclaude = ".claude/agents/team/../team/reviewer.md"\n'
+            'codex = ".codex/agents/team/../team/reviewer.toml"\ncopies = ["./.claude/agents/team/reviewer.md"]\n'))
+        self.assertClean()
+
+    def test_dotdot_in_layout_is_normalised(self) -> None:
+        self.config(CONFIG + '\n[layout]\nclaude_dir = "x/../.claude/agents"\n')
+        self.assertClean()
+
+    def link(self, target: Path, name: str) -> None:
+        try:
+            (self.root / name).symlink_to(target, target_is_directory=True)
+        except (OSError, NotImplementedError) as error:
+            self.skipTest(f"symlink を作れない環境: {error}")
+
+    def test_symlinked_directory_inside_root_is_followed(self) -> None:
+        self.write("shared/extra.md", claude_text("extra"))
+        self.link(self.root / "shared", ".claude/agents/linked")
+        self.assertFinding("pair: .claude/agents/linked/extra.md: サブフォルダの agent ファイル")
+
+    def test_symlink_loop_terminates(self) -> None:
+        self.write(".claude/agents/team/extra.md", claude_text("extra"))
+        self.link(self.root / ".claude/agents", ".claude/agents/team/back")
+        code, out, err = self.run_checker()
+        self.assertEqual(code, 1, out + err)
+        self.assertIn("pair: .claude/agents/team/extra.md", out)
+
+    def test_symlink_pointing_outside_root_is_not_followed(self) -> None:
+        with tempfile.TemporaryDirectory() as outside:
+            Path(outside, "extra.md").write_text(claude_text("extra"), encoding="utf-8")
+            self.link(Path(outside), ".claude/agents/out")
+            self.assertClean()
+
     def test_missing_side_and_mirror_exception(self) -> None:
         (self.root / ".codex/agents/reviewer.toml").unlink()
         self.assertFinding("pair: .codex/agents/reviewer.toml: 無い")
@@ -316,6 +403,15 @@ class CodexTests(CheckerTestCase):
         self.assertEqual(code, 1)
         for fragment in ("[agents].enabled は boolean", "[agents].max_threads は正の整数", "sandbox_private_desktop は未対応"):
             self.assertIn(fragment, out)
+
+    def test_codex_config_windows_must_be_a_table(self) -> None:
+        self.config(CONFIG + '\n[codex_config]\npath = ".codex/config.toml"\n')
+        self.write(".codex/config.toml", '[windows]\nsandbox = "elevated"\n')
+        self.assertClean()
+        for value in ("false", '"elevated"', "[]"):
+            with self.subTest(value=value):
+                self.write(".codex/config.toml", f"windows = {value}\n")
+                self.assertFinding("windows は table が必要")
 
 
 class BoundaryTests(CheckerTestCase):

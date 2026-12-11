@@ -310,7 +310,7 @@ Host の変換処理を継続する。
 - 検証通過後、ローカルキャッシュへアトミック書き込み（macOS 版
   `legacy/Core/Sources/Core/InputUtils/DebugTypoCorrectionWeights.swift` の
   アトミック展開パターンを踏襲）。
-- キャッシュは解決済みユーザーデータの `data/trending-words.json` とする。
+- キャッシュは解決済みユーザーデータの `data/trending-words.json` とする。 <!-- lint:allow path -->
   専用 staging に SHA256 検証付きで取得する。staging から一度読み込んだ同じバイト列を
   SHA256 検証・JSON 検証・キャッシュ書込みに使い、既存キャッシュを atomic replace
   する。通信・検証・キャッシュ書込みの失敗時は旧キャッシュを保持し、staging と

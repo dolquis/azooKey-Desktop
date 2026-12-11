@@ -53,7 +53,8 @@ def parse_options(argv: list[str]) -> argparse.Namespace:
 def git(cwd: str, *arguments: str) -> str | None:
     try:
         result = subprocess.run(
-            ["git", *arguments], cwd=cwd or None, capture_output=True, text=True, timeout=5, check=False
+            ["git", *arguments], cwd=cwd or None, capture_output=True, encoding="utf-8", errors="replace",
+            timeout=5, check=False,
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -100,6 +101,12 @@ def emit(event: str, context: str) -> None:
 
 def main(argv: list[str]) -> int:
     options = parse_options(argv)
+    # Claude Code talks UTF-8 over the pipes. Windows Python 3.14 and older default
+    # them to the ANSI code page, which garbles Japanese text.
+    for stream in (sys.stdin, sys.stdout):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure:
+            reconfigure(encoding="utf-8")
     try:
         payload = json.load(sys.stdin)
     except (json.JSONDecodeError, ValueError):

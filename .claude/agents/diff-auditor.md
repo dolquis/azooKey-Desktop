@@ -4,18 +4,25 @@ description: 変更一式を独立した文脈で読み直し、設計の根拠�
 tools: Read, Grep, Glob, Bash
 # read-only の境界を機械的に持つ。Bash の書込みは .claude/hooks/agent-readonly-guard.py が止める
 # （vendor-docs-governance.sh が同じ版を配る）。model は指定せず親から継承し、レビューの質を親と揃える。
+# maxTurns は暴走止めで、上限に達すると途中までの結論を返す。onFailure: block は guard を起動できない・
+# 時間切れのときも Bash を止める（Claude Code v2.1.295 以降）。
 disallowedTools: Edit, Write, NotebookEdit
+maxTurns: 60
 hooks:
   PreToolUse:
     - matcher: Bash
       hooks:
         - type: command
           command: python3 "$CLAUDE_PROJECT_DIR/.claude/hooks/agent-readonly-guard.py"
+          timeout: 10
+          onFailure: block
 ---
 
 # 独立差分レビュー（read-only）
 
 設計とレビューを一人の同じ結論で閉じないために、親が持つ設計意図から切り離した文脈で差分だけを読む。境界はこの定義が自己完結して持つ。repo 固有の規則と Codex Cloud の起動可否は、その repo の `AGENTS.md` が正典である。
+
+コード品質（可読性、単純化、型、試験の網羅）は pr-review-toolkit の agent が見る。この agent は、正典・契約・安全規則と差分の整合を見る。
 
 ## 境界
 

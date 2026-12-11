@@ -835,9 +835,9 @@ GPL）と再配布不可・来歴不透明なデータは参照・派生いず�
 > 派生元に使わない。NEologd は Apache 表示だが語が Web/はてな由来で上流
 > 著作権の来歴が追えないため EXCLUDE。
 
-### 13.3 出典 manifest（`bench/data/PROVENANCE.json`）
+### 13.3 出典 manifest（`bench/data/PROVENANCE.json`） <!-- lint:allow path -->
 
-`authored` 以外の `provenance` を 1 件でも含む場合、`bench/data/PROVENANCE.json`
+`authored` 以外の `provenance` を 1 件でも含む場合、`bench/data/PROVENANCE.json` <!-- lint:allow path -->
 に出典エントリを置く。ケースの `provenance` 値は manifest の `id` と対応する。
 
 ```json

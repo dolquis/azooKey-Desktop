@@ -9,12 +9,14 @@ description = "変更一式を独立した文脈で読み直し、設計の根�
 
 # sandbox / approval は親ターンから継承し、custom agent の定義では上書きできない。
 # read-only は本文の役割上の制約であり、独立した OS sandbox ではない。
-# Claude 版の disallowedTools / hooks.PreToolUse はハーネス固有の制御として持つ。
+# Claude 版の disallowedTools / maxTurns / hooks.PreToolUse はハーネス固有の制御として持つ。
 
 developer_instructions = '''
 # 独立差分レビュー（read-only）
 
 設計とレビューを一人の同じ結論で閉じないために、親が持つ設計意図から切り離した文脈で差分だけを読む。境界はこの定義が自己完結して持つ。repo 固有の規則と Codex Cloud の起動可否は、その repo の `AGENTS.md` が正典である。
+
+コード品質（可読性、単純化、型、試験の網羅）は pr-review-toolkit の agent が見る。この agent は、正典・契約・安全規則と差分の整合を見る。
 
 ## 境界
 

@@ -91,7 +91,7 @@ kind: reference
 | クレート | 責務 | azooKey 対応 |
 |---|---|---|
 | `karukan-engine/` | ローマ字→かな + llama.cpp 推論 + 辞書(trie) + 学習 + リライター | `core` 変換部 + `learning` + `inference-host` 推論部 |
-| `karukan-im/` | **OS非依存ステートマシン**（`core/engine/*`）+ JSON-RPC server | azooKey が**新設予定**の `core/InputState.cpp`（M13） |
+| `karukan-im/` | **OS非依存ステートマシン**（`core/engine/*`）+ JSON-RPC server | azooKey が**新設予定**の `core/InputState.cpp`（M13） <!-- lint:allow path --> |
 | `karukan-cli/` | 辞書ビルド・Sudachi 生成・HTTP サーバ・bench | `bench/` + `UserDictCli` + `scripts/` |
 | `karukan-fcitx5/`, `karukan-macos/` | 薄いフロントエンド（C FFI / Swift） | `tsf-tip`（薄化後の姿） |
 
@@ -149,7 +149,7 @@ preedit 自前バッファ保持（TSF は `ITfComposition`/`ITfRange` 経由）
 ### 候補 2: 数字リライター（漢数字/大字/ローマ数字/丸数字/2・8・16 進数）— M62-A
 - **概要**: 純十進入力に対し異表記候補を生成する純アルゴリズムを `core/` に新設。**真のギャップ**で最も低リスク。
 - **karukan 側**: `karukan-engine/src/rewriter/number.rs:174-227`（自前テーブル `KANJI_DIGITS` 等 `:32-51`、`descriptions_match_mozc` `:335` は説明文のみ Mozc 準拠）。
-- **azooKey 側**: 該当機能なし（`core/tsf-tip/inference-host` を grep して 0 件）。`docs/rich-features-spec.md` も未定義。
+- **azooKey 側**: 該当機能なし（`core/tsf-tip/inference-host` を grep して 0 件）。`docs/rich-features-spec.md` も未定義。 <!-- lint:allow path -->
 - **メリット**: 辞書・データ・IPC・Mozc データ依存ゼロの決定的処理。実利用頻度が高く UX 価値最大。M61 が確立した「TIP ローカル・無 IPC・Host 非依存」モデルに完全に乗る。
 - **リスク**: 低。OS 非依存 `core/` の純追加で TSF/IPC/UI スレッドに無干渉。
 - **ライセンス**: **最も安全**。Mozc 由来「データ」を使わず、アルゴリズムは一般的で創作性が低い。
@@ -348,8 +348,8 @@ preedit 自前バッファ保持（TSF は `ITfComposition`/`ITfRange` 経由）
 
 ### karukan 側
 - `README.md`, `Cargo.toml`, `THIRD_PARTY_LICENSES`, `LICENSE-MIT`, `karukan-cli/docs/LEGAL`
-- `karukan-engine/src/`: `lib.rs`, `dict.rs`, `learning.rs`, `kanji/`（`mod.rs`, `backend.rs`, `llamacpp.rs`, `model_config.rs`, `hf_download.rs`, `error.rs`）, `rewriter/`（`mod.rs`, `number.rs`, `alphabet.rs`, `half_katakana.rs`, `symbol.rs`, `emoji.rs`）, `romaji/`, `models.toml`, `data/symbols.yml`
-- `karukan-im/src/`: `lib.rs`, `core/state.rs`, `core/keycode.rs`, `core/engine/`（`mod.rs`, `input.rs`, `input_buffer.rs`, `mode.rs`, `cursor.rs`, `conversion.rs`, `chunk.rs`, `strategy.rs`, `types.rs`, `tests/*`）, `config/settings.rs`, `config/default.toml`, `server/mod.rs`, `server/protocol.rs`
+- `karukan-engine/src/`: `lib.rs`, `dict.rs`, `learning.rs`, `kanji/`（`mod.rs`, `backend.rs`, `llamacpp.rs`, `model_config.rs`, `hf_download.rs`, `error.rs`）, `rewriter/`（`mod.rs`, `number.rs`, `alphabet.rs`, `half_katakana.rs`, `symbol.rs`, `emoji.rs`）, `romaji/`, `models.toml`, `data/symbols.yml` <!-- lint:allow path -->
+- `karukan-im/src/`: `lib.rs`, `core/state.rs`, `core/keycode.rs`, `core/engine/`（`mod.rs`, `input.rs`, `input_buffer.rs`, `mode.rs`, `cursor.rs`, `conversion.rs`, `chunk.rs`, `strategy.rs`, `types.rs`, `tests/*`）, `config/settings.rs`, `config/default.toml`, `server/mod.rs`, `server/protocol.rs` <!-- lint:allow path -->
 - `karukan-cli/src/bin/`（`dict.rs`, `server.rs`, `sudachi_dict.rs`, `ajimee_bench.rs`）
 - `karukan-macos/Sources/KarukanIME/KarukanInputController.swift`, `karukan-fcitx5/src/ffi/`
 - `.github/workflows/`（`karukan-engine-ci.yml` 他 5 本）, `scripts/emoji_porter.py`

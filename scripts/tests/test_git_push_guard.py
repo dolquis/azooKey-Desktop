@@ -263,6 +263,85 @@ class GitPushGuardDecisionTest(unittest.TestCase):
         self.assert_decision(["git push origin feature:feature"], "allow", fake_git(mapping))
 
 
+POWERSHELL_DENY = [
+    "git push origin main",
+    "git push origin HEAD:main",
+    "git.exe push origin master",
+    "& git push origin main",
+    "git add .; git commit -m x; git push origin main",
+    "git add . && git push origin main",
+    "git push https://github.com/example/x.git feature",
+    "git push --delete origin feature",
+    "GIT push origin main",
+    "Git.exe push origin main",
+]
+POWERSHELL_ASK = [
+    "git push --force origin feature",
+    "iex 'git push origin main'",
+    "Invoke-Expression \"git push origin main\"",
+    "Start-Process git -ArgumentList 'push','origin','main'",
+    "& \"C:\\Program Files\\Git\\cmd\\git.exe\" push origin main",
+    "git `push origin main",
+    "git push origin $branch",
+    "git push origin \"main\"",
+    "git push origin feature; Write-Output \"cost $5\"",  # known false positive: `$` anywhere asks
+    "$x = @'\ngit push origin main\n'@",
+    "pwsh -Command \"git push origin main\"",
+    "& { git push origin main }",
+    "(git push origin main)",
+    "&(Get-Command git) push origin main",  # parentheses ask even where the call is hidden
+    "1 | % { git push origin main }",
+    "try { git push origin main } catch {}",
+]
+# Ordinary pushes: PowerShell never gets `allow`, so the settings rules and a human decide.
+POWERSHELL_SILENT = [
+    "git push -u origin feature",
+    "git push origin feature",
+    "git add .; git commit -m x; git push origin feature",
+    "git status",
+    "Write-Output \"git push origin main\"",  # a quoted mention is not a push
+    "git commit -m \"fix git push\"",
+]
+# Not seen by design (the Bash analysis cannot see them either): see the docstring.
+POWERSHELL_NOT_SEEN = [
+    "$g='gi'+'t'; & $g push origin main",
+    "Set-Alias g git; g push origin main",
+]
+
+
+class GitPushGuardPowerShellTest(unittest.TestCase):
+    def assert_decision(self, commands: list[str], expected: str | None) -> None:
+        for command in commands:
+            with self.subTest(command=command):
+                result = MODULE.decide_powershell(command, fake_git())
+                if expected is None:
+                    self.assertIsNone(result, f"{command}: {result}")
+                else:
+                    self.assertIsNotNone(result, command)
+                    self.assertEqual(result[0], expected, f"{command}: {result[1]}")
+
+    def test_known_violations_are_denied(self) -> None:
+        self.assert_decision(POWERSHELL_DENY, "deny")
+
+    def test_hidden_pushes_go_back_to_the_human(self) -> None:
+        self.assert_decision(POWERSHELL_ASK, "ask")
+
+    def test_ordinary_pushes_stay_silent_and_never_allow(self) -> None:
+        self.assert_decision(POWERSHELL_SILENT, None)
+
+    def test_known_blind_spots_are_silent(self) -> None:
+        self.assert_decision(POWERSHELL_NOT_SEEN, None)
+
+    def test_bash_decisions_are_unchanged(self) -> None:
+        self.assertEqual(MODULE.decide("git push -u origin feature", fake_git())[0], "allow")
+
+    def test_process_reads_the_powershell_tool_name(self) -> None:
+        denied = run({"tool_name": "PowerShell", "tool_input": {"command": "git push origin main"}})
+        self.assertEqual(json.loads(denied.stdout)["hookSpecificOutput"]["permissionDecision"], "deny")
+        ordinary = run({"tool_name": "PowerShell", "tool_input": {"command": "git push origin feature"}})
+        self.assertEqual((ordinary.returncode, ordinary.stdout), (0, ""))
+
+
 def run(payload: object) -> subprocess.CompletedProcess:
     text = payload if isinstance(payload, str) else json.dumps(payload)
     return subprocess.run(
@@ -290,6 +369,31 @@ class GitPushGuardProcessTest(unittest.TestCase):
         self.assertEqual(output["hookEventName"], "PreToolUse")
         self.assertEqual(output["permissionDecision"], "deny")
         self.assertIn("main", output["permissionDecisionReason"])
+
+
+class GitPushGuardSettingsTest(unittest.TestCase):
+    # DEV-2329: the line must not need a shell. PowerShell reads "$CLAUDE_PROJECT_DIR" as an
+    # undefined variable, so a shell-form guard exits 1 there and every push goes unchecked.
+    def test_settings_start_the_guard_in_exec_form(self) -> None:
+        repo = HOOK.parents[2]
+        template = repo / "templates" / "claude-settings.json"
+        if not template.is_file():
+            self.skipTest("templates/claude-settings.json exists only in the origin")
+        for path in (template, repo / ".claude" / "settings.json"):
+            with self.subTest(path=str(path.relative_to(repo))):
+                settings = json.loads(path.read_text(encoding="utf-8"))
+                entries = [
+                    (group["matcher"], item)
+                    for group in settings["hooks"]["PreToolUse"]
+                    for item in group["hooks"]
+                    if "git-push-guard.py" in json.dumps(item)
+                ]
+                self.assertEqual(len(entries), 1)
+                matcher, item = entries[0]
+                # DEV-2337: the PowerShell tool is the only shell tool where Git Bash is absent.
+                self.assertEqual(matcher, "Bash|PowerShell")
+                self.assertEqual(item["command"], "python3")
+                self.assertEqual(item["args"], ["${CLAUDE_PROJECT_DIR}/.claude/hooks/git-push-guard.py"])
 
 
 if __name__ == "__main__":

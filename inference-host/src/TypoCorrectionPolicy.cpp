@@ -113,31 +113,55 @@ bool TypoHypothesisMayLead(const TypoHypothesisEvidence& evidence, double top1_s
          NetReject(evidence) == 0 && top1_strength < kTypoStrongTop1;
 }
 
+namespace {
+// Best typo_score first, the given order on a tie.
+std::vector<size_t> TypoScoreOrder(const std::vector<TypoHypothesisWord>& words,
+                                   double top1_strength, const TypoGuards& guards) {
+  std::vector<std::pair<double, size_t>> scored;
+  scored.reserve(words.size());
+  for (size_t i = 0; i < words.size(); ++i)
+    scored.emplace_back(TypoScore(words[i].evidence, top1_strength, guards), i);
+  std::stable_sort(scored.begin(), scored.end(),
+                   [](const auto& a, const auto& b) { return a.first > b.first; });
+  std::vector<size_t> order;
+  order.reserve(scored.size());
+  for (const auto& [score, index] : scored) order.push_back(index);
+  return order;
+}
+
+bool PlacesTypoHypothesisWords(const std::vector<core::Candidate>& candidates,
+                               const std::vector<TypoHypothesisWord>& words,
+                               TypoCorrectionMode mode, size_t max_words, bool suggestions_only) {
+  return max_words != 0 && !words.empty() && !(suggestions_only && candidates.empty()) &&
+         (mode == TypoCorrectionMode::Rank || mode == TypoCorrectionMode::Aggressive);
+}
+}  // namespace
+
 std::optional<size_t> PlaceTypoHypothesisWords(std::vector<core::Candidate>& candidates,
                                                std::vector<TypoHypothesisWord> words,
                                                TypoCorrectionMode mode, double top1_strength,
                                                const TypoGuards& guards, size_t max_words,
-                                               bool suggestions_only, bool* placed_lead) {
+                                               bool suggestions_only, bool* placed_lead,
+                                               const std::vector<size_t>* order) {
   if (placed_lead) *placed_lead = false;
-  if (max_words == 0 || words.empty() || (suggestions_only && candidates.empty()) ||
-      (mode != TypoCorrectionMode::Rank && mode != TypoCorrectionMode::Aggressive))
+  if (!PlacesTypoHypothesisWords(candidates, words, mode, max_words, suggestions_only))
     return std::nullopt;
-  std::vector<std::pair<double, size_t>> order;
-  order.reserve(words.size());
-  for (size_t i = 0; i < words.size(); ++i)
-    order.emplace_back(TypoScore(words[i].evidence, top1_strength, guards), i);
-  std::stable_sort(order.begin(), order.end(),
-                   [](const auto& a, const auto& b) { return a.first > b.first; });
+  const auto by_score =
+      order ? std::vector<size_t>{} : TypoScoreOrder(words, top1_strength, guards);
+  const auto& sequence = order ? *order : by_score;
 
   std::optional<core::Candidate> lead;
   std::vector<core::Candidate> frame;
+  std::vector<bool> taken(words.size(), false);
   const auto shown = [&](const std::string& surface) {
     const auto same = [&](const core::Candidate& c) { return c.surface == surface; };
     return std::any_of(candidates.begin(), candidates.end(), same) ||
            std::any_of(frame.begin(), frame.end(), same) || (lead && same(*lead));
   };
-  for (const auto& [score, index] : order) {
+  for (const auto index : sequence) {
     if (frame.size() + (lead ? 1 : 0) == max_words) break;
+    if (index >= words.size() || taken[index]) continue;
+    taken[index] = true;
     auto& word = words[index];
     if (shown(word.candidate.surface)) continue;
     if (!suggestions_only && mode == TypoCorrectionMode::Aggressive && !lead &&
@@ -163,6 +187,83 @@ std::optional<size_t> PlaceTypoHypothesisWords(std::vector<core::Candidate>& can
   candidates.insert(candidates.begin() + static_cast<std::ptrdiff_t>(at),
                     std::make_move_iterator(frame.begin()), std::make_move_iterator(frame.end()));
   return placed ? std::optional<size_t>(at) : std::nullopt;
+}
+
+TypoHypothesisNllPlan PlanTypoHypothesisNll(const std::vector<core::Candidate>& candidates,
+                                            const std::vector<TypoHypothesisWord>& words,
+                                            TypoCorrectionMode mode, double top1_strength,
+                                            const TypoGuards& guards, size_t max_words,
+                                            bool suggestions_only, size_t top_n) {
+  TypoHypothesisNllPlan plan;
+  if (!PlacesTypoHypothesisWords(candidates, words, mode, max_words, suggestions_only)) return plan;
+  plan.order = TypoScoreOrder(words, top1_strength, guards);
+  const bool may_lead = !suggestions_only && mode == TypoCorrectionMode::Aggressive;
+  const auto in_candidates = [&](const std::string& surface) {
+    return std::any_of(candidates.begin(), candidates.end(),
+                       [&](const core::Candidate& c) { return c.surface == surface; });
+  };
+  // PlaceTypoHypothesisWords's own walk in typo_score order: which word leads, if any.
+  if (may_lead) {
+    std::vector<std::string> placed;
+    size_t frame = 0;
+    for (const auto index : plan.order) {
+      if (frame + (plan.lead ? 1 : 0) == max_words) break;
+      const auto& surface = words[index].candidate.surface;
+      if (in_candidates(surface) ||
+          std::find(placed.begin(), placed.end(), surface) != placed.end())
+        continue;
+      placed.push_back(surface);
+      if (!plan.lead && TypoHypothesisMayLead(words[index].evidence, top1_strength, guards))
+        plan.lead = index;
+      else
+        ++frame;
+    }
+  }
+  std::vector<std::string> seen;
+  if (plan.lead) seen.push_back(words[*plan.lead].candidate.surface);
+  for (const auto index : plan.order) {
+    if (plan.lead && index == *plan.lead) continue;
+    const auto& word = words[index];
+    if (in_candidates(word.candidate.surface) ||
+        std::find(seen.begin(), seen.end(), word.candidate.surface) != seen.end())
+      continue;
+    seen.push_back(word.candidate.surface);
+    if (may_lead && !plan.lead && TypoHypothesisMayLead(word.evidence, top1_strength, guards))
+      continue;
+    plan.eligible.push_back(index);
+    if (plan.targets.size() < top_n) plan.targets.push_back(index);
+  }
+  return plan;
+}
+
+std::optional<std::vector<size_t>> ReorderTypoHypothesisTargets(const TypoHypothesisNllPlan& plan,
+                                                                const std::vector<double>& nll) {
+  if (nll.size() != plan.targets.size() ||
+      std::none_of(nll.begin(), nll.end(), [](double value) { return std::isfinite(value); }))
+    return std::nullopt;
+  std::vector<size_t> positions(plan.targets.size());
+  for (size_t i = 0; i < positions.size(); ++i) positions[i] = i;
+  std::stable_sort(positions.begin(), positions.end(), [&](size_t a, size_t b) {
+    const bool finite_a = std::isfinite(nll[a]);
+    const bool finite_b = std::isfinite(nll[b]);
+    if (finite_a != finite_b) return finite_a;
+    return finite_a && nll[a] < nll[b];
+  });
+  std::vector<size_t> reordered;
+  reordered.reserve(positions.size());
+  for (const auto position : positions) reordered.push_back(plan.targets[position]);
+  return reordered;
+}
+
+std::vector<size_t> TypoHypothesisNllOrder(const TypoHypothesisNllPlan& plan,
+                                           const std::vector<size_t>& reordered) {
+  std::vector<size_t> order;
+  order.reserve(plan.order.size());
+  if (plan.lead) order.push_back(*plan.lead);
+  order.insert(order.end(), reordered.begin(), reordered.end());
+  for (const auto index : plan.order)
+    if (std::find(order.begin(), order.end(), index) == order.end()) order.push_back(index);
+  return order;
 }
 
 std::optional<TypoPatternPair> AbstractCorrectionEdits(

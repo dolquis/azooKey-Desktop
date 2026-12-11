@@ -434,6 +434,8 @@ azookey_bench.exe --eval bench/data/kana_kanji_eval.jsonl \
 | `--typo-learn-count pattern\|row` | `pattern`（既定）はパターンごとに回数を数える。`row` は行ごとに数え、同じパターンの行の回数を合算する |
 | `--typo-snapshot-build <jsonl>` | 空のストアの評価に加え、typo ケースごとに、正解の表層を書く仮説の語のパターンをスナップショットに書き出す |
 | `--typo-min-count <N>` / `--typo-min-confidence-ranking <X>` / `--typo-min-confidence-top <X>` | 計測のために `docs/typo-correction-learning-spec.md` §12.11 の閾値を上書きする。`0 < ranking < top <= 1` を求める。`config.typo_guards` に記録（§14.1 互換キー） |
+| `--typo-hyp-nll off\|typed\|hypothesis` | 打ち間違えの仮説の語を Zenzai の NLL で並べ替える（`docs/neural-reranker-nll-spec.md` §B13）。`typed` は打った読みのプロンプト、`hypothesis` は仮説ごとの読みのプロンプトで採点する。既定の `off` は `typo_score` の順のまま置く（製品の Host は `QueryCandidates` で `typed`・N 3・予算 30 ms の並べ替えをする）。`--eval`、`--model`、`--typo-mode rank` か `aggressive` が要る。`config.typo_hyp_nll` に記録（§14.1 互換キー）。結果に診断（下記）を足す |
+| `--typo-hyp-nll-top-n <N>` / `--typo-hyp-nll-budget-ms <MS>` | 並べ替える語の数（1〜16、既定 3）と予算（5〜60 ms、既定 30）。`--typo-hyp-nll` が要る |
 
 **typo 評価のモード指定（マイルストーン別運用）**: §6.2 の typo 補正指標は
 補正が有効なモードでのみ意味を持つ。ただし**補正有効モード `suggest` /
@@ -486,6 +488,26 @@ warm-up を過ぎたパターンによる補正、拒否の減点、複数の行
   読みの仮説の語のどれかが学習したパターンを持ったケースの数である。これが 0 のときは、スナップショットが今の補正と
   合わず、空のストアと同じ値を学習済みの値として出すことになるので、エラーで止める。
 
+**仮説の語の NLL による並べ替えの診断**: `--typo-hyp-nll` を付けた実行は、出力の最上位に `typo_hyp_nll` を足す。
+baseline とは比べない。対象は `typo_type` を持つケースで、最後の照会の結果を数える。
+
+- `n`: 仮説の語ができたケースの数
+- `reasons`: `docs/observability-spec.md` §7.2 の `typo_hyp_nll` の `reason` ごとのケースの数
+- `latency_p50_ms` / `latency_p95_ms`: 並べ替えにかかった時間
+- `intended`: 意図した読みの語の位置の内訳
+  - `none`: その語が無い
+  - `shown`: 既に候補に出ている
+  - `lead`: aggressive の第一候補になった
+  - `ineligible`: 並べ替えの対象になれない
+  - `eligible_top3` / `eligible_top5` / `eligible_top8` / `eligible_any`: 対象になれる語の中で、`typo_score` の順で何位以内か
+- `applied_intended`: 並べ替えた要求のうち、意図した読みの語が対象に入ったケースの内訳
+  - `n`: そのケースの数
+  - `first_before` / `first_after`: 並べ替えの前と後に、その語が先頭にあったケースの数
+  - `rank_up` / `rank_down`: 順位が上がったケースと下がったケースの数
+
+per-case には、`typo_hyp_nll` として、`reason`、`latency_ms`、対象になれる語の中での順位 `intended_eligible_rank`、
+対象の中での前と後の順位 `intended_target_rank_before` / `intended_target_rank_after` を足す。順位は 1 から数え、無いときは 0 とする。
+
 ## 8. 出力 JSON 形式
 
 ```json
@@ -509,6 +531,7 @@ warm-up を過ぎたパターンによる補正、拒否の減点、複数の行
     "learning_state": "empty",
     "typo_learning": "none",
     "typo_guards": "default",
+    "typo_hyp_nll": "off",
     "dictionary_bundle_sha256": "none",
     "lattice": "off",
     "nll": "off",
@@ -899,6 +922,8 @@ baseline 採取・比較時に以下の**決定的入力（互換キー）**を�
 - `typo_guards`（§7 の `--typo-min-*` で上書きした `typo_min_count` と 2 つの confidence の閾値。閾値は同じ double に
   読み戻せる最短の表記で書く。上書きしないときは `default`。上書きを指定したときは、値が既定と同じでも `default` に
   しない。このキーを持たない結果は `default` として扱う）
+- `typo_hyp_nll`（`off`、または `<typed|hypothesis>;n=<N>;budget=<ms>`。§7 の `--typo-hyp-nll` と、その N と予算。
+  並べ替えは候補の順と所要時間を変えるので互換キーに入れる。このキーを持たない結果は `off` として扱う）
 - `dictionary_bundle_sha256`（`--dict-dir` で読んだ同梱辞書の内容ハッシュ。読まないときは `none`。
   `.azdic` のファイル名をバイト昇順に並べ、`ファイル名(UTF-8) + 0x00 + ファイル生バイト列` を連結した全体の
   SHA-256 とする。lattice_core の補正項（`docs/lattice-conversion-spec.md` §5.2）も含むので、校正し直すと
@@ -955,7 +980,7 @@ baseline 採取・比較時に以下の**決定的入力（互換キー）**を�
 - baseline は §14.1 の**互換キー**（`model_sha256` / `backend` / `decode` /
   `beam_width` / `n_best` / `max_new_tokens` / `prompt_template_version` /
   `thread_count` / `batch_size` / `typo_correction_mode` / `learning_state` / `typo_learning` / `typo_guards` /
-  `dictionary_bundle_sha256` / `lattice` / `lattice_with_model` / `nll` / `nll_breaker` / `first_clause_probe` / `eval_source` / `profile_sha256` /
+  `typo_hyp_nll` / `dictionary_bundle_sha256` / `lattice` / `lattice_with_model` / `nll` / `nll_breaker` / `first_clause_probe` / `eval_source` / `profile_sha256` /
   `category_filter` / `eval_dataset_sha256` / `version`）の組ごとに固定する。
   **diff_vs_baseline は互換キーが一致するときのみ有効**で、`build_id` 差
   （=通常の commit 差）では無効化しない。よって `main` の直前の成功 run の結果（§10）に

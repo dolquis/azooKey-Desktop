@@ -711,6 +711,7 @@ Zenzai の 1 pass、Heavy は既定の beam 幅の Zenzai と、その上に重�
 | 推論スレッド数（`inferenceThreads` が 0 のとき） | 8 | 2 | 電源の状態が不明なら 4。いずれも論理コア数を上限とする。電源の変化で設定し直し、ロード済みのモデルにも次の変換から効く（`llama_set_n_threads`。走っている変換の終わりを待って切り替える） |
 | Zenzai の beam 幅（候補ウィンドウ、`live = false`） | 既定の beam 幅（`docs/zenzai-inference-spec.md` §6.2） | 1（Fast レーン） | 電源の変化で設定し直し、次の変換から効く。モデルの候補は 1 件になり、辞書・user_dict の候補と、モデルが無いときの fallback converter の候補上限は変えない（モデルの劣化で Zenzai が内部から呼ぶ fallback には、上限 1 の文脈がそのまま渡る。`docs/zenzai-inference-spec.md` §7.1）。変換のハード予算（`docs/zenzai-inference-spec.md` §8.2）は変えない |
 | NLL rerank（Heavy レーン） | 設定 `nll.enabled` に従う | 無効（Fast レーンのみ） | 電源の変化で設定し直し、次の変換から効く |
+| 打ち間違えの仮説の語の NLL による並べ替え（Heavy レーン） | 有効（`docs/neural-reranker-nll-spec.md` §B13） | 無効（Fast レーンのみ） | 電源の変化で設定し直し、次の変換から効く。並べ替えず `typo_score` の順で置く |
 | ライブ変換重い推論 | 無効（Fast レーンのみ） | 無効（Fast レーンのみ） | ライブ変換は電源によらず `live = true` の Zenzai 1-pass で行い、NLL rerank などの Heavy の pass は走らせない。モデルが無いときは fallback converter（`docs/zenzai-inference-spec.md` §7.1） |
 | 予測頻度 | 入力ごと | 200ms デバウンス | TIP 側の挙動で、Host は扱わない |
 | Post-Commit Lint | 有効 | 無効 | Host は扱わない |

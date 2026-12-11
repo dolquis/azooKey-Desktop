@@ -1493,6 +1493,15 @@ void InferenceEngine::SetNllRerankForTests(NllRerankForTests hook) {
   nll_rerank_for_tests_ = std::move(hook);
 }
 
+void InferenceEngine::SetTypoHypothesisNllObserverForBench(
+    std::function<void(const TypoHypothesisNllObservation&)> observer) {
+  typo_hypothesis_nll_observer_ = std::move(observer);
+}
+
+void InferenceEngine::SetTypoHypothesisNllForTests(TypoHypothesisNllForTests hook) {
+  typo_hypothesis_nll_for_tests_ = std::move(hook);
+}
+
 void InferenceEngine::SetTinyRerankerFeatureObserverForTests(
     TinyRerankerFeatureObserverForTests hook) {
   std::lock_guard<std::mutex> lock(state_mutex_);
@@ -2883,9 +2892,137 @@ InferenceEngine::CandidatesResult InferenceEngine::QueryCandidatesExImpl(
         // A code profile's frame must follow a candidate that survives the final filters.
         if (suggestions_only && !words.empty())
           DropUnusableConversionCandidates(result, requested_kana, mixed->english_ranges);
-        frame_head = PlaceTypoHypothesisWords(result, std::move(words), typo_mode, top1_strength,
-                                              guards, config.typo_max_reading_hypotheses,
-                                              suggestions_only, &placed_lead);
+        // neural-reranker-nll-spec section B13: NLL reorders the best typo_score words, after the
+        // lead is chosen and before the frame is placed and its first reading converted again.
+        // Off (HYP_NLL_ENABLED, or a request that did not opt in) it does nothing, unless the
+        // bench observes. Neither the readings nor the surfaces are logged.
+        const auto& hyp_nll = config.typo_hypothesis_nll;
+        // copilot-pc-backend-spec section 6.2: the Fast lane runs no pass over Zenzai's one.
+        const bool hyp_nll_on = hyp_nll.enabled && mixed && mixed->typo_hypothesis_nll &&
+                                config.inference_lane != InferenceLane::Fast;
+        std::optional<std::vector<size_t>> hyp_nll_order;
+        if (!words.empty() && (hyp_nll_on || typo_hypothesis_nll_observer_)) {
+          const auto plan = PlanTypoHypothesisNll(
+              result, words, typo_mode, top1_strength, guards, config.typo_max_reading_hypotheses,
+              suggestions_only, std::clamp<uint32_t>(hyp_nll.top_n, 1, 16));
+          TypoHypothesisNllObservation observed;
+          if (!hyp_nll_on) observed.reason = "disabled";
+          const auto hyp_nll_start = std::chrono::steady_clock::now();
+          std::vector<double> hyp_nll_scores;
+          if (hyp_nll_on && nll_secure) {
+            // Section B10 and DEV-2227: as NLL rerank, never under a secure request or Host.
+            observed.reason = "secure_mode";
+          } else if (hyp_nll_on && plan.targets.size() < 2) {
+            observed.reason = "no_target";
+          } else if (hyp_nll_on) {
+            auto deadline = hyp_nll_start + std::chrono::milliseconds(
+                                                std::clamp<int32_t>(hyp_nll.budget_ms, 5, 60));
+            if (request_deadline) deadline = (std::min)(deadline, *request_deadline);
+            const auto expired = [&] { return std::chrono::steady_clock::now() >= deadline; };
+            std::vector<std::string> surfaces;
+            for (const auto index : plan.targets)
+              surfaces.push_back(words[index].candidate.surface);
+            // Section B8 model_not_loaded: the request was not converted by a loaded Zenzai.
+            // Whether Zenzai converted it is known without the lock; whether it is still loaded is
+            // not.
+            const bool zenzai_converted = typo_hypothesis_nll_for_tests_ ||
+                                          (using_model_converter && !model_fell_back && nll_zenzai);
+            std::optional<std::lock_guard<std::mutex>> hyp_nll_lock;
+            if (zenzai_converted) hyp_nll_lock.emplace(converter_call_mutex_);
+            if (!zenzai_converted ||
+                (!typo_hypothesis_nll_for_tests_ && !nll_zenzai->runtime_loaded())) {
+              observed.reason = "model_not_loaded";
+            } else if (expired()) {
+              // Waiting for the converter spent the budget: nothing is scored.
+              observed.reason = "budget_exceeded";
+            } else {
+              const auto score = [&](const std::string& reading,
+                                     std::span<const std::string> scored) {
+                const auto context =
+                    BuildContext(reading, limited_context, cancel, deadline,
+                                 effective_max_candidates, false, instruction_profile);
+                return typo_hypothesis_nll_for_tests_
+                           ? typo_hypothesis_nll_for_tests_(reading, scored, context)
+                           : nll_zenzai->EvaluateNllForValidation(reading, scored, context);
+              };
+              try {
+                if (hyp_nll.prompt == TypoHypothesisNllPrompt::TypedReading) {
+                  hyp_nll_scores = score(kana, surfaces).scores;
+                } else {
+                  for (size_t i = 0; i < surfaces.size(); ++i) {
+                    const auto scores =
+                        score(words[plan.targets[i]].candidate.reading, {&surfaces[i], 1}).scores;
+                    if (scores.size() != 1) throw std::runtime_error("hypothesis nll count");
+                    hyp_nll_scores.push_back(scores.front());
+                  }
+                }
+                if (hyp_nll_scores.size() != surfaces.size())
+                  throw std::runtime_error("hypothesis nll count");
+                // Section B7: all or nothing, the scoring included.
+                if (expired()) observed.reason = "budget_exceeded";
+              } catch (...) {
+                observed.reason = expired() ? "budget_exceeded" : "infer_error";
+              }
+            }
+          }
+          if (hyp_nll_on && observed.reason.empty() && !canceled()) {
+            if (auto reordered = ReorderTypoHypothesisTargets(plan, hyp_nll_scores)) {
+              hyp_nll_order = TypoHypothesisNllOrder(plan, *reordered);
+              observed.reordered = std::move(*reordered);
+              observed.reason = "applied";
+            } else {
+              observed.reason = "invalid_score";
+            }
+          }
+          observed.latency_ms = std::chrono::duration<double, std::milli>(
+                                    std::chrono::steady_clock::now() - hyp_nll_start)
+                                    .count();
+          // A cancelled request is neither logged nor observed, as NLL rerank's.
+          if (!canceled() && !observed.reason.empty()) {
+            if (hyp_nll_on && runtime_logger_) {
+              uint64_t moved = 0;
+              for (size_t i = 0; i < observed.reordered.size(); ++i)
+                if (observed.reordered[i] != plan.targets[i]) ++moved;
+              const auto targets = static_cast<uint64_t>(plan.targets.size());
+              if (telemetry) {
+                runtime_logger_->Log(logging::RuntimeLogLevel::Info, "typo_hyp_nll",
+                                     {{"request_id", telemetry->request_id},
+                                      {"reason", logging::RuntimeLogSafeText(observed.reason)},
+                                      {"targets", targets},
+                                      {"reordered", moved},
+                                      {"latency_ms", observed.latency_ms}});
+              } else {
+                runtime_logger_->Log(logging::RuntimeLogLevel::Info, "typo_hyp_nll",
+                                     {{"reason", logging::RuntimeLogSafeText(observed.reason)},
+                                      {"targets", targets},
+                                      {"reordered", moved},
+                                      {"latency_ms", observed.latency_ms}});
+              }
+            }
+            if (typo_hypothesis_nll_observer_) {
+              // `reordered` as positions of `words`, which follow the typo_score order.
+              std::vector<size_t> position(words.size());
+              for (size_t i = 0; i < plan.order.size(); ++i) position[plan.order[i]] = i;
+              const auto has = [](const std::vector<size_t>& list, size_t index) {
+                return std::find(list.begin(), list.end(), index) != list.end();
+              };
+              for (const auto index : plan.order) {
+                const auto& surface = words[index].candidate.surface;
+                observed.words.push_back(
+                    {words[index].candidate.reading,
+                     std::any_of(result.begin(), result.end(),
+                                 [&](const core::Candidate& c) { return c.surface == surface; }),
+                     plan.lead == index, has(plan.eligible, index), has(plan.targets, index)});
+              }
+              for (auto& index : observed.reordered) index = position[index];
+              typo_hypothesis_nll_observer_(observed);
+            }
+          }
+        }
+        frame_head =
+            PlaceTypoHypothesisWords(result, std::move(words), typo_mode, top1_strength, guards,
+                                     config.typo_max_reading_hypotheses, suggestions_only,
+                                     &placed_lead, hyp_nll_order ? &*hyp_nll_order : nullptr);
         if (placed_lead) {
           for (auto& word : out.typo_words)
             word.first =

@@ -105,6 +105,10 @@ struct MixedConversionOptions {
   bool nll_privacy_secure{};
   // M48 code profile keeps M55 hypothesis words in the labelled suggestion frame.
   bool typo_hypotheses_suggestions_only{};
+  // docs/neural-reranker-nll-spec.md section B13: a QueryCandidates request whose hypothesis words
+  // NLL may reorder, when EngineConfig::typo_hypothesis_nll is enabled. A QueryBatchConversion
+  // chunk leaves it false and keeps the typo_score order.
+  bool typo_hypothesis_nll{};
 };
 
 struct InferenceTelemetry {
@@ -161,6 +165,40 @@ struct LatticeConfig {
   bool with_model{false};
   size_t with_model_paths{4};
   LatticeModelBand with_model_band{LatticeModelBand::BelowModelBest};
+};
+
+// docs/typo-correction-learning-spec.md section 12.16 HYP_NLL_ENABLED, HYP_NLL_TOP_N and
+// HYP_NLL_BUDGET_MS (docs/neural-reranker-nll-spec.md section B13), as measured by DEV-2308.
+inline constexpr bool kHypNllEnabled = true;
+inline constexpr uint32_t kHypNllTopN = 3;
+inline constexpr int32_t kHypNllBudgetMs = 30;
+// Section B13's two formulations: every word under the typed reading's prompt, which shares the
+// conversion's prefix, or each word under its own hypothesis's reading.
+enum class TypoHypothesisNllPrompt { TypedReading, HypothesisReading };
+struct TypoHypothesisNllConfig {
+  bool enabled{kHypNllEnabled};
+  uint32_t top_n{kHypNllTopN};         // clamped to 1..16
+  int32_t budget_ms{kHypNllBudgetMs};  // clamped to 5..60
+  TypoHypothesisNllPrompt prompt{TypoHypothesisNllPrompt::TypedReading};
+};
+
+// azookey_bench only (section B13): what the ordering did on a request. The readings stay in the
+// process; nothing logs them.
+struct TypoHypothesisNllObservation {
+  // As the typo_hyp_nll log event's, or "disabled" when the ordering was off for the request.
+  std::string reason;
+  double latency_ms{};
+  struct Word {
+    std::string reading;
+    bool shown{};     // its surface is a candidate of the conversion already
+    bool lead{};      // the aggressive lead
+    bool eligible{};  // TypoHypothesisNllPlan::eligible
+    bool target{};
+  };
+  // The hypothesis words in typo_score order.
+  std::vector<Word> words;
+  // Indices of `words`: the targets in the order NLL put them, empty unless reason is applied.
+  std::vector<size_t> reordered;
 };
 
 // M25 power-saving lanes (docs/copilot-pc-backend-spec.md section 6.2). Fast: one Zenzai pass with
@@ -220,6 +258,9 @@ struct EngineConfig {
   // this many code points and raw_keys of at most this many keys. Not settings keys.
   uint32_t typo_hypothesis_max_reading{10};
   uint32_t typo_hypothesis_max_keys{20};
+  // Section 12.16 HYP_NLL_* (docs/neural-reranker-nll-spec.md section B13): the hypothesis words'
+  // NLL ordering. Internal values, not settings keys, and apart from nll.enabled.
+  TypoHypothesisNllConfig typo_hypothesis_nll;
   // M36 mining and trending; docs/auto-word-registration-spec.md section 8.
   bool auto_word_mining_enabled{true};
   bool auto_word_trending_enabled{false};
@@ -514,6 +555,17 @@ class InferenceEngine {
   // Test-only: takes the place of the model's NLL rerank (ZenzaiModelConverter::RerankNll) on a
   // request it would score, with the merged candidates. Set it before any query.
   void SetNllRerankForTests(NllRerankForTests hook);
+  // azookey_bench only (neural-reranker-nll-spec section B13): called on every request that made
+  // hypothesis words for rank or aggressive, whether the NLL ordering was on or not. It must not
+  // call back into the engine. Set it before any query.
+  void SetTypoHypothesisNllObserverForBench(
+      std::function<void(const TypoHypothesisNllObservation&)> observer);
+  using TypoHypothesisNllForTests =
+      std::function<NllEvaluation(const std::string& reading, std::span<const std::string> surfaces,
+                                  const core::ConversionContext& context)>;
+  // Test-only: takes the place of the model's scoring of the hypothesis words (section B13), and
+  // of the check that the model converted the request. Set it before any query.
+  void SetTypoHypothesisNllForTests(TypoHypothesisNllForTests hook);
   using TinyRerankerFeatureObserverForTests =
       std::function<void(std::span<const core::Candidate>, std::span<const std::array<float, 12>>)>;
   // Test-only: runs under state_mutex_ just before applying the learned ranking. The views are
@@ -1076,6 +1128,8 @@ class InferenceEngine {
   std::function<void(std::chrono::milliseconds)> before_learning_save_for_tests_;
   std::function<void(const core::ConversionContext&)> nll_context_observer_for_tests_;
   NllRerankForTests nll_rerank_for_tests_;
+  std::function<void(const TypoHypothesisNllObservation&)> typo_hypothesis_nll_observer_;
+  TypoHypothesisNllForTests typo_hypothesis_nll_for_tests_;
   TinyRerankerFeatureObserverForTests tiny_reranker_feature_observer_for_tests_;
   // Nanoseconds, set by the constructor; read by every query that falls back from the model.
   std::atomic<int64_t> lattice_fallback_budget_ns_{0};

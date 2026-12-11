@@ -1531,9 +1531,9 @@ M48 §6 の `promptPrefixByApp` と同じ段階的廃止ポリシー。
 | `D_FULL`（§12.5/§12.10） | 1.4 | `D_FULL > 0`。頻度が最大の Sudachi の語の辞書スコア（頻度 + 層の優先度 + 完全一致の加点 + カテゴリの補正 − 1。カテゴリの補正が 1 の語で 1.0 + 0.30 + 0.10 + 1 − 1）に合わせ、その語で `dict_best` と `s1_strength` が 1 になる | top5 accuracy（rank）、overcorrection 率（aggressive） |
 | `personal_cost_reduction`（§12.4.1） | 0.5 | `0 <= personal_cost_reduction <= 1` | top5 accuracy（rank） |
 | `HYP_MAX_READING` / `HYP_MAX_KEYS`（§12.4） | 10 / 20 | `HYP_MAX_READING > LEN_MIN`。読みがこのコードポイント数を、または `raw_keys` がこのキー数を超えると、`rank` / `aggressive` でも仮説を作らず v1 の読みの組だけを引く。設定キーではない | 候補表示の p95 と top5 accuracy（rank） |
-| `HYP_NLL_ENABLED`（§12.7、`docs/neural-reranker-nll-spec.md` §B13） | 無効 | 設定キーではなく、`reranker.nllRerankEnabled` に連動させない。計測で目標に届いたときだけ有効にする | top5 accuracy（rank）、FP 率（rank）、overcorrection 率（aggressive）、候補表示の p95 |
-| `HYP_NLL_TOP_N`（同） | 8（提案） | `1 <= HYP_NLL_TOP_N <= 16`（`nllTopK` と同じ範囲）。既定の `maxReadingHypotheses` より大きくとる | top5 accuracy（rank）、候補表示の p95 |
-| `HYP_NLL_BUDGET_MS`（同） | 30（提案） | 5〜60（`nllBudgetMs` と同じ範囲）。超えたら全か無かで `typo_score` の順に戻す | 候補表示の p95 |
+| `HYP_NLL_ENABLED`（§12.7、`docs/neural-reranker-nll-spec.md` §B13） | 有効 | 設定キーではなく、`reranker.nllRerankEnabled` に連動させない。DEV-2308 の計測で目標に届いたので有効にした | top5 accuracy（rank）、FP 率（rank）、overcorrection 率（aggressive）、候補表示の p95 |
+| `HYP_NLL_TOP_N`（同） | 3 | `1 <= HYP_NLL_TOP_N <= 16`（`nllTopK` と同じ範囲）。評価と同じデータで選んだ値で、目標に対する余裕は 1 件分（同 §B13） | top5 accuracy（rank）、候補表示の p95 |
+| `HYP_NLL_BUDGET_MS`（同） | 30 | 5〜60（`nllBudgetMs` と同じ範囲）。超えたら全か無かで `typo_score` の順に戻す。breaker は持たない | 候補表示の p95 |
 
 - **受け入れ判定に用いる指標**: `typo_correction_top5_accuracy`（rank）/
   `typo_false_positive_rate`（rank）/ `typo_overcorrection_rate`（aggressive）。
@@ -1570,8 +1570,8 @@ M48 §6 の `promptPrefixByApp` と同じ段階的廃止ポリシー。
   入力では作らない。文節単位の仮説（打鍵と読みを文節の区切りで対応付け、文節ごとに仮説と辞書の引き（§12.4.4）を行う形）は
   持たず、上限も引き上げない。上限の近くでは仮説の生成と最大 256 回の辞書の引きが候補表示の遅延を延ばし、その間、変換の
   状態のロックを持つためである。また、上限を超える長さでは `FuzzyMatch` の 256 件から意図した読みが漏れやすくなる（§12.4.6）。
-  Zenzai の NLL による並べ替え（`docs/neural-reranker-nll-spec.md` §B13）と、学習済みのストアでの評価の結果が出て、上限を
-  超える長さの行を M52 の評価データに足し、長い入力での効果を測れるようになったときに見直す。
+  上限を超える長さの行を M52 の評価データに足し、長い入力での効果を測れるようになったときに見直す。Zenzai の NLL による
+  並べ替え（`docs/neural-reranker-nll-spec.md` §B13）の計測も、上限の内の入力だけで採った。
 - `rank` / `aggressive` では、v2 枠（§12.7）を置いたあと、枠の先頭の語の読みを 1 回だけ変換し直し、その第一候補を
   枠の先頭に足す。足すのは、その候補がまだ候補に無く（枠の先頭の語そのものを含む）、かなだけで書かれていないときだけとする。
   足した候補は先頭の語と同じ「もしかして: <読み>」の表示を持ち、枠は `maxReadingHypotheses` 語に保つ（あふれた
@@ -1582,7 +1582,7 @@ M48 §6 の `promptPrefixByApp` と同じ段階的廃止ポリシー。
 - M55 の受け入れでは `typo_correction_top5_accuracy` の目標を 40% とする（roadmap M55）。M55 は合格基準 v1
   （`conversion-quality-benchmark-spec.md` §9）の 85% の例外で、85% は M53〜M57 完了時点の目標として残す。学習済みストアでの評価
   （DEV-2233、上の箇条）では学習による伸びが最大 2 ポイント（採用だけのストア。拒否が勝つストアでは下がる）だったので、残りは Zenzai の NLL による読みの仮説の順位付け
-  （DEV-2308）で扱う。`aggressive` の clean の押し出しは DEV-2406 で扱う。
+  （DEV-2308、`docs/neural-reranker-nll-spec.md` §B13。既定で有効）で扱う。`aggressive` の clean の押し出しは DEV-2406 で扱う。
 - 変換し直しは第一候補だけを読むので、Zenzai には 1 候補（単一の beam）を求め、元の変換と同じ instruction profile を
   渡す。時間予算の打ち切りで beam が途中で切れたとき（`unfinished`）も失敗として扱う。受け入れ構成
   （`conversion-quality-benchmark-spec.md` §7）の `rank` での DEV-2234 の採取（2 回）では、変換し直しの 1 回分が遅延に

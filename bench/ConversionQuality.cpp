@@ -57,6 +57,8 @@ struct EvaluatedCase {
   // The last query's hypothesis words, and whether one holds a pattern of the learned store.
   std::vector<TypoWordObservation> typo_words;
   bool typo_store_hit{false};
+  // The last query's, with --typo-hyp-nll.
+  std::optional<TypoHypothesisNllDiagnostic> typo_hyp_nll;
   double latency_ms{0.0};
 };
 
@@ -286,6 +288,41 @@ j::Array CandidateSurfaces(const std::vector<core::Candidate>& candidates) {
   return values;
 }
 
+// DEV-2308 (neural-reranker-nll-spec section B13): where the intended reading's word stands among
+// a typo case's hypothesis words. Ranks are 1-based, 0 when it is not there.
+struct IntendedHypothesis {
+  bool found{false};
+  bool shown{false};
+  bool lead{false};
+  size_t eligible_rank{0};
+  // Among the targets, in typo_score order and as NLL put them (applied only).
+  size_t target_rank_before{0};
+  size_t target_rank_after{0};
+};
+
+IntendedHypothesis LocateIntendedHypothesis(const TypoHypothesisNllDiagnostic& diagnostic,
+                                            const std::string& intended_reading) {
+  IntendedHypothesis located;
+  size_t eligible = 0;
+  size_t targets = 0;
+  for (size_t i = 0; i < diagnostic.words.size(); ++i) {
+    const auto& word = diagnostic.words[i];
+    eligible += word.eligible ? 1 : 0;
+    targets += word.target ? 1 : 0;
+    if (word.reading != intended_reading) continue;
+    located.found = true;
+    located.shown = word.shown;
+    located.lead = word.lead;
+    if (word.eligible) located.eligible_rank = eligible;
+    if (word.target) located.target_rank_before = targets;
+    const auto at = std::find(diagnostic.reordered.begin(), diagnostic.reordered.end(), i);
+    if (at != diagnostic.reordered.end())
+      located.target_rank_after = static_cast<size_t>(at - diagnostic.reordered.begin()) + 1;
+    break;
+  }
+  return located;
+}
+
 j::Object SerializePerCase(const EvaluatedCase& result,
                            const ConversionQualityOptions* options = nullptr) {
   j::Object output;
@@ -307,6 +344,21 @@ j::Object SerializePerCase(const EvaluatedCase& result,
     output.emplace("typo_corrected", j::Value(result.typo_corrected));
     output.emplace("typo_type", result.source.typo_type ? j::Value(*result.source.typo_type)
                                                         : j::Value(j::Null{}));
+    // DEV-2308: only with --typo-hyp-nll, so other per-case files stay as they were.
+    if (result.typo_hyp_nll) {
+      const auto located =
+          LocateIntendedHypothesis(*result.typo_hyp_nll, result.source.intended_reading);
+      j::Object hyp_nll;
+      hyp_nll.emplace("intended_eligible_rank",
+                      j::Value(static_cast<uint64_t>(located.eligible_rank)));
+      hyp_nll.emplace("intended_target_rank_after",
+                      j::Value(static_cast<uint64_t>(located.target_rank_after)));
+      hyp_nll.emplace("intended_target_rank_before",
+                      j::Value(static_cast<uint64_t>(located.target_rank_before)));
+      hyp_nll.emplace("latency_ms", j::Value(result.typo_hyp_nll->latency_ms));
+      hyp_nll.emplace("reason", j::Value(result.typo_hyp_nll->reason));
+      output.emplace("typo_hyp_nll", j::Value(std::move(hyp_nll)));
+    }
     if (options && options->typo_snapshot) {
       // Section 8.1: only with a learned store, so an empty-store per-case file stays as it was.
       output.emplace("typo_store_hit", j::Value(result.typo_store_hit));
@@ -520,6 +572,7 @@ std::vector<std::string> IncompatibleBaselineKeys(const j::Value& baseline,
       "eval_dataset_sha256",
       "typo_guards",
       "typo_learning",
+      "typo_hyp_nll",
   };
   // Keys added after results were first kept: a result without one took the value below
   // (spec section 14.1). Every other key must be present on both sides.
@@ -536,6 +589,7 @@ std::vector<std::string> IncompatibleBaselineKeys(const j::Value& baseline,
     if (key == "profile_sha256") return j::Value("none");
     if (key == "typo_guards") return j::Value("default");
     if (key == "typo_learning") return j::Value("none");
+    if (key == "typo_hyp_nll") return j::Value("off");
     return std::nullopt;
   };
   for (const auto* key : compatible_keys) {
@@ -648,6 +702,7 @@ EvaluatedCase EvaluateCase(EvaluationCase item, const ConversionQualityOptions& 
                           (!result.candidates.empty() &&
                            result.candidates.front().debug_info == kTypoCorrectionDebugInfo);
   result.typo_words = std::move(last.typo_words);
+  result.typo_hyp_nll = std::move(last.typo_hyp_nll);
   result.typo_store_hit =
       options.typo_snapshot &&
       std::any_of(result.typo_words.begin(), result.typo_words.end(), [&](const auto& word) {
@@ -700,6 +755,70 @@ j::Object SerializeSubsets(const Aggregate& katakana) {
   return subsets_json;
 }
 
+// The typo cases' diagnostic block of a --typo-hyp-nll run. Not compared with a baseline.
+j::Object SerializeTypoHypothesisNll(const std::vector<EvaluatedCase>& evaluated) {
+  uint64_t n = 0;
+  std::map<std::string, uint64_t> reasons;
+  std::vector<double> latencies;
+  uint64_t none = 0, shown = 0, lead = 0, ineligible = 0;
+  std::array<uint64_t, 4> eligible_within{};  // 3, 5, 8, any
+  uint64_t moved_cases = 0, first_before = 0, first_after = 0, rank_up = 0, rank_down = 0;
+  for (const auto& result : evaluated) {
+    if (!result.source.typo_type || !result.typo_hyp_nll) continue;
+    const auto& diagnostic = *result.typo_hyp_nll;
+    ++n;
+    ++reasons[diagnostic.reason];
+    if (diagnostic.reason != "disabled") latencies.push_back(diagnostic.latency_ms);
+    const auto located = LocateIntendedHypothesis(diagnostic, result.source.intended_reading);
+    if (!located.found) {
+      ++none;
+    } else if (located.shown) {
+      ++shown;
+    } else if (located.lead) {
+      ++lead;
+    } else if (located.eligible_rank == 0) {
+      ++ineligible;
+    } else {
+      const std::array<size_t, 3> limits = {3, 5, 8};
+      for (size_t i = 0; i < limits.size(); ++i)
+        eligible_within[i] += located.eligible_rank <= limits[i] ? 1 : 0;
+      ++eligible_within[3];
+    }
+    if (located.target_rank_after != 0) {
+      ++moved_cases;
+      first_before += located.target_rank_before == 1 ? 1 : 0;
+      first_after += located.target_rank_after == 1 ? 1 : 0;
+      rank_up += located.target_rank_after < located.target_rank_before ? 1 : 0;
+      rank_down += located.target_rank_after > located.target_rank_before ? 1 : 0;
+    }
+  }
+  j::Object reasons_json;
+  for (const auto& [reason, count] : reasons) reasons_json.emplace(reason, j::Value(count));
+  j::Object intended;
+  intended.emplace("eligible_any", j::Value(eligible_within[3]));
+  intended.emplace("eligible_top3", j::Value(eligible_within[0]));
+  intended.emplace("eligible_top5", j::Value(eligible_within[1]));
+  intended.emplace("eligible_top8", j::Value(eligible_within[2]));
+  intended.emplace("ineligible", j::Value(ineligible));
+  intended.emplace("lead", j::Value(lead));
+  intended.emplace("none", j::Value(none));
+  intended.emplace("shown", j::Value(shown));
+  j::Object applied;
+  applied.emplace("first_after", j::Value(first_after));
+  applied.emplace("first_before", j::Value(first_before));
+  applied.emplace("n", j::Value(moved_cases));
+  applied.emplace("rank_down", j::Value(rank_down));
+  applied.emplace("rank_up", j::Value(rank_up));
+  j::Object output;
+  output.emplace("applied_intended", j::Value(std::move(applied)));
+  output.emplace("intended", j::Value(std::move(intended)));
+  output.emplace("latency_p50_ms", j::Value(Percentile(latencies, 0.50)));
+  output.emplace("latency_p95_ms", j::Value(Percentile(latencies, 0.95)));
+  output.emplace("n", j::Value(n));
+  output.emplace("reasons", j::Value(std::move(reasons_json)));
+  return output;
+}
+
 // The section 6.2 typo accuracies of the typo cases in `typo` (spec section 8, learned store).
 j::Object SerializeTypoSubset(const Aggregate& typo) {
   j::Object output;
@@ -739,6 +858,7 @@ j::Object BuildConfig(const ConversionQualityOptions& options, std::string_view 
   config.emplace("thread_count", j::Value(options.thread_count));
   config.emplace("typo_correction_mode", j::Value(options.typo_mode));
   config.emplace("typo_guards", j::Value(options.typo_guards));
+  config.emplace("typo_hyp_nll", j::Value(options.typo_hyp_nll));
   config.emplace("typo_learning", j::Value(options.typo_learning));
   return config;
 }
@@ -1028,6 +1148,8 @@ bool RunConversionQualityEvaluation(const ConversionQualityOptions& options,
     root.emplace("config", j::Value(std::move(config)));
     root.emplace("summary", j::Value(std::move(summary_json)));
     root.emplace("timestamp", j::Value(Iso8601Now()));
+    if (options.typo_hyp_nll != "off")
+      root.emplace("typo_hyp_nll", j::Value(SerializeTypoHypothesisNll(evaluated)));
     root.emplace("version", j::Value(1));
     WriteFile(options.output_path, j::Stringify(j::Value(std::move(root))) + "\n");
 

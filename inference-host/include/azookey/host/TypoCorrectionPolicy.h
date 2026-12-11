@@ -95,13 +95,43 @@ struct TypoHypothesisWord {
 // takes the score of the candidate it follows (the lead, that of the one it displaces), so a list
 // in score order stays in score order. Returns the index of the frame's first word (the first
 // placed word that is not the lead), or nullopt when no such word was placed. Without a first
-// candidate the frame starts at the front (after the lead, if any).
+// candidate the frame starts at the front (after the lead, if any). A non-null `order` (indices
+// of `words`, each at most once; others are skipped) takes the place of the typo_score order:
+// docs/neural-reranker-nll-spec.md section B13 passes TypoHypothesisNllOrder's.
 std::optional<size_t> PlaceTypoHypothesisWords(std::vector<core::Candidate>& candidates,
                                                std::vector<TypoHypothesisWord> words,
                                                TypoCorrectionMode mode, double top1_strength,
                                                const TypoGuards& guards, size_t max_words,
                                                bool suggestions_only = false,
-                                               bool* placed_lead = nullptr);
+                                               bool* placed_lead = nullptr,
+                                               const std::vector<size_t>* order = nullptr);
+
+// docs/neural-reranker-nll-spec.md section B13: the words NLL may reorder before
+// PlaceTypoHypothesisWords places them, with the same arguments. All are indices of `words`.
+struct TypoHypothesisNllPlan {
+  // Every word, best typo_score first (PlaceTypoHypothesisWords's own order).
+  std::vector<size_t> order;
+  // The word that leads under aggressive in that order, chosen before any reordering.
+  std::optional<size_t> lead;
+  // The words NLL could reorder, in `order`: not the lead, no surface already in `candidates` or
+  // of an earlier word, and, when no word leads, no word that may lead (so a reordering cannot
+  // make one lead). `targets` are the first `top_n` of them.
+  std::vector<size_t> eligible;
+  std::vector<size_t> targets;
+};
+TypoHypothesisNllPlan PlanTypoHypothesisNll(const std::vector<core::Candidate>& candidates,
+                                            const std::vector<TypoHypothesisWord>& words,
+                                            TypoCorrectionMode mode, double top1_strength,
+                                            const TypoGuards& guards, size_t max_words,
+                                            bool suggestions_only, size_t top_n);
+// `targets` reordered by their NLL per character in `nll` (one per target, lower first, a
+// non-finite one after every finite one, ties in plan order); nullopt when none is finite.
+std::optional<std::vector<size_t>> ReorderTypoHypothesisTargets(const TypoHypothesisNllPlan& plan,
+                                                                const std::vector<double>& nll);
+// The order PlaceTypoHypothesisWords takes: the lead, `reordered` (the targets), then the other
+// words in typo_score order.
+std::vector<size_t> TypoHypothesisNllOrder(const TypoHypothesisNllPlan& plan,
+                                           const std::vector<size_t>& reordered);
 
 // The section 12.12.1 observed_pattern and intended_pattern of a hypothesis's edits; nullopt when
 // learning::AbstractTypoEdits refuses them.

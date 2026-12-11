@@ -24,7 +24,7 @@ def result():
         "n_best": 5, "max_new_tokens": 0, "prompt_template_version": 0,
         "thread_count": 1, "batch_size": 1, "typo_correction_mode": "off",
         "learning_state": "empty", "typo_learning": "none", "typo_guards": "default",
-        "dictionary_bundle_sha256": "none", "lattice": "off",
+        "typo_hyp_nll": "off", "dictionary_bundle_sha256": "none", "lattice": "off",
         "lattice_with_model": "off", "nll": "off", "nll_breaker": "product",
         "first_clause_probe": "off", "eval_source": "bundled", "profile_sha256": "none",
         "category_filter": "all",
@@ -116,6 +116,18 @@ class QualityBenchTests(unittest.TestCase):
                 current["config"][key] = other
                 state, reason, _ = QUALITY.baseline_status(current, self.baseline)
                 self.assertEqual((state, reason), ("incompatible", f"config differs: {key}"))
+
+    def test_result_without_typo_hyp_nll_ran_without_the_hypothesis_ordering(self):
+        # Spec section 14.1: results kept before DEV-2308 ran without the NLL ordering of the
+        # typo hypothesis words.
+        current = result()
+        baseline = copy.deepcopy(current)
+        del baseline["config"]["typo_hyp_nll"]
+        self.write_baseline(baseline)
+        self.assertEqual(QUALITY.baseline_status(current, self.baseline)[0], "compatible")
+        current["config"]["typo_hyp_nll"] = "typed;n=8;budget=30"
+        state, reason, _ = QUALITY.baseline_status(current, self.baseline)
+        self.assertEqual((state, reason), ("incompatible", "config differs: typo_hyp_nll"))
 
     def test_result_without_stage_two_or_probe_keys_takes_their_defaults(self):
         # Spec section 14.1: results kept before DEV-2102 ran without lattice stage 2 and the

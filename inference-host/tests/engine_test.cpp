@@ -4905,6 +4905,114 @@ TEST(TypoCorrectionPolicyTest, PlacementReturnsWhereTheFrameStarts) {
   EXPECT_EQ(place(converted, TypoCorrectionMode::Aggressive, 2, true), std::optional<size_t>(1));
 }
 
+// neural-reranker-nll-spec section B13 (DEV-2308): a given order replaces the typo_score order,
+// and the typo_score order given back (the plan's) places what no order places.
+TEST(TypoCorrectionPolicyTest, PlacementFollowsAGivenOrder) {
+  using azookey::host::TypoCorrectionMode;
+  azookey::host::TypoHypothesisEvidence low;
+  low.reading_similarity = 0.5;
+  auto high = low;
+  high.reading_similarity = 0.9;
+  const std::vector<azookey::host::TypoHypothesisWord> words = {{{"電気", "でんき", 1.0}, low},
+                                                                {{"伝記", "でんき", 1.0}, high},
+                                                                {{"転義", "てんぎ", 1.0}, low}};
+  const std::vector<azookey::core::Candidate> converted = {{"天気", "てんき", 3.0}};
+  const azookey::host::TypoGuards guards;
+  const auto surfaces = [&](const std::vector<size_t>* order, size_t max_words) {
+    auto candidates = converted;
+    azookey::host::PlaceTypoHypothesisWords(candidates, words, TypoCorrectionMode::Rank, 0.0,
+                                            guards, max_words, false, nullptr, order);
+    std::vector<std::string> out;
+    for (const auto& c : candidates) out.push_back(c.surface);
+    return out;
+  };
+  EXPECT_EQ(surfaces(nullptr, 2), (std::vector<std::string>{"天気", "伝記", "電気"}));
+  const auto plan = azookey::host::PlanTypoHypothesisNll(converted, words, TypoCorrectionMode::Rank,
+                                                         0.0, guards, 2, false, 8);
+  EXPECT_EQ(plan.order, (std::vector<size_t>{1, 0, 2}));
+  EXPECT_EQ(surfaces(&plan.order, 2), surfaces(nullptr, 2));
+  const std::vector<size_t> given = {2, 0, 1};
+  EXPECT_EQ(surfaces(&given, 2), (std::vector<std::string>{"天気", "転義", "電気"}));
+  // An index out of range or given twice is skipped.
+  const std::vector<size_t> odd = {7, 2, 2, 1};
+  EXPECT_EQ(surfaces(&odd, 3), (std::vector<std::string>{"天気", "転義", "伝記"}));
+}
+
+// Section B13: the plan keeps the lead of the typo_score order out of the targets, skips shown
+// surfaces and repeats, keeps a word that may lead out when none leads, and cuts at top_n; the
+// reordering puts a lower NLL first and a non-finite one last.
+TEST(TypoCorrectionPolicyTest, TheNllPlanKeepsTheLeadAndCutsAtTopN) {
+  using azookey::host::TypoCorrectionMode;
+  azookey::host::TypoHypothesisEvidence general;
+  general.reading_similarity = 0.5;
+  auto strong = general;
+  strong.confidence = 0.92;
+  strong.reading_similarity = 0.9;
+  strong.pattern = azookey::host::TypoPatternHistory{3, 0};
+  const std::vector<azookey::host::TypoHypothesisWord> words = {
+      {{"電気", "でんき", 1.0}, general},   // 0
+      {{"伝記", "でんき", 1.0}, strong},    // 1: may lead, best typo_score
+      {{"天気", "てんぎ", 1.0}, general},   // 2: shown
+      {{"電気", "てんぎ", 1.0}, general},   // 3: repeats 0's surface
+      {{"転義", "てんぎ", 1.0}, general},   // 4
+      {{"店期", "てんぎ", 1.0}, general}};  // 5
+  const std::vector<azookey::core::Candidate> converted = {{"天気", "てんき", 3.0}};
+  const azookey::host::TypoGuards guards;
+
+  const auto led = azookey::host::PlanTypoHypothesisNll(
+      converted, words, TypoCorrectionMode::Aggressive, 0.0, guards, 3, false, 2);
+  EXPECT_EQ(led.lead, std::optional<size_t>(1));
+  EXPECT_EQ(led.eligible, (std::vector<size_t>{0, 4, 5}));
+  EXPECT_EQ(led.targets, (std::vector<size_t>{0, 4}));
+  const auto reordered =
+      azookey::host::ReorderTypoHypothesisTargets(led, std::vector<double>{2.0, 1.0});
+  ASSERT_TRUE(reordered.has_value());
+  EXPECT_EQ(*reordered, (std::vector<size_t>{4, 0}));
+  EXPECT_EQ(azookey::host::TypoHypothesisNllOrder(led, *reordered),
+            (std::vector<size_t>{1, 4, 0, 2, 3, 5}));
+  // The lead stays first under the reordered order.
+  auto candidates = converted;
+  const auto order = azookey::host::TypoHypothesisNllOrder(led, *reordered);
+  azookey::host::PlaceTypoHypothesisWords(candidates, words, TypoCorrectionMode::Aggressive, 0.0,
+                                          guards, 3, false, nullptr, &order);
+  std::vector<std::string> surfaces;
+  for (const auto& c : candidates) surfaces.push_back(c.surface);
+  EXPECT_EQ(surfaces, (std::vector<std::string>{"伝記", "天気", "転義", "電気"}));
+
+  // Under rank no word leads; a word that may lead is an ordinary target.
+  const auto ranked = azookey::host::PlanTypoHypothesisNll(
+      converted, words, TypoCorrectionMode::Rank, 0.0, guards, 3, false, 8);
+  EXPECT_EQ(ranked.lead, std::nullopt);
+  EXPECT_EQ(ranked.targets, (std::vector<size_t>{1, 0, 4, 5}));
+  // Under aggressive with the frame full before the word that may lead, none leads, and that
+  // word is kept out so a reordering cannot make it lead.
+  auto weak_first = words;
+  weak_first[0].evidence.reading_similarity = 1.0;
+  weak_first[1].evidence.confidence = 0.5;
+  weak_first[1].evidence.reading_similarity = 0.1;
+  weak_first[1].evidence.pattern.reset();
+  weak_first[5].evidence = strong;
+  weak_first[5].evidence.reading_similarity = 0.2;
+  const auto unled = azookey::host::PlanTypoHypothesisNll(
+      converted, weak_first, TypoCorrectionMode::Aggressive, 0.0, guards, 1, false, 8);
+  EXPECT_EQ(unled.lead, std::nullopt);
+  EXPECT_EQ(std::count(unled.targets.begin(), unled.targets.end(), size_t{5}), 0);
+
+  EXPECT_EQ(azookey::host::ReorderTypoHypothesisTargets(
+                led, std::vector<double>{std::numeric_limits<double>::quiet_NaN(), 1.0}),
+            std::optional<std::vector<size_t>>(std::vector<size_t>{4, 0}));
+  EXPECT_EQ(azookey::host::ReorderTypoHypothesisTargets(
+                led, std::vector<double>{std::numeric_limits<double>::infinity(),
+                                         std::numeric_limits<double>::quiet_NaN()}),
+            std::nullopt);
+  EXPECT_EQ(azookey::host::ReorderTypoHypothesisTargets(led, std::vector<double>{1.0}),
+            std::nullopt);
+  // Off and suggest place nothing, so nothing is planned.
+  EXPECT_TRUE(azookey::host::PlanTypoHypothesisNll(converted, words, TypoCorrectionMode::Suggest,
+                                                   0.0, guards, 3, false, 8)
+                  .targets.empty());
+}
+
 TEST(TypoCorrectionPolicyTest, SuggestionsOnlyRequiresAnAnchorAndLabelsEveryWord) {
   const azookey::host::TypoGuards guards;
   azookey::host::TypoHypothesisEvidence strong;
@@ -5351,6 +5459,261 @@ TEST(EngineTypoCorrectionTest, AnAggressiveLeadIsNotReconvertedAndCountsTowardTh
     EXPECT_EQ(result.candidates[2].reading, "てんぎ");
     EXPECT_EQ(result.candidates[2].description, "もしかして: てんぎ");
   }
+}
+
+// neural-reranker-nll-spec section B13 (DEV-2308) on てんき's two hypothesis words. The surfaces
+// the frame holds when it takes one word, and the observation of the request.
+struct HypothesisNllRun {
+  std::vector<std::string> suggested;
+  std::optional<azookey::host::TypoHypothesisNllObservation> observed;
+};
+HypothesisNllRun RunHypothesisNll(const azookey::host::EngineConfig& cfg, bool opt_in,
+                                  azookey::host::InferenceEngine::TypoHypothesisNllForTests hook,
+                                  bool secure = false) {
+  TypoHypothesisEngine f(cfg);
+  HypothesisNllRun run;
+  f.engine->SetTypoHypothesisNllObserverForBench(
+      [&run](const azookey::host::TypoHypothesisNllObservation& observed) {
+        run.observed = observed;
+      });
+  if (hook) f.engine->SetTypoHypothesisNllForTests(std::move(hook));
+  azookey::host::MixedConversionOptions options;
+  options.typo_hypothesis_nll = opt_in;
+  options.nll_privacy_secure = secure;
+  run.suggested = f.Suggested("てんき", &options);
+  return run;
+}
+
+azookey::host::EngineConfig HypothesisNllConfig() {
+  azookey::host::EngineConfig cfg;
+  cfg.typo_correction_mode = "rank";
+  cfg.typo_max_reading_hypotheses = 1;
+  cfg.typo_hypothesis_nll.enabled = true;
+  return cfg;
+}
+
+// Section B13: NLL puts the word it prefers in the one place of the frame, under the typed
+// reading's prompt (one call) or each hypothesis's own (one call per word). Disabled, or on a
+// request that did not opt in (a QueryBatchConversion chunk), the typo_score order stays and
+// nothing is scored.
+TEST(EngineTypoCorrectionTest, TheHypothesisNllOrderPicksTheFramesWord) {
+  auto cfg = HypothesisNllConfig();
+  cfg.typo_hypothesis_nll.enabled = false;
+  const auto off = RunHypothesisNll(cfg, true, nullptr);
+  ASSERT_TRUE(off.observed.has_value());
+  EXPECT_EQ(off.observed->reason, "disabled");
+  ASSERT_EQ(off.observed->words.size(), 2u);
+  for (const auto& word : off.observed->words) {
+    EXPECT_TRUE(word.eligible);
+    EXPECT_TRUE(word.target);
+    EXPECT_FALSE(word.shown);
+    EXPECT_FALSE(word.lead);
+  }
+  ASSERT_EQ(off.suggested.size(), 1u);
+  const std::string first = off.suggested.front();
+  const std::string second = first == "電気" ? "転義" : "電気";
+  const std::string second_reading = second == "電気" ? "でんき" : "てんぎ";
+
+  // The second word of the typo_score order scores lower.
+  std::vector<std::pair<std::string, std::vector<std::string>>> calls;
+  const auto prefer_second = [&](const std::string& reading, std::span<const std::string> surfaces,
+                                 const azookey::core::ConversionContext& context) {
+    EXPECT_TRUE(context.deadline.has_value());
+    EXPECT_FALSE(context.live);
+    calls.emplace_back(reading, std::vector<std::string>(surfaces.begin(), surfaces.end()));
+    azookey::host::NllEvaluation evaluation;
+    for (const auto& surface : surfaces) evaluation.scores.push_back(surface == second ? 1.0 : 5.0);
+    return evaluation;
+  };
+  const auto typed = RunHypothesisNll(HypothesisNllConfig(), true, prefer_second);
+  EXPECT_EQ(typed.suggested, (std::vector<std::string>{second}));
+  ASSERT_TRUE(typed.observed.has_value());
+  EXPECT_EQ(typed.observed->reason, "applied");
+  EXPECT_EQ(typed.observed->reordered, (std::vector<size_t>{1, 0}));
+  ASSERT_EQ(calls.size(), 1u);
+  EXPECT_EQ(calls[0].first, "てんき");
+  EXPECT_EQ(calls[0].second, (std::vector<std::string>{first, second}));
+
+  calls.clear();
+  cfg = HypothesisNllConfig();
+  cfg.typo_hypothesis_nll.prompt = azookey::host::TypoHypothesisNllPrompt::HypothesisReading;
+  const auto own = RunHypothesisNll(cfg, true, prefer_second);
+  EXPECT_EQ(own.suggested, (std::vector<std::string>{second}));
+  ASSERT_EQ(calls.size(), 2u);
+  EXPECT_EQ(calls[1].first, second_reading);
+  EXPECT_EQ(calls[1].second, (std::vector<std::string>{second}));
+
+  // top_n 1 leaves a single target: nothing to reorder, nothing scored.
+  calls.clear();
+  cfg = HypothesisNllConfig();
+  cfg.typo_hypothesis_nll.top_n = 1;
+  const auto single = RunHypothesisNll(cfg, true, prefer_second);
+  EXPECT_EQ(single.suggested, off.suggested);
+  ASSERT_TRUE(single.observed.has_value());
+  EXPECT_EQ(single.observed->reason, "no_target");
+  EXPECT_TRUE(calls.empty());
+
+  // Not opted in: as disabled.
+  const auto chunk = RunHypothesisNll(HypothesisNllConfig(), false, prefer_second);
+  EXPECT_EQ(chunk.suggested, off.suggested);
+  ASSERT_TRUE(chunk.observed.has_value());
+  EXPECT_EQ(chunk.observed->reason, "disabled");
+  EXPECT_TRUE(calls.empty());
+
+  // The Fast lane (copilot-pc-backend-spec section 6.2) runs no NLL pass: as disabled.
+  cfg = HypothesisNllConfig();
+  cfg.inference_lane = azookey::host::InferenceLane::Fast;
+  const auto fast = RunHypothesisNll(cfg, true, prefer_second);
+  EXPECT_EQ(fast.suggested, off.suggested);
+  ASSERT_TRUE(fast.observed.has_value());
+  EXPECT_EQ(fast.observed->reason, "disabled");
+  EXPECT_TRUE(calls.empty());
+}
+
+// Section B13: a budget overrun, a failure, or no finite score leaves the typo_score order (all
+// or nothing); a secure request (section B10, DEV-2227) is not scored, nor one the model did not
+// convert.
+TEST(EngineTypoCorrectionTest, TheHypothesisNllFallsBackToTheTypoScoreOrder) {
+  auto disabled = HypothesisNllConfig();
+  disabled.typo_hypothesis_nll.enabled = false;
+  const auto off = RunHypothesisNll(disabled, true, nullptr);
+  ASSERT_EQ(off.suggested.size(), 1u);
+  const std::string second = off.suggested.front() == "電気" ? "転義" : "電気";
+  const auto scored = [&](double preferred, double other) {
+    return [=](const std::string&, std::span<const std::string> surfaces,
+               const azookey::core::ConversionContext&) {
+      azookey::host::NllEvaluation evaluation;
+      for (const auto& surface : surfaces)
+        evaluation.scores.push_back(surface == second ? preferred : other);
+      return evaluation;
+    };
+  };
+
+  // Runs past the budget (5 ms) before it answers with a preference.
+  auto cfg = HypothesisNllConfig();
+  cfg.typo_hypothesis_nll.budget_ms = 5;
+  const auto late =
+      RunHypothesisNll(cfg, true,
+                       [&](const std::string& reading, std::span<const std::string> surfaces,
+                           const azookey::core::ConversionContext& context) {
+                         while (std::chrono::steady_clock::now() < *context.deadline)
+                           std::this_thread::yield();
+                         return scored(1.0, 5.0)(reading, surfaces, context);
+                       });
+  EXPECT_EQ(late.suggested, off.suggested);
+  ASSERT_TRUE(late.observed.has_value());
+  EXPECT_EQ(late.observed->reason, "budget_exceeded");
+  EXPECT_TRUE(late.observed->reordered.empty());
+
+  const auto failed =
+      RunHypothesisNll(HypothesisNllConfig(), true,
+                       [](const std::string&, std::span<const std::string>,
+                          const azookey::core::ConversionContext&) -> azookey::host::NllEvaluation {
+                         throw std::runtime_error("decode failed");
+                       });
+  EXPECT_EQ(failed.suggested, off.suggested);
+  ASSERT_TRUE(failed.observed.has_value());
+  EXPECT_EQ(failed.observed->reason, "infer_error");
+
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const auto invalid = RunHypothesisNll(HypothesisNllConfig(), true, scored(nan, nan));
+  EXPECT_EQ(invalid.suggested, off.suggested);
+  ASSERT_TRUE(invalid.observed.has_value());
+  EXPECT_EQ(invalid.observed->reason, "invalid_score");
+
+  bool called = false;
+  const auto secure = RunHypothesisNll(
+      HypothesisNllConfig(), true,
+      [&](const std::string& reading, std::span<const std::string> surfaces,
+          const azookey::core::ConversionContext& context) {
+        called = true;
+        return scored(1.0, 5.0)(reading, surfaces, context);
+      },
+      true);
+  EXPECT_FALSE(called);
+  EXPECT_EQ(secure.suggested, off.suggested);
+  ASSERT_TRUE(secure.observed.has_value());
+  EXPECT_EQ(secure.observed->reason, "secure_mode");
+
+  // The fixture's converter is not Zenzai.
+  const auto unloaded = RunHypothesisNll(HypothesisNllConfig(), true, nullptr);
+  EXPECT_EQ(unloaded.suggested, off.suggested);
+  ASSERT_TRUE(unloaded.observed.has_value());
+  EXPECT_EQ(unloaded.observed->reason, "model_not_loaded");
+}
+
+// Section B13: under aggressive the lead is chosen before the reordering, so a reordering that
+// applies leaves the first candidate and the typo word marked first as they are without it.
+TEST(EngineTypoCorrectionTest, TheHypothesisNllOrderKeepsTheAggressiveLead) {
+  // てんき's third hypothesis reading gets a word, so that two wait behind 電気's lead, for one
+  // place: the reordering changes which of them the frame holds.
+  std::vector<std::string> extra_readings;
+  for (const auto& hypothesis : azookey::correction::GenerateReadingHypotheses({"てんき", ""}))
+    if (hypothesis.source == azookey::correction::HypothesisSource::TypoCorrection &&
+        hypothesis.reading != "でんき" && hypothesis.reading != "てんぎ" &&
+        std::find(extra_readings.begin(), extra_readings.end(), hypothesis.reading) ==
+            extra_readings.end())
+      extra_readings.push_back(hypothesis.reading);
+  ASSERT_GE(extra_readings.size(), 1u);
+  extra_readings.resize(1);
+
+  struct Outcome {
+    std::string front;
+    std::vector<std::string> marked_first;
+    std::vector<std::string> labelled;  // the section 12.7 suggestions, in order
+    std::optional<azookey::host::TypoHypothesisNllObservation> observed;
+  };
+  const auto run = [&](bool enabled) {
+    auto cfg = HypothesisNllConfig();
+    cfg.typo_correction_mode = "aggressive";
+    cfg.typo_max_reading_hypotheses = 2;
+    cfg.typo_hypothesis_nll.enabled = enabled;
+    TypoHypothesisEngine f(cfg);
+    azookey::learning::UserWord extra_word;
+    extra_word.word = "甲語";
+    extra_word.ruby = extra_readings.front();
+    EXPECT_TRUE(f.engine->AddUserWord(extra_word));
+    LearnDenki(f, 8);
+    Outcome outcome;
+    f.engine->SetTypoHypothesisNllObserverForBench(
+        [&outcome](const azookey::host::TypoHypothesisNllObservation& observed) {
+          outcome.observed = observed;
+        });
+    // The lowest NLL for the last target: the reordering turns the typo_score order around.
+    f.engine->SetTypoHypothesisNllForTests([](const std::string&,
+                                              std::span<const std::string> surfaces,
+                                              const azookey::core::ConversionContext&) {
+      azookey::host::NllEvaluation evaluation;
+      for (size_t i = 0; i < surfaces.size(); ++i)
+        evaluation.scores.push_back(static_cast<double>(surfaces.size() - i));
+      return evaluation;
+    });
+    azookey::host::MixedConversionOptions options;
+    options.typo_hypothesis_nll = true;
+    options.capture_typo_words = true;
+    const auto result = f.engine->QueryCandidatesEx("てんき", "", kNowBase, nullptr, 0, false,
+                                                    nullptr, nullptr, &options);
+    if (!result.candidates.empty()) outcome.front = result.candidates.front().surface;
+    for (const auto& c : result.candidates)
+      if (c.debug_info == "typo-correction") outcome.labelled.push_back(c.surface);
+    for (const auto& word : result.typo_words)
+      if (word.first) outcome.marked_first.push_back(word.surface);
+    return outcome;
+  };
+
+  const auto off = run(false);
+  const auto on = run(true);
+  EXPECT_EQ(off.front, "電気");
+  EXPECT_EQ(off.marked_first, (std::vector<std::string>{"電気"}));
+  ASSERT_TRUE(on.observed.has_value());
+  ASSERT_EQ(on.observed->reason, "applied");
+  ASSERT_EQ(on.observed->reordered.size(), 2u);
+  auto typo_score_order = on.observed->reordered;
+  std::sort(typo_score_order.begin(), typo_score_order.end());
+  EXPECT_NE(on.observed->reordered, typo_score_order);  // the reordering moved the words
+  EXPECT_EQ(on.front, off.front);
+  EXPECT_EQ(on.marked_first, off.marked_first);
+  EXPECT_NE(on.labelled, off.labelled);  // the frame holds the other word
 }
 
 // Sections 12.5 and 12.10 (DEV-2150): dict_best and s1_strength follow the score of the typed

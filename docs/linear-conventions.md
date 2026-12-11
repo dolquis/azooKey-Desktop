@@ -483,6 +483,8 @@ Health は Linear の health フィールドで設定し、本文に重ねて書
 
 `type:tracking` に `agent:codex-*` を付けない。
 
+競合製品の比較調査と、製品どうしの順位付けは、公開 repo に置かず Linear Documents に置く（この repo は public）。互換性や仕様の説明に要る範囲で、他の IME の名前、挙動、検証条件を repo に書くことは妨げない。
+
 ### 関連 Issue の塊と PR
 
 関連する Linear Issue は、1 branch / 1 Draft PR の塊にまとめてよい。まとめる目安は、同じファイルや同じ契約に触れ、別々の PR にすると衝突や中間状態が生じることである。

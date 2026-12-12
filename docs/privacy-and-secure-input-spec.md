@@ -53,6 +53,10 @@ AI 変換 / 学習 / 外部 API / ログが扱う情報をユーザーが制御�
 | `offline` | ON | ON | local のみ | 通常 | ネットワーク禁止 |
 | `custom` | 個別指定 | 個別指定 | 個別指定 | 個別指定 | 上級者向け |
 
+入力の文字列を含まないメタ情報は、`private` のログの「最小」に当たる。
+`AZOOKEY_LOG_STATE=1` を明示したときだけ書く `tip_state` のメタ項目（`docs/observability-spec.md` §7.2）は、`private` でも書く。
+本文項目は、詳細ログが許可されないので書かない（§8、`docs/observability-spec.md` §7.6）。
+
 `offline` のネットワーク禁止は、外部 AI に加えて公開アセットの取得にも及ぶ。
 Host での適用は `docs/auto-word-registration-spec.md` §9（trending）と `docs/azdic-physical-layer-spec.md` §15.14（neologd pack）に従う。
 更新の確認（`docs/sideload-packaging-spec.md` §6）は `offline` と `secure` の間は行わない（`custom` の `externalAi` とは連動しない）。送る情報はそちらの §6.2 が定める。

@@ -347,6 +347,19 @@ TEST(LearningPaneModelTest, ExportIoErrorPointsAtTheDestinationFolder) {
   }
 }
 
+// DEV-2388: an export whose file Windows refused to create (access_denied) has its own string,
+// which says the write was refused and points at another folder and Controlled Folder Access.
+TEST(LearningPaneModelTest, ExportAccessDeniedSaysTheWriteWasRefused) {
+  using azookey::settings::ExportErrorResource;
+  EXPECT_EQ(ExportErrorResource("access_denied"), "LearningError_access_denied");
+  const auto value = ResourceValue("LearningError_access_denied");
+  EXPECT_NE(value.find("拒否されました"), std::string::npos);
+  EXPECT_NE(value.find("別のフォルダー"), std::string::npos);
+  EXPECT_NE(value.find("「フォルダー アクセスの制御」"), std::string::npos);
+  // An unknown name still falls back, as an older settings app does with access_denied.
+  EXPECT_EQ(ExportErrorResource("brand_new"), "LearningError_other");
+}
+
 // invalid_path also stands for a network location and a link (learning-data-management-spec
 // section 5), so its strings say so rather than only asking for an absolute path.
 TEST(LearningPaneModelTest, InvalidPathSaysThatNetworkLocationsAndLinksAreRefused) {

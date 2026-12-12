@@ -77,6 +77,7 @@ TIP 登録はユーザーが管理者 PowerShell で完了し、エージェン�
 
 UI Automation は TIP の実アプリ挙動を確認する補助である。
 登録、署名、実機入力などの Human Gate は、自動テストや UI Automation の成功だけでは完了しない。
+windows-mcp で開発機に打鍵する条件、キーの送られ方、`Snapshot` と `WaitFor` で見える範囲は、[`dev-machine-verification.md`](./dev-machine-verification.md) §4.1 に従う。
 
 ## 調査対象とツールの選択
 

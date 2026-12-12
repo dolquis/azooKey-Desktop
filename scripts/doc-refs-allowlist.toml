@@ -134,24 +134,6 @@ files = ["docs/linear-conventions.md"]
 # --- historical / external ---------------------------------------------------
 
 [[allow]]
-ref = "core/InputState.cpp"
-kind = "historical"
-reason = "karukan 比較レポートは調査時点のスナップショットで、当時の新設予定のファイル名を残している"
-files = ["docs/karukan-comparison-report.md"]
-
-[[allow]]
-ref = "core/tsf-tip/inference-host"
-kind = "historical"
-reason = "karukan 比較レポートで、grep した 3 ディレクトリをまとめて書いたもの"
-files = ["docs/karukan-comparison-report.md"]
-
-[[allow]]
-ref = "core/engine/*"
-kind = "external"
-reason = "karukan（togatoga/karukan）の karukan-im 配下のパス"
-files = ["docs/karukan-comparison-report.md"]
-
-[[allow]]
 ref = "core/engine"
 kind = "external"
 reason = "karukan（togatoga/karukan）の karukan-im 配下のパス"

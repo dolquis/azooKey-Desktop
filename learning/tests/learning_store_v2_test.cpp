@@ -12,6 +12,12 @@
 #include <thread>
 #include <vector>
 
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
+
 #include "TestByteCrypto.h"
 #include "azookey/learning/ContextHash.h"
 #include "azookey/learning/DpapiCrypto.h"
@@ -31,10 +37,15 @@ constexpr uint64_t kDay = 24 * 60 * 60;
 
 class ScopedLearningDirectory {
  public:
-  explicit ScopedLearningDirectory(const char* name)
-      : root_(std::filesystem::temp_directory_path() /
-              (std::string(name) + "-" +
-               std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()))) {
+  explicit ScopedLearningDirectory(const char* name) {
+#ifdef _WIN32
+    const auto process_id = _getpid();
+#else
+    const auto process_id = getpid();
+#endif
+    root_ = std::filesystem::temp_directory_path() /
+            (std::string(name) + "-" + std::to_string(process_id) + "-" +
+             std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     std::filesystem::create_directories(root_);
   }
   ~ScopedLearningDirectory() {

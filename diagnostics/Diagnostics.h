@@ -122,6 +122,30 @@ struct ProbeResult {
   std::string ipc_ping_json;
 };
 
+enum class PreflightStatus { Ok, Ng, Unknown };
+
+struct PreflightSnapshot {
+  bool foreground_window{false};
+  std::optional<bool> tip_active;
+  std::optional<bool> ime_open;
+  std::optional<bool> tip_log_enabled;
+  bool cli_log_enabled{false};
+  std::optional<ipc::QueryDiagnosticsPayload> host_diagnostics;
+};
+
+struct PreflightReport {
+  PreflightStatus status{PreflightStatus::Unknown};
+  uint64_t timestamp_ms{};
+  bool foreground_window{false};
+  PreflightStatus tip_active{PreflightStatus::Unknown};
+  PreflightStatus ime_open{PreflightStatus::Unknown};
+  PreflightStatus tip_log_enabled{PreflightStatus::Unknown};
+  PreflightStatus cli_log_enabled{PreflightStatus::Unknown};
+  PreflightStatus host_status{PreflightStatus::Unknown};
+  std::optional<std::string> fallback_state;
+  std::optional<bool> model_loaded;
+};
+
 enum class RepairStatus {
   Succeeded,
   Failed,
@@ -167,6 +191,9 @@ AppCompatibilityReason ClassifyAppCompatibility(const ForegroundAppInfo& info);
 std::string_view AppCompatibilityReasonName(AppCompatibilityReason reason);
 
 ProbeResult ProbeSystem();
+PreflightReport EvaluatePreflight(const PreflightSnapshot& snapshot, uint64_t timestamp_ms);
+PreflightReport ProbePreflight();
+std::string SerializePreflightReport(const PreflightReport& report);
 RepairReport RepairSystem();
 RepairReport RepairSystem(const RepairHooks& hooks);
 std::string SerializeRepairReport(const RepairReport& report);

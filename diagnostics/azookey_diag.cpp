@@ -14,6 +14,7 @@ enum class Command {
   None,
   Help,
   Json,
+  Preflight,
   Repair,
   Collect,
 };
@@ -21,14 +22,18 @@ enum class Command {
 struct Options {
   Command command{Command::None};
   std::filesystem::path output;
+  bool preflight{false};
+  bool has_output{false};
 };
 
 void PrintUsage() {
   std::cout << "Usage:\n"
             << "  azookey_diag.exe --json\n"
+            << "  azookey_diag.exe --preflight --json\n"
             << "  azookey_diag.exe --repair\n"
             << "  azookey_diag.exe --collect [--output <zip-path>]\n\n"
             << "--json emits the stable diagnostic schema.\n"
+            << "--preflight --json reports foreground IME and Host readiness.\n"
             << "--repair repairs D-001, D-002, D-003, and D-013, then emits JSON.\n"
             << "--collect writes a redacted diagnostic ZIP without input, candidate, "
                "dictionary, or learning bodies.\n";
@@ -48,6 +53,22 @@ std::filesystem::path DefaultOutputPath() {
   return std::filesystem::current_path() / name.str();
 }
 
+bool FinishOptions(Options* options, std::string* error) {
+  if (options->preflight) {
+    if (options->command != Command::Json || options->has_output) {
+      *error = "--preflight requires --json and accepts no other options";
+      return false;
+    }
+    options->command = Command::Preflight;
+  }
+  if (options->command == Command::None) options->command = Command::Help;
+  if (options->command != Command::Collect && !options->output.empty()) {
+    *error = "--output requires --collect";
+    return false;
+  }
+  return true;
+}
+
 #ifdef _WIN32
 bool ParseOptions(int argc, wchar_t** argv, Options* options, std::string* error) {
   for (int index = 1; index < argc; ++index) {
@@ -64,6 +85,12 @@ bool ParseOptions(int argc, wchar_t** argv, Options* options, std::string* error
         return false;
       }
       options->command = Command::Json;
+    } else if (argument == L"--preflight") {
+      if (options->preflight) {
+        *error = "--preflight may only be specified once";
+        return false;
+      }
+      options->preflight = true;
     } else if (argument == L"--repair") {
       if (options->command != Command::None) {
         *error = "choose exactly one of --help, --json, --repair, or --collect";
@@ -82,17 +109,13 @@ bool ParseOptions(int argc, wchar_t** argv, Options* options, std::string* error
         return false;
       }
       options->output = argv[++index];
+      options->has_output = true;
     } else {
       *error = "unknown option";
       return false;
     }
   }
-  if (options->command == Command::None) options->command = Command::Help;
-  if (options->command != Command::Collect && !options->output.empty()) {
-    *error = "--output requires --collect";
-    return false;
-  }
-  return true;
+  return FinishOptions(options, error);
 }
 #else
 bool ParseOptions(int argc, char** argv, Options* options, std::string* error) {
@@ -110,6 +133,12 @@ bool ParseOptions(int argc, char** argv, Options* options, std::string* error) {
         return false;
       }
       options->command = Command::Json;
+    } else if (argument == "--preflight") {
+      if (options->preflight) {
+        *error = "--preflight may only be specified once";
+        return false;
+      }
+      options->preflight = true;
     } else if (argument == "--repair") {
       if (options->command != Command::None) {
         *error = "choose exactly one of --help, --json, --repair, or --collect";
@@ -128,17 +157,13 @@ bool ParseOptions(int argc, char** argv, Options* options, std::string* error) {
         return false;
       }
       options->output = argv[++index];
+      options->has_output = true;
     } else {
       *error = "unknown option";
       return false;
     }
   }
-  if (options->command == Command::None) options->command = Command::Help;
-  if (options->command != Command::Collect && !options->output.empty()) {
-    *error = "--output requires --collect";
-    return false;
-  }
-  return true;
+  return FinishOptions(options, error);
 }
 #endif
 
@@ -146,6 +171,11 @@ int Run(const Options& options) {
   if (options.command == Command::Help) {
     PrintUsage();
     return 0;
+  }
+  if (options.command == Command::Preflight) {
+    const auto report = azookey::diagnostics::ProbePreflight();
+    std::cout << azookey::diagnostics::SerializePreflightReport(report) << '\n';
+    return std::cout ? 0 : 2;
   }
   if (options.command == Command::Repair) {
     const auto report = azookey::diagnostics::RepairSystem();

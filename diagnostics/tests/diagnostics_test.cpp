@@ -74,6 +74,80 @@ azookey::ipc::BackendSelectionDiagnostics BackendSelectionFixture() {
   return selection;
 }
 
+TEST(DiagnosticsTest, PreflightKeepsUnobservedTargetStateUnknown) {
+  diag::PreflightSnapshot snapshot;
+  snapshot.foreground_window = true;
+  snapshot.cli_log_enabled = true;
+  snapshot.host_diagnostics.emplace().fallback_state = "healthy";
+  EXPECT_EQ(diag::SerializePreflightReport(diag::EvaluatePreflight(snapshot, 42)),
+            R"({"cli_log_enabled":"ok","foreground_window":true,)"
+            R"("host":{"fallback_state":"healthy","model_loaded":false,"status":"ok"},)"
+            R"("ime_open":"unknown","status":"unknown","timestamp_ms":42,)"
+            R"("tip_active":"unknown","tip_log_enabled":"unknown"})");
+
+  snapshot.foreground_window = false;
+  snapshot.tip_active = true;
+  snapshot.ime_open = true;
+  snapshot.tip_log_enabled = true;
+  const auto report = diag::EvaluatePreflight(snapshot, 42);
+  EXPECT_EQ(report.status, diag::PreflightStatus::Unknown);
+  EXPECT_EQ(report.tip_active, diag::PreflightStatus::Unknown);
+  EXPECT_EQ(report.ime_open, diag::PreflightStatus::Unknown);
+  EXPECT_EQ(report.tip_log_enabled, diag::PreflightStatus::Unknown);
+}
+
+TEST(DiagnosticsTest, PreflightCombinesTipImeAndHostReadiness) {
+  using enum diag::PreflightStatus;
+  diag::PreflightSnapshot snapshot;
+  snapshot.foreground_window = true;
+  snapshot.tip_active = true;
+  snapshot.ime_open = true;
+  const auto without_host = diag::EvaluatePreflight(snapshot, 42);
+  EXPECT_EQ(without_host.status, Unknown);
+  EXPECT_EQ(without_host.host_status, Unknown);
+  EXPECT_FALSE(without_host.fallback_state.has_value());
+  EXPECT_FALSE(without_host.model_loaded.has_value());
+
+  auto& host = snapshot.host_diagnostics.emplace();
+  host.fallback_state = "healthy";
+  EXPECT_EQ(diag::EvaluatePreflight(snapshot, 42).status, Ok);
+
+  snapshot.ime_open = false;
+  EXPECT_EQ(diag::EvaluatePreflight(snapshot, 42).status, Ng);
+  snapshot.ime_open.reset();
+  snapshot.tip_active = false;
+  EXPECT_EQ(diag::EvaluatePreflight(snapshot, 42).status, Ng);
+  snapshot.tip_active.reset();
+  for (const auto* fallback : {"degraded_model", "degraded_simple", "safe_mode"}) {
+    host.fallback_state = fallback;
+    const auto report = diag::EvaluatePreflight(snapshot, 42);
+    EXPECT_EQ(report.host_status, Ng);
+    EXPECT_EQ(report.status, Ng);
+  }
+}
+
+TEST(DiagnosticsTest, PreflightDoesNotExposeUnrecognizedHostValuesOrFreeText) {
+  diag::PreflightSnapshot snapshot;
+  auto& host = snapshot.host_diagnostics.emplace();
+  host.fallback_state = "unrecognized-state";
+  host.last_error = "sample error text";
+  host.loaded_model_path = "C:/sample/model.gguf";
+  const auto report = diag::EvaluatePreflight(snapshot, 42);
+  EXPECT_EQ(report.host_status, diag::PreflightStatus::Unknown);
+  EXPECT_EQ(diag::SerializePreflightReport(report),
+            R"({"cli_log_enabled":"ng","foreground_window":false,)"
+            R"("host":{"fallback_state":null,"model_loaded":false,"status":"unknown"},)"
+            R"("ime_open":"unknown","status":"unknown","timestamp_ms":42,)"
+            R"("tip_active":"unknown","tip_log_enabled":"unknown"})");
+
+  host.fallback_state = "healthy";
+  host.last_error = "not authenticated";
+  const auto rejected = diag::EvaluatePreflight(snapshot, 42);
+  EXPECT_EQ(rejected.host_status, diag::PreflightStatus::Unknown);
+  EXPECT_FALSE(rejected.fallback_state.has_value());
+  EXPECT_FALSE(rejected.model_loaded.has_value());
+}
+
 TEST(DiagnosticsTest, JsonSchemaSnapshotIsStableAndMockCannotReportLoadedModel) {
   diag::Snapshot snapshot;
   snapshot.tip_path_registered = true;

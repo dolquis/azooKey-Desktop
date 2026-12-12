@@ -30,6 +30,7 @@
 #include "azookey/ipc/Json.h"
 #include "azookey/learning/AutoWordStore.h"
 #include "azookey/learning/LearningStore.h"
+#include "azookey/learning/TypoLearningStore.h"
 #include "azookey/logging/RuntimeLogger.h"
 
 namespace engine_lattice_test {
@@ -338,6 +339,30 @@ TEST(EngineLattice, AnotherReadingGetsItsFirstPathsOnlyWhenNeitherReadingIsAWord
                                                        nullptr, nullptr, &past);
   ASSERT_FALSE(late.candidates.empty());
   EXPECT_TRUE(PathsOf(late.candidates, kOther).empty());
+}
+
+TEST(EngineLattice, AnotherReadingKeepsItsLatticePathsWithAggressiveTypoCorrection) {
+  const LatticeDirectory directory("sudachi_lexicon", "lattice_core");
+  azookey::learning::TypoLearningStore typo(directory.Path() / "typo.tsv",
+                                            &azookey::learning::test::Crypto());
+  ASSERT_EQ(typo.Load(kNow).mode, azookey::learning::TypoLearningMode::V2);
+
+  const std::string other_reading = "きょうはいいてんき";
+  const std::string corrected_reading = "きょうはいいでんき";
+  auto config = NoLimitConfig();
+  config.typo_correction_mode = "aggressive";
+  for (uint32_t i = 0; i < config.typo_min_count; ++i)
+    ASSERT_TRUE(typo.ObserveReadingPair(other_reading, corrected_reading, kNow));
+  const auto engine = MakeEngine(config, directory.Path());
+  engine->SetTypoStore(&typo);
+
+  const auto alone = engine->QueryCandidatesEx(other_reading, "", kNow, nullptr);
+  ASSERT_EQ(alone.corrected_reading, corrected_reading);
+
+  const auto window =
+      engine->QueryAmbiguousCandidatesEx(kSentence, {other_reading}, "", kNow, nullptr);
+  EXPECT_FALSE(PathsOf(window.candidates, other_reading).empty())
+      << ::testing::PrintToString(Describe(window.candidates));
 }
 
 // DEV-1772's item without a model (DEV-2366): naibugenninn's window has 内部原因, under the other

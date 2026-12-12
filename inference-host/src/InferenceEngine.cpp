@@ -2157,6 +2157,8 @@ InferenceEngine::CandidatesResult InferenceEngine::QueryAmbiguousCandidatesEx(
           ? LatticeUse::OtherReadingPaths
           : LatticeUse::None;
   MixedConversionOptions other_options;
+  // The other reading is a second interpretation of the same keystrokes.
+  other_options.typo_correction = false;
   other_options.capture_exposure_features = compared.capture_exposure_features;
   other_options.nll_privacy_secure = compared.nll_privacy_secure || compared.secure;
   // The request's own deadline bounds the alternative's conversion too, its lattice included

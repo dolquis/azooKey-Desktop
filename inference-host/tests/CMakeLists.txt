@@ -35,6 +35,11 @@ add_dependencies(host_dispatcher_tests dictionary_fixtures)
 target_link_libraries(host_dispatcher_tests
   PRIVATE azookey_host GTest::gtest azookey_project_options azookey_project_warnings
 )
+# The Debug object of dispatcher_test.cpp exceeds the default COFF section
+# limit (C1128).
+if(MSVC)
+  target_compile_options(host_dispatcher_tests PRIVATE /bigobj)
+endif()
 azookey_discover_tests(host_dispatcher_tests)
 
 add_executable(host_health_state_tests health_state_machine_test.cpp)

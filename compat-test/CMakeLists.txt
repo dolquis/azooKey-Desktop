@@ -4,6 +4,7 @@ add_library(azookey_compat_test_support STATIC
   runner/ClipboardIsolation.cpp
   runner/ReadObservation.cpp
   runner/ReportWriter.cpp
+  runner/Scenario.cpp
   runner/ScreenshotCapture.cpp
   runner/TargetConfigLoader.cpp
   runner/WindowOwnership.cpp

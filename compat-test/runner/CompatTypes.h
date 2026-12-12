@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <initializer_list>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -20,6 +21,9 @@ struct IUIAutomation;
 struct IUIAutomationElement;
 
 namespace azookey::compat_test {
+
+struct ScenarioOptions;
+struct ScenarioReport;
 
 enum class ResultStatus {
   Pass,
@@ -75,6 +79,7 @@ class AutomationSession {
   bool SendUnicode(std::wstring_view text);
   bool SendVirtualKey(WORD virtual_key);
   bool SendModifiedKey(std::initializer_list<WORD> modifiers, WORD virtual_key);
+  CaseResult RunScenario(const ScenarioOptions& options, ScenarioReport& report);
   const char* input_failure_reason() const {
     return focus_lost_                   ? "focus-lost"
            : prediction_window_remained_ ? "prediction-window-remained"
@@ -103,7 +108,9 @@ class AutomationSession {
  private:
   bool FindEditorElement();
   bool IsTargetForeground() const;
+  bool IsScenarioEditorActive() const;
   bool SendKeyInputs(const std::vector<INPUT>& inputs);
+  bool SendKeyChord(std::span<const WORD> modifiers, WORD virtual_key);
   // predictions: the window must show prediction rows rather than candidates.
   std::optional<RECT> WindowRectForClass(std::wstring_view class_name, bool predictions) const;
   void CloseLaunchedWindow();

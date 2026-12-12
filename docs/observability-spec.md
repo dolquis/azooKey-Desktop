@@ -129,13 +129,14 @@ TIP は `AZOOKEY_LOG=1` のとき、TIP の生成ごとに `event=tip_created` �
 入力の内容も、アプリ名やウィンドウの名前も含まないので、secure による抑止の対象にしない。
 `key_path` 系との突き合わせ方は `docs/debugging.md` の「キー単位の経路を収集する」が持つ。
 
-`AZOOKEY_LOG_STATE=1` のとき、TIP は入力の状態を `component=tip`、`level=info`、`event=tip_state` として書く。
+`AZOOKEY_LOG=1` かつ `AZOOKEY_LOG_STATE=1` のとき、TIP は入力の状態を `component=tip`、`level=info`、`event=tip_state` として書く。
 候補ウィンドウは UI Automation の Provider を持たない（`docs/native-ui-spec.md` §5.2）。このレコードは、TIP のログを読むプロセス（`compat_test` や、実機検証のエージェント）が、画面を読まずに状態を照合するための口である。
 値は TIP の内部状態から取り、候補ウィンドウの描画からは取らない。
 
 - 契機: 状態を変える edit session の完了後、候補 UI の開閉・選択の移動・ページの切り替えの後、入力モードの切り替えの後。
-  直前に書いた `tip_state` と項目がすべて同じなら書かない。
+  直前に書いた `tip_state` と、`seq`・`dropped`・`trace_id` を除く項目がすべて同じなら書かない。
 - 上限: TIP のインスタンスごとに 1 秒あたり 20 件。超えた分は書かずに数え、次に書く secure でないレコードの `dropped` に載せる。
+  secure の 1 件（下記）は上限の対象にせず、数えもしない。捨てると secure への遷移が観測できなくなるためである。
 - 項目はすべて数値、真偽値、文字列のどれかで、配列と入れ子にしない。値が無い項目は書かずに省く。
 - メタ項目（`AZOOKEY_LOG_STATE=1` なら Release でも書く）:
 
@@ -153,11 +154,14 @@ TIP は `AZOOKEY_LOG=1` のとき、TIP の生成ごとに `event=tip_created` �
 | `candidate_code_points_0`〜`candidate_code_points_8` | 表示中のページの各候補のコードポイント数。ページの先頭から順に、表示中の件数だけ書く |
 | `ui_less` / `tip_draws` | `docs/debugging.md` の `candidate_ui_begin` と同じ意味 |
 | `window_left` / `window_top` / `window_right` / `window_bottom` / `dpi` | TIP が描く候補・予測ウィンドウのスクリーン座標（物理ピクセル）と DPI。TIP がウィンドウを描かないとき（候補モードの UI-less を含む）は省く。UI-less でも予測モードは TIP が描く（`docs/native-ui-spec.md` §5.2）ので書く |
-| `dropped` | 直前のレコードの後に上限で捨てた件数 |
+| `dropped` | 直前の secure でないレコードの後に上限で捨てた件数 |
 
 - 本文項目: `preedit_text`（preedit の表示）、`reading`（読み）、`candidate_text_0`〜`candidate_text_8`（表示中のページの候補の文字列。番号はメタ項目のコードポイント数と同じ）。
   §7.6 の本文出力の条件が成り立つときだけ値を書き、それ以外は `***redacted***` に置き換える。
-  可否はレコードを書く時点で解決した policy で決める。
+  可否は、レコードを書く時点で、§7.6 の `conversion_selected` と同じ条件で解決した文書単位の policy で決める。
+  その条件は、`ResolvePrivacy` で解決した非 secure、入力先アプリの解決成功、通常のフォーカス欄と通常の入力 scope の読取成功
+  （`input_gate` の `scope_status` が `no_property` / `read_failed` でない）、グローバルの詳細ログ許可、プロファイルが `private` でないことである。
+  グローバルの policy だけでは決めない。
   コードポイント数はメタ項目に残す。文字列の hash は書かない。
   本文項目の名前は、`logging::IsSensitiveRuntimeLogField` が本文系と判定し、かつ本文許可時に書く項目（`IsBodyField`）に入っている名前とする。
   `candidate_text_0`〜`candidate_text_8` を本文許可時に書く項目に加える。伏せる判定を別に書き起こさない。

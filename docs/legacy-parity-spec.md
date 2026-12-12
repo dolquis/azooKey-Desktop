@@ -1522,7 +1522,7 @@ public:
 
 ### 8.3 セキュリティ
 
-- 入力中のキー押下や preedit 文字は表示しない（ログに漏れない）
+- 入力中のキー押下や preedit 文字は表示しない（デバッグ窓に出さない）
 - 表示してよい本文は Reading と候補テキストだけ。Magic Conversion のプロンプトは表示しない
 - Reading と候補テキストも、M41 の本文ログゲート（`core::BodyLoggingAllowed`。
   `observability-spec.md` の本文ログ規則）が開いているときだけ表示する。

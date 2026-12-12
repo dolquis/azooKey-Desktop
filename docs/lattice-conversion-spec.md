@@ -495,9 +495,11 @@ M52 のモデル無効構成で、ラティスが受け入れ条件の top1 と 
 
 ## 9. 性能とメモリの予算
 
+構築と探索の遅延の予算は、§3.5 の段階 1 で読み全体を処理する時間を対象とし、§6.2 の代替の経路の計算を含む。
+
 | 項目 | 予算 |
 |---|---|
-| 構築と N-best（N ≤ 16、読み 16 code point、warm、Release、1 スレッド）の p95 | 5 ms 以下 |
+| 構築と N-best（N = 8、A = 2、読み 16 code point、warm、Release、1 スレッド）の p95 | 5 ms 以下 |
 | 同（読み 32 code point）の p95 | 15 ms 以下 |
 | lattice_core のロード（mmap とヘッダの検証） | 20 ms 以下 |
 | `docs/azdic-physical-layer-spec.md` §15.5 の (4) の連接情報の検査（ロード時、層ごとに 1 回、O(変種数)） | 実装の実測で決める。層のロードと同じスレッドで走り、変換の要求の経路では走らない |
@@ -513,8 +515,10 @@ RSS の 30 MB は、`docs/azdic-physical-layer-spec.md` §15.9 の「常駐 RSS 
 2. 連接コストを 8 bit に量子化する。`CMAT` の配置が変わるので、`docs/azdic-physical-layer-spec.md` §15.5 を
    改訂してから行う。
 
-構築と探索の時間は `bench/` のマイクロベンチで測る。変換全体の遅延は M52 の `latency_*` で見る
-（`docs/conversion-quality-benchmark-spec.md` §6.3）。
+構築と探索の時間は `azookey_lattice_bench` の `lattice_build_search` で N = 8、A = 2 の行を測る。
+`--max-p95-ms-16 5 --max-p95-ms-32 15` を指定すると、この条件の 16・32 code point の行だけを予算と比較する。
+表と `--output` で出力する JSON の各測定行では、`n` と `a` で探索の引数を確認できる。
+変換全体の遅延は M52 の `latency_*` で見る（`docs/conversion-quality-benchmark-spec.md` §6.3）。
 
 ## 10. モデル無効構成の測定
 

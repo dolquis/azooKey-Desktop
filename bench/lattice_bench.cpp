@@ -18,6 +18,7 @@
 #include "azookey/core/LatticeDictionary.h"
 #include "azookey/core/LatticeSearch.h"
 #include "azookey/core/Utf8.h"
+#include "azookey/host/LatticeQueryDefaults.h"
 #include "azookey/ipc/Json.h"
 
 #ifdef _WIN32
@@ -35,6 +36,8 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 namespace core = azookey::core;
+namespace host = azookey::host;
+namespace json = azookey::ipc::json;
 
 // Static layers in DictionaryStore order, by their bundled file names.
 constexpr const char* kLayers[] = {"base_lexicon", "sudachi_lexicon", "neologd_lexicon",
@@ -206,38 +209,50 @@ const char* StatusName(core::LatticeStatus status) {
 int main(int argc, char** argv) {
   std::filesystem::path dict_dir;
   std::filesystem::path eval = AZOOKEY_LATTICE_BENCH_EVAL;
+  std::filesystem::path output;
   size_t window_count = 200;
   int iterations = 30;
-  std::map<size_t, double> max_p95;  // By reading length; checked with N = 16.
+  std::map<size_t, double> max_p95;  // By reading length; checked on the stage 1 rows.
+  bool stage1_only = false;
   // --head: also search each window for the candidates of its first `head` code points
   // (spec section 7.3, M66). 0 leaves the output as without the option.
   size_t head = 0;
   try {
     const auto args = azookey::bench::Utf8CommandLineArguments(argc, argv);
-    for (size_t i = 1; i < args.size(); i += 2) {
-      if (i + 1 >= args.size()) throw std::invalid_argument(args[i] + " requires a value");
-      const auto& value = args[i + 1];
-      if (args[i] == "--dict-dir")
+    for (size_t i = 1; i < args.size();) {
+      const auto& option = args[i++];
+      if (option == "--stage1-only") {
+        stage1_only = true;
+        continue;
+      }
+      if (i == args.size()) throw std::invalid_argument(option + " requires a value");
+      const auto& value = args[i++];
+      if (option == "--dict-dir")
         dict_dir = azookey::bench::Utf8Path(value);
-      else if (args[i] == "--eval")
+      else if (option == "--eval")
         eval = azookey::bench::Utf8Path(value);
-      else if (args[i] == "--windows")
+      else if (option == "--output")
+        output = azookey::bench::Utf8Path(value);
+      else if (option == "--windows")
         window_count = static_cast<size_t>(std::stoul(value));
-      else if (args[i] == "--iterations")
+      else if (option == "--iterations")
         iterations = std::stoi(value);
-      else if (args[i] == "--max-p95-ms-16")
+      else if (option == "--max-p95-ms-16")
         max_p95[16] = std::stod(value);
-      else if (args[i] == "--max-p95-ms-32")
+      else if (option == "--max-p95-ms-32")
         max_p95[32] = std::stod(value);
-      else if (args[i] == "--head")
+      else if (option == "--head")
         head = static_cast<size_t>(std::stoul(value));
       else
-        throw std::invalid_argument("unknown option: " + args[i]);
+        throw std::invalid_argument("unknown option: " + option);
     }
     if (dict_dir.empty() || window_count == 0 || iterations < 1)
       throw std::invalid_argument(
           "usage: azookey_lattice_bench --dict-dir DIR [--eval FILE] [--windows N]"
-          " [--iterations N] [--max-p95-ms-16 MS] [--max-p95-ms-32 MS] [--head CP]");
+          " [--iterations N] [--max-p95-ms-16 MS] [--max-p95-ms-32 MS]"
+          " [--head CP | --stage1-only] [--output JSON]");
+    if (stage1_only && head != 0)
+      throw std::invalid_argument("--stage1-only cannot be combined with --head");
 
     const auto rss_before = ResidentMb();
     core::LatticeDictionary dictionary;
@@ -275,16 +290,25 @@ int main(int argc, char** argv) {
     const auto rss_loaded = ResidentMb();
     const auto codepoints = ReadCodepoints(eval);
     bool within_budget = true;
-    for (const size_t max_paths : {size_t{16}, size_t{8}}) {
+    json::Array measurements;
+    struct SearchCase {
+      size_t max_paths;
+      bool stage1;
+    };
+    constexpr SearchCase cases[] = {
+        {16, false}, {host::kLatticeMaxPaths, false}, {host::kLatticeMaxPaths, true}};
+    for (const auto& [max_paths, stage1] : cases) {
+      if (stage1_only && !stage1) continue;
       // 64 code points, the longest reading with a lattice, has no budget of its own (spec 3.2).
       for (const size_t length : {size_t{16}, size_t{32}, size_t{64}}) {
         const auto windows = Windows(codepoints, length, window_count);
         // With --head, the same windows again as a first segment and its remaining reading
         // (segment-editing-spec section 5.3). The budgets gate the whole-reading search only.
         for (const bool head_only : {false, true}) {
-          if (head_only && (head == 0 || head >= length)) continue;
+          if (head_only && (stage1 || head == 0 || head >= length)) continue;
           core::LatticeQuery query;
           query.max_paths = max_paths;
+          query.alternative_paths = stage1 ? host::kLatticeAlternativePaths : 0;
           if (head_only) {
             query.constraints.word_boundaries = {static_cast<uint32_t>(head)};
             query.head_only = true;
@@ -304,23 +328,50 @@ int main(int argc, char** argv) {
               limited += result.limited ? 1 : 0;
             }
           }
+          const auto p50 = Percentile(times, 50);
           const auto p95 = Percentile(times, 95);
-          std::cout << (head_only ? "lattice_head_search" : "lattice_build_search")
-                    << " length=" << length;
+          const auto p99 = Percentile(times, 99);
+          const auto max_ms = *std::max_element(times.begin(), times.end());
+          const auto mean_paths = static_cast<double>(paths) / times.size();
+          const char* name = head_only ? "lattice_head_search" : "lattice_build_search";
+          std::cout << name << " length=" << length;
           if (head_only) std::cout << " head=" << head;
-          std::cout << " n=" << max_paths << " count=" << times.size()
-                    << " p50_ms=" << Percentile(times, 50) << " p95_ms=" << p95
-                    << " p99_ms=" << Percentile(times, 99)
-                    << " max_ms=" << *std::max_element(times.begin(), times.end())
-                    << " mean_paths=" << static_cast<double>(paths) / times.size()
+          std::cout << " n=" << max_paths << " a=" << query.alternative_paths
+                    << " count=" << times.size() << " p50_ms=" << p50 << " p95_ms=" << p95
+                    << " p99_ms=" << p99 << " max_ms=" << max_ms << " mean_paths=" << mean_paths
                     << " limited=" << limited;
           for (const auto& [status, count] : statuses) std::cout << ' ' << status << '=' << count;
           std::cout << '\n';
           const auto budget = max_p95.find(length);
-          if (!head_only && max_paths == 16 && budget != max_p95.end() && p95 > budget->second) {
-            std::cout << "over_budget length=" << length << " p95_ms=" << p95
+          const bool check_budget = stage1 && budget != max_p95.end();
+          if (check_budget && p95 > budget->second) {
+            std::cout << "over_budget length=" << length << " n=" << max_paths
+                      << " a=" << query.alternative_paths << " p95_ms=" << p95
                       << " max_p95_ms=" << budget->second << '\n';
             within_budget = false;
+          }
+          if (!output.empty()) {
+            json::Object row{{"name", name},
+                             {"length", static_cast<uint64_t>(length)},
+                             {"n", static_cast<uint64_t>(max_paths)},
+                             {"a", static_cast<uint64_t>(query.alternative_paths)},
+                             {"count", static_cast<uint64_t>(times.size())},
+                             {"p50_ms", p50},
+                             {"p95_ms", p95},
+                             {"p99_ms", p99},
+                             {"max_ms", max_ms},
+                             {"mean_paths", mean_paths},
+                             {"limited", static_cast<uint64_t>(limited)}};
+            if (head_only) row["head"] = static_cast<uint64_t>(head);
+            if (check_budget) {
+              row["max_p95_ms"] = budget->second;
+              row["within_budget"] = !(p95 > budget->second);
+            }
+            json::Object status_counts;
+            for (const auto& [status, count] : statuses)
+              status_counts[status] = static_cast<uint64_t>(count);
+            row["statuses"] = std::move(status_counts);
+            measurements.emplace_back(std::move(row));
           }
         }
       }
@@ -352,6 +403,12 @@ int main(int argc, char** argv) {
     }
 #endif
     std::cout << '\n';
+    if (!output.empty()) {
+      std::ofstream file(output);
+      file << json::Stringify(std::move(measurements)) << '\n';
+      file.close();
+      if (!file) throw std::runtime_error("could not write benchmark JSON output");
+    }
     return within_budget ? 0 : 1;
   } catch (const std::exception& ex) {
     std::cerr << ex.what() << '\n';

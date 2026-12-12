@@ -107,7 +107,7 @@ std::optional<std::filesystem::path> DrivePathOfFinalPath(std::wstring_view fina
 // drive) joined with a name in it, in the form GetFinalPathNameByHandleW gives.
 std::wstring JoinFinalPath(std::wstring_view directory, std::wstring_view name);
 
-// Called at two points of WriteBackupArchiveWithHooks.
+// Hooks into WriteBackupArchiveWithHooks for tests.
 struct ExportHooks {
   // After the destination is checked, before the temporary file is created.
   std::function<void()> before_temporary_file;

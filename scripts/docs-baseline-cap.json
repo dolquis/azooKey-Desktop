@@ -1,7 +1,4 @@
 {
-  "allow-file": {
-    "docs/karukan-comparison-report.md": 1
-  },
   "status": {
     "CLAUDE.md": 1,
     "THIRD_PARTY_LICENSES": 4

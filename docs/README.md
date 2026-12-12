@@ -29,7 +29,7 @@ azooKey-Desktop（Windows ポート）の設計・計画ドキュメントの一
 | [`windows-tsf-host-architecture.md`](windows-tsf-host-architecture.md) | TSF TIP + Inference Host 分離設計、実装ルール（スレッドモデル・例外耐性・互換性）の正典。IPC の型から正典 spec の節への索引を持つ（payload の正典は `ipc/include/azookey/ipc/Payloads.h`） |
 | [`learning-evaluation-design.md`](learning-evaluation-design.md) | 合成履歴による学習効果と副作用の評価。表記再現、別文脈での悪化、誤補正、誤学習からの回復の比較手順 |
 | [`windows-port-asset-audit.md`](windows-port-asset-audit.md) | M0 以前の初回調査。現行設計の正典ではない参考資料。参照先 macOS ソースは `legacy/` に保全 |
-| [`karukan-comparison-report.md`](karukan-comparison-report.md) | karukan（`togatoga/karukan`）との比較調査。更新しない参考スナップショットであり正典ではない。開発計画は roadmap、取り込み状態は Linear を参照 |
+| [`karukan-comparison-report.md`](karukan-comparison-report.md) | karukan（`togatoga/karukan`）の調査記録のうち、参照ファイル一覧、M13 状態機械との突き合わせ（付録 2）、roadmap の M との対応（付録 3）。製品どうしの比較と取り込み候補の順位付けは Linear Documents に置く。更新しない参考スナップショットであり正典ではない。開発計画は roadmap、取り込み状態は Linear を参照 |
 | [`macos-input-parity-audit-report.md`](macos-input-parity-audit-report.md) | 入力体験（キー操作・状態遷移・表示）を macOS 版（`legacy/`）と比べた監査。更新しない参考スナップショットであり正典ではない。仕様は各 spec、対応の状態は Linear（DEV-1810 と子課題）を参照 |
 | [`mixed-english-input-feasibility-report.md`](mixed-english-input-feasibility-report.md) | 日英混在ローマ字入力の自動変換（M63）の実現可能性と先行事例の調査。更新しない参考スナップショットであり正典ではない。定義と受け入れ条件は roadmap の M63、機能仕様は [`mixed-english-auto-conversion-spec.md`](mixed-english-auto-conversion-spec.md) を参照 |
 | [`zenzai-gpu-route.md`](zenzai-gpu-route.md) | Zenzai の重み形式と推論エンジン経路の結論、実装構成（`AZOOKEY_BACKEND`、llama.cpp 接続）、計測ゲートの正典。決定の根拠は [`decisions/2026-05-20-zenzai-engine-route.md`](decisions/2026-05-20-zenzai-engine-route.md) |

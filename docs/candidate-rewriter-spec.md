@@ -675,19 +675,19 @@ M62-D の受け入れ条件（`plans/windows-port-roadmap.md` M62-D）に対応�
 ## 17. 参照
 
 - `plans/windows-port-roadmap.md` M62（マイルストーン定義と受け入れ条件）。
-- `docs/karukan-comparison-report.md` 候補 5（設計思想の参照元）。karukan の
-  `karukan-engine/src/rewriter/emoji.rs` と `karukan-engine/data/emoji.yml` は本設計時点で
-  リポジトリを参照できていないため、本書は同レポートの記述と Mozc / CLDR の原典仕様から
-  組み立てている。実装時に原典へ当たって差異が出た場合は本書を改訂する。
+- karukan の `karukan-engine/src/rewriter/emoji.rs` と `karukan-engine/data/emoji.yml`
+  （設計思想の参照元）。本設計時点ではリポジトリを参照できていないため、本書は karukan の
+  調査記録（2026-06-30 時点）の記述と Mozc / CLDR の原典仕様から組み立てている。
+  実装時に原典へ当たって差異が出た場合は本書を改訂する。
 - Mozc `emoji_data.tsv`（BSD-3-Clause、© Google）と Unicode CLDR の絵文字注釈（原典）。
-- `docs/karukan-comparison-report.md` 付録 C（M62-B の参照元）。karukan の
-  `karukan-engine/src/rewriter/half_katakana.rs` と `rewriter/alphabet.rs` も本設計時点で
-  リポジトリを参照できていないため、§18 は同レポートの記述と Unicode の半角カタカナ
+- karukan の `karukan-engine/src/rewriter/half_katakana.rs` と `rewriter/alphabet.rs`
+  （M62-B の参照元）。これらも本設計時点ではリポジトリを参照できていないため、§18 は
+  karukan の調査記録（2026-06-30 時点）の記述と Unicode の半角カタカナ
   （U+FF61 から U+FF9F）の定義から組み立てている。
 - `docs/inline-english-candidate-spec.md`（M62-B の英字分。§18.8 の境界）。
-- `docs/karukan-comparison-report.md` 候補 5（M62-C の参照元）。karukan の
-  `karukan-engine/src/rewriter/symbol.rs` と `karukan-engine/data/symbols.yml` は本設計時点で
-  リポジトリを参照できていないため、§19 は同レポートの記述と Mozc `symbol.tsv` の原典から
+- karukan の `karukan-engine/src/rewriter/symbol.rs` と `karukan-engine/data/symbols.yml`
+  （M62-C の参照元）。本設計時点ではリポジトリを参照できていないため、§19 は karukan の
+  調査記録（2026-06-30 時点）の記述と Mozc `symbol.tsv` の原典から
   組み立てている。原典の列構成（POS / 記号 / 読み / 説明 / 追加説明 / カテゴリ / メモ /
   Unicode 名）と、行によって末尾の列が欠けることは原典に当たって確認した。実装時に参照する
   revision は §19.11 のヘッダで固定する。

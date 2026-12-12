@@ -434,7 +434,7 @@ azookey_bench.exe --eval bench/data/kana_kanji_eval.jsonl \
 | `--typo-learn-count pattern\|row` | `pattern`（既定）はパターンごとに回数を数える。`row` は行ごとに数え、同じパターンの行の回数を合算する |
 | `--typo-snapshot-build <jsonl>` | 空のストアの評価に加え、typo ケースごとに、正解の表層を書く仮説の語のパターンをスナップショットに書き出す |
 | `--typo-min-count <N>` / `--typo-min-confidence-ranking <X>` / `--typo-min-confidence-top <X>` | 計測のために `docs/typo-correction-learning-spec.md` §12.11 の閾値を上書きする。`0 < ranking < top <= 1` を求める。`config.typo_guards` に記録（§14.1 互換キー） |
-| `--typo-hyp-nll off\|typed\|hypothesis` | 打ち間違えの仮説の語を Zenzai の NLL で並べ替える（`docs/neural-reranker-nll-spec.md` §B13）。`typed` は打った読みのプロンプト、`hypothesis` は仮説ごとの読みのプロンプトで採点する。既定の `off` は `typo_score` の順のまま置く（製品の Host は `QueryCandidates` で `typed`・N 3・予算 30 ms の並べ替えをする）。`--eval`、`--model`、`--typo-mode rank` か `aggressive` が要る。`config.typo_hyp_nll` に記録（§14.1 互換キー）。結果に診断（下記）を足す |
+| `--typo-hyp-nll off\|typed\|hypothesis` | 打ち間違えの仮説の語を Zenzai の NLL で並べ替える（`docs/neural-reranker-nll-spec.md` §B13）。`typed` は打った読みのプロンプト、`hypothesis` は仮説ごとの読みのプロンプトで採点する。CLI の既定は `off` で、`typo_score` の順のまま置く。並べ替えには `--eval`、`--model`、`--typo-mode rank` か `aggressive` が要る。この構成で手動計測する場合は製品の Host の `QueryCandidates` に合わせて `--typo-hyp-nll typed` を指定し、N と予算は既定の 3 と 30 ms を使う。`config.typo_hyp_nll` は `typed;n=3;budget=30` となり、`off` の結果とは baseline 比較しない（§14.1）。結果に診断（下記）を足す |
 | `--typo-hyp-nll-top-n <N>` / `--typo-hyp-nll-budget-ms <MS>` | 並べ替える語の数（1〜16、既定 3）と予算（5〜60 ms、既定 30）。`--typo-hyp-nll` が要る |
 
 **typo 評価のモード指定（マイルストーン別運用）**: §6.2 の typo 補正指標は
@@ -699,10 +699,17 @@ main push / 日次 schedule / 手動実行の品質採取と advisory な baseli
 独立した `quality-benchmarks.yml` の `quality-benchmark` ジョブで行う。実行条件、artifact、比較スキップ、
 warning と終了コードの契約は `build-ci-spec.md` §4.5 を参照する。
 辞書なしの定期採取はモデルなし CPU 経路の schema / artifact 接続 smoke とする。
+定期採取は同梱辞書ありの構成も含め、モデルなしの smoke として行うため、打ち間違えの仮説の NLL 並べ替えは実行しない。
 `--dict-dir` を付けないので、当該データセットでは top1 / top5 / exact が 0 となり、精度低下の検知を実証できない。
 実品質の回帰検証には実辞書または固定モデルが必要であり、PR 向け回帰ゲートを別途構成する。
 実モデルで検証する場合は `--model` でモデルを指定し、
 §14.1 の config と互換な baseline を用意する必要がある。
+手動の typo 計測では `--typo-mode rank` または `aggressive` と `--typo-hyp-nll typed` を指定する。
+N と予算には既定の 3 と 30 ms を使い、`typo_hyp_nll = typed;n=3;budget=30` を記録した結果は `off` の baseline と比較しない（§14.1）。
+typed 構成の最初の基準値は [DEV-2308（#851）](https://github.com/dolquis/azooKey-Desktop/pull/851) の計測結果とする。
+並べ替えを有効にすると、`rank` の typo top5 は 44% から 50%、候補表示の p95 は 38.6 ms から 42.8 ms になった。
+M55 の受け入れは引き続き `rank` の typo top5 が 40% 以上かで判定する。
+M52 の通常変換（`kana_kanji_eval`）は補正の対象外であり、この並べ替えの影響を受けない。
 実辞書で検証する場合は `--dict-dir` で同梱辞書を指定する。モデルを指定せず `--lattice off` と `--lattice on` を
 比べる構成は M65 の測定に使う（`docs/lattice-conversion-spec.md` §10）。品質 workflow は release と同じ
 `dictbuild/build_bundled.py --cache` で、SHA256 で固定した raw lexicon と `matrix.def.zip` から同梱辞書を生成する。
@@ -923,7 +930,9 @@ baseline 採取・比較時に以下の**決定的入力（互換キー）**を�
   読み戻せる最短の表記で書く。上書きしないときは `default`。上書きを指定したときは、値が既定と同じでも `default` に
   しない。このキーを持たない結果は `default` として扱う）
 - `typo_hyp_nll`（`off`、または `<typed|hypothesis>;n=<N>;budget=<ms>`。§7 の `--typo-hyp-nll` と、その N と予算。
-  並べ替えは候補の順と所要時間を変えるので互換キーに入れる。このキーを持たない結果は `off` として扱う）
+  並べ替えは候補の順と所要時間を変えるので互換キーに入れる。モデルありの手動 typo 計測は `typed;n=3;budget=30`
+  を使う（§10）。このキーを持たない結果は `off` として扱う。`off` と `typed;n=3;budget=30` は非互換のため、
+  `diff_vs_baseline` を出さない）
 - `dictionary_bundle_sha256`（`--dict-dir` で読んだ同梱辞書の内容ハッシュ。読まないときは `none`。
   `.azdic` のファイル名をバイト昇順に並べ、`ファイル名(UTF-8) + 0x00 + ファイル生バイト列` を連結した全体の
   SHA-256 とする。lattice_core の補正項（`docs/lattice-conversion-spec.md` §5.2）も含むので、校正し直すと

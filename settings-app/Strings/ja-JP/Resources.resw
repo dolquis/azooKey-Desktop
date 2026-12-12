@@ -515,6 +515,7 @@
   <data name="LearningError_checksum_mismatch" xml:space="preserve"><value>バックアップの内容が壊れています（チェックサムが一致しません）。</value></data>
   <data name="LearningError_decrypt_failed" xml:space="preserve"><value>バックアップを復号できませんでした。別の PC や別のユーザーで暗号化されたものは読めません。</value></data>
   <data name="LearningError_bad_item" xml:space="preserve"><value>バックアップの項目を読み取れませんでした。</value></data>
+  <data name="LearningError_access_denied" xml:space="preserve"><value>保存先のフォルダーへの書き込みが Windows に拒否されました。別のフォルダーを選んでください。Windows セキュリティの「フォルダー アクセスの制御」が有効なときは、「ドキュメント」などの保護されたフォルダーへの保存が止められます。</value></data>
   <data name="LearningError_other" xml:space="preserve"><value>変換エンジンがエラーを返しました。</value></data>
   <data name="LearningExportError_io" xml:space="preserve"><value>バックアップのファイルを書き出せませんでした。保存先のフォルダーに書き込めないときは、別のフォルダーを選んでください。Windows セキュリティの「フォルダー アクセスの制御」が有効なときは、「ドキュメント」などの保護されたフォルダーへの保存が止められることがあります。</value></data>
   <data name="Learning_Title" xml:space="preserve"><value>学習</value></data>

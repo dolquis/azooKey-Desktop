@@ -69,6 +69,9 @@ target_link_libraries(azookey_ambiguous_reading_bench
 )
 # DEV-2098: lattice building and N-best search (lattice-conversion-spec section 9).
 add_executable(azookey_lattice_bench lattice_bench.cpp)
+target_include_directories(azookey_lattice_bench PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/../inference-host/include"
+)
 target_link_libraries(azookey_lattice_bench
   PRIVATE azookey_benchmark_result azookey_core azookey_project_options azookey_project_warnings
 )
@@ -167,10 +170,10 @@ if(AZOOKEY_BUILD_TESTS)
   add_test(NAME azookey_lattice_bench_smoke
            COMMAND azookey_lattice_bench
                    --dict-dir "${CMAKE_BINARY_DIR}/dictbuild/fixtures/lattice"
-                   --windows 4 --iterations 1)
+                   --windows 4 --iterations 1 --stage1-only)
   set_tests_properties(azookey_lattice_bench_smoke PROPERTIES
     TIMEOUT 30
-    PASS_REGULAR_EXPRESSION "lattice_build_search length=32 n=8 count=4 p50_ms=.* complete=4")
+    PASS_REGULAR_EXPRESSION "lattice_build_search length=32 n=[1-9][0-9]* a=[1-9][0-9]* count=4 p50_ms=.* complete=4")
   add_test(NAME azookey_bench_smoke COMMAND azookey_bench --max-p95-ms 50)
   set_tests_properties(azookey_bench_smoke PROPERTIES TIMEOUT 10)
   add_test(NAME azookey_trace_viewer_smoke

@@ -18,6 +18,7 @@
 #include "azookey/correction/TypoCorrectionEngine.h"
 #include "azookey/host/BackendSelector.h"
 #include "azookey/host/DictionaryCandidateProvider.h"
+#include "azookey/host/LatticeQueryDefaults.h"
 #include "azookey/host/TypoCorrectionPolicy.h"
 #include "azookey/host/UserDataPaths.h"
 #include "azookey/host/ZenzaiModelConverter.h"
@@ -72,10 +73,6 @@ constexpr size_t kPredictionDisplayLimit = 5;
 // docs/lattice-conversion-spec.md section 3: the budget of a lattice built after the model fell
 // back (the 32 code point p95 of section 9), N, and the debug_info of its candidates.
 constexpr auto kLatticeFallbackBudget = std::chrono::milliseconds(15);
-constexpr size_t kLatticeMaxPaths = 8;
-// Section 3.5 (DEV-2365): of a stage 1 search of the whole reading with N = kLatticeMaxPaths,
-// the last paths that are the best paths through another word of a span of the first path.
-constexpr size_t kLatticeAlternativePaths = 2;
 constexpr std::string_view kLatticeDebugPrefix = "lattice;rank=";
 // Stage 2 (section 3.3, DEV-2102): the debug_info of its candidates, and the step between ranks
 // in its band.

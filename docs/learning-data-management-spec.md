@@ -341,6 +341,10 @@ counts のキーは archive の item 名（§5.1）である。
   - `blocked`: export と import を §8 の判定が止めた。payload の検査より前に返し、ファイルとストアを変えない。
   - archive の失敗は `invalid_path`、`destination_exists`、`decrypt_failed` などの名前で返す。
     いずれも `BackupErrorCode` の名前で、`bad_item` と `store_unavailable` を含む。
+  - `access_denied`: export の書き出し先に一時ファイルを作るのを Windows が拒否した（`ERROR_ACCESS_DENIED`。§5）。
+    書き込み・flush・確定の失敗と暗号化の失敗は `io` のままとする。設定アプリは、保存先のフォルダーへの書き込みが
+    拒否されたことを示し、別のフォルダーを選ぶよう案内する。この名前を知らない設定アプリは、ほかの未知の名前と同じく
+    汎用の文言で示す。
 - `ForgetLearningEntry` は、`id` か、`reading` と `surface` の組のどちらか一方を受ける。
   組の形は TIP の Ctrl+Shift+Backspace（`legacy-parity-spec.md` §7.2）が使い、`store` は `learning`（かなのチャネル）に限る。
   補正の語の確定を打った読みで指す組は、Host が露出トレースを除いて補正後の読みの組に読み替える（`docs/typo-correction-learning-spec.md` §12.9.1）。
@@ -547,6 +551,9 @@ azookey-backup-YYYYMMDD-HHMMSS.zip
     ファイルを消して拒否する。`\\?\` の付いた形で書くので、`destination_path` の親を開ければ、junction や `subst` の先の
     最終パスが Win32 のパスの長さの上限を超えても書ける。
   - これらの拒否は、すべて `invalid_path` とする。
+  - export の一時ファイルの作成が `ERROR_ACCESS_DENIED` で失敗したときは、親が別の場所を指す reparse point でなければ
+    `access_denied` とする（§4.5）。ほかの理由で作れないときは `io` とする。親ディレクトリを開く段と import の
+    読み込みでは、`ERROR_ACCESS_DENIED` も「ほかの理由で開けないとき」として `io` とする。
 - **上書きしない確定**: export は同じディレクトリの一時ファイルへ書いてから、置換しない移動
   （Windows では一時ファイルのハンドルへの `SetFileInformationByHandle` の `FileRenameInfo` で、`ReplaceIfExists` を
   偽にする）で確定する。

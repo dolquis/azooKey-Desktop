@@ -616,18 +616,31 @@ bool CommitWithoutReplacing(const Destination& resolved, const std::string& arch
       target + L".tmp-" +
       std::to_wstring(std::chrono::steady_clock::now().time_since_epoch().count());
   if (hooks && hooks->before_temporary_file) hooks->before_temporary_file();
-  FileHandle file(CreateFileW(temporary.c_str(), GENERIC_WRITE | DELETE, FILE_SHARE_READ, nullptr,
-                              CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
+  const DWORD injected_error =
+      hooks && hooks->temporary_file_error ? hooks->temporary_file_error() : ERROR_SUCCESS;
+  FileHandle file(injected_error == ERROR_SUCCESS
+                      ? CreateFileW(temporary.c_str(), GENERIC_WRITE | DELETE, FILE_SHARE_READ,
+                                    nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr)
+                      : INVALID_HANDLE_VALUE);
   if (!file.valid()) {
+    // Taken before the parent is looked at, which sets the last error again.
+    const DWORD create_error = injected_error == ERROR_SUCCESS ? GetLastError() : injected_error;
     // A parent made a link (a junction, a symbolic link) to where nothing can
     // be created is refused like a parent made a link to anywhere else. Other
-    // reparse points (a cloud folder) are directories, and a failure there is Io.
+    // reparse points (a cloud folder) are directories, and a failure there is
+    // AccessDenied or Io.
     FILE_ATTRIBUTE_TAG_INFO tag{};
     const bool redirected = GetFileInformationByHandleEx(resolved.parent.get(),
                                                          FileAttributeTagInfo, &tag, sizeof(tag)) &&
                             (tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 &&
                             IsReparseTagNameSurrogate(tag.ReparseTag);
-    return Fail(error, redirected ? BackupError::InvalidPath : BackupError::Io);
+    if (redirected) return Fail(error, BackupError::InvalidPath);
+    // Windows refused the creation (Controlled Folder Access is expected to
+    // refuse an app it does not allow this way; DEV-1605 checks it), which the
+    // settings app tells apart from a failure to write
+    // (learning-data-management-spec section 4.5).
+    return Fail(error,
+                create_error == ERROR_ACCESS_DENIED ? BackupError::AccessDenied : BackupError::Io);
   }
   // Deletes the file on every way out but success; runs before `file` closes.
   struct Discard {
@@ -876,6 +889,8 @@ std::string_view BackupErrorCode(BackupError error) {
       return "bad_item";
     case BackupError::StoreUnavailable:
       return "store_unavailable";
+    case BackupError::AccessDenied:
+      return "access_denied";
   }
   return "unknown";
 }

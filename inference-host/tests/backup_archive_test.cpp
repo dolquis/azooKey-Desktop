@@ -784,6 +784,65 @@ TEST(BackupArchiveTest, AJunctionPutOnTheParentToNowhereIsRefused) {
   fs::remove(parent);  // The junction.
 }
 
+// learning-data-management-spec sections 4.5 and 5: Windows refusing to create
+// the temporary file (Controlled Folder Access, for one) is access_denied, so
+// the settings app can say so; nothing is left in the parent.
+TEST(BackupArchiveTest, ARefusedTemporaryFileIsReportedAsAccessDenied) {
+  TempDir dir;
+  const auto parent = dir.path() / "parent";
+  fs::create_directories(parent);
+  azookey::host::detail::ExportHooks hooks;
+  hooks.temporary_file_error = [] { return static_cast<unsigned long>(ERROR_ACCESS_DENIED); };
+  bool reached_the_write = false;
+  hooks.after_temporary_file_check = [&] { reached_the_write = true; };
+  BackupError error = BackupError::None;
+  EXPECT_FALSE(WriteWithHooks(parent / "backup.zip", hooks, &error));
+  EXPECT_EQ(error, BackupError::AccessDenied) << BackupErrorCode(error);
+  EXPECT_EQ(BackupErrorCode(error), "access_denied");
+  EXPECT_FALSE(reached_the_write);
+  EXPECT_EQ(CountEntries(parent), 0u);
+}
+
+// Any other failure to create the temporary file stays io.
+TEST(BackupArchiveTest, OtherFailuresToCreateTheTemporaryFileStayIo) {
+  for (const DWORD injected :
+       {static_cast<DWORD>(ERROR_DISK_FULL), static_cast<DWORD>(ERROR_SHARING_VIOLATION),
+        static_cast<DWORD>(ERROR_WRITE_PROTECT)}) {
+    SCOPED_TRACE(injected);
+    TempDir dir;
+    const auto parent = dir.path() / "parent";
+    fs::create_directories(parent);
+    azookey::host::detail::ExportHooks hooks;
+    hooks.temporary_file_error = [injected] { return static_cast<unsigned long>(injected); };
+    BackupError error = BackupError::None;
+    EXPECT_FALSE(WriteWithHooks(parent / "backup.zip", hooks, &error));
+    EXPECT_EQ(error, BackupError::Io) << BackupErrorCode(error);
+    EXPECT_EQ(CountEntries(parent), 0u);
+  }
+}
+
+// A parent made a junction is refused as one even when the creation under it
+// is refused with ERROR_ACCESS_DENIED: the link is the cause that is reported.
+TEST(BackupArchiveTest, AJunctionOnTheParentWinsOverAnAccessDeniedCreation) {
+  TempDir dir;
+  const auto parent = dir.path() / "parent";
+  fs::create_directories(parent);
+  DWORD junction_error = ERROR_SUCCESS;
+  azookey::host::detail::ExportHooks hooks;
+  hooks.before_temporary_file = [&] {
+    junction_error = SetJunction(parent, dir.path() / "missing");
+  };
+  hooks.temporary_file_error = [] { return static_cast<unsigned long>(ERROR_ACCESS_DENIED); };
+  BackupError error = BackupError::None;
+  const bool written = WriteWithHooks(parent / "backup.zip", hooks, &error);
+  if (junction_error != ERROR_SUCCESS) {
+    GTEST_SKIP() << "could not make the parent a junction here: error " << junction_error;
+  }
+  EXPECT_FALSE(written);
+  EXPECT_EQ(error, BackupError::InvalidPath) << BackupErrorCode(error);
+  fs::remove(parent);  // The junction.
+}
+
 // A destination created by another process after the check is not replaced
 // by the commit, and the temporary file is removed
 // (learning-data-management-spec section 5).
@@ -1004,4 +1063,5 @@ TEST(BackupArchiveTest, ErrorCodesAreDistinctSnakeCase) {
   EXPECT_EQ(BackupErrorCode(BackupError::ChecksumMismatch), "checksum_mismatch");
   EXPECT_EQ(BackupErrorCode(BackupError::DecryptFailed), "decrypt_failed");
   EXPECT_EQ(BackupErrorCode(BackupError::UnsupportedVersion), "unsupported_version");
+  EXPECT_EQ(BackupErrorCode(BackupError::AccessDenied), "access_denied");
 }

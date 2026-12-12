@@ -48,7 +48,7 @@ inline constexpr std::array<std::string_view, 3> kConflictResolutions{"merge", "
 // Error categories the four responses carry (learning-data-management-spec section 4.5), the
 // payload constants in ipc/Payloads.h, and the BackupErrorCode names of archive failures. Each
 // has a "LearningError_<code>" string; any other falls back to "LearningError_other".
-inline constexpr std::array<std::string_view, 18> kLearningErrorCodes{
+inline constexpr std::array<std::string_view, 19> kLearningErrorCodes{
     ipc::kLearningDataErrorInvalidRequest,
     ipc::kLearningDataErrorNotAuthenticated,
     ipc::kLearningDataErrorStoreUnavailable,
@@ -67,6 +67,7 @@ inline constexpr std::array<std::string_view, 18> kLearningErrorCodes{
     "checksum_mismatch",
     "decrypt_failed",
     "bad_item",
+    "access_denied",
 };
 
 static_assert(std::ranges::all_of(ipc::kAllLearningDataErrors, [](std::string_view code) {

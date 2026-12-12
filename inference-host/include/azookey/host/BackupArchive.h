@@ -58,6 +58,9 @@ enum class BackupError {
   // Raised by the caller: a selected store failed to load and refuses to
   // save, so exporting or importing it would report a false success.
   StoreUnavailable,
+  // The export could not create its file in the destination directory because
+  // Windows denied it (ERROR_ACCESS_DENIED).
+  AccessDenied,
 };
 
 // snake_case identifier for IPC responses and logs ("invalid_path", ...).
@@ -111,6 +114,9 @@ struct ExportHooks {
   // After the final path of the temporary file is checked, before it is
   // written.
   std::function<void()> after_temporary_file_check;
+  // When set and nonzero, the temporary file is not created and its creation
+  // fails with this Win32 error instead.
+  std::function<unsigned long()> temporary_file_error;
 };
 // WriteBackupArchive with hooks.
 bool WriteBackupArchiveWithHooks(const std::filesystem::path& destination,
@@ -128,7 +134,9 @@ bool WriteBackupArchiveWithHooks(const std::filesystem::path& destination,
 // files must match [a-z0-9_.]+, be unique, and file must not be
 // "manifest.json". With encrypt, every plaintext is encrypted with crypto.
 // Only created_at, app_version and host_version are taken from meta.
-// Failures: InvalidPath, DestinationExists, TooLarge, Io (including an
+// Failures: InvalidPath, DestinationExists, TooLarge, AccessDenied (on
+// Windows, the file could not be created in the parent directory with
+// ERROR_ACCESS_DENIED), Io (any other failure to write, including an
 // encryption failure). Outputs are written only on success; error always.
 bool WriteBackupArchive(const std::filesystem::path& destination,
                         const std::vector<BackupItem>& items, bool encrypt,

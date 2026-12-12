@@ -16,6 +16,12 @@
 #include <thread>
 #include <vector>
 
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
+
 #include "azookey/host/UpdateChecker.h"
 #include "azookey/host/UpdateToast.h"
 #include "azookey/ipc/Json.h"
@@ -52,8 +58,13 @@ class TempDirectory {
  public:
   TempDirectory() {
     static std::atomic<uint64_t> next{0};
+#ifdef _WIN32
+    const auto process_id = _getpid();
+#else
+    const auto process_id = getpid();
+#endif
     path_ = std::filesystem::temp_directory_path() /
-            ("azookey-update-checker-" +
+            ("azookey-update-checker-" + std::to_string(process_id) + "-" +
              std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + "-" +
              std::to_string(next.fetch_add(1)));
     std::filesystem::create_directories(path_);

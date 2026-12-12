@@ -8,6 +8,12 @@
 #include <utility>
 #include <vector>
 
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
+
 #include "azookey/core/HomophoneNotes.h"
 #include "azookey/core/SimpleConverter.h"
 #include "azookey/host/Dispatcher.h"
@@ -20,8 +26,13 @@ namespace {
 class RewriterHostTest : public ::testing::Test {
  protected:
   void SetUp() override {
+#ifdef _WIN32
+    const auto process_id = _getpid();
+#else
+    const auto process_id = getpid();
+#endif
     dir = std::filesystem::temp_directory_path() /
-          ("azookey-rewriter-" +
+          ("azookey-rewriter-" + std::to_string(process_id) + "-" +
            std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     std::filesystem::create_directories(dir);
     config.rewriters.symbol_path = dir / "symbol.tsv";

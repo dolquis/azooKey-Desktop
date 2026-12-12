@@ -10,6 +10,12 @@
 #include <string>
 #include <vector>
 
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
+
 #include "azookey/host/EnglishCandidates.h"
 #include "azookey/host/LearningDataManager.h"
 
@@ -49,8 +55,13 @@ class ScopedDirectory {
  public:
   ScopedDirectory() {
     static std::atomic<uint64_t> next{0};
+#ifdef _WIN32
+    const auto process_id = _getpid();
+#else
+    const auto process_id = getpid();
+#endif
     path_ = std::filesystem::temp_directory_path() /
-            ("azookey_learning_data_manager_" +
+            ("azookey_learning_data_manager_" + std::to_string(process_id) + "_" +
              std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + "_" +
              std::to_string(next++));
     std::filesystem::create_directories(path_);

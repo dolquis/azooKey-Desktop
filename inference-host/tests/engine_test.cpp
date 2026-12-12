@@ -22,6 +22,12 @@
 #include <utility>
 #include <vector>
 
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
+
 #include "../../learning/tests/TestByteCrypto.h"
 #include "../../reranker/tests/MockTinyRerankerRuntime.h"
 #include "azookey/core/PlatformPaths.h"
@@ -68,8 +74,13 @@ class ScopedTempDirectory {
  public:
   ScopedTempDirectory() {
     const auto base = std::filesystem::temp_directory_path();
+#ifdef _WIN32
+    const auto process_id = _getpid();
+#else
+    const auto process_id = getpid();
+#endif
     for (int attempt = 0; attempt < 16; ++attempt) {
-      path_ = base / ("azookey_engine_fixture_" +
+      path_ = base / ("azookey_engine_fixture_" + std::to_string(process_id) + "_" +
                       std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) +
                       "_" + std::to_string(next_id_++));
       if (std::filesystem::create_directory(path_)) return;

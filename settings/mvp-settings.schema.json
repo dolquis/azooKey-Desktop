@@ -466,6 +466,10 @@
           "type": "boolean", "default": true,
           "description": "false は打ち間違えの学習だけを止め、学習済みの補正は使い続ける"
         },
+        "recordAppName": {
+          "type": "boolean", "default": false,
+          "description": "true は打ち間違えの採用・拒否の記録（typo_events.app_name）にアプリ名を残す。false は NULL。section 12.12"
+        },
         "keyboardLayout": { "type": "string", "enum": ["auto"], "default": "auto" },
         "maxReadingHypotheses": { "type": "integer", "minimum": 1, "maximum": 8, "default": 3 },
         "minConfidenceForRanking": {

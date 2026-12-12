@@ -72,6 +72,10 @@ struct RuntimeTypoCorrectionSettings {
   int32_t max_reading_hypotheses{3};
   double min_confidence_for_ranking{0.70};
   double min_confidence_for_top_candidate{0.90};
+  // typoCorrection.recordAppName: whether a recorded typo event keeps the app
+  // name (section 12.12). The engine reads it through
+  // ApplyRuntimeSettingsToEngineConfig.
+  bool record_app_name{false};
   // Fixed to true for the M55 apply gate (sections 12.11 and 12.12.2). The
   // Host does not consult it: a secure request and privacy_mode_secure stop the
   // correction whatever it holds (section 12.12.2).

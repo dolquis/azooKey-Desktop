@@ -199,7 +199,7 @@ j::Object SanitizeTypoCorrection(const j::Object& input, std::vector<std::string
   j::Object output;
   for (const auto& [key, value] : input) {
     bool valid = false;
-    if (key == "enabled" || key == "learnPersonalPatterns")
+    if (key == "enabled" || key == "learnPersonalPatterns" || key == "recordAppName")
       valid = value.IsBool();
     else if (key == "mode")
       valid = IsStringEnum(value, {"off", "suggest", "rank", "aggressive"});

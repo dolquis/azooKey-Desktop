@@ -1223,6 +1223,34 @@ TEST(SettingsStoreTest, TypoCorrectionKeysFallBackOneByOne) {
   }
 }
 
+// DEV-2399, sections 12.12 and 12.14: typoCorrection.recordAppName is off
+// unless the file holds true, and the engine config carries it.
+TEST(SettingsStoreTest, TypoRecordAppNameIsOffUnlessTrue) {
+  ScopedTempDirectory temp("azookey_settings_typo_record_app_name");
+  const auto path = temp.path() / "settings.json";
+  struct Case {
+    const char* json;
+    bool expected;
+  };
+  for (const auto& item : {
+           Case{"{}", false},
+           Case{R"({"typoCorrection":{"recordAppName":true}})", true},
+           Case{R"({"typoCorrection":{"recordAppName":false}})", false},
+           Case{R"({"typoCorrection":{"recordAppName":"true"}})", false},
+           Case{R"({"typoCorrection":{"recordAppName":1}})", false},
+           // The recording itself stops with learnPersonalPatterns; the key is kept.
+           Case{R"({"typoCorrection":{"recordAppName":true,"learnPersonalPatterns":false}})", true},
+       }) {
+    SCOPED_TRACE(item.json);
+    WriteText(path, item.json);
+    azookey::host::SettingsStore store(path);
+    ASSERT_EQ(store.Load().status, azookey::host::SettingsLoadStatus::Loaded);
+    EXPECT_EQ(store.settings().typo_correction.record_app_name, item.expected);
+    const auto config = azookey::host::ApplyRuntimeSettingsToEngineConfig({}, store.settings());
+    EXPECT_EQ(config.typo_record_app_name, item.expected);
+  }
+}
+
 TEST(SettingsStoreTest, OfflineModeSuppressesTrendingWithoutChangingRegistrationPreference) {
   ScopedTempDirectory temp("azookey_settings_offline_trending");
   const auto path = temp.path() / "settings.json";
@@ -1388,7 +1416,8 @@ TEST(SettingsStoreTest, SafeModeOverridesModelAiAndLearning) {
       R"("aiBackend":"openai","llmMagicConversion":true,"batchConversionMode":"ai-cleanup",)"
       R"("privacy":{"mode":"normal","redactLogs":false,"aiEnabled":true,"externalAiEnabled":true},)"
       R"("reranker":{"nllRerankEnabled":true},"typoCorrectionMode":"auto_replace",)"
-      R"("typoCorrection":{"enabled":true,"mode":"aggressive","learnPersonalPatterns":true},)"
+      R"("typoCorrection":{"enabled":true,"mode":"aggressive","learnPersonalPatterns":true,)"
+      R"("recordAppName":true},)"
       R"("autoWordRegistration":{"miningEnabled":true,"trendingEnabled":true},)"
       R"("model":{"enabled":true,"selectedPath":"C:/models/zenzai.gguf","autoLoadOnHostStart":true})";
   WriteText(path, "{" + rest + "}");
@@ -1423,6 +1452,7 @@ TEST(SettingsStoreTest, SafeModeOverridesModelAiAndLearning) {
   EXPECT_FALSE(settings.typo_correction.enabled);
   EXPECT_EQ(settings.typo_correction.mode, "off");
   EXPECT_FALSE(settings.typo_correction.learn_personal_patterns);
+  EXPECT_FALSE(settings.typo_correction.record_app_name);
   EXPECT_FALSE(store.LockPrivacyPolicy().typo_learning);
   EXPECT_FALSE(settings.auto_word.mining_enabled);
   EXPECT_FALSE(settings.auto_word.trending_enabled);
@@ -1436,6 +1466,7 @@ TEST(SettingsStoreTest, SafeModeOverridesModelAiAndLearning) {
   EXPECT_FALSE(config.auto_word_mining_enabled);
   EXPECT_FALSE(config.auto_word_trending_enabled);
   EXPECT_EQ(config.typo_correction_mode, "off");
+  EXPECT_FALSE(config.typo_record_app_name);
 }
 
 // DEV-2091: the Host's startup applies the same overrides to settings whose
@@ -1448,7 +1479,8 @@ TEST(SettingsStoreTest, ApplySafeModeOverridesMatchesTheFlaggedLoad) {
       R"("aiBackend":"openai","llmMagicConversion":true,"batchConversionMode":"ai-cleanup",)"
       R"("privacy":{"mode":"normal","redactLogs":false,"aiEnabled":true,"externalAiEnabled":true},)"
       R"("reranker":{"nllRerankEnabled":true},"typoCorrectionMode":"auto_replace",)"
-      R"("typoCorrection":{"enabled":true,"mode":"aggressive","learnPersonalPatterns":true},)"
+      R"("typoCorrection":{"enabled":true,"mode":"aggressive","learnPersonalPatterns":true,)"
+      R"("recordAppName":true},)"
       R"("autoWordRegistration":{"miningEnabled":true,"trendingEnabled":true},)"
       R"("model":{"enabled":true,"selectedPath":"C:/models/zenzai.gguf","autoLoadOnHostStart":true})";
   WriteText(path, "{" + rest + "}");
@@ -1461,6 +1493,7 @@ TEST(SettingsStoreTest, ApplySafeModeOverridesMatchesTheFlaggedLoad) {
   const auto before = azookey::host::ApplyRuntimeSettingsToEngineConfig(base, lost_flag);
   ASSERT_NE(before.typo_correction_mode, "off");
   ASSERT_TRUE(before.auto_word_mining_enabled);
+  ASSERT_TRUE(before.typo_record_app_name);
 
   azookey::host::ApplySafeModeOverrides(lost_flag);
   WriteText(path, "{" + rest + R"(,"safeMode":{"enabled":true}})");
@@ -1481,11 +1514,13 @@ TEST(SettingsStoreTest, ApplySafeModeOverridesMatchesTheFlaggedLoad) {
   EXPECT_EQ(lost_flag.typo_correction.mode, flagged.typo_correction.mode);
   EXPECT_EQ(lost_flag.typo_correction.learn_personal_patterns,
             flagged.typo_correction.learn_personal_patterns);
+  EXPECT_EQ(lost_flag.typo_correction.record_app_name, flagged.typo_correction.record_app_name);
   EXPECT_EQ(lost_flag.auto_word.mining_enabled, flagged.auto_word.mining_enabled);
   EXPECT_EQ(lost_flag.auto_word.trending_enabled, flagged.auto_word.trending_enabled);
 
   const auto after = azookey::host::ApplyRuntimeSettingsToEngineConfig(base, lost_flag);
   EXPECT_EQ(after.typo_correction_mode, "off");
+  EXPECT_FALSE(after.typo_record_app_name);
   EXPECT_FALSE(after.auto_word_mining_enabled);
   EXPECT_FALSE(after.nll.enabled);
   EXPECT_TRUE(after.model_path.empty());

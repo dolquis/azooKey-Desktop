@@ -278,6 +278,27 @@ TEST(SettingsFieldsTest, DictionaryPaneShowsFourTypoModesAndFoldsTheTwoConfidenc
   }
 }
 
+// DEV-2399, typo-correction-learning-spec section 12.14: the app-name switch
+// sits right after learnPersonalPatterns, outside the mode's details, and is
+// editable only while learnPersonalPatterns is on.
+TEST(SettingsFieldsTest, RecordAppNameFollowsLearnPersonalPatterns) {
+  const auto* field = azookey::settings::FindSettingField("typoCorrection.recordAppName");
+  ASSERT_NE(field, nullptr);
+  EXPECT_EQ(field->kind, SettingKind::Bool);
+  EXPECT_TRUE(field->described);
+  ASSERT_TRUE(field->active_when);
+  EXPECT_EQ(field->active_when->path, "typoCorrection.learnPersonalPatterns");
+  EXPECT_EQ(field->active_when->equals, "true");
+  EXPECT_TRUE(azookey::settings::DetailsParent(*field).empty());
+  const auto& fields = azookey::settings::GenericSettingFields();
+  const auto learn = std::find_if(fields.begin(), fields.end(), [](const auto& entry) {
+    return entry.path == "typoCorrection.learnPersonalPatterns";
+  });
+  ASSERT_NE(learn, fields.end());
+  ASSERT_NE(std::next(learn), fields.end());
+  EXPECT_EQ(std::next(learn)->path, field->path);
+}
+
 TEST(SettingsFieldsTest, TheApiKeyFollowsTheOpenAiSection) {
   // The key box sits after the generated "OpenAI" section, the last of "AI サービス", and shares
   // its condition (sideload-packaging-spec section 3.2).
@@ -420,6 +441,7 @@ TEST(SettingsFieldsTest, FieldsSitInThePanesOfTheSpecTable) {
       {"maxCandidates", Pane::Candidates},
       {"typoCorrection.mode", Pane::Dictionary},
       {"typoCorrection.learnPersonalPatterns", Pane::Dictionary},
+      {"typoCorrection.recordAppName", Pane::Dictionary},
       {"autoWordRegistration.miningEnabled", Pane::Dictionary},
       {"powerProfile", Pane::AiConversion},
       {"inferenceThreads", Pane::AiConversion},

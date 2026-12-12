@@ -932,8 +932,8 @@ TEST(SettingsDocumentTest, TypoCorrectionSurvivesASaveAndInvalidKeysAreDropped) 
   ScopedTempDirectory temp("azookey_settings_typo_correction_keep");
   const auto path = temp.path() / "settings.json";
   WriteText(path, R"({"typoCorrection":{"enabled":false,"mode":"rank",
-    "learnPersonalPatterns":false,"keyboardLayout":"auto","maxReadingHypotheses":8,
-    "minConfidenceForRanking":0.6,"minConfidenceForTopCandidate":0.8,
+    "learnPersonalPatterns":false,"recordAppName":true,"keyboardLayout":"auto",
+    "maxReadingHypotheses":8,"minConfidenceForRanking":0.6,"minConfidenceForTopCandidate":0.8,
     "disableInSecretApps":true}})");
   const auto loaded = azookey::settings::LoadSettingsDocument(path);
   EXPECT_TRUE(loaded.warnings.empty());
@@ -946,14 +946,15 @@ TEST(SettingsDocumentTest, TypoCorrectionSurvivesASaveAndInvalidKeysAreDropped) 
   ASSERT_TRUE(parsed && parsed->IsObject());
   const auto* typo = parsed->Find("typoCorrection");
   ASSERT_TRUE(typo && typo->IsObject());
-  EXPECT_EQ(typo->AsObject().size(), 8u);
+  EXPECT_EQ(typo->AsObject().size(), 9u);
   EXPECT_EQ(typo->GetString("mode"), "rank");
   EXPECT_EQ(typo->GetBool("enabled"), false);
+  EXPECT_EQ(typo->GetBool("recordAppName"), true);
   EXPECT_EQ(typo->GetNumber("minConfidenceForTopCandidate"), 0.8);
   EXPECT_FALSE(parsed->Find("typoCorrectionMode"));
 
   WriteText(path, R"({"typoCorrection":{"mode":"auto_replace","keyboardLayout":"jis",
-    "maxReadingHypotheses":9,"disableInSecretApps":false,"unknownKey":1,
+    "maxReadingHypotheses":9,"disableInSecretApps":false,"unknownKey":1,"recordAppName":"yes",
     "minConfidenceForRanking":0.95,"minConfidenceForTopCandidate":0.9,"learnPersonalPatterns":true}})");
   const auto saved = azookey::settings::SaveSettingsDocument(path, {});
   ASSERT_TRUE(saved.ok) << saved.error.value_or("");
@@ -1235,6 +1236,38 @@ TEST(SettingsDocumentTest, ThePaneEditsLearnPersonalPatternsInPlaceAndKeepsTheOt
   parsed = save_edit("{}", {{"typoCorrection.learnPersonalPatterns", true}});
   ASSERT_TRUE(parsed && parsed->IsObject());
   EXPECT_FALSE(parsed->Find("typoCorrection"));
+}
+
+// DEV-2399, section 12.14: the "辞書" pane turns typoCorrection.recordAppName on
+// and off in place, next to the other typoCorrection keys.
+TEST(SettingsDocumentTest, ThePaneEditsRecordAppNameInPlace) {
+  ScopedTempDirectory temp("azookey_settings_typo_record_app_name_pane");
+  const auto path = temp.path() / "settings.json";
+  const auto save_edit = [&](const char* json, bool record_app_name) {
+    WriteText(path, json);
+    const auto loaded = azookey::settings::LoadSettingsDocument(path);
+    auto edited = loaded.settings;
+    edited.values["typoCorrection.recordAppName"] = record_app_name;
+    edited.values = azookey::settings::ChangedSettingValues(edited.values, loaded.settings.values);
+    const auto saved = azookey::settings::SaveSettingsDocument(path, edited);
+    EXPECT_TRUE(saved.ok) << saved.error.value_or("");
+    return azookey::ipc::json::Parse(ReadText(path));
+  };
+
+  auto parsed =
+      save_edit(R"({"typoCorrection":{"mode":"rank","learnPersonalPatterns":true}})", true);
+  ASSERT_TRUE(parsed && parsed->IsObject());
+  const auto* typo = parsed->Find("typoCorrection");
+  ASSERT_TRUE(typo && typo->IsObject());
+  EXPECT_EQ(typo->GetBool("recordAppName"), true);
+  EXPECT_EQ(typo->GetString("mode"), "rank");
+  EXPECT_EQ(typo->AsObject().size(), 3u);
+
+  parsed = save_edit(R"({"typoCorrection":{"recordAppName":true}})", false);
+  ASSERT_TRUE(parsed && parsed->IsObject());
+  typo = parsed->Find("typoCorrection");
+  ASSERT_TRUE(typo && typo->IsObject());
+  EXPECT_EQ(typo->GetBool("recordAppName"), false);
 }
 
 TEST(SettingsDocumentTest, DictionaryLayerSwitchesSurviveAnUnrelatedSave) {

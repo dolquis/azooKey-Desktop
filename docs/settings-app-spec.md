@@ -358,7 +358,7 @@ CLSID を `CoCreateInstance` し `IID_ITfFnConfigure` を要求して
 | `numberRewriter` / `katakanaRewriter` / `dateTimeRewriter` / `calculatorRewriter` / `symbolRewriter` / `symbolDataPath` と `emoji*` の 5 キー | bool / integer / string（パス） | 各キーの schema 既定 | 候補 | M62 | 即時 | `candidate-rewriter-spec.md` |
 | `homophoneNotes` | bool | `false` | 候補 | M73 | 即時（`false` から `true` に変えた次の問い合わせで注記データを読む） | `homophone-notes-spec.md` §6 |
 | `typoCorrectionMode` / `typoMinCount` | enum `off`/`suggest`/`auto_replace` / integer（1–100） | `suggest` / `3` | 辞書（`typoMinCount`。`typoCorrectionMode` は旧版との互換用） | M35 | 即時 | `typo-correction-learning-spec.md`（§8・§12.14） |
-| `typoCorrection` | object | 下位キーの既定に従う | 辞書（`mode` の実効値を 4 選択肢で示す。`learnPersonalPatterns` と `maxReadingHypotheses` を編集し、確信度の 2 項目は「詳細設定」に置く） | M55 | 即時 | `typo-correction-learning-spec.md` §12.14 |
+| `typoCorrection` | object | 下位キーの既定に従う | 辞書（`mode` の実効値を 4 選択肢で示す。`learnPersonalPatterns`・`recordAppName`・`maxReadingHypotheses` を編集し、確信度の 2 項目は「詳細設定」に置く） | M55 | 即時 | `typo-correction-learning-spec.md` §12.14 |
 | `autoWordRegistration` | object | 下位キーの既定に従う | 辞書 | M36-A | 即時（設定再読込） | `auto-word-registration-spec.md` |
 | `reranker` | object | 下位キーの既定に従う | 学習（学習候補タブの `exposureTraceEnabled`。ほかの下位キーは保存時保持） | M56 | 即時 | `neural-reranker-spec.md` §8、`neural-reranker-nll-spec.md` §B9 |
 | `privacy` | object | 下位キーの既定に従う | プライバシー | M46（`crashReportConsent` は M33） | 即時 | `privacy-and-secure-input-spec.md` §7 |
@@ -555,7 +555,7 @@ debug probe で操作し、v1.x（M30 フル UI / 各機能の UI 化マイル�
 | `safeMode.*` | — | M30（詳細ペインで解除だけを操作する） |
 | `reranker.exposureTraceEnabled` | — | M56（学習候補タブで露出記録のスイッチを表示。`neural-reranker-spec.md` §8） |
 | `reranker` のほかの下位キー | — | 専用 UI を持たない（`neural-reranker-spec.md` §8、`neural-reranker-nll-spec.md` §B9） |
-| `typoCorrection.mode` / `learnPersonalPatterns` / `maxReadingHypotheses` / 確信度の 2 キー | — | M55（辞書ペイン。詳細と保存規則は `typo-correction-learning-spec.md` §12.14） |
+| `typoCorrection.mode` / `learnPersonalPatterns` / `recordAppName` / `maxReadingHypotheses` / 確信度の 2 キー | — | M55（辞書ペイン。詳細と保存規則は `typo-correction-learning-spec.md` §12.14） |
 | `typoCorrectionMode` と `typoCorrection` のほかの下位キー | — | 旧版用の root キーはモード変更時に同期する。`enabled` が false なら「しない」と表示する。`keyboardLayout` は `auto`、`disableInSecretApps` は `true` 固定 |
 | ユーザー辞書の内容（設定キーではない。`user_dict.json.enc`） | ◯（学習ペインのユーザー辞書タブで一覧・追加・忘却。ほかの IME の辞書の取り込みは M71-A。`user-dictionary-pos-spec.md` §8） | M30（語の編集、単独の書き出し、既定で入る語） |
 

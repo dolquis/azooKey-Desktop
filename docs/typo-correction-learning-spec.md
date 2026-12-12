@@ -1234,11 +1234,22 @@ overcorrection_penalty =
 | `raw_keys` | 原則長期保存しない、抽象化パターンに変換して保存 |
 | `typo pattern` | 抽象化して保存（`j_insert_after_u` 等） |
 | `left_context` | hash 保存を標準（SHA-256 上位 4 bytes） |
-| `app_name` | 保存 ON/OFF 可能 |
+| `app_name` | `typoCorrection.recordAppName`（§12.14）で保存の ON/OFF を切り替える。既定は OFF（NULL）。下記 |
 | 学習停止 | 必須（`enabled = false` でストア更新せず） |
 | 全削除 | 必須（M49 と連携） |
 | エクスポート | JSON / CSV（M49 と連携） |
 | secret apps | 補正・学習ともに無効（M46。§12.12.2） |
+
+`app_name` の保存は次のとおりとする。
+
+- `typoCorrection.recordAppName` が true の間、§12.9.1 で記録する `typo_events` の行に、要求のプロセス名を
+  `NormalizeLearningAppName`（basename を ASCII 小文字にしたもの）で正規化して入れる。R1 と採用は確定の要求の、R2 は
+  `CommitCorrection` の要求のプロセス名を使う。ウィンドウクラス、タイトル、フルパスは保存しない。
+- false の間と、要求にアプリが無いときは NULL を入れる。
+- 正規化した名前が 260 バイトを超えるか制御文字を含むときは、その行の `app_name` だけを NULL にし、イベントは記録する。
+- 記録するかどうかは §12.9.1 の記録の条件 1〜4 で決まり、このキーは条件を足さない。
+- false に戻しても、既存の行の `app_name` は消さない。§12.8 の保持上限、忘却、全削除で行ごと消える。
+- `typo_events` は backup に入らない（§12.8）。
 
 #### 12.12.1 `raw_keys` のパターン抽象化スキーム
 
@@ -1438,6 +1449,7 @@ v2 は nested `typoCorrection.*` に集約する。型・既定・範囲の正�
     "enabled": true,
     "mode": "suggest",
     "learnPersonalPatterns": true,
+    "recordAppName": false,
     "keyboardLayout": "auto",
     "maxReadingHypotheses": 3,
     "minConfidenceForRanking": 0.70,
@@ -1452,6 +1464,7 @@ v2 は nested `typoCorrection.*` に集約する。型・既定・範囲の正�
 | `typoCorrection.enabled` | `true` | false は `mode` によらず補正も学習もしない（実効値 `off`） | 既定 |
 | `typoCorrection.mode` | `suggest` | §12.6 の 4 モード。あれば root の `typoCorrectionMode` より優先する | 未設定と同じ（下の migration） |
 | `typoCorrection.learnPersonalPatterns` | `true` | false は `ObserveTypo` の蓄積と §12.9.1 の採用と拒否の記録だけを止め、学習済みの補正は使い続ける | 既定 |
+| `typoCorrection.recordAppName` | `false` | true は §12.9.1 で記録する `typo_events` の行に `app_name` を残す。false は NULL（§12.12） | 既定 |
 | `typoCorrection.keyboardLayout` | `auto` | §12.4.2 の配列。値は `auto` だけ | 既定 |
 | `typoCorrection.maxReadingHypotheses` | `3` | 1 つの読みから作る §12.2 の補正 hypothesis の上限（1〜8）。§12.4.4 の辞書の制約の後に数える。`rank` / `aggressive` で §12.7 の枠に置く語数の上限でもあり、§12.16 の変換し直しで足す候補もこれに数える | 既定 |
 | `typoCorrection.minConfidenceForRanking` | `0.70` | §12.5・§12.11 のしきい値（0〜1） | 既定。2 つの大小が逆（等しいを含む）なら両方を既定 |
@@ -1470,11 +1483,11 @@ v2 は nested `typoCorrection.*` に集約する。型・既定・範囲の正�
 3. 両方未設定なら既定値 `suggest`
 
 `typoCorrection.enabled` が false なら、決まった mode によらず実効値は `off` とする。SafeMode
-（`docs/host-availability-spec.md` §8.5.3）は migration の後で `enabled` / `mode` / `learnPersonalPatterns` を
+（`docs/host-availability-spec.md` §8.5.3）は migration の後で `enabled` / `mode` / `learnPersonalPatterns` / `recordAppName` を
 止める側へ上書きするので、どちらのキーからも補正は戻らない。
 
 **engine への反映**: Host の `ApplyRuntimeSettingsToEngineConfig` は、実効値の 4 値をそのまま
-`EngineConfig::typo_correction_mode` に渡し、`maxReadingHypotheses` と信頼度の 2 キーも渡す。engine は v1 の
+`EngineConfig::typo_correction_mode` に渡し、`maxReadingHypotheses` と信頼度の 2 キー、`recordAppName` も渡す。engine は v1 の
 `auto_replace` を `aggressive` と読む。v1 の読みの組を、`rank` は `suggest` と、`aggressive` は `auto_replace` と
 同じに当てる。`rank` と `aggressive` は、v1 の読みの組が読みを置き換えないとき、§12.4 の仮説も作る（§12.7）。
 
@@ -1486,12 +1499,14 @@ v2 は nested `typoCorrection.*` に集約する。型・既定・範囲の正�
 旧版の Host は省略時に `suggest` を使う。`off` 以外へ変えたときは、既存の `typoCorrection.enabled` の false を
 true に戻す。モードを変えない保存では、両方のモードキーと `enabled` を維持する。
 
-ペインでは `learnPersonalPatterns` と「補正候補の上限」（`maxReadingHypotheses`）も編集する。
+ペインでは `learnPersonalPatterns`、その直下の `recordAppName`（`learnPersonalPatterns` が false の間は無効）と
+「補正候補の上限」（`maxReadingHypotheses`）も編集する。
 「詳細設定」には「通常候補に加える確信度」と「第一候補にする確信度」を置く。上限は 1〜8 の整数、確信度は
 それぞれ 0〜1 の数値を受け付ける。確信度を変更したときは、保存直前のファイルに今回の変更を合わせ、欠落値には
 既定値を使う。通常候補の確信度が第一候補の確信度以上なら保存を拒む。各項目は変更した値が既定と異なるか、キーが
 既にファイルにあるときに書く（`docs/settings-app-spec.md` §3.7）。`learnPersonalPatterns` は Host の
-`ObserveTypo` の蓄積と §12.9.1 の記録を切り替える（§12.9.1 の記録の条件 2）。
+`ObserveTypo` の蓄積と §12.9.1 の記録を切り替える（§12.9.1 の記録の条件 2）。`recordAppName` は §12.12 の
+`app_name` の保存だけを切り替える。
 
 v1 root key は M55 を含むリリースから 3 マイナーバージョンの間は読み込み、
 その後のリリースで削除する（deprecation warning を CHANGELOG に記載）。

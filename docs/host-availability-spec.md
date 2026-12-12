@@ -422,7 +422,7 @@ supervisor を介さない手動起動に限られる。解除の手順は `docs
 `error: "safe_mode"` で拒否する）、NLL rerank・`llmMagicConversion`・`aiBackend`
 （`none` 扱い）・`ai-cleanup` の一括変換・外部 AI を止める、学習の書き込みを止める
 （privacy の `secure` と同じ扱い）、打ち間違え補正を `off`（`typoCorrection` の `enabled` /
-`mode` / `learnPersonalPatterns` を止め、root の `typoCorrectionMode` も効かせない。
+`mode` / `learnPersonalPatterns` / `recordAppName` を止め、root の `typoCorrectionMode` も効かせない。
 `docs/typo-correction-learning-spec.md` §12.14）、自動単語登録の
 抽出を止める。辞書・既存の学習結果による変換は続ける。
 

@@ -1947,6 +1947,7 @@ void InferenceEngine::ApplyConfigLocked(const EngineConfig& config) {
   config_.typo_max_reading_hypotheses = config.typo_max_reading_hypotheses;
   config_.typo_min_confidence_for_ranking = config.typo_min_confidence_for_ranking;
   config_.typo_min_confidence_for_top_candidate = config.typo_min_confidence_for_top_candidate;
+  config_.typo_record_app_name = config.typo_record_app_name;
   config_.typo_hypothesis_max_reading = config.typo_hypothesis_max_reading;
   config_.typo_hypothesis_max_keys = config.typo_hypothesis_max_keys;
   config_.auto_word_mining_enabled = config.auto_word_mining_enabled;
@@ -3451,7 +3452,7 @@ bool InferenceEngine::CommitSegmentsObservation(
         const auto context_hash = learning::ContextHash(left_context);
         auto& corrected = corrected_readings[i];
         corrected = MatchTypoCommitLocked(connection, typo_commit, segment.reading, segment.chosen,
-                                          segment.shown, context_hash, now_epoch_sec,
+                                          segment.shown, context_hash, app_name, now_epoch_sec,
                                           record_typo_patterns, flush_patterns);
         const auto& learned_reading = corrected.empty() ? segment.reading : corrected;
         if (store_) {
@@ -3594,7 +3595,7 @@ bool InferenceEngine::CommitObservation(
     auto* typo_commit = BeginTypoCommitLocked(connection, observation_id);
     if (observation) {
       corrected = MatchTypoCommitLocked(connection, typo_commit, reading, observation->chosen,
-                                        observation->shown, context_hash, now_epoch_sec,
+                                        observation->shown, context_hash, app_name, now_epoch_sec,
                                         record_typo_patterns, flush_patterns);
     }
     if (typo_lock.owns_lock()) typo_lock.unlock();
@@ -3773,8 +3774,8 @@ InferenceEngine::TypoCommit* InferenceEngine::BeginTypoCommitLocked(
 
 std::optional<int64_t> InferenceEngine::RecordTypoPatternLocked(
     const CandidatesResult::TypoWord& word, const std::string& typed_reading,
-    const std::string& context_hash, uint64_t now_epoch_sec, learning::TypoPatternOutcome outcome,
-    bool record_patterns, bool& flush_patterns) {
+    const std::string& context_hash, const std::string& app_name, uint64_t now_epoch_sec,
+    learning::TypoPatternOutcome outcome, bool record_patterns, bool& flush_patterns) {
   if (!record_patterns || !typo_store_ || config_.typo_correction_mode == "off") return {};
   learning::TypoPatternEvent event;
   event.observed_pattern = word.observed_pattern;
@@ -3783,7 +3784,20 @@ std::optional<int64_t> InferenceEngine::RecordTypoPatternLocked(
   event.observed_reading = typed_reading;
   event.corrected_reading = word.reading;
   event.selected_surface = word.surface;
-  // The independent app-name consent setting is outside DEV-2307.
+  // Section 12.12: typoCorrection.recordAppName keeps the process name,
+  // normalized as the learning store does. A name the typo store refuses
+  // (over 260 bytes or with a control character, the checks of
+  // TypoLearningStore::RecordPatternEvent) is left NULL so that the event
+  // itself is still recorded. Off, the column stays NULL.
+  if (config_.typo_record_app_name) {
+    constexpr size_t kMaxStoredAppNameBytes = 260;
+    auto normalized = learning::NormalizeLearningAppName(app_name);
+    const bool storable = normalized.size() <= kMaxStoredAppNameBytes &&
+                          std::none_of(normalized.begin(), normalized.end(), [](char ch) {
+                            return static_cast<unsigned char>(ch) < 0x20 || ch == 0x7f;
+                          });
+    if (storable) event.app_name = std::move(normalized);
+  }
   event.left_context_hash = context_hash.substr(2);  // SQLite uses hex without the 0x prefix.
   event.outcome = outcome;
   event.now_epoch_sec = now_epoch_sec;
@@ -3822,13 +3836,11 @@ std::optional<int64_t> InferenceEngine::RecordTypoPatternLocked(
   return id;
 }
 
-std::string InferenceEngine::MatchTypoCommitLocked(const Dispatcher* connection, TypoCommit* commit,
-                                                   const std::string& reading,
-                                                   const ipc::CandidateField& chosen,
-                                                   const std::vector<ipc::CandidateField>& shown,
-                                                   const std::string& context_hash,
-                                                   uint64_t now_epoch_sec, bool record_patterns,
-                                                   bool& flush_patterns) {
+std::string InferenceEngine::MatchTypoCommitLocked(
+    const Dispatcher* connection, TypoCommit* commit, const std::string& reading,
+    const ipc::CandidateField& chosen, const std::vector<ipc::CandidateField>& shown,
+    const std::string& context_hash, const std::string& app_name, uint64_t now_epoch_sec,
+    bool record_patterns, bool& flush_patterns) {
   if (!commit) return {};
   const auto& cache = typo_connections_.at(connection).candidates;
   const auto now = std::chrono::steady_clock::now();
@@ -3850,13 +3862,13 @@ std::string InferenceEngine::MatchTypoCommitLocked(const Dispatcher* connection,
                                             [&](const auto& row) { return matches(word, row); });
                        });
       lead != reply->words.end()) {
-    if (auto id = RecordTypoPatternLocked(*lead, reading, context_hash, now_epoch_sec,
+    if (auto id = RecordTypoPatternLocked(*lead, reading, context_hash, app_name, now_epoch_sec,
                                           learning::TypoPatternOutcome::Reject, record_patterns,
                                           flush_patterns))
       commit->r1_patterns.push_back(*id);
   }
   if (accepted == reply->words.end()) return {};
-  const auto id = RecordTypoPatternLocked(*accepted, reading, context_hash, now_epoch_sec,
+  const auto id = RecordTypoPatternLocked(*accepted, reading, context_hash, app_name, now_epoch_sec,
                                           learning::TypoPatternOutcome::Accept, record_patterns,
                                           flush_patterns);
   auto committed_word = *accepted;
@@ -3872,7 +3884,8 @@ std::string InferenceEngine::MatchTypoCommitLocked(const Dispatcher* connection,
 std::string InferenceEngine::MatchTypoCorrectionLocked(
     const Dispatcher* connection, const std::string& reading, const std::string& surface, bool undo,
     const std::optional<std::string>& target_observation_id, const std::string& context_hash,
-    uint64_t now_epoch_sec, bool record_patterns, bool& flush_patterns) {
+    const std::string& app_name, uint64_t now_epoch_sec, bool record_patterns,
+    bool& flush_patterns) {
   const auto it = typo_connections_.find(connection);
   if (it == typo_connections_.end() || (!undo && !target_observation_id)) return reading;
   auto& state = it->second;
@@ -3891,7 +3904,8 @@ std::string InferenceEngine::MatchTypoCorrectionLocked(
     if (matched->pattern_id &&
         (!previous || std::find(state.current.r1_patterns.begin(), state.current.r1_patterns.end(),
                                 *matched->pattern_id) == state.current.r1_patterns.end())) {
-      (void)RecordTypoPatternLocked(matched->word, matched->typed_reading, context_hash,
+      // R2 takes the app of the undo or reconversion, not of the commit.
+      (void)RecordTypoPatternLocked(matched->word, matched->typed_reading, context_hash, app_name,
                                     now_epoch_sec, learning::TypoPatternOutcome::Reject,
                                     record_patterns, flush_patterns);
     }
@@ -3924,7 +3938,7 @@ bool InferenceEngine::CommitCorrection(
     if (!NoteObservationIdLocked(observation_id)) return false;
     const auto rejected_reading = MatchTypoCorrectionLocked(
         connection, reading, rejected_surface, !selected_surface, target_observation_id,
-        context_hash, now_epoch_sec, record_typo_patterns, flush_patterns);
+        context_hash, app_name, now_epoch_sec, record_typo_patterns, flush_patterns);
     if (typo_lock.owns_lock()) typo_lock.unlock();
     if (store_) {
       if (selected_surface) {

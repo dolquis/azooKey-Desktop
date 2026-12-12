@@ -24,6 +24,7 @@
 // clang-format off: Windows.h must precede headers that depend on Win32 types.
 #include <Windows.h>
 #include <TlHelp32.h>
+#include <imm.h>
 #include <msctf.h>
 #include <winternl.h>
 // clang-format on
@@ -959,7 +960,8 @@ std::optional<std::string> DiagnosticTraceId() noexcept {
   }
 }
 
-void ProbeIpc(Snapshot& snapshot, std::string* host_health_json, std::string* ping_json) {
+void ProbeIpc(Snapshot& snapshot, std::string* host_health_json, std::string* ping_json,
+              bool require_matching_responses = false) {
   const auto token = ipc::ReadClientHandshakeToken();
   if (!token) return;
   ipc::NamedPipeClient client;
@@ -984,10 +986,16 @@ void ProbeIpc(Snapshot& snapshot, std::string* host_health_json, std::string* pi
   request.trace_id = *handshake_trace_id;
   request.type = ipc::MessageType::Handshake;
   request.payload_json = ipc::BuildHandshakeRequest(handshake);
+  const auto matches_request = [&](const ipc::Envelope& response) {
+    return !require_matching_responses ||
+           (response.type == request.type && response.request_id == request.request_id &&
+            response.version == request.version);
+  };
   if (!client.Send(request)) return;
   const auto response = client.ReceiveWithTimeout(kHandshakeTimeoutMs);
-  const auto payload =
-      response ? ipc::ParseHandshakeResponse(response->payload_json) : std::nullopt;
+  const auto payload = response && matches_request(*response)
+                           ? ipc::ParseHandshakeResponse(response->payload_json)
+                           : std::nullopt;
   if (!payload || !payload->accepted) return;
   snapshot.handshake_ok = true;
 
@@ -1010,11 +1018,13 @@ void ProbeIpc(Snapshot& snapshot, std::string* host_health_json, std::string* pi
           static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
                                     std::chrono::steady_clock::now() - ping_started)
                                     .count());
-      j::Object output;
-      output.emplace("nonce", j::Value(parsed->nonce));
-      output.emplace("rtt_ms", j::Value(snapshot.ping_rtt_ms));
-      output.emplace("status", j::Value("ok"));
-      *ping_json = JsonObject(std::move(output));
+      if (ping_json) {
+        j::Object output;
+        output.emplace("nonce", j::Value(parsed->nonce));
+        output.emplace("rtt_ms", j::Value(snapshot.ping_rtt_ms));
+        output.emplace("status", j::Value("ok"));
+        *ping_json = JsonObject(std::move(output));
+      }
     }
   }
 
@@ -1026,13 +1036,29 @@ void ProbeIpc(Snapshot& snapshot, std::string* host_health_json, std::string* pi
   request.payload_json = "{}";
   if (!client.Send(request)) return;
   const auto diagnostics_response = client.ReceiveWithTimeout(kDiagnosticsTimeoutMs);
-  const auto diagnostics = diagnostics_response
-                               ? ipc::ParseQueryDiagnostics(diagnostics_response->payload_json)
-                               : std::nullopt;
+  if (!diagnostics_response || !matches_request(*diagnostics_response)) return;
+  const auto diagnostics = ipc::ParseQueryDiagnostics(diagnostics_response->payload_json);
   if (diagnostics) {
     snapshot.host_diagnostics = *diagnostics;
-    *host_health_json = ipc::BuildQueryDiagnostics(*diagnostics);
+    if (host_health_json) *host_health_json = ipc::BuildQueryDiagnostics(*diagnostics);
   }
+}
+
+PreflightStatus PreflightStatusFor(std::optional<bool> value) {
+  if (!value) return PreflightStatus::Unknown;
+  return *value ? PreflightStatus::Ok : PreflightStatus::Ng;
+}
+
+const char* PreflightStatusName(PreflightStatus status) {
+  switch (status) {
+    case PreflightStatus::Ok:
+      return "ok";
+    case PreflightStatus::Ng:
+      return "ng";
+    case PreflightStatus::Unknown:
+      return "unknown";
+  }
+  return "unknown";
 }
 
 uint32_t Crc32(std::string_view data) {
@@ -1707,6 +1733,94 @@ j::Object ReportJsonObject(const Report& report) {
 
 std::string SerializeReport(const Report& report) {
   return j::Stringify(j::Value(ReportJsonObject(report)));
+}
+
+PreflightReport EvaluatePreflight(const PreflightSnapshot& snapshot, uint64_t timestamp_ms) {
+  PreflightReport report;
+  report.timestamp_ms = timestamp_ms;
+  report.foreground_window = snapshot.foreground_window;
+  if (snapshot.foreground_window) {
+    report.tip_active = PreflightStatusFor(snapshot.tip_active);
+    if (snapshot.imm_open_result) {
+      report.ime_open = PreflightStatusFor(*snapshot.imm_open_result != 0);
+    }
+    report.tip_log_enabled = PreflightStatusFor(snapshot.tip_log_enabled);
+  }
+  report.cli_log_enabled = PreflightStatusFor(snapshot.cli_log_enabled);
+
+  // QueryDiagnostics has no typed authentication error, only this fixed last_error text.
+  if (snapshot.host_diagnostics && snapshot.host_diagnostics->last_error != "not authenticated") {
+    const auto& host = *snapshot.host_diagnostics;
+    if (host.fallback_state == "healthy") {
+      report.host_status = PreflightStatus::Ok;
+      report.fallback_state = host.fallback_state;
+    } else if (host.fallback_state == "degraded_simple" ||
+               host.fallback_state == "degraded_model" || host.fallback_state == "safe_mode") {
+      report.host_status = PreflightStatus::Ng;
+      report.fallback_state = host.fallback_state;
+    }
+    if (report.fallback_state) report.model_loaded = host.model_loaded;
+  }
+
+  const std::array required{report.tip_active, report.ime_open, report.host_status};
+  if (std::find(required.begin(), required.end(), PreflightStatus::Ng) != required.end()) {
+    report.status = PreflightStatus::Ng;
+  } else if (std::all_of(required.begin(), required.end(),
+                         [](PreflightStatus status) { return status == PreflightStatus::Ok; })) {
+    report.status = PreflightStatus::Ok;
+  }
+  return report;
+}
+
+PreflightReport ProbePreflight() {
+  PreflightSnapshot snapshot;
+  const auto timestamp_ms = NowMs();
+#ifdef _WIN32
+  const HWND foreground_window = GetForegroundWindow();
+  snapshot.foreground_window = foreground_window != nullptr;
+  if (foreground_window) {
+    const HWND ime_window = ImmGetDefaultIMEWnd(foreground_window);
+    // IMC_GETOPENSTATUS is not defined by the desktop SDK's imm.h.
+    constexpr WPARAM kImcGetOpenStatus = 0x0005;
+    constexpr UINT kImeOpenTimeoutMs = 100;
+    DWORD_PTR result = 0;
+    if (ime_window && SendMessageTimeoutW(ime_window, WM_IME_CONTROL, kImcGetOpenStatus, 0,
+                                          SMTO_ABORTIFHUNG | SMTO_BLOCK | SMTO_ERRORONEXIT,
+                                          kImeOpenTimeoutMs, &result) != 0) {
+      snapshot.imm_open_result = result;
+    }
+  }
+  wchar_t log_value[2]{};
+  snapshot.cli_log_enabled =
+      GetEnvironmentVariableW(L"AZOOKEY_LOG", log_value, 2) == 1 && log_value[0] == L'1';
+#else
+  const char* log_value = std::getenv("AZOOKEY_LOG");
+  snapshot.cli_log_enabled = log_value && std::string_view(log_value) == "1";
+#endif
+  // The target's TSF thread manager and process environment are outside this process.
+  Snapshot ipc_snapshot;
+  ProbeIpc(ipc_snapshot, nullptr, nullptr, /*require_matching_responses=*/true);
+  snapshot.host_diagnostics = std::move(ipc_snapshot.host_diagnostics);
+  return EvaluatePreflight(snapshot, timestamp_ms);
+}
+
+std::string SerializePreflightReport(const PreflightReport& report) {
+  return JsonObject({
+      {"status", j::Value(PreflightStatusName(report.status))},
+      {"timestamp_ms", j::Value(report.timestamp_ms)},
+      {"foreground_window", j::Value(report.foreground_window)},
+      {"tip_active", j::Value(PreflightStatusName(report.tip_active))},
+      {"ime_open", j::Value(PreflightStatusName(report.ime_open))},
+      {"tip_log_enabled", j::Value(PreflightStatusName(report.tip_log_enabled))},
+      {"cli_log_enabled", j::Value(PreflightStatusName(report.cli_log_enabled))},
+      {"host",
+       j::Value(j::Object{
+           {"status", j::Value(PreflightStatusName(report.host_status))},
+           {"fallback_state",
+            report.fallback_state ? j::Value(*report.fallback_state) : j::Value()},
+           {"model_loaded", report.model_loaded ? j::Value(*report.model_loaded) : j::Value()},
+       })},
+  });
 }
 
 ProbeResult ProbeSystem() {

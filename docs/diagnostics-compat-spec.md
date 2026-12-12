@@ -211,10 +211,11 @@ migration 要・読み込み不可・破損・**選択中機能の資格情報�
 
 ### 12.3 `azookey_diag.exe` CLI
 
-CLI は 3 サブコマンドを持つ。
+CLI は次の形式を受け付ける。
 
 ```powershell
 azookey_diag.exe --json                                  # 全項目を JSON で出力
+azookey_diag.exe --preflight --json                      # 打鍵前に入力方式と Host を確認
 azookey_diag.exe --repair                                # 自動修復可能なものを実行
 azookey_diag.exe --collect --output azookey-diag.zip     # 診断 ZIP 生成
 ```
@@ -276,6 +277,66 @@ MSIX 修復を案内する。
 引数の不正、probe の実行失敗、ZIP の生成失敗では exit code `2` を返す。
 `--repair` で `failed` または `permission_denied` が残った場合は exit code `3` を返す。
 自動化側は exit code ではなく、出力された `status` と `checks` で診断結果を判定する。
+
+#### 打鍵前の確認（`--preflight --json`）
+
+`--preflight` は `--json` と対で指定し、他のオプションとは併用できない。
+診断開始時の最前面ウィンドウを対象とする。Host には既定の IPC 接続先を使い、
+§12.6 の `QueryDiagnostics` を送る。出力はこのモード専用の JSON object とする。
+確認したい入力欄を前面に保ち、端末にフォーカスを移さずに CLI を起動する。
+
+| フィールド | 値と判定 |
+| --- | --- |
+| `timestamp_ms` | 診断開始時の Unix epoch ミリ秒 |
+| `foreground_window` | 診断開始時に最前面ウィンドウを取得できたとき `true` |
+| `tip_active` | 対象の有効な TIP が azooKey なら `ok`、それ以外なら `ng`、確認できなければ `unknown` |
+| `ime_open` | 対象ウィンドウの既定 IME ウィンドウから得た IMM の open 状態。ON なら `ok`、OFF なら `ng`。既定 IME ウィンドウなし、送信失敗、時間切れでは `unknown` |
+| `tip_log_enabled` | 対象の TIP で `AZOOKEY_LOG` が有効なら `ok`、無効なら `ng`、確認できなければ `unknown` |
+| `cli_log_enabled` | 診断 CLI の環境で `AZOOKEY_LOG=1` なら `ok`、それ以外なら `ng` |
+| `host.status` | 認証後の応答が `healthy` なら `ok`、`degraded_simple` / `degraded_model` / `safe_mode` なら `ng`、応答なし・不正・未知の値なら `unknown` |
+| `host.fallback_state` | 上記の 4 値のいずれか。応答がないか値を確認できなければ `null` |
+| `host.model_loaded` | 認証後の応答が上記 4 値のいずれかを返したときのモデルロード状態（真偽値）。応答なし・未認証・不正・未知の値では `null` |
+| `status` | `tip_active`、`ime_open`、`host.status` がすべて `ok` なら `ok`。いずれかが `ng` なら `ng`。それ以外は `unknown` |
+
+出力はウィンドウ名・プロセス識別子・パス・Host の自由記述を含まない。
+診断の JSON を出力できれば、判定が `ng` または `unknown` でも exit code は `0` とする。
+
+```json
+{
+  "status": "unknown",
+  "timestamp_ms": 1780000000000,
+  "foreground_window": true,
+  "tip_active": "unknown",
+  "ime_open": "ok",
+  "tip_log_enabled": "unknown",
+  "cli_log_enabled": "ok",
+  "host": {
+    "status": "ok",
+    "fallback_state": "healthy",
+    "model_loaded": true
+  }
+}
+```
+
+TSF の `GetActiveProfile` は対象の HWND やスレッドを指定できず、`GetKeyboardLayout` が
+返す入力ロケール識別子から対象の TSF プロファイルは確定できない。CLI の環境変数からも、
+別プロセスで動く TIP の環境は確定できない。このため CLI は `tip_active` と
+`tip_log_enabled` を `unknown` とする。
+
+`ime_open` は `ImmGetDefaultIMEWnd` で得たウィンドウに `WM_IME_CONTROL` の
+`IMC_GETOPENSTATUS` を `SendMessageTimeoutW` で送り、最大 100 ms 待って取得する。
+この値は IMM 互換層の観測値であり、互換層を持たないアプリなどでは対象スレッドの
+TSF コンパートメントや表示中の入力モードと一致しないことがある。打鍵の可否は対象の
+モード表示も確認して判断する。
+
+打鍵前に `unknown` が残る場合は、[開発機での確認手順](handoff/dev-machine-verification.md)
+に沿って対象を前面にし、入力方式とモード表示を確認する。ログで補う場合は、
+[ログ収集](debugging.md#ログ収集)に沿って `AZOOKEY_LOG=1` を設定した環境で対象を新規起動し、
+対象プロセス・スレッドの `tip_created` で TIP の生成とログ出力を確認する。
+生成後の選択状態は入力方式の表示で確認し、open 状態を追う場合は対象スレッドの
+`keyboard_open_focus` または `keyboard_open_focus_first` と、その後の
+`keyboard_open_refresh` の `open` を照合する。ログの欠落や対象との対応が不明な場合は
+表示で確認する。
 
 ### 12.4 診断 ZIP 構成
 

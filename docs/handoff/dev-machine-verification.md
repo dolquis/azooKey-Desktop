@@ -110,7 +110,7 @@ Computer Use の制約の表のうち tier の制限は windows-mcp には無く
 | `Shortcut` の修飾なしの 1 文字（`n` など） | `Type` と同じく `VK_PACKET` で送る | 未実測 |
 | `Shortcut` の名前付きキー（`space`、`enter`、`kanji`、`convert` など）と修飾キー付きの文字 | 仮想キーで送る | 未実測 |
 
-実測は DEV-2427（Human Gate）で行う。それまでは、composition を作る打鍵に windows-mcp を使わない。
+実測は DEV-2427（Human Gate）で行う。その実測のほかは、実測が済むまで composition を作る打鍵に windows-mcp を使わない。
 貼り付けに切り替わる長さの文字列は送らない。クリップボードの内容を貼り付ける作りで、キーの打鍵にならない。
 
 観測の範囲:

@@ -50,6 +50,8 @@ TIP と Host に導入する。§7.2 以降が定める最終形のうち、相�
   キーボード無効の context、secure 中の打鍵は、フォーカスした文書と理由の組ごとに
   長さを含まない 1 件にまとめる。
   項目は `docs/debugging.md` の「キー単位の経路を収集する」が持つ。
+- TIP は `AZOOKEY_LOG=1` に加えて `AZOOKEY_LOG_STATE` が厳密に `1` のときだけ、入力の状態のレコード（`tip_state`。§7.2）を加える。
+  Debug / Release のどちらでも有効で、本文系の項目は §7.6 に従う。未設定または `1` 以外では書かない。
 - 出力先とファイル名は `ipc-persistence-hardening-spec.md` §5.2 の
   `%LOCALAPPDATA%\azooKey\logs\host-YYYYMMDD.jsonl` と
   `tip-YYYYMMDD.jsonl` とする。Host の部品（AI 送信の失敗、句読点規則の警告、Dispatcher）は
@@ -122,9 +124,49 @@ phase 別の絶対オフセット（key_down=0 起点）が必要な場合のみ
 backend 選択、query latency、error、exception summary、learning/user-dict
 の load/save 結果。
 TIP は `AZOOKEY_LOG=1` のとき、TIP の生成ごとに `event=tip_created` を 1 件書く。
-項目は `process_id`、`thread_id`、`key_path_logging`（そのプロセスで `key_path` 系を書くか。§7.1.1）に限る。
+項目は `process_id`、`thread_id`、`key_path_logging`（そのプロセスで `key_path` 系を書くか。§7.1.1）、
+`state_logging`（そのプロセスで `tip_state` を書くか。§7.1.1）に限る。
 入力の内容も、アプリ名やウィンドウの名前も含まないので、secure による抑止の対象にしない。
 `key_path` 系との突き合わせ方は `docs/debugging.md` の「キー単位の経路を収集する」が持つ。
+
+`AZOOKEY_LOG_STATE=1` のとき、TIP は入力の状態を `component=tip`、`level=info`、`event=tip_state` として書く。
+候補ウィンドウは UI Automation の Provider を持たない（`docs/native-ui-spec.md` §5.2）。このレコードは、TIP のログを読むプロセス（`compat_test` や、実機検証のエージェント）が、画面を読まずに状態を照合するための口である。
+値は TIP の内部状態から取り、候補ウィンドウの描画からは取らない。
+
+- 契機: 状態を変える edit session の完了後、候補 UI の開閉・選択の移動・ページの切り替えの後、入力モードの切り替えの後。
+  直前に書いた `tip_state` と項目がすべて同じなら書かない。
+- 上限: TIP のインスタンスごとに 1 秒あたり 20 件。超えた分は書かずに数え、次に書く secure でないレコードの `dropped` に載せる。
+- 項目はすべて数値、真偽値、文字列のどれかで、配列と入れ子にしない。値が無い項目は書かずに省く。
+- メタ項目（`AZOOKEY_LOG_STATE=1` なら Release でも書く）:
+
+| フィールド | 内容 |
+|---|---|
+| `seq` | TIP のインスタンスごとの連番。上限で捨てた分も番号を進める |
+| `trace_id` | 該当時（§7.3） |
+| `input_mode` | `off`（IME が閉じている）、`hiragana`、`alnum`（英数モード） |
+| `composing` | composition の有無 |
+| `preedit_code_points` / `reading_code_points` | preedit の表示と読みのコードポイント数 |
+| `segment_count` / `focused_segment` | 文節の数と、注目文節の位置（0 起点）。文節に分けていないときは省く |
+| `ui` | `none`、`candidate`、`prediction` |
+| `candidate_count` / `prediction_count` | 候補の件数と、予測の行の件数。予測の行は UIElement に含めない（`docs/native-ui-spec.md` §5.2）ので分けて数える |
+| `selected_index` / `page_index` / `page_size` | 選択中の候補の位置、ページの位置（0 起点）、1 ページの件数 |
+| `candidate_code_points_0`〜`candidate_code_points_8` | 表示中のページの各候補のコードポイント数。ページの先頭から順に、表示中の件数だけ書く |
+| `ui_less` / `tip_draws` | `docs/debugging.md` の `candidate_ui_begin` と同じ意味 |
+| `window_left` / `window_top` / `window_right` / `window_bottom` / `dpi` | TIP が描く候補・予測ウィンドウのスクリーン座標（物理ピクセル）と DPI。TIP がウィンドウを描かないとき（候補モードの UI-less を含む）は省く。UI-less でも予測モードは TIP が描く（`docs/native-ui-spec.md` §5.2）ので書く |
+| `dropped` | 直前のレコードの後に上限で捨てた件数 |
+
+- 本文項目: `preedit_text`（preedit の表示）、`reading`（読み）、`candidate_text_0`〜`candidate_text_8`（表示中のページの候補の文字列。番号はメタ項目のコードポイント数と同じ）。
+  §7.6 の本文出力の条件が成り立つときだけ値を書き、それ以外は `***redacted***` に置き換える。
+  可否はレコードを書く時点で解決した policy で決める。
+  コードポイント数はメタ項目に残す。文字列の hash は書かない。
+  本文項目の名前は、`logging::IsSensitiveRuntimeLogField` が本文系と判定し、かつ本文許可時に書く項目（`IsBodyField`）に入っている名前とする。
+  `candidate_text_0`〜`candidate_text_8` を本文許可時に書く項目に加える。伏せる判定を別に書き起こさない。
+  メタ項目の文字列（`input_mode`、`ui`）の名前は、本文系と判定される語を含めない。
+- secure 中（`docs/privacy-and-secure-input-spec.md` §8）は、フォーカスした文書ごとに `secure=true` と `seq` だけの 1 件を書き、
+  メタ項目も本文項目も `dropped` も書かない。件数や長さも入力の手がかりになるためである。
+  この 1 件で `seq` を 1 つ進め、その後の secure 中の状態の変化は数えず、`seq` も進めない。
+- レコードは打鍵と同じスレッドで、他のレコードと同じ同期の経路で書く。打鍵から preedit までの時間への影響は §7.7 の trace で確かめる。
+
 トレンド語取得の `trending_word_fetch` と固定 `reason` は
 `auto-word-registration-spec.md` §5-1 で定義する。
 更新の確認の `update_check` と固定 `reason` は `sideload-packaging-spec.md` §6.1 で、更新の通知の

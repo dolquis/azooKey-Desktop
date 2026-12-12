@@ -604,6 +604,7 @@ schema fragment（`properties.privacy` への追加）:
 - `window_title` を redact（タイトル hash も生成しない）
 - M16 Magic Conversion の prompt と応答を一切ログしない
 - M55 typo の `raw_keys` / `observed_reading` を hash 化
+- TIP の `tip_state`（`AZOOKEY_LOG_STATE=1`）は、フォーカスした文書ごとに `secure=true` と連番（`seq`）だけの 1 件にし、件数・長さ・候補ウィンドウの矩形も書かない（`docs/observability-spec.md` §7.2）
 
 これらは M44 診断 ZIP（`docs/diagnostics-compat-spec.md` §12.5）の
 redaction ポリシーと共通の関数で処理する。

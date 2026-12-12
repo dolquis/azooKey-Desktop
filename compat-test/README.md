@@ -61,6 +61,53 @@ azooKey TIP の登録と選択は machine-wide 設定を含むため、runner �
 実行前に利用者が登録・選択を完了する。対話セッション、対象アプリ、UI Automation
 のいずれかを利用できない場合は、silent skip せず `failing-skip` として報告する。
 
+### Scenario モード
+
+```powershell
+.\build\windows-release\compat-test\compat_test.exe --scenario 'n i h o n g o Space Enter' --expect '日本語' --target .\compat-test\targets\notepad.json --output compat-report-scenario
+```
+
+`--scenario` と `--expect` をそれぞれ 1 回指定する。空文字列を期待する場合も `--expect ''`
+を渡す（空の引数をネイティブコマンドに渡せる PowerShell 7.3 以降を使用する）。
+`--target` の既定は Notepad、`--output` の既定はカレントディレクトリ配下の時刻付きレポート
+ディレクトリで、どちらも通常実行と共通。対象は一時文書を使う target に限る。
+`--cases`、`--skip`、`--settle-reads` との併用や不正なキー列は終了コード `64` で拒否する。
+
+キーは空白で区切り、大文字小文字を区別しない。英字と数字のほか、
+`Space`、`Enter`、`Esc`（`Escape`）、`Tab`、`Backspace`、`Delete`、`Insert`、
+`Home`、`End`、`Left`、`Right`、`Up`、`Down`、`PageUp`、`PageDown`、
+`Convert`、`NonConvert`、`Kanji`、`F1`〜`F12` を使用できる。
+`VK_BA` のように `VK_` に続けて 2 桁の 16 進数（`08`〜`FE`）で仮想キーを指定できる。
+`Ctrl+Shift+Left` のように `Ctrl`、`Shift`、`Alt` を前置でき、同じ修飾キーの重複は拒否する。
+各キーは Windows の仮想キーとして送る。確定文字列を確認する場合は `Enter` などの確定操作を
+キー列に含める。検証には合成入力を使い、クリップボードからの貼り付けや文書の保存を
+行う操作は避ける。
+
+runner はエディターを空にしてからキー列を 1 度だけ送り、UIA の読み取り値全体を期待値と
+完全一致で照合する。通常ケースと同じ UIA 読み取り規則で、末尾の CR / LF は読み取り値から除く。
+最大 2 秒間、50 ms 間隔を目安に再読し、3 回連続の一致で合格とする。
+終了コードは一致が `0`、不一致が `1`、起動・フォーカス・入力・読取を確認できなければ
+`2`（`failing-skip`）、runner の初期化やレポート保存の失敗は `70`。
+
+`report.json` は通常のレポートと同じ形で、`results` と `case_selection.executed` に
+`scenario` 1 件を載せる。結果には次の項目を追加する。
+
+| 項目 | 内容 |
+|---|---|
+| `actual` / `expected` | 常に `***redacted***` |
+| `actual_available` | UIA の照合値を取得できたか |
+| `actual_code_points` / `expected_code_points` | コードポイント数。読取不能時の `actual_code_points` は `null` |
+| `tip_events` | 打鍵直前から照合終了までに対象ウィンドウの PID で観測した関連 TIP イベント名。初出順で重複を除く |
+
+TIP イベントの収集には対象アプリの TIP ログを有効にする（`AZOOKEY_LOG=1`、
+`AZOOKEY_LOG_LEVEL=info`）。収集対象は `input_gate`、`candidate_ui_begin`、
+`candidate_ui_begin_failed`、`conversion_selected`、`key_path_commit`、
+`key_path_terminated_commit`。ログを取得できない場合は空配列で、ログは文字列の照合結果に影響しない。
+
+runner は対象欄の secure 判定を取得できないため、本文はメモリ内でだけ照合する。
+不一致時はコードポイント数を手がかりにし、対象アプリで再現して画面上の結果を確認する。
+観測は補助証拠とし、Human Gate の判定は `docs/handoff/dev-machine-verification.md` §4.1 に従う。
+
 ## ディレクトリ構成
 
 本節はディレクトリ構成の正典で、§13.4 から参照される。
@@ -77,6 +124,7 @@ compat-test/
 │   ├── CaseSupport.cpp         # 物理 screen 座標の共通判定
 │   ├── ClipboardIsolation.cpp  # C-011 の退避・固定データ置換・復元
 │   ├── ReadObservation.cpp     # 本文を持たない UIA 読み取り診断と、本文の取得元の選択（read_source）
+│   ├── Scenario.cpp            # 引数解析、scenario の照合と TIP イベント名の抽出
 │   ├── ScreenshotCapture.cpp   # 矩形だけを描く WIC PNG
 │   ├── TargetConfigLoader.cpp  # target JSON の読込と実行ファイルの解決
 │   ├── WindowOwnership.cpp     # runner が所有するウィンドウ・tab の判定

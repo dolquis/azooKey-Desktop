@@ -658,6 +658,14 @@ recorder スクリプトは各アプリの対象行（O-01〜O-09 のうち対�
 
 各 target JSON は AppId / window class / 自動化レベルを定義する。
 
+**Scenario モード**では、runner が所有する一時文書に指定のキー列を SendInput で
+一度送り、UI Automation が読んだ文字列全体と期待値をメモリ内で照合する。
+引数とキー列の記法は `compat-test/README.md`「Scenario モード」に従う。
+runner は対象欄の secure 判定を取得できないため、`observability-spec.md` §7.6 に
+従い、実際の文字列と期待値は常に伏せ字にする。不一致時はレポートの長さを手がかりに、
+対象アプリで再現して画面上の結果を確認する。観測は補助証拠とし、Human Gate の
+判定は `docs/handoff/dev-machine-verification.md` §4.1 に従う。
+
 **クリップボード安全化（C-011）**: C-011 は `Ctrl+V` 貼り付けの透過を検証する
 ため、実機・self-hosted runner の実クリップボードに依存すると利用者の私的な
 クリップボード内容を対象アプリに貼り付け、§13.5 の screenshot / log artifact
@@ -772,6 +780,11 @@ C-001 を前提とするケースを選び C-001 を選ばなかった場合は�
 | `excluded` | target の `cases` のうち実行しなかったケース。target の順 |
 | `prerequisites_added` | 前提として追加したケース（C-001） |
 | `baseline_case_excluded` | C-001 を除外したまま前提を持つケースを選んだ場合に `true` |
+
+Scenario モードでは `results` と `case_selection.executed` に `scenario` 1 件を載せる。
+結果には既存の合否に加えて、伏せ字の `actual` / `expected`、取得可否、コードポイント数、
+対象 PID で観測した TIP イベント名を含める。各項目は `compat-test/README.md`
+「Scenario モード」に従う。
 
 ### 13.6 CI 連携
 

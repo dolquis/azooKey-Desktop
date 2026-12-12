@@ -17,6 +17,12 @@
 #include <utility>
 #include <vector>
 
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
+
 #include "../../learning/tests/TestByteCrypto.h"
 #include "azookey/core/RomajiKanaConverter.h"
 #include "azookey/core/SimpleConverter.h"
@@ -54,8 +60,13 @@ std::filesystem::path UniqueTempPath(const std::string& stem, const std::string&
 class LatticeDirectory {
  public:
   LatticeDirectory(const std::string& layer, const std::string& core) {
+#ifdef _WIN32
+    const auto process_id = _getpid();
+#else
+    const auto process_id = getpid();
+#endif
     path_ = std::filesystem::temp_directory_path() /
-            ("azookey_engine_lattice_" +
+            ("azookey_engine_lattice_" + std::to_string(process_id) + "_" +
              std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + "_" +
              std::to_string(next_id_++));
     std::filesystem::create_directories(path_);

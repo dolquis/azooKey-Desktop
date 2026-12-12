@@ -24,6 +24,12 @@
 #include <Windows.h>
 #endif
 
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
+
 #include "SettingsDocument.h"
 #include "azookey/ipc/Json.h"
 #include "azookey/learning/DpapiCrypto.h"
@@ -34,9 +40,14 @@ namespace {
 class ScopedTempDirectory {
  public:
   explicit ScopedTempDirectory(const char* name) {
+#ifdef _WIN32
+    const auto process_id = _getpid();
+#else
+    const auto process_id = getpid();
+#endif
     for (int attempt = 0; attempt < 16; ++attempt) {
       path_ = std::filesystem::temp_directory_path() /
-              (std::string(name) + "_" +
+              (std::string(name) + "_" + std::to_string(process_id) + "_" +
                std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + "_" +
                std::to_string(next_id_++));
       if (std::filesystem::create_directory(path_)) return;

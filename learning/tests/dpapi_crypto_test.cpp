@@ -9,6 +9,12 @@
 #include <string>
 #include <vector>
 
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
+
 #include "TestByteCrypto.h"
 #include "azookey/learning/AutoWordStore.h"
 #include "azookey/learning/DpapiCrypto.h"
@@ -50,9 +56,14 @@ class TempRoot {
   TempRoot() {
     static std::atomic<unsigned> serial{0};
     const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
-    path_ =
-        std::filesystem::temp_directory_path() /
-        ("azookey-dpapi-test-" + std::to_string(stamp) + "-" + std::to_string(serial.fetch_add(1)));
+#ifdef _WIN32
+    const auto process_id = _getpid();
+#else
+    const auto process_id = getpid();
+#endif
+    path_ = std::filesystem::temp_directory_path() /
+            ("azookey-dpapi-test-" + std::to_string(process_id) + "-" + std::to_string(stamp) +
+             "-" + std::to_string(serial.fetch_add(1)));
     std::filesystem::create_directories(path_);
   }
   ~TempRoot() { std::filesystem::remove_all(path_); }

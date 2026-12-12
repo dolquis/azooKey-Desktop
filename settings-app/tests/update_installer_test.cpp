@@ -12,6 +12,12 @@
 #include <thread>
 #include <vector>
 
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
+
 #include "UpdateInstaller.h"
 
 namespace {
@@ -27,10 +33,15 @@ constexpr const char* kAbcSha = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9
 
 class TempDirectory {
  public:
-  TempDirectory()
-      : path_(std::filesystem::temp_directory_path() /
-              ("azookey-update-installer-" +
-               std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()))) {
+  TempDirectory() {
+#ifdef _WIN32
+    const auto process_id = _getpid();
+#else
+    const auto process_id = getpid();
+#endif
+    path_ = std::filesystem::temp_directory_path() /
+            ("azookey-update-installer-" + std::to_string(process_id) + "-" +
+             std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     std::filesystem::create_directories(path_);
   }
   ~TempDirectory() {

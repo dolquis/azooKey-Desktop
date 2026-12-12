@@ -12,6 +12,12 @@
 #include <system_error>
 #include <vector>
 
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
+
 #include "azookey/host/BackupArchive.h"
 #include "azookey/host/StoreOnlyZip.h"
 #include "azookey/ipc/Json.h"
@@ -89,8 +95,14 @@ class TempDir {
     static std::atomic<uint64_t> sequence{0};
     const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
     const auto temp = fs::temp_directory_path();
+#ifdef _WIN32
+    const auto process_id = _getpid();
+#else
+    const auto process_id = getpid();
+#endif
     do {
-      path_ = temp / ("azb_" + std::to_string(stamp) + "_" + std::to_string(sequence.fetch_add(1)));
+      path_ = temp / ("azb_" + std::to_string(process_id) + "_" + std::to_string(stamp) + "_" +
+                      std::to_string(sequence.fetch_add(1)));
     } while (!fs::create_directory(path_));
   }
   ~TempDir() {

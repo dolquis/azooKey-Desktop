@@ -739,7 +739,7 @@ CaseResult AutomationSession::RunScenario(const ScenarioOptions& options, Scenar
       } else {
         consecutive_matches = 0;
       }
-      std::this_thread::sleep_until(std::min(deadline, std::chrono::steady_clock::now() + 50ms));
+      std::this_thread::sleep_until((std::min)(deadline, std::chrono::steady_clock::now() + 50ms));
     } while (std::chrono::steady_clock::now() < deadline);
     if (result.reason_code.empty() && !IsScenarioEditorActive()) {
       result.reason_code = "focus-lost";

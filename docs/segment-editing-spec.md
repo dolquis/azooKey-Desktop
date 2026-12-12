@@ -124,7 +124,8 @@ e が n より小さい値に変わると、先頭文節の候補を取り直す
 - 句読点の確定（`punctuationConversion = commit`、`docs/tsf-deep-integration-spec.md` §3.5.1）。
   表示中の文字列に句読点を続けて確定する。
 - Unicode 入力の開始（Ctrl+Shift+U）。確定した後、Unicode 入力を始める。
-- IME を Off にするキー（`docs/tsf-deep-integration-spec.md` §4.2）。
+- IME を Off にするキー（`docs/tsf-deep-integration-spec.md` §4.2）。部分確定の再試行が拒否され、保留中の最後の開閉キーが
+  IME を Off にするキーなら、非同期の edit session が部分確定の保留を解除し、文字列全体を確定してから Off にする。
 - 英数モードへの切替、フォーカスの喪失、Deactivate、TIP の外からの Off（`docs/tsf-deep-integration-spec.md` §4.3）。
 
 これらの観測は §8 に従う。
@@ -184,6 +185,9 @@ Esc、IME を Off にするキー、英数モードへの切替、フォーカ�
 するキー、英数モードへの切替、フォーカスの喪失、Deactivate、TIP の外からの Off）は、先頭文節を読みのまま、残りの読みと
 あわせて確定し、観測は送らない。文字・記号・長音の入力、句読点、Ctrl+Shift+U と Backspace は保留し、候補が差し替わった
 後に §4 のとおり再生する。
+
+候補応答の後、部分確定の再試行が拒否され、保留中の最後の開閉キーが IME を Off にするキー（`docs/tsf-deep-integration-spec.md` §4.2）なら、
+§4 のとおり非同期の edit session で文字列全体を確定してから Off にする。
 
 ### 5.3 Host 側の候補源
 

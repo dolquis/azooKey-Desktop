@@ -433,18 +433,19 @@ BOOL TipSetKeyboardState(LPBYTE state) {
 
 bool IsVirtualKeyDown(int vk) { return (TipGetKeyState(vk) & 0x8000) != 0; }
 
-uint32_t CurrentKeyModifiers() {
+template <typename IsDown>
+uint32_t ReadKeyModifiers(IsDown is_down) {
   uint32_t modifiers = 0;
-  if (IsVirtualKeyDown(VK_SHIFT)) modifiers |= azookey::core::kModifierShift;
-  if (IsVirtualKeyDown(VK_CONTROL) || IsVirtualKeyDown(VK_LCONTROL) ||
-      IsVirtualKeyDown(VK_RCONTROL))
+  if (is_down(VK_SHIFT)) modifiers |= azookey::core::kModifierShift;
+  if (is_down(VK_CONTROL) || is_down(VK_LCONTROL) || is_down(VK_RCONTROL))
     modifiers |= azookey::core::kModifierCtrl;
-  if (IsVirtualKeyDown(VK_MENU) || IsVirtualKeyDown(VK_LMENU) || IsVirtualKeyDown(VK_RMENU))
+  if (is_down(VK_MENU) || is_down(VK_LMENU) || is_down(VK_RMENU))
     modifiers |= azookey::core::kModifierAlt;
-  if (IsVirtualKeyDown(VK_LWIN) || IsVirtualKeyDown(VK_RWIN))
-    modifiers |= azookey::core::kModifierWin;
+  if (is_down(VK_LWIN) || is_down(VK_RWIN)) modifiers |= azookey::core::kModifierWin;
   return modifiers;
 }
+
+uint32_t CurrentKeyModifiers() { return ReadKeyModifiers(IsVirtualKeyDown); }
 
 bool HasSystemModifier(uint32_t modifiers) {
   return (modifiers & (azookey::core::kModifierCtrl | azookey::core::kModifierAlt |
@@ -6096,8 +6097,9 @@ HRESULT TextService::RequestCommitEditSession(ITfContext* context) {
 }
 
 HRESULT TextService::FinishDeferredCommit(ITfContext* context) {
-  // The keys that waited for the retry are dropped, and the commit records no
-  // recent commit or undo target (commit-undo-spec §4.1).
+  // The deferred session handles a requested Off without replaying any of the
+  // waiting keys. The commit records no recent commit or undo target
+  // (commit-undo-spec §4.1).
   retry_waiting_keys_.clear();
   retry_waiting_drop_logged_ = false;
   ClearCommitContext();
@@ -13394,6 +13396,7 @@ HRESULT WriteCompositionText(TfEditCookie ec, ITfComposition* composition, const
 
 EditSession::EditSession(TextService* service, ITfContext* context, bool deferred_commit)
     : service_(service), context_(context), deferred_commit_(deferred_commit) {
+  if (deferred_commit_) service_->AddRef();
   if (context_) context_->AddRef();
 }
 
@@ -13414,6 +13417,7 @@ STDMETHODIMP_(ULONG) EditSession::Release() {
   const auto c = static_cast<ULONG>(InterlockedDecrement(&ref_count_));
   if (c == 0) {
     if (context_) context_->Release();
+    if (deferred_commit_) service_->Release();
     delete this;
   }
   return c;
@@ -13432,12 +13436,45 @@ STDMETHODIMP EditSession::DoEditSession(TfEditCookie ec) {
       ITfContext* waiting =
           service_->commit_context_ ? service_->commit_context_ : service_->active_context_;
       if (!service_->committing_ || !SameComIdentity(waiting, context_)) return S_OK;
+      // Only the last held open/close key decides whether to close. Like an
+      // Off click, it can commit the selected surface and remaining reading
+      // together (segment-editing-spec §4).
+      const auto& keys = service_->retry_waiting_keys_;
+      const auto convert_keys = service_->local_settings_.ConvertKeysActionSnapshot();
+      std::string_view close_source;
+      for (auto key = keys.rbegin(); key != keys.rend(); ++key) {
+        const uint32_t modifiers =
+            ReadKeyModifiers([&](int vk) { return (key->key_state[vk] & 0x80) != 0; });
+        const auto action =
+            ClassifyOpenCloseKey(static_cast<uint32_t>(key->key), modifiers, convert_keys);
+        if (action == OpenCloseKeyAction::None) continue;
+        if (action == OpenCloseKeyAction::Close)
+          close_source = key->key == VK_NONCONVERT ? "nonconvert_key" : "ime_off_key";
+        if (action == OpenCloseKeyAction::Toggle && service_->keyboard_open_)
+          close_source = "toggle_key";
+        break;
+      }
       ITfEditSession* commit = NewComBoundaryObject<EditSession>(service_, context_);
       if (!commit) return E_OUTOFMEMORY;
+      if (!close_source.empty()) service_->partial_commit_.reset();
       const HRESULT commit_hr = commit->DoEditSession(ec);
       commit->Release();
       if (FAILED(commit_hr) || service_->committing_) return commit_hr;
-      return service_->FinishDeferredCommit(context_);
+      const HRESULT finish_hr = service_->FinishDeferredCommit(context_);
+      if (FAILED(finish_hr) || close_source.empty()) return finish_hr;
+      // The text is already committed, even if closing the compartment fails.
+      try {
+        if (const HRESULT close_hr = service_->SetKeyboardOpen(false, close_source);
+            FAILED(close_hr)) {
+          RuntimeLog(azookey::logging::RuntimeLogLevel::Warn, "keyboard_open_deferred_close_failed",
+                     {{"hr", static_cast<int64_t>(close_hr)}});
+        }
+      } catch (const std::bad_alloc&) {
+        LogComBoundaryException("EditSession::DeferredClose", E_OUTOFMEMORY);
+      } catch (...) {
+        LogComBoundaryException("EditSession::DeferredClose", E_FAIL);
+      }
+      return S_OK;
     }
     // DEV-1845: the OnEndEdit that follows reports this session's own caret
     // move, which must not end the mark of an edit key.

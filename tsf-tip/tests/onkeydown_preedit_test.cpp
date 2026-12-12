@@ -1293,7 +1293,7 @@ class PreeditAttributeRecorder final : public ITfProperty {
   int refused_clears{0};
 };
 
-class DocumentContext final : public NoopContext, public ITfContextComposition {
+class DocumentContext : public NoopContext, public ITfContextComposition {
  public:
   STDMETHODIMP QueryInterface(REFIID iid, void** object) override {
     if (!object) return E_POINTER;
@@ -1415,9 +1415,30 @@ class DocumentContext final : public NoopContext, public ITfContextComposition {
   ITfProperty* attribute_property{nullptr};
 };
 
-class DocumentPreeditHarness {
+// The deferred-session tests give TSF fakes their own COM lifetime.
+template <typename Fake>
+class HeapComFake final : public Fake {
  public:
-  DocumentPreeditHarness() { context.run_edit_session = true; }
+  STDMETHODIMP_(ULONG) AddRef() override { return ++heap_ref_count_; }
+  STDMETHODIMP_(ULONG) Release() override {
+    const ULONG remaining = --heap_ref_count_;
+    if (remaining == 0) delete this;
+    return remaining;
+  }
+
+ private:
+  ULONG heap_ref_count_{1};
+};
+
+class DocumentPreeditHarness {
+ private:
+  std::optional<DocumentContext> embedded_context_;
+
+ public:
+  explicit DocumentPreeditHarness(DocumentContext* external_context = nullptr)
+      : context(external_context ? *external_context : embedded_context_.emplace()) {
+    context.run_edit_session = true;
+  }
   ~DocumentPreeditHarness() { service.Deactivate(); }
 
   BOOL Press(WPARAM key) {
@@ -1447,7 +1468,7 @@ class DocumentPreeditHarness {
   }
 
   KeyboardStateGuard keyboard_state;
-  DocumentContext context;
+  DocumentContext& context;
   azookey::tsf::TextService service;
   const std::chrono::steady_clock::time_point created{std::chrono::steady_clock::now()};
 };
@@ -3392,7 +3413,7 @@ TEST(TsfTipOnKeyDownPreeditTest, NonConvertWithoutSelectionPassesThrough) {
 }
 
 // The keyboard open/close compartment alone, for harnesses that never activate.
-class OpenCloseCompartment final : public ITfCompartment {
+class OpenCloseCompartment : public ITfCompartment {
  public:
   STDMETHODIMP QueryInterface(REFIID riid, void** out) override {
     if (!out) return E_POINTER;
@@ -23295,6 +23316,99 @@ TEST(TsfTipDeferredCommitTest, FirstSegmentClickCommitsWhenTheQueuedSessionRuns)
   EXPECT_EQ(h.context.document->text, L"夏季く");
   ExpectRemainingKuAwaited(h);
   ExpectFirstSegmentObserved(h, "夏季");
+}
+
+TEST(TsfTipDeferredCommitTest, HeldImeOffKeyCommitsTheShownTextWholeAndCloses) {
+  for (const WPARAM key : {WPARAM{VK_IME_OFF}, WPARAM{VK_KANJI}}) {
+    SCOPED_TRACE(key);
+    Microsoft::WRL::ComPtr<DocumentContext> context;
+    context.Attach(new HeapComFake<DocumentContext>);
+    Microsoft::WRL::ComPtr<OpenCloseCompartment> compartment;
+    compartment.Attach(new HeapComFake<OpenCloseCompartment>);
+    DocumentPreeditHarness h(context.Get());
+    h.service.set_keyboard_open_compartment_for_test(compartment.Get(), 7);
+    ConfigureTypoHarness(h);
+    OpenKakiku(h);
+    ShrinkToKaki(h);
+    h.context.refuse_sync_write = true;
+    h.service.click_candidate_for_test(1);
+    EXPECT_TRUE(ProbeTypoKey(h, key));
+    EXPECT_TRUE(h.Press(key));
+    EXPECT_TRUE(h.service.committing_);
+    EXPECT_TRUE(h.service.partial_commit_pending_for_test());
+    EXPECT_TRUE(h.service.keyboard_open());
+    EXPECT_EQ(h.context.document->text, L"柿く");
+
+    RunQueuedSessions(h);
+    EXPECT_FALSE(h.service.committing_);
+    EXPECT_FALSE(h.service.partial_commit_pending_for_test());
+    EXPECT_EQ(h.context.document->text, L"夏季く");
+    EXPECT_EQ(h.service.composition_, nullptr);
+    EXPECT_EQ(h.service.input_state_for_test().kind(), azookey::core::InputStateKind::Idle);
+    EXPECT_FALSE(h.service.has_pending_ipc_query_for_test());
+    EXPECT_FALSE(h.service.candidate_window_showing_for_test());
+    EXPECT_FALSE(h.service.keyboard_open());
+    EXPECT_FALSE(compartment->open);
+    ExpectFirstSegmentObserved(h, "夏季");
+    EXPECT_EQ(QueuedCount(h, azookey::ipc::MessageType::CommitObservation), 1u);
+  }
+}
+
+TEST(TsfTipDeferredCommitTest, HeldOnAfterOffOrShiftedOffKeepsImeOpen) {
+  for (const bool explicit_on : {true, false}) {
+    SCOPED_TRACE(explicit_on ? "Off then On" : "Shift+Off");
+    Microsoft::WRL::ComPtr<DocumentContext> context;
+    context.Attach(new HeapComFake<DocumentContext>);
+    Microsoft::WRL::ComPtr<OpenCloseCompartment> compartment;
+    compartment.Attach(new HeapComFake<OpenCloseCompartment>);
+    DocumentPreeditHarness h(context.Get());
+    h.service.set_keyboard_open_compartment_for_test(compartment.Get(), 7);
+    ConfigureTypoHarness(h);
+    OpenKakiku(h);
+    ShrinkToKaki(h);
+    h.context.refuse_sync_write = true;
+    h.service.click_candidate_for_test(1);
+    if (explicit_on) {
+      PressForm(h, VK_IME_OFF);
+      PressForm(h, VK_IME_ON);
+    } else {
+      PressShifted(h, VK_IME_OFF);
+    }
+    EXPECT_TRUE(h.service.committing_);
+    EXPECT_TRUE(h.service.partial_commit_pending_for_test());
+
+    RunQueuedSessions(h);
+    EXPECT_FALSE(h.service.committing_);
+    EXPECT_FALSE(h.service.partial_commit_pending_for_test());
+    EXPECT_TRUE(h.service.keyboard_open());
+    EXPECT_TRUE(compartment->open);
+    EXPECT_EQ(h.context.document->text, L"夏季く");
+    ExpectRemainingKuAwaited(h);
+  }
+}
+
+TEST(TsfTipDeferredCommitTest, QueuedSessionRetainsServiceAfterDeactivate) {
+  Microsoft::WRL::ComPtr<DocumentContext> context;
+  context.Attach(new HeapComFake<DocumentContext>);
+  Microsoft::WRL::ComPtr<azookey::tsf::TextService> service;
+  service.Attach(new azookey::tsf::TextService);
+  context->refuse_sync_write = true;
+  service->committing_ = true;
+  service->commit_surface_ = "あ";
+  EXPECT_EQ(service->request_commit_edit_session_for_test(context.Get()), TF_E_SYNCHRONOUS);
+  EXPECT_EQ(context->deferred_writes.size(), 1u);
+  EXPECT_EQ(service->Deactivate(), S_OK);
+
+  const ULONG remaining = service.Detach()->Release();
+  EXPECT_EQ(remaining, 1u);
+  if (remaining == 0) {
+    // A broken lifetime must fail the assertion without running freed memory.
+    for (ITfEditSession* session : std::exchange(context->deferred_writes, {})) session->Release();
+    return;
+  }
+  context->refuse_sync_write = false;
+  EXPECT_EQ(context->RunDeferredWrites(), S_OK);
+  EXPECT_TRUE(context->document->text.empty());
 }
 
 // §4: a focus loss or an off click before Word runs that queued session is

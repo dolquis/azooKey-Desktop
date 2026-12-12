@@ -12,6 +12,7 @@
 #include <system_error>
 
 #include "azookey/ipc/Json.h"
+#include "runner/Scenario.h"
 #include "runner/TargetConfigLoader.h"
 
 namespace azookey::compat_test {
@@ -123,7 +124,8 @@ ReportSummary SummarizeResults(const std::vector<CaseResult>& results) {
 }
 
 bool WriteReports(const std::filesystem::path& output_directory, const TargetConfig& target,
-                  const std::vector<CaseResult>& results, const CasePlan& plan) {
+                  const std::vector<CaseResult>& results, const CasePlan& plan,
+                  const ScenarioReport* scenario) {
   if (!IsValidTargetId(target.id)) return false;
   if (!EnsureOutputSubdirectories(output_directory)) return false;
 
@@ -165,6 +167,18 @@ bool WriteReports(const std::filesystem::path& output_directory, const TargetCon
     item.emplace("reason_code", reason);
     item.emplace("duration_ms", result.duration_ms);
     if (!artifact.empty()) item.emplace("artifact", artifact);
+    if (scenario && result.id == kScenarioId) {
+      item.emplace("actual", "***redacted***");
+      item.emplace("expected", "***redacted***");
+      item.emplace("actual_available", scenario->actual_code_points.has_value());
+      azookey::ipc::json::Value actual_count;
+      if (scenario->actual_code_points) {
+        actual_count = azookey::ipc::json::Value(*scenario->actual_code_points);
+      }
+      item.emplace("actual_code_points", std::move(actual_count));
+      item.emplace("expected_code_points", scenario->expected_code_points);
+      item.emplace("tip_events", ToJsonArray(scenario->tip_events));
+    }
     json_results.emplace_back(std::move(item));
 
     markdown << "| " << result.id << " | " << ResultStatusName(result.status) << " | " << reason

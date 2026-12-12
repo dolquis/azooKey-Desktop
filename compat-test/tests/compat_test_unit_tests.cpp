@@ -21,6 +21,7 @@
 #include "runner/ClipboardIsolation.h"
 #include "runner/ReadObservation.h"
 #include "runner/ReportWriter.h"
+#include "runner/Scenario.h"
 #include "runner/ScreenshotCapture.h"
 #include "runner/TargetConfigLoader.h"
 #include "runner/WindowOwnership.h"
@@ -196,6 +197,8 @@ TEST(CompatReportWriterTest, WritesStableSchemaAndRedactsUntrustedReasonText) {
   EXPECT_EQ(azookey::ipc::json::Value(*summary).GetUInt("failing_skip"), 1u);
   EXPECT_EQ(json_text.find("nihongo"), std::string::npos);
   EXPECT_EQ(json_text.find("日本語"), std::string::npos);
+  EXPECT_EQ(json_text.find("\"actual_available\""), std::string::npos);
+  EXPECT_EQ(json_text.find("\"tip_events\""), std::string::npos);
   EXPECT_EQ(markdown.find("nihongo"), std::string::npos);
   EXPECT_EQ(markdown.find("日本語"), std::string::npos);
   EXPECT_NE(json_text.find("redacted-detail"), std::string::npos);
@@ -251,6 +254,126 @@ TEST(CaseSelectionTest, ParsesCommaSeparatedUniqueCaseIds) {
                            L"C-1", L"C-0001", L"C-00a", L"C-001,C-001"}) {
     EXPECT_FALSE(ParseCaseIdList(text)) << std::filesystem::path(text).string();
   }
+}
+
+TEST(CompatScenarioTest, ParsesKeysModifiersAndEmptyExpectation) {
+  const std::wstring_view arguments[] = {
+      L"--expect",   L"",
+      L"--scenario", L" n i h o n g o\tSpace Enter Ctrl+Shift+Left 1 F6 VK_BA ",
+      L"--target",   L"target.json",
+      L"--output",   L"report"};
+  std::string error;
+  const auto parsed = ParseRunnerOptions(arguments, error);
+  ASSERT_TRUE(parsed);
+  ASSERT_TRUE(parsed->scenario);
+  const auto& scenario = *parsed->scenario;
+  std::vector<WORD> key_codes;
+  for (const auto& key : scenario.keys) key_codes.push_back(key.virtual_key);
+  ASSERT_EQ(key_codes, (std::vector<WORD>{'N', 'I', 'H', 'O', 'N', 'G', 'O', VK_SPACE, VK_RETURN,
+                                          VK_LEFT, '1', VK_F6, VK_OEM_1}));
+  EXPECT_EQ(scenario.keys[9].modifiers, (std::vector<WORD>{VK_CONTROL, VK_SHIFT}));
+  EXPECT_TRUE(scenario.expected.empty());
+  EXPECT_EQ(parsed->target_path, std::filesystem::path(L"target.json"));
+  EXPECT_EQ(parsed->output_path, std::filesystem::path(L"report"));
+}
+
+TEST(CompatScenarioTest, RejectsInvalidKeysMissingValuesAndConflictingOptions) {
+  const std::vector<std::vector<std::wstring_view>> invalid = {
+      {L"--scenario"},
+      {L"--expect", L"日本語"},
+      {L"--scenario", L"Enter"},
+      {L"--scenario", L"Enter", L"--expect"},
+      {L"--scenario", L"Enter", L"--expect", L"", L"--expect", L""},
+      {L"--scenario", L"Enter", L"--expect", L"", L"--scenario", L"Space"},
+      {L"--scenario", L"Enter", L"--expect", L"", L"--cases", L"C-001"},
+      {L"--scenario", L"Enter", L"--expect", L"", L"--skip", L"C-001"},
+      {L"--scenario", L"Enter", L"--expect", L"", L"--settle-reads"},
+  };
+  std::string error;
+  for (const auto& arguments : invalid) EXPECT_FALSE(ParseRunnerOptions(arguments, error));
+  for (const auto* key :
+       {L"", L" \t", L"unknown", L"Ctrl+", L"Ctrl+ctrl+Enter", L"+Enter", L"Alt++Enter",
+        L"Win+Enter", L"Enter,Space", L"VK_01", L"VK_FF", L"VK_I1"}) {
+    const std::wstring_view arguments[] = {L"--scenario", key, L"--expect", L""};
+    EXPECT_FALSE(ParseRunnerOptions(arguments, error));
+  }
+}
+
+TEST(CompatScenarioTest, MatchesWholeTextAndCountsCodePoints) {
+  ScenarioReport report;
+  EXPECT_TRUE(EvaluateScenario(L"日本😀", L"日本😀", report));
+  EXPECT_EQ(report.actual_code_points, 3u);
+  EXPECT_EQ(report.expected_code_points, 3u);
+  EXPECT_FALSE(EvaluateScenario(L"日本😀", L"日本😃", report));
+  EXPECT_EQ(report.actual_code_points, report.expected_code_points);
+  EXPECT_FALSE(EvaluateScenario(L"日本語\n", L"日本語", report));
+  EXPECT_EQ(report.actual_code_points, 4u);
+  EXPECT_TRUE(EvaluateScenario(L"", L"", report));
+  EXPECT_EQ(report.actual_code_points, 0u);
+  EXPECT_FALSE(EvaluateScenario(std::nullopt, L"", report));
+  EXPECT_FALSE(report.actual_code_points);
+}
+
+TEST(CompatScenarioTest, ReportsOnlyRedactedValuesAndTargetTipEvents) {
+  const auto events = ScenarioTipEvents(
+      R"json({"component":"tip","event":"candidate_ui_begin","process_id":1}
+{"component":"tip","event":"conversion_selected","surface":"sample-actual","process_id":1}
+{"component":"tip","event":"conversion_selected","process_id":1}
+{"component":"host","event":"key_path_commit","process_id":1}
+{"component":"tip","event":"key_path_commit","process_id":2}
+{"component":"tip","event":"sample-log-body","process_id":1}
+{"component":"tip","event":"key_path_terminated_commit","process_id":1})json",
+      1);
+  EXPECT_EQ(events, (std::vector<std::string>{"candidate_ui_begin", "conversion_selected"}));
+
+  TemporaryDirectory temp;
+  TargetConfig target;
+  target.id = "notepad";
+  CasePlan plan;
+  plan.executed = {kScenarioId};
+  plan.excluded = {"C-001"};
+  ScenarioReport scenario;
+  EXPECT_FALSE(EvaluateScenario(L"sample-actual", L"sample-expected", scenario));
+  scenario.tip_events = events;
+  const std::vector<CaseResult> results{
+      {kScenarioId, ResultStatus::Fail, "expected-commit-not-observed", 1, {}},
+  };
+  ASSERT_TRUE(WriteReports(temp.path(), target, results, plan, &scenario));
+  const auto json = ReadFile(temp.path() / "report.json");
+  const auto markdown = ReadFile(temp.path() / "report.md");
+  for (const auto* body : {"sample-actual", "sample-expected", "sample-log-body"}) {
+    EXPECT_EQ(json.find(body), std::string::npos);
+    EXPECT_EQ(markdown.find(body), std::string::npos);
+  }
+  const auto parsed = azookey::ipc::json::Parse(json);
+  ASSERT_TRUE(parsed);
+  const auto* items = parsed->GetArray("results");
+  ASSERT_NE(items, nullptr);
+  ASSERT_EQ(items->size(), 1u);
+  const auto& item = items->front();
+  EXPECT_EQ(item.GetString("id"), kScenarioId);
+  EXPECT_EQ(item.GetString("status"), "fail");
+  EXPECT_EQ(item.GetString("actual"), "***redacted***");
+  EXPECT_EQ(item.GetString("expected"), "***redacted***");
+  EXPECT_EQ(item.GetBool("actual_available"), true);
+  EXPECT_EQ(item.GetUInt("actual_code_points"), 13u);
+  EXPECT_EQ(item.GetUInt("expected_code_points"), 15u);
+  EXPECT_EQ(JsonStrings(item.AsObject(), "tip_events"), events);
+
+  EXPECT_FALSE(EvaluateScenario(std::nullopt, L"sample-expected", scenario));
+  const std::vector<CaseResult> unavailable_results{
+      {kScenarioId, ResultStatus::FailingSkip, "text-pattern-unavailable", 1, {}},
+  };
+  ASSERT_TRUE(WriteReports(temp.path(), target, unavailable_results, plan, &scenario));
+  const auto unavailable = azookey::ipc::json::Parse(ReadFile(temp.path() / "report.json"));
+  ASSERT_TRUE(unavailable);
+  const auto* unavailable_items = unavailable->GetArray("results");
+  ASSERT_NE(unavailable_items, nullptr);
+  ASSERT_EQ(unavailable_items->size(), 1u);
+  EXPECT_EQ(unavailable_items->front().GetBool("actual_available"), false);
+  const auto* actual_count = unavailable_items->front().Find("actual_code_points");
+  ASSERT_NE(actual_count, nullptr);
+  EXPECT_TRUE(actual_count->IsNull());
 }
 
 class CaseSelectionPlanTest : public ::testing::Test {

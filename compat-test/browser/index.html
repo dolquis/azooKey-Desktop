@@ -1,0 +1,249 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy"
+        content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+  <title>ブラウザの IME 入力テスト</title>
+  <style>
+    :root { color-scheme: light dark; font: 100%/1.6 system-ui, sans-serif; }
+    body { max-width: 68rem; margin: auto; padding: 1rem; }
+    section { margin-block: 2rem; }
+    label { display: block; font-weight: 600; }
+    code { font-size: .95em; }
+    input, textarea, select, button { font: inherit; }
+    input:not([type="checkbox"]), textarea, [contenteditable] {
+      box-sizing: border-box;
+      width: 100%;
+      padding: .4rem .6rem;
+      color: FieldText;
+      background: Field;
+      border: 1px solid GrayText;
+      border-radius: .25rem;
+    }
+    [contenteditable] { min-height: 5lh; white-space: pre-wrap; overflow-wrap: anywhere; }
+    :focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }
+    .fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 23rem), 1fr)); gap: 1rem; }
+    .fields p { margin: .25rem 0; }
+    .buttons { display: flex; flex-wrap: wrap; gap: .5rem; margin-top: .5rem; }
+    #event-log { min-height: 4lh; max-height: 10lh; overflow: auto; border: 1px solid GrayText; }
+    .table-scroll { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; text-align: left; }
+    th, td { padding: .5rem; border-bottom: 1px solid GrayText; vertical-align: top; }
+    tbody th { white-space: nowrap; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>ブラウザの IME 入力テスト</h1>
+    <p>Edge・Chrome の実機で使うローカルページです。操作の前に<a href="#checklist">元 Issue との対応表</a>を確認してください。</p>
+
+    <section aria-labelledby="fixture-title">
+      <h2 id="fixture-title">試験用の初期値</h2>
+      <p id="fixture-help">対象欄を選び、ボタンを押すとその欄の内容を入れ直してフォーカスを移します。試験文字列の指定がある場合は元 Issue に従って入力してください。</p>
+      <label for="fixture-target">対象欄</label>
+      <select id="fixture-target" aria-describedby="fixture-help">
+        <option value="text-a">通常欄 A</option>
+        <option value="text-b">通常欄 B</option>
+        <option value="multiline">複数行欄</option>
+        <option value="editable">編集可能領域</option>
+      </select>
+      <div id="fixture-buttons" class="buttons">
+        <button type="button" data-fixture="empty">空欄</button>
+        <button type="button" data-fixture="existing">既存テキスト</button>
+        <button type="button" data-fixture="selection">選択範囲</button>
+        <button type="button" data-fixture="long">長文</button>
+        <button type="button" data-fixture="mixed">日英混在</button>
+      </div>
+    </section>
+
+    <section aria-labelledby="fields-title">
+      <h2 id="fields-title">入力欄</h2>
+      <div class="fields">
+        <div>
+          <label for="text-a">通常欄 A <code>input type="text"</code></label>
+          <p id="text-a-help">候補、文節、再変換、読み入力中の編集を試します。</p>
+          <input id="text-a" type="text" autocomplete="off" aria-describedby="text-a-help" data-diagnostic="text">
+        </div>
+        <div>
+          <label for="text-b">通常欄 B <code>input type="text"</code></label>
+          <p id="text-b-help">A と B の間を Tab / Shift+Tab やクリックで移動し、候補窓や入力の持ち越しを観察します。</p>
+          <input id="text-b" type="text" autocomplete="off" aria-describedby="text-b-help" data-diagnostic="text">
+        </div>
+        <div>
+          <label for="multiline">複数行欄 <code>textarea</code></label>
+          <p id="multiline-help">長文や改行を含む本文で、文節移動や選択を試します。</p>
+          <textarea id="multiline" rows="4" autocomplete="off" aria-describedby="multiline-help"
+                    data-diagnostic="textarea"></textarea>
+        </div>
+        <div>
+          <p id="editable-label"><strong>編集可能領域</strong> <code>contenteditable</code></p>
+          <p id="editable-help">編集可能な本文で、再選択や日英混在の入力を試します。</p>
+          <div id="editable" contenteditable="true" role="textbox" aria-multiline="true"
+               aria-labelledby="editable-label" aria-describedby="editable-help" data-diagnostic="contenteditable"></div>
+        </div>
+        <div>
+          <label for="secure">パスワード欄 <code>input type="password"</code></label>
+          <p id="secure-help">secure 文脈で句読点やライブ変換を試します。実在しないダミー文字列を使ってください。</p>
+          <input id="secure" type="password" autocomplete="new-password" aria-describedby="secure-help">
+        </div>
+        <div>
+          <label for="search">ページ内の検索欄 <code>input type="search"</code></label>
+          <p id="search-help">検索用の HTML 入力欄で入力モードを観察します。</p>
+          <input id="search" type="search" autocomplete="off" aria-describedby="search-help" data-diagnostic="search">
+        </div>
+        <div>
+          <label for="email">メール欄 <code>input type="email"</code></label>
+          <p id="email-help">メール用の欄で、フォーカス時と IME 有効化時の入力モードを観察します。</p>
+          <input id="email" type="email" autocomplete="off" aria-describedby="email-help" data-diagnostic="email">
+        </div>
+        <div>
+          <label for="url">URL 欄 <code>input type="url"</code></label>
+          <p id="url-help">ページ内の URL 欄で、入力モードを観察します。</p>
+          <input id="url" type="url" autocomplete="off" aria-describedby="url-help" data-diagnostic="url">
+        </div>
+        <div>
+          <label for="tel">電話欄 <code>input type="tel"</code></label>
+          <p id="tel-help">電話番号用の欄で入力モードを観察します。</p>
+          <input id="tel" type="tel" autocomplete="off" aria-describedby="tel-help" data-diagnostic="tel">
+        </div>
+        <div>
+          <label for="number">数値欄 <code>input type="number"</code></label>
+          <p id="number-help">数値型の欄で、ブラウザの入力制約と IME の反応を観察します。</p>
+          <input id="number" type="number" autocomplete="off" aria-describedby="number-help" data-diagnostic="number">
+        </div>
+        <div>
+          <label for="numeric-mode">数字入力ヒント <code>type="text" inputmode="numeric"</code></label>
+          <p id="numeric-mode-help">数字の入力ヒントを持つ通常欄を数値型の欄と比較します。</p>
+          <input id="numeric-mode" type="text" inputmode="numeric" autocomplete="off"
+                 aria-describedby="numeric-mode-help" data-diagnostic="text (numeric)">
+        </div>
+        <div>
+          <label for="decimal-mode">小数入力ヒント <code>type="text" inputmode="decimal"</code></label>
+          <p id="decimal-mode-help">小数の入力ヒントでフォーカス時の挙動を比較します。</p>
+          <input id="decimal-mode" type="text" inputmode="decimal" autocomplete="off"
+                 aria-describedby="decimal-mode-help" data-diagnostic="text (decimal)">
+        </div>
+      </div>
+    </section>
+
+    <section aria-labelledby="diagnostics-title">
+      <h2 id="diagnostics-title">診断</h2>
+      <p id="diagnostics-help">オンの間だけ、イベント名・欄の種類・入出力イベントの <code>inputType</code> を直近 100 件まで表示します。パスワード欄は観測の対象外です。記録はこのページ内にだけ保持します。</p>
+      <label><input id="diagnostics" type="checkbox" autocomplete="off" aria-describedby="diagnostics-help"> イベントを表示する</label>
+      <button id="clear-log" type="button">診断をリセット</button>
+      <ol id="event-log" aria-label="入力イベントの記録"></ol>
+    </section>
+
+    <section aria-labelledby="checklist">
+      <h2 id="checklist">DEV-2369 の対応表</h2>
+      <p>各行の試験文字列・設定条件・期待結果は、表の元 Issue の本文を参照してください。ページ内欄で実施できる操作も、指定のアプリ・設定で人が打鍵して判定します。</p>
+      <div class="table-scroll" role="region" aria-labelledby="checklist" tabindex="0">
+        <table>
+          <thead>
+            <tr><th scope="col">元 Issue</th><th scope="col">確認項目</th><th scope="col">このページで実施できる操作</th><th scope="col">ページ外で必要な操作・条件</th></tr>
+          </thead>
+          <tbody>
+            <tr><th scope="row">DEV-2348 / DEV-1655</th><td>Edge、DEV-1655 の 2</td><td>通常欄を登録解除後の入力先に使う。</td><td>Edge を開いたまま、元の手順で登録解除と入力方式の切替を実施する。</td></tr>
+            <tr><th scope="row">DEV-2120</th><td>候補窓のページ送り</td><td>Edge の通常欄で候補窓を開き、9 件ごとの送り、ページ内の数字、PageUp / PageDown を確認する。</td><td>VS Code と UI-less の条件は元 Issue に従う。</td></tr>
+            <tr><th scope="row">DEV-2109</th><td>文節の伸縮と部分確定</td><td>Edge の通常欄・複数行欄で文節を伸縮し、部分確定を確認する。</td><td>VS Code、UI-less、モデルの有無、Microsoft IME 比較は元 Issue の環境・設定を使う。</td></tr>
+            <tr><th scope="row">DEV-2123</th><td>確定の取り消し</td><td>Edge・Chrome の通常欄で確定直後に Ctrl+Backspace を押し、読みへの復帰を確認する。</td><td>VS Code・スタート検索は実アプリで実施し、Microsoft IME 比較は指定の入力方式に切り替える。</td></tr>
+            <tr><th scope="row">DEV-2180</th><td>別プロセスへのフォーカス移動</td><td>Chromium 系ブラウザの通常欄を移動元に使う。</td><td>未確定入力を保つ状態で実際に別プロセスへ移動し、予測窓が出ないことを確認する。VS Code でも元手順を実施する。</td></tr>
+            <tr><th scope="row">DEV-1408</th><td>Edge の変換キーによる再変換</td><td>通常欄の「選択範囲」から Edge で再変換を試す。</td><td>変換キーを備えた物理キーボードを使い、指定の試験文字列に合わせる。</td></tr>
+            <tr><th scope="row">DEV-1266</th><td>一括変換中の文節移動</td><td>通常欄・複数行欄で一括変換し、文節の移動を確認する。</td><td>元 Issue 指定の入力設定を使う。</td></tr>
+            <tr><th scope="row">DEV-1933</th><td>Chrome の同じアプリ内の別の欄（3 項目）</td><td>通常欄 A・B を使って、ページ内の別の欄へのフォーカス移動と入力を確認する。</td><td>アドレスバーとの往復は Chrome の実アドレスバーで実施する。Excel の再検証は別の手順で行う。</td></tr>
+            <tr><th scope="row">DEV-1671</th><td>7、secure 文脈での句読点確定</td><td>パスワード欄で句読点キーを使い、secure 文脈での挙動を目視する。</td><td>元 Issue の句読点変換設定を使う。</td></tr>
+            <tr><th scope="row">DEV-1346</th><td>secure 欄でのライブ変換</td><td>パスワード欄でライブ変換の挙動を目視する。通常欄を比較に使える。</td><td>元 Issue のライブ変換設定を使う。</td></tr>
+            <tr><th scope="row">DEV-1573</th><td>9、動的句読点</td><td>Edge の通常欄・パスワード欄で動的句読点の挙動を目視する。</td><td>VS Code は実アプリで試し、ライブ変換と動的句読点の設定は元 Issue に従う。</td></tr>
+            <tr><th scope="row">DEV-1819</th><td>C-10 (6)、読み入力中の編集キー</td><td>Chrome・Edge の通常欄で、読み入力中に指定の編集キーを押す。</td><td>キーと設定の組み合わせは元 Issue に従う。</td></tr>
+            <tr><th scope="row">DEV-2191</th><td>Edge の入力欄の種類（InputScope）</td><td>通常欄と password・search・email・url・tel・number・inputmode の各欄で、フォーカス時と IME 有効化時を比較する。</td><td>アドレスバーは Edge の実アドレスバーを使う。</td></tr>
+            <tr><th scope="row">DEV-2219</th><td>6、Edge の kanaUs</td><td>通常欄をかな入力の観察先に使う。</td><td>物理 US 配列、kanaUs の設定、Microsoft IME 比較は元 Issue の指定に従う。</td></tr>
+            <tr><th scope="row">DEV-2131</th><td>6、Edge の AZIK・kanaJis</td><td>通常欄を各入力方式の観察先に使う。</td><td>物理 JIS / US 配列、入力方式の設定、Microsoft IME 比較は元 Issue の指定に従う。</td></tr>
+            <tr><th scope="row">DEV-1772</th><td>US 配列での <code>n'</code></td><td>対象項目はページでは実施できない。</td><td>物理 US 配列の VS Code で指定の打鍵を試す。</td></tr>
+            <tr><th scope="row">DEV-1688</th><td>9、日英混在</td><td>通常欄・編集可能領域で混在入力を試す。「日英混在」は既存文の準備に使える。</td><td>エディタは実アプリを使い、ローマ字として読める語や設定オフの条件は元 Issue に従う。</td></tr>
+            <tr><th scope="row">DEV-1602</th><td>1、Edge の AI 整文で長文の文節移動</td><td>複数行欄・編集可能領域を長文の入力先に使う。</td><td>ローカル AI 整文の環境と指定の長文をそろえ、元手順で文節移動を確認する。</td></tr>
+            <tr><th scope="row">DEV-1947 / DEV-1985</th><td>アプリ別予測、指定していない Edge</td><td>Edge の通常欄で予測窓の表示を観察する。</td><td>元手順のアプリ別予測設定を用意し、Edge を個別指定していない条件で試す。</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>Human Gate の手順・合格条件は元 Issue に従います。人が開発機で確認し、元 Issue のコメントへ合否と根拠を記録します。不合格は別 Issue に切り出します。このページの完成だけで DEV-2369 や各 Human Gate を完了扱いにしません。</p>
+    </section>
+  </main>
+
+  <script>
+    "use strict";
+
+    const selectionSample = "今日は東京駅で待ち合わせます。";
+    const fixtures = {
+      empty: "",
+      existing: selectionSample,
+      selection: selectionSample,
+      long: [
+        "朝の会議では、来週の予定と担当する作業を確認しました。資料の下書きを読み直し、説明が短すぎる部分に例を追加します。",
+        "午後は駅前の図書館で、地域の行事について調べます。集めた資料を整理してから、日程ごとに要点を書き出します。",
+        "夕方までに原稿を共有し、読みやすさと表記の揺れについて意見を集めます。翌朝は指摘を反映した版を確認します。",
+      ].join("\n"),
+      mixed: "Chrome で日本語を入力し、Edge で IME の動作を確認します。",
+    };
+    const fixtureTarget = document.getElementById("fixture-target");
+
+    for (const button of document.querySelectorAll("#fixture-buttons button")) {
+      button.addEventListener("click", () => {
+        const field = document.getElementById(fixtureTarget.value);
+        const fixture = button.dataset.fixture;
+        const value = field instanceof HTMLInputElement ? fixtures[fixture].replaceAll("\n", " ") : fixtures[fixture];
+        const start = fixture === "selection" ? value.indexOf("東京駅") : value.length;
+        const end = fixture === "selection" ? start + "東京駅".length : value.length;
+
+        if (field.isContentEditable) {
+          const text = document.createTextNode(value);
+          field.replaceChildren(text);
+          field.focus();
+          const range = document.createRange();
+          range.setStart(text, start);
+          range.setEnd(text, end);
+          const selection = window.getSelection();
+          selection.removeAllRanges();
+          selection.addRange(range);
+        } else {
+          field.value = value;
+          field.focus();
+          field.setSelectionRange(start, end);
+        }
+      });
+    }
+
+    const diagnostics = document.getElementById("diagnostics");
+    const eventLog = document.getElementById("event-log");
+    const observedFields = document.querySelectorAll("[data-diagnostic]");
+    const eventTypes = ["compositionstart", "compositionupdate", "compositionend",
+      "beforeinput", "input", "focus", "blur", "keydown"];
+
+    function recordEvent(event) {
+      const fieldType = event.currentTarget.dataset.diagnostic;
+      const inputType = (event.type === "beforeinput" || event.type === "input") && event.inputType;
+      const entry = document.createElement("li");
+      entry.textContent = inputType ? `${event.type} · ${fieldType} · ${inputType}` : `${event.type} · ${fieldType}`;
+      eventLog.append(entry);
+      if (eventLog.childElementCount > 100) {
+        eventLog.firstElementChild.remove();
+      }
+    }
+
+    diagnostics.checked = false;
+    diagnostics.addEventListener("change", () => {
+      for (const field of observedFields) {
+        for (const type of eventTypes) {
+          if (diagnostics.checked) {
+            field.addEventListener(type, recordEvent, { passive: true });
+          } else {
+            field.removeEventListener(type, recordEvent);
+          }
+        }
+      }
+    });
+    document.getElementById("clear-log").addEventListener("click", () => eventLog.replaceChildren());
+  </script>
+</body>
+</html>

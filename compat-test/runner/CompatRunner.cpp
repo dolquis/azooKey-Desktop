@@ -16,6 +16,7 @@
 #include "runner/CaseSelection.h"
 #include "runner/CompatTypes.h"
 #include "runner/ReportWriter.h"
+#include "runner/Scenario.h"
 #include "runner/ScreenshotCapture.h"
 #include "runner/TargetConfigLoader.h"
 #include "runner/WindowOwnership.h"
@@ -27,6 +28,71 @@ namespace {
 // are on screen with this property (tsf-tip/include/azookey/tsf/CandidateWindow.h).
 constexpr wchar_t kCandidateWindowModeProperty[] = L"azooKey.CandidateWindowMode";
 constexpr UINT_PTR kCandidateWindowModePrediction = 2;
+
+// Keep the file handle open so that rotation cannot make an old offset refer to a new file.
+class ScenarioTipLog {
+ public:
+  ScenarioTipLog() {
+    wchar_t local_app_data[32768]{};
+    const DWORD length = GetEnvironmentVariableW(L"LOCALAPPDATA", local_app_data,
+                                                 static_cast<DWORD>(std::size(local_app_data)));
+    if (length == 0 || length >= std::size(local_app_data)) return;
+    SYSTEMTIME now{};
+    GetSystemTime(&now);
+    wchar_t name[32]{};
+    if (swprintf_s(name, L"tip-%04u%02u%02u.jsonl", static_cast<unsigned>(now.wYear),
+                   static_cast<unsigned>(now.wMonth), static_cast<unsigned>(now.wDay)) < 0) {
+      return;
+    }
+    path_ = std::filesystem::path(local_app_data) / L"azooKey" / L"logs" / name;
+    file_ = Open();
+    if (file_ == INVALID_HANDLE_VALUE) {
+      const DWORD error = GetLastError();
+      new_file_allowed_ = error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
+    } else {
+      offset_valid_ = GetFileSizeEx(file_, &offset_) != FALSE;
+    }
+  }
+
+  ~ScenarioTipLog() {
+    if (file_ != INVALID_HANDLE_VALUE) CloseHandle(file_);
+  }
+  ScenarioTipLog(const ScenarioTipLog&) = delete;
+  ScenarioTipLog& operator=(const ScenarioTipLog&) = delete;
+
+  std::vector<std::string> Events(DWORD target_process_id) {
+    if (target_process_id == 0) return {};
+    if (new_file_allowed_) {
+      file_ = Open();
+      offset_valid_ = file_ != INVALID_HANDLE_VALUE;
+      new_file_allowed_ = false;
+    }
+    LARGE_INTEGER end{};
+    if (!offset_valid_ || !GetFileSizeEx(file_, &end) || end.QuadPart < offset_.QuadPart ||
+        end.QuadPart - offset_.QuadPart > 1024 * 1024) {
+      return {};
+    }
+    const auto count = static_cast<DWORD>(end.QuadPart - offset_.QuadPart);
+    if (count == 0 || !SetFilePointerEx(file_, offset_, nullptr, FILE_BEGIN)) return {};
+    std::string bytes(count, '\0');
+    DWORD read = 0;
+    if (!ReadFile(file_, bytes.data(), count, &read, nullptr) || read != count) return {};
+    return ScenarioTipEvents(bytes, target_process_id);
+  }
+
+ private:
+  HANDLE Open() const {
+    return CreateFileW(path_.c_str(), GENERIC_READ,
+                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                       OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  }
+
+  std::filesystem::path path_;
+  HANDLE file_{INVALID_HANDLE_VALUE};
+  LARGE_INTEGER offset_{};
+  bool offset_valid_{false};
+  bool new_file_allowed_{false};
+};
 
 template <typename T>
 void SafeRelease(T*& value) {
@@ -496,6 +562,33 @@ bool AutomationSession::IsTargetForeground() const {
   return foreground == window_ || (foreground && IsChild(window_, foreground));
 }
 
+bool AutomationSession::IsScenarioEditorActive() const {
+  if (!IsTargetForeground() ||
+      (owns_document_tab_ &&
+       !TemporaryDocumentIsSelected(automation_, window_, temporary_document_))) {
+    return false;
+  }
+  IUIAutomationElement* focused = nullptr;
+  if (FAILED(automation_->GetFocusedElement(&focused)) || !focused) return false;
+  IUIAutomationTreeWalker* walker = nullptr;
+  automation_->get_RawViewWalker(&walker);
+  bool matches = false;
+  for (unsigned depth = 0; focused && depth < 32; ++depth) {
+    BOOL same = FALSE;
+    if (SUCCEEDED(automation_->CompareElements(editor_, focused, &same)) && same) {
+      matches = true;
+      break;
+    }
+    IUIAutomationElement* parent = nullptr;
+    if (walker) walker->GetParentElement(focused, &parent);
+    SafeRelease(focused);
+    focused = parent;
+  }
+  SafeRelease(focused);
+  SafeRelease(walker);
+  return matches;
+}
+
 bool AutomationSession::SendKeyInputs(const std::vector<INPUT>& inputs) {
   if (inputs.empty()) return true;
   if (!IsTargetForeground()) {
@@ -570,6 +663,10 @@ bool AutomationSession::SendUnicode(std::wstring_view text) {
 }
 
 bool AutomationSession::SendModifiedKey(std::initializer_list<WORD> modifiers, WORD virtual_key) {
+  return SendKeyChord(std::span<const WORD>(modifiers.begin(), modifiers.size()), virtual_key);
+}
+
+bool AutomationSession::SendKeyChord(std::span<const WORD> modifiers, WORD virtual_key) {
   std::vector<INPUT> inputs;
   inputs.reserve(modifiers.size() * 2 + 2);
   for (const WORD modifier : modifiers) {
@@ -597,6 +694,74 @@ bool AutomationSession::SendModifiedKey(std::initializer_list<WORD> modifiers, W
   NoteInputAction(VirtualKeyAction(virtual_key, true));
   std::this_thread::sleep_for(std::chrono::milliseconds(120));
   return sent;
+}
+
+CaseResult AutomationSession::RunScenario(const ScenarioOptions& options, ScenarioReport& report) {
+  CaseResult result;
+  result.id = kScenarioId;
+  if (!IsScenarioEditorActive()) {
+    result.reason_code = "focus-lost";
+    return result;
+  }
+  if (!ClearEditor()) {
+    result.reason_code = input_failure_reason();
+    return result;
+  }
+  DWORD target_pid = 0;
+  GetWindowThreadProcessId(window_, &target_pid);
+  ScenarioTipLog log;
+  for (const auto& key : options.keys) {
+    if (!IsScenarioEditorActive()) {
+      result.reason_code = "focus-lost";
+      break;
+    }
+    const bool sent = key.modifiers.empty() ? SendVirtualKey(key.virtual_key)
+                                            : SendKeyChord(key.modifiers, key.virtual_key);
+    if (!sent) {
+      result.reason_code = input_failure_reason();
+      break;
+    }
+  }
+  if (result.reason_code.empty()) {
+    using namespace std::chrono_literals;
+    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    std::optional<std::wstring> actual;
+    unsigned consecutive_matches = 0;
+    do {
+      if (!IsScenarioEditorActive()) {
+        result.reason_code = "focus-lost";
+        actual.reset();
+        break;
+      }
+      actual = ReadElementText(editor_, target_.read_source_policy).text;
+      if (actual && *actual == options.expected) {
+        if (++consecutive_matches == 3) break;
+      } else {
+        consecutive_matches = 0;
+      }
+      std::this_thread::sleep_until((std::min)(deadline, std::chrono::steady_clock::now() + 50ms));
+    } while (std::chrono::steady_clock::now() < deadline);
+    if (result.reason_code.empty() && !IsScenarioEditorActive()) {
+      result.reason_code = "focus-lost";
+      actual.reset();
+    }
+    const bool matched =
+        EvaluateScenario(actual ? std::optional<std::wstring_view>(*actual) : std::nullopt,
+                         options.expected, report);
+    if (result.reason_code.empty()) {
+      if (!actual) {
+        result.reason_code = "text-pattern-unavailable";
+      } else if (matched && consecutive_matches == 3) {
+        result.status = ResultStatus::Pass;
+        result.reason_code = "expected-commit-observed";
+      } else {
+        result.status = ResultStatus::Fail;
+        result.reason_code = "expected-commit-not-observed";
+      }
+    }
+  }
+  report.tip_events = log.Events(target_pid);
+  return result;
 }
 
 bool AutomationSession::DismissPredictionWindow() {
@@ -903,7 +1068,9 @@ namespace {
 void PrintUsage() {
   std::cout << "compat_test [--target <target.json>] [--output <directory>]\n"
                "            [--cases <C-NNN,...>] [--skip <C-NNN,...>]\n"
-               "            [--settle-reads]\n";
+               "            [--settle-reads]\n"
+               "compat_test --scenario \"<keys>\" --expect \"<text>\"\n"
+               "            [--target <target.json>] [--output <directory>]\n";
 }
 
 std::set<std::string> BaselineDependents(
@@ -925,48 +1092,27 @@ int wmain(int argc, wchar_t** argv) {
     std::cerr << "Per-monitor v2 DPI awareness is required\n";
     return 70;
   }
-  std::filesystem::path target_path = AZOOKEY_COMPAT_DEFAULT_TARGET;
-  std::filesystem::path output_path;
-  std::optional<std::vector<std::string>> requested_cases;
-  std::optional<std::vector<std::string>> skipped_cases;
-  bool settle_reads = false;
-  for (int i = 1; i < argc; ++i) {
-    const std::wstring_view argument = argv[i];
-    if (argument == L"--help" || argument == L"-h") {
+  std::string argument_error;
+  const std::vector<std::wstring_view> arguments(argv + 1, argv + argc);
+  const auto options = ParseRunnerOptions(arguments, argument_error);
+  if (!options) {
+    if (argument_error.empty()) {
       PrintUsage();
-      return 0;
-    }
-    const bool takes_value = argument == L"--target" || argument == L"--output" ||
-                             argument == L"--cases" || argument == L"--skip";
-    if (takes_value && i + 1 >= argc) {
-      PrintUsage();
-      return 64;
-    }
-    if (argument == L"--settle-reads") {
-      settle_reads = true;
-    } else if (argument == L"--target") {
-      target_path = argv[++i];
-    } else if (argument == L"--output") {
-      output_path = argv[++i];
-    } else if (argument == L"--cases" || argument == L"--skip") {
-      auto& destination = argument == L"--cases" ? requested_cases : skipped_cases;
-      if (destination) {
-        std::cerr << "--cases and --skip may each be given only once\n";
-        return 64;
-      }
-      destination = ParseCaseIdList(argv[++i]);
-      if (!destination) {
-        std::cerr << "Case lists must be comma-separated unique IDs such as C-001,C-004\n";
-        return 64;
-      }
     } else {
-      PrintUsage();
-      return 64;
+      std::cerr << argument_error << "\n";
     }
+    return 64;
+  }
+  if (options->help) {
+    PrintUsage();
+    return 0;
   }
 
+  const auto& scenario = options->scenario;
+  const auto target_path = options->target_path.value_or(AZOOKEY_COMPAT_DEFAULT_TARGET);
+  auto output_path = options->output_path;
   const auto target = LoadTargetConfig(target_path);
-  if (!target) {
+  if (!target || (scenario && !target->use_temporary_document)) {
     std::cerr << "Invalid target configuration\n";
     return 64;
   }
@@ -998,9 +1144,16 @@ int wmain(int argc, wchar_t** argv) {
   const auto baseline_dependents = BaselineDependents(registered);
 
   std::string selection_error;
-  const auto plan = PlanCaseSelection(target->cases, requested_cases,
-                                      skipped_cases.value_or(std::vector<std::string>{}),
-                                      baseline_dependents, &selection_error);
+  std::optional<CasePlan> plan;
+  if (scenario) {
+    plan.emplace();
+    plan->executed = {kScenarioId};
+    plan->excluded = target->cases;
+  } else {
+    plan = PlanCaseSelection(target->cases, options->requested_cases,
+                             options->skipped_cases.value_or(std::vector<std::string>{}),
+                             baseline_dependents, &selection_error);
+  }
   if (!plan) {
     std::cerr << "Invalid case selection: " << selection_error << "\n";
     return 64;
@@ -1027,9 +1180,11 @@ int wmain(int argc, wchar_t** argv) {
   }
 
   std::vector<CaseResult> results;
+  ScenarioReport scenario_report;
+  if (scenario) EvaluateScenario(std::nullopt, scenario->expected, scenario_report);
   {
     AutomationSession session(*target);
-    session.set_settle_reads(settle_reads);
+    session.set_settle_reads(options->settle_reads);
     std::string start_reason;
     const bool started = session.Start(&start_reason);
     for (const auto& case_id : plan->executed) {
@@ -1040,6 +1195,8 @@ int wmain(int argc, wchar_t** argv) {
       if (!started) {
         result.status = ResultStatus::FailingSkip;
         result.reason_code = start_reason;
+      } else if (scenario) {
+        result = session.RunScenario(*scenario, scenario_report);
       } else if (plan->baseline_case_excluded && baseline_dependents.contains(case_id)) {
         result.status = ResultStatus::FailingSkip;
         result.reason_code = "baseline-case-excluded";
@@ -1053,7 +1210,7 @@ int wmain(int argc, wchar_t** argv) {
           static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
                                     std::chrono::steady_clock::now() - started_at)
                                     .count());
-      if (result.status != ResultStatus::Pass) {
+      if (!scenario && result.status != ResultStatus::Pass) {
         result.failure_directory = FailureDirectory(output_path, result);
         session.CaptureFailureArtifacts(result, output_path);
         session.AppendPostFailureReads(result.failure_directory / "failure.log");
@@ -1062,7 +1219,8 @@ int wmain(int argc, wchar_t** argv) {
     }
   }
 
-  const bool wrote_report = WriteReports(output_path, *target, results, *plan);
+  const bool wrote_report =
+      WriteReports(output_path, *target, results, *plan, scenario ? &scenario_report : nullptr);
   const auto summary = SummarizeResults(results);
   OleUninitialize();
   if (!wrote_report) return 70;

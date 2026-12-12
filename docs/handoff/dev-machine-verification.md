@@ -99,6 +99,20 @@ VM なら失敗しても復元で済む。
 
    その課題は `env:vm` に付け替え、起きた事実を課題に記録する。
 
+### 5.1 ブラウザの IME 入力テストページ
+
+Edge と Chrome をそれぞれ開き、`Ctrl+O` でチェックアウト内の
+[`compat-test/browser/index.html`](../../compat-test/browser/index.html) を選ぶ。
+`file://` のまま使える。ビルド、ローカルサーバー、ネット接続は不要。
+
+1. ページの対応表で元 Issue と対象欄を確認する。試験文字列、設定、期待結果は元 Issue の指定に従う。
+2. 通常欄・複数行欄・編集可能領域は、初期値のボタンで入力と選択範囲を準備する。欄 A と B の間は `Tab` / `Shift+Tab` やマウスで移動できる。ウィンドウ切替の試験では、元 Issue が指定する実アプリを別途開く。
+3. まず診断をオフにして人が打鍵する。イベント順の確認が必要なときだけ診断をオンにし、観測をリセットして試す。`password` 欄ではダミーの文字列を使い、画面で挙動を確認する。
+4. アドレスバー、VS Code、スタート検索、別プロセスへの移動、登録解除、物理配列、Microsoft IME との比較は、元 Issue の条件をそろえて実機で行う。
+
+DEV-2369 と各元 Issue の Human Gate は人が実機で判定する。
+合否と根拠は元 Issue のコメントに残し、不合格は別 Issue に切り出す。
+
 ## 6. 後始末
 
 1. 人が、展開した zip の `unregister-dev.ps1 -TipDllPath .\azookey_tsf_tip.dll` で解除する。スクリプトは昇格前に、TIP DLL と同じディレクトリの `azookey_ime_switch.exe` でセッションを別の入力方式へ切り替える（無いときは警告して解除を続ける）。azooKey を選択中のアプリを開いたまま解除してよい。スクリプトは既定では常駐中の Host を止めない。Host も止めるときは `-StopHost` を付ける（同じ Windows セッションの `azookey_inference_host` だけを終了する）。`register-dev.ps1 -ModelPath` は Host が pipe を提供中だと already serving で止まるので、再登録の前にも `-StopHost` で解除する。

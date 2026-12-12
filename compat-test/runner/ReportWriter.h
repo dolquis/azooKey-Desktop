@@ -19,6 +19,7 @@ std::filesystem::path CreateTimestampedOutputDirectory();
 bool PrepareOutputDirectory(const std::filesystem::path& output_directory);
 ReportSummary SummarizeResults(const std::vector<CaseResult>& results);
 bool WriteReports(const std::filesystem::path& output_directory, const TargetConfig& target,
-                  const std::vector<CaseResult>& results, const CasePlan& plan);
+                  const std::vector<CaseResult>& results, const CasePlan& plan,
+                  const ScenarioReport* scenario = nullptr);
 
 }  // namespace azookey::compat_test

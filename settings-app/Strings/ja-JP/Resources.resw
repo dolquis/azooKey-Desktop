@@ -259,6 +259,7 @@
   <data name="Setting_typoCorrection_minConfidenceForTopCandidate" xml:space="preserve"><value>第一候補にする確信度</value></data>
   <data name="Setting_typoMinCount" xml:space="preserve"><value>タイプミスとみなす最小回数</value></data>
   <data name="Setting_typoCorrection_learnPersonalPatterns" xml:space="preserve"><value>自分の打ち間違いを学習する</value></data>
+  <data name="Setting_typoCorrection_recordAppName" xml:space="preserve"><value>打ち間違いの記録にアプリ名を残す</value></data>
   <data name="Setting_aiBackend" xml:space="preserve"><value>AI サービス</value></data>
   <data name="Setting_llmMagicConversion" xml:space="preserve"><value>AI による変換（Magic Conversion）</value></data>
   <data name="Setting_includeContextInAITransform" xml:space="preserve"><value>AI に前後の文脈を送る</value></data>
@@ -345,6 +346,7 @@
   <data name="SettingOption_powerProfile_battery_saver" xml:space="preserve"><value>省電力</value></data>
   <data name="SettingNote_autoUpdate_enabled" xml:space="preserve"><value>オンにすると、変換エンジンが起動時と設定した間隔ごとに GitHub の公開リリースを確認し、結果を下に表示します。送るのは、接続元の IP アドレスと、User-Agent に入る製品のバージョンだけです。プライバシーモードが「オフライン」か「常にセーフ入力」の間は確認しません。更新のダウンロードやインストールはしません。</value></data>
   <data name="SettingNote_typoCorrection_learnPersonalPatterns" xml:space="preserve"><value>オフにすると、新しい打ち間違いの蓄積を止めます。すでに学習した訂正は使い続けます。「タイプミスの訂正」が「しない」のときは、どちらにしても学習しません。</value></data>
+  <data name="SettingNote_typoCorrection_recordAppName" xml:space="preserve"><value>オンにすると、打ち間違いの訂正を採用・見送り・取り消ししたときの記録に、入力先のアプリの実行ファイル名（例: notepad.exe）を残します。今は記録に残すだけで、補正の結果は変わりません。記録はこの PC の中だけにあり、バックアップには含めません。オフにしても、残したアプリ名は消えません（180 日で古いものから消えます。すぐに消すには「学習」の「タイプミス補正」の全削除を使います）。</value></data>
   <data name="SettingNote_typoCorrection_mode" xml:space="preserve"><value>コード入力向けの設定では、新たに生成した補正候補は「もしかして」に表示されます。</value></data>
   <data name="SettingNote_inputMode" xml:space="preserve"><value>カッコ補完が入れるカッコの字形です（ひらがなは全角カッコ全般、半角英数は ( ) などの半角カッコ、全角英数は（ ）などの全角 ASCII カッコ）。起動時の入力モードや、カッコ以外の文字の字種は変えません。絵文字検索の「:」は「ひらがな」のときだけ働きます。</value></data>
   <data name="SettingNote_inputScopeSwitching" xml:space="preserve"><value>URL・メール・数値・電話番号・半角英数の欄は英数モードで始め、カッコ補完と自動句読点を止めます。検索欄では自動句読点だけを止めます。欄の種類を伝えないアプリでは変わりません。アプリ別の設定で上書きできます。</value></data>

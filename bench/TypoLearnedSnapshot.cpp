@@ -68,8 +68,9 @@ std::string_view CountName(TypoLearnCount count) {
 
 learning::TypoPatternEvent MakeEvent(const TypoSnapshotRow& row,
                                      learning::TypoPatternOutcome outcome, uint64_t now_epoch_sec) {
-  // As InferenceEngine::RecordTypoPatternLocked fills it, without an app (DEV-2307 keeps app_name
-  // NULL) and without the left context, which the pattern index does not match on.
+  // As InferenceEngine::RecordTypoPatternLocked fills it, without an app (as with the default
+  // typoCorrection.recordAppName off) and without the left context, which the pattern index does
+  // not match on.
   learning::TypoPatternEvent event;
   event.observed_pattern = row.observed_pattern;
   event.intended_pattern = row.intended_pattern;

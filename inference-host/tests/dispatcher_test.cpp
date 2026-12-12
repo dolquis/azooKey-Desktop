@@ -6611,11 +6611,13 @@ class DispatcherTypoLearningTest : public DispatcherTest {
     SetPolicy("rank");
   }
 
-  void SetPolicy(const char* mode, bool learn_patterns = true, const char* privacy = "normal") {
+  void SetPolicy(const char* mode, bool learn_patterns = true, const char* privacy = "normal",
+                 bool record_app_name = false) {
     {
       std::ofstream output(settings_path, std::ios::binary | std::ios::trunc);
       output << R"({"privacy":{"mode":")" << privacy << R"("},"typoCorrection":{"mode":")" << mode
-             << R"(","learnPersonalPatterns":)" << (learn_patterns ? "true" : "false") << "}}";
+             << R"(","learnPersonalPatterns":)" << (learn_patterns ? "true" : "false")
+             << R"(,"recordAppName":)" << (record_app_name ? "true" : "false") << "}}";
     }
     const auto response = Send(ipc::MessageType::UpdateConfig, "{}");
     ASSERT_TRUE(response);
@@ -6666,7 +6668,7 @@ class DispatcherTypoLearningTest : public DispatcherTest {
     request.chosen = chosen;
     request.shown = shown;
     request.observation_id = std::move(id);
-    request.app = ipc::AppIdentity{kApp, ""};
+    request.app = ipc::AppIdentity{app, ""};
     request.secure = secure;
     request.learning_allowed = learning_allowed;
     return IsOk(receiver.Dispatch(MakeReq(++request_id, ipc::MessageType::CommitObservation,
@@ -6682,7 +6684,7 @@ class DispatcherTypoLearningTest : public DispatcherTest {
     request.selected_surface = std::move(selected);
     request.observation_id = std::move(id);
     request.target_observation_id = std::move(target_id);
-    request.app = ipc::AppIdentity{kApp, ""};
+    request.app = ipc::AppIdentity{app, ""};
     request.secure = false;
     request.learning_allowed = true;
     return IsOk(
@@ -6727,6 +6729,46 @@ class DispatcherTypoLearningTest : public DispatcherTest {
     // store directly. The flush worker cannot have a dirty snapshot afterwards.
     EXPECT_TRUE(host_engine.FlushLearningStore());
     return typo.Patterns();
+  }
+
+  // app_name of the saved typo_events rows of one event_type, oldest first;
+  // nullopt is NULL.
+  std::vector<std::optional<std::string>> EventApps(const char* event_type) {
+    std::vector<std::optional<std::string>> apps;
+    EXPECT_TRUE(host_engine.FlushLearningStore());
+    std::string bytes;
+    EXPECT_EQ(azookey::learning::ReadProtectedText(typo.paths().v2_store,
+                                                   azookey::learning::test::Crypto(), bytes),
+              azookey::learning::ProtectedFileSource::Encrypted);
+    sqlite3* handle = nullptr;
+    const auto opened = sqlite3_open(":memory:", &handle);
+    const std::unique_ptr<sqlite3, decltype(&sqlite3_close)> db(handle, sqlite3_close);
+    const auto size = static_cast<sqlite3_int64>(bytes.size());
+    if (opened != SQLITE_OK ||
+        sqlite3_deserialize(db.get(), "main", reinterpret_cast<unsigned char*>(bytes.data()), size,
+                            size, SQLITE_DESERIALIZE_READONLY) != SQLITE_OK) {
+      ADD_FAILURE() << "the saved typo store did not open";
+      return apps;
+    }
+    sqlite3_stmt* raw = nullptr;
+    const auto prepared = sqlite3_prepare_v2(
+        db.get(), "SELECT app_name FROM typo_events WHERE event_type = ?1 ORDER BY id", -1, &raw,
+        nullptr);
+    const std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)> statement(raw,
+                                                                               sqlite3_finalize);
+    if (prepared != SQLITE_OK ||
+        sqlite3_bind_text(statement.get(), 1, event_type, -1, SQLITE_STATIC) != SQLITE_OK) {
+      ADD_FAILURE() << "the typo_events query did not prepare";
+      return apps;
+    }
+    while (sqlite3_step(statement.get()) == SQLITE_ROW) {
+      if (sqlite3_column_type(statement.get(), 0) == SQLITE_NULL) {
+        apps.emplace_back(std::nullopt);
+      } else {
+        apps.emplace_back(reinterpret_cast<const char*>(sqlite3_column_text(statement.get(), 0)));
+      }
+    }
+    return apps;
   }
 
   void SeedAggressiveLead() {
@@ -6793,6 +6835,8 @@ class DispatcherTypoLearningTest : public DispatcherTest {
   azookey::host::Dispatcher target{&host_engine, &scheduler, &user_dict, DefaultDispatcherConfig(),
                                    &settings};
   uint64_t request_id = 0;
+  // The process name CommitOn and Correct send.
+  std::string app = kApp;
 };
 
 TEST_F(DispatcherTypoLearningTest, AConfirmedCorrectionWordRecordsOneAccept) {
@@ -6826,6 +6870,110 @@ TEST_F(DispatcherTypoLearningTest, AConfirmedCorrectionWordRecordsOneAccept) {
   ASSERT_EQ(sqlite3_step(statement.get()), SQLITE_ROW);
   EXPECT_EQ(sqlite3_column_type(statement.get(), 0), SQLITE_NULL);
   EXPECT_EQ(sqlite3_step(statement.get()), SQLITE_DONE);
+}
+
+// DEV-2399, section 12.12: with typoCorrection.recordAppName the accept keeps
+// the app of the commit and the R2 reject the app of the undo, normalized.
+TEST_F(DispatcherTypoLearningTest, RecordAppNameKeepsTheNormalizedAppOfEachEvent) {
+  ASSERT_NO_FATAL_FAILURE(SetPolicy("rank", true, "normal", true));
+  const auto chosen = CorrectionIn(Query());
+  ASSERT_TRUE(chosen);
+  app = "C:\\Apps\\Sample.EXE";
+  ASSERT_TRUE(Commit(*chosen));
+  app = "Editor.exe";
+  ASSERT_TRUE(Correct("undo", {}, "chosen"));
+  using Apps = std::vector<std::optional<std::string>>;
+  EXPECT_EQ(EventApps("typo_accept"), (Apps{"sample.exe"}));
+  EXPECT_EQ(EventApps("typo_reject"), (Apps{"editor.exe"}));
+}
+
+// DEV-2399, section 12.12: turning recordAppName off keeps the apps already
+// recorded, and later events get NULL.
+TEST_F(DispatcherTypoLearningTest, TurningRecordAppNameOffKeepsEarlierAppsAndRecordsNull) {
+  ASSERT_NO_FATAL_FAILURE(SetPolicy("rank", true, "normal", true));
+  auto chosen = CorrectionIn(Query());
+  ASSERT_TRUE(chosen);
+  ASSERT_TRUE(Commit(*chosen, "on"));
+  ASSERT_NO_FATAL_FAILURE(SetPolicy("rank"));
+  chosen = CorrectionIn(Query());
+  ASSERT_TRUE(chosen);
+  ASSERT_TRUE(Commit(*chosen, "off"));
+  using Apps = std::vector<std::optional<std::string>>;
+  EXPECT_EQ(EventApps("typo_accept"), (Apps{"sample.exe", std::nullopt}));
+}
+
+// DEV-2399, section 12.12: a name the typo store refuses (over 260 bytes, or
+// with a control character) and a missing app leave app_name NULL, and the
+// accept is still recorded. A name of 260 bytes is kept.
+TEST_F(DispatcherTypoLearningTest, AnAppNameTheStoreWouldRefuseIsRecordedAsNull) {
+  ASSERT_NO_FATAL_FAILURE(SetPolicy("rank", true, "normal", true));
+  const auto chosen = CorrectionIn(Query());
+  ASSERT_TRUE(chosen);
+  const auto longest = std::string(256, 'a') + ".exe";
+  int commits = 0;
+  for (const auto& name :
+       {longest, std::string(257, 'a') + ".exe", std::string("bad\x01.exe"), std::string()}) {
+    SCOPED_TRACE(name.size());
+    app = name;
+    ASSERT_TRUE(Commit(*chosen, "commit-" + std::to_string(++commits)));
+  }
+  using Apps = std::vector<std::optional<std::string>>;
+  EXPECT_EQ(EventApps("typo_accept"), (Apps{longest, std::nullopt, std::nullopt, std::nullopt}));
+  const auto patterns = Patterns();
+  ASSERT_EQ(patterns.size(), 1u);
+  EXPECT_EQ(patterns.front().accept_count, 4u);
+}
+
+// DEV-2399: recordAppName adds no recording of its own. A secure or
+// learning-denied commit still records nothing (section 12.9.1).
+TEST_F(DispatcherTypoLearningTest, RecordAppNameRecordsNothingForASecureOrDeniedCommit) {
+  ASSERT_NO_FATAL_FAILURE(SetPolicy("rank", true, "normal", true));
+  const auto chosen = CorrectionIn(Query());
+  ASSERT_TRUE(chosen);
+  EXPECT_FALSE(Commit(*chosen, "secure", {}, true));
+  EXPECT_FALSE(Commit(*chosen, "denied", {}, false, false));
+  EXPECT_TRUE(Patterns().empty());
+}
+
+// DEV-2399, section 12.12: R1 keeps the app of the commit that passed over the
+// aggressive top correction.
+TEST_F(DispatcherTypoLearningTest, RecordAppNameKeepsTheAppOfAPassedOverCorrection) {
+  ASSERT_NO_FATAL_FAILURE(SeedAggressiveLead());
+  ASSERT_NO_FATAL_FAILURE(SetPolicy("aggressive", true, "normal", true));
+  const auto shown = Query();
+  ASSERT_FALSE(shown.empty());
+  ASSERT_EQ(shown.front().surface, kWord);
+  app = "Other.EXE";
+  ASSERT_TRUE(Commit({kTyped, kTyped, 1.0, "heuristic"}, "ordinary", shown));
+  using Apps = std::vector<std::optional<std::string>>;
+  EXPECT_EQ(EventApps("typo_reject"), (Apps{"other.exe"}));
+}
+
+// DEV-2399, section 12.12: a segments commit keeps its app on the accept.
+TEST_F(DispatcherTypoLearningTest, RecordAppNameKeepsTheAppOfASegmentsCommit) {
+  ASSERT_NO_FATAL_FAILURE(SetPolicy("rank", true, "normal", true));
+  ipc::QueryBatchConversionRequest query;
+  query.reading = kTyped;
+  query.secure = false;
+  const auto response =
+      Send(ipc::MessageType::QueryBatchConversion, ipc::BuildQueryBatchConversionRequest(query));
+  ASSERT_TRUE(response);
+  const auto batch = ipc::ParseQueryBatchConversionResponse(response->payload_json);
+  ASSERT_TRUE(batch);
+  ASSERT_EQ(batch->segments.size(), 1u);
+  const auto chosen = CorrectionIn(batch->segments.front().candidates);
+  ASSERT_TRUE(chosen);
+  ipc::CommitSegmentsObservationRequest commit;
+  commit.secure = false;
+  commit.learning_allowed = true;
+  commit.observation_id = "segments";
+  commit.app = ipc::AppIdentity{"Segments.EXE", ""};
+  commit.segments.push_back({"わたし", {"私", "わたし", 1.0, "model"}, {}, false});
+  commit.segments.push_back({kTyped, *chosen, {}, false});
+  ASSERT_TRUE(IsOk(Send(ipc::MessageType::CommitSegmentsObservation,
+                        ipc::BuildCommitSegmentsObservationRequest(commit))));
+  using Apps = std::vector<std::optional<std::string>>;
+  EXPECT_EQ(EventApps("typo_accept"), (Apps{"segments.exe"}));
 }
 
 TEST_F(DispatcherTypoLearningTest, ACorrectionWordShownButNotChosenRecordsNothing) {

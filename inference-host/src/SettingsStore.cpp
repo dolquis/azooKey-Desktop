@@ -179,6 +179,7 @@ void ApplySafeModeOverrides(RuntimeSettings& settings) {
   settings.typo_correction.enabled = false;
   settings.typo_correction.mode = "off";
   settings.typo_correction.learn_personal_patterns = false;
+  settings.typo_correction.record_app_name = false;
   settings.auto_word.mining_enabled = false;
   settings.auto_word.trending_enabled = false;
 }
@@ -391,6 +392,7 @@ RuntimeSettings ParseRuntimeSettings(const j::Object& object) {
     typo.mode = ReadEnum(*nested, "mode", typo.mode, {"off", "suggest", "rank", "aggressive"});
     typo.learn_personal_patterns =
         ReadBool(*nested, "learnPersonalPatterns", typo.learn_personal_patterns);
+    typo.record_app_name = ReadBool(*nested, "recordAppName", typo.record_app_name);
     typo.keyboard_layout = ReadEnum(*nested, "keyboardLayout", typo.keyboard_layout, {"auto"});
     typo.max_reading_hypotheses =
         ReadRangedInt32(*nested, "maxReadingHypotheses", typo.max_reading_hypotheses, 1, 8);
@@ -752,6 +754,7 @@ EngineConfig ApplyRuntimeSettingsToEngineConfig(
   config.typo_min_confidence_for_ranking = settings.typo_correction.min_confidence_for_ranking;
   config.typo_min_confidence_for_top_candidate =
       settings.typo_correction.min_confidence_for_top_candidate;
+  config.typo_record_app_name = settings.typo_correction.record_app_name;
   config.auto_word_mining_enabled = settings.auto_word.mining_enabled;
   config.auto_word_trending_enabled = settings.auto_word.trending_enabled && !settings.offline_mode;
   config.auto_word_trending_interval_hours =

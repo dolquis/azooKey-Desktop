@@ -64,6 +64,7 @@ std::vector<SettingField> BuildFields() {
   const SettingCondition brackets{"bracketPairing", "true"};
   const SettingCondition mining{"autoWordRegistration.miningEnabled", "true"};
   const SettingCondition trending{"autoWordRegistration.trendingEnabled", "true"};
+  const SettingCondition typo_learning{"typoCorrection.learnPersonalPatterns", "true"};
   const SettingCondition openai = OpenAiCondition();
   const SettingCondition custom_privacy{"privacy.mode", "custom"};
   const SettingCondition auto_update{"autoUpdate.enabled", "true"};
@@ -151,6 +152,7 @@ std::vector<SettingField> BuildFields() {
       Integer("typoMinCount", Pane::Dictionary, "Typo", 3, 1.0, 100.0),
       Bool("typoCorrection.learnPersonalPatterns", Pane::Dictionary, "Typo", true, std::nullopt,
            true),
+      Bool("typoCorrection.recordAppName", Pane::Dictionary, "Typo", false, typo_learning, true),
       Integer(kTypoHypothesisLimitPath, Pane::Dictionary, "Typo", 3, 1.0, 8.0),
       Enum(kTypoModePath, Pane::Dictionary, "Typo", "suggest",
            {"off", "suggest", "rank", "aggressive"}, std::nullopt, true),

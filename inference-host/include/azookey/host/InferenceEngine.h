@@ -254,6 +254,9 @@ struct EngineConfig {
   uint32_t typo_max_reading_hypotheses{3};
   double typo_min_confidence_for_ranking{0.70};
   double typo_min_confidence_for_top_candidate{0.90};
+  // typoCorrection.recordAppName (section 12.12): a recorded typo event keeps
+  // the normalized app name; false leaves it NULL.
+  bool typo_record_app_name{false};
   // Section 12.16: rank and aggressive make reading hypotheses only for a reading of at most
   // this many code points and raw_keys of at most this many keys. Not settings keys.
   uint32_t typo_hypothesis_max_reading{10};
@@ -959,19 +962,21 @@ class InferenceEngine {
   std::string MatchTypoCommitLocked(const Dispatcher* connection, TypoCommit* commit,
                                     const std::string& reading, const ipc::CandidateField& chosen,
                                     const std::vector<ipc::CandidateField>& shown,
-                                    const std::string& context_hash, uint64_t now_epoch_sec,
-                                    bool record_patterns, bool& flush_patterns);
+                                    const std::string& context_hash, const std::string& app_name,
+                                    uint64_t now_epoch_sec, bool record_patterns,
+                                    bool& flush_patterns);
   std::string MatchTypoCorrectionLocked(const Dispatcher* connection, const std::string& reading,
                                         const std::string& surface, bool undo,
                                         const std::optional<std::string>& target_observation_id,
-                                        const std::string& context_hash, uint64_t now_epoch_sec,
+                                        const std::string& context_hash,
+                                        const std::string& app_name, uint64_t now_epoch_sec,
                                         bool record_patterns, bool& flush_patterns);
-  std::optional<int64_t> RecordTypoPatternLocked(const CandidatesResult::TypoWord& word,
-                                                 const std::string& typed_reading,
-                                                 const std::string& context_hash,
-                                                 uint64_t now_epoch_sec,
-                                                 learning::TypoPatternOutcome outcome,
-                                                 bool record_patterns, bool& flush_patterns);
+  // app_name is the process name of the request; the event keeps it only when
+  // typo_record_app_name is on (section 12.12).
+  std::optional<int64_t> RecordTypoPatternLocked(
+      const CandidatesResult::TypoWord& word, const std::string& typed_reading,
+      const std::string& context_hash, const std::string& app_name, uint64_t now_epoch_sec,
+      learning::TypoPatternOutcome outcome, bool record_patterns, bool& flush_patterns);
   void ClearTypoLearningLocked();
   void PruneExpiredTypoWordsLocked(std::chrono::steady_clock::time_point now);
   std::optional<std::chrono::steady_clock::time_point> TypoWordsExpiryLocked() const;

@@ -6906,6 +6906,7 @@ TEST(EngineTypoCorrectionTest, ApplyConfigCarriesTheTypoAndMiningSettings) {
   updated.typo_max_reading_hypotheses = 5;
   updated.typo_min_confidence_for_ranking = 0.6;
   updated.typo_min_confidence_for_top_candidate = 0.8;
+  updated.typo_record_app_name = true;
   updated.typo_hypothesis_max_reading = 7;
   updated.typo_hypothesis_max_keys = 14;
   updated.auto_word_mining_enabled = false;
@@ -6919,6 +6920,7 @@ TEST(EngineTypoCorrectionTest, ApplyConfigCarriesTheTypoAndMiningSettings) {
   EXPECT_EQ(applied.typo_max_reading_hypotheses, 5u);
   EXPECT_DOUBLE_EQ(applied.typo_min_confidence_for_ranking, 0.6);
   EXPECT_DOUBLE_EQ(applied.typo_min_confidence_for_top_candidate, 0.8);
+  EXPECT_TRUE(applied.typo_record_app_name);
   EXPECT_EQ(applied.typo_hypothesis_max_reading, 7u);
   EXPECT_EQ(applied.typo_hypothesis_max_keys, 14u);
   EXPECT_FALSE(applied.auto_word_mining_enabled);

@@ -127,7 +127,7 @@ enum class PreflightStatus { Ok, Ng, Unknown };
 struct PreflightSnapshot {
   bool foreground_window{false};
   std::optional<bool> tip_active;
-  std::optional<bool> ime_open;
+  std::optional<uintptr_t> imm_open_result;
   std::optional<bool> tip_log_enabled;
   bool cli_log_enabled{false};
   std::optional<ipc::QueryDiagnosticsPayload> host_diagnostics;

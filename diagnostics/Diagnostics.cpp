@@ -24,6 +24,7 @@
 // clang-format off: Windows.h must precede headers that depend on Win32 types.
 #include <Windows.h>
 #include <TlHelp32.h>
+#include <imm.h>
 #include <msctf.h>
 #include <winternl.h>
 // clang-format on
@@ -1740,14 +1741,16 @@ PreflightReport EvaluatePreflight(const PreflightSnapshot& snapshot, uint64_t ti
   report.foreground_window = snapshot.foreground_window;
   if (snapshot.foreground_window) {
     report.tip_active = PreflightStatusFor(snapshot.tip_active);
-    report.ime_open = PreflightStatusFor(snapshot.ime_open);
+    if (snapshot.imm_open_result) {
+      report.ime_open = PreflightStatusFor(*snapshot.imm_open_result != 0);
+    }
     report.tip_log_enabled = PreflightStatusFor(snapshot.tip_log_enabled);
   }
   report.cli_log_enabled = PreflightStatusFor(snapshot.cli_log_enabled);
 
+  // QueryDiagnostics has no typed authentication error, only this fixed last_error text.
   if (snapshot.host_diagnostics && snapshot.host_diagnostics->last_error != "not authenticated") {
     const auto& host = *snapshot.host_diagnostics;
-    report.model_loaded = host.model_loaded;
     if (host.fallback_state == "healthy") {
       report.host_status = PreflightStatus::Ok;
       report.fallback_state = host.fallback_state;
@@ -1756,6 +1759,7 @@ PreflightReport EvaluatePreflight(const PreflightSnapshot& snapshot, uint64_t ti
       report.host_status = PreflightStatus::Ng;
       report.fallback_state = host.fallback_state;
     }
+    if (report.fallback_state) report.model_loaded = host.model_loaded;
   }
 
   const std::array required{report.tip_active, report.ime_open, report.host_status};
@@ -1772,7 +1776,20 @@ PreflightReport ProbePreflight() {
   PreflightSnapshot snapshot;
   const auto timestamp_ms = NowMs();
 #ifdef _WIN32
-  snapshot.foreground_window = GetForegroundWindow() != nullptr;
+  const HWND foreground_window = GetForegroundWindow();
+  snapshot.foreground_window = foreground_window != nullptr;
+  if (foreground_window) {
+    const HWND ime_window = ImmGetDefaultIMEWnd(foreground_window);
+    // IMC_GETOPENSTATUS is not defined by the desktop SDK's imm.h.
+    constexpr WPARAM kImcGetOpenStatus = 0x0005;
+    constexpr UINT kImeOpenTimeoutMs = 100;
+    DWORD_PTR result = 0;
+    if (ime_window && SendMessageTimeoutW(ime_window, WM_IME_CONTROL, kImcGetOpenStatus, 0,
+                                          SMTO_ABORTIFHUNG | SMTO_BLOCK | SMTO_ERRORONEXIT,
+                                          kImeOpenTimeoutMs, &result) != 0) {
+      snapshot.imm_open_result = result;
+    }
+  }
   wchar_t log_value[2]{};
   snapshot.cli_log_enabled =
       GetEnvironmentVariableW(L"AZOOKEY_LOG", log_value, 2) == 1 && log_value[0] == L'1';

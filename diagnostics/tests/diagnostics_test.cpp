@@ -87,7 +87,7 @@ TEST(DiagnosticsTest, PreflightKeepsUnobservedTargetStateUnknown) {
 
   snapshot.foreground_window = false;
   snapshot.tip_active = true;
-  snapshot.ime_open = true;
+  snapshot.imm_open_result = 1;
   snapshot.tip_log_enabled = true;
   const auto report = diag::EvaluatePreflight(snapshot, 42);
   EXPECT_EQ(report.status, diag::PreflightStatus::Unknown);
@@ -96,12 +96,30 @@ TEST(DiagnosticsTest, PreflightKeepsUnobservedTargetStateUnknown) {
   EXPECT_EQ(report.tip_log_enabled, diag::PreflightStatus::Unknown);
 }
 
+TEST(DiagnosticsTest, PreflightDistinguishesImeOpenClosedAndQueryFailure) {
+  using enum diag::PreflightStatus;
+  diag::PreflightSnapshot snapshot;
+  snapshot.foreground_window = true;
+  EXPECT_EQ(diag::EvaluatePreflight(snapshot, 42).ime_open, Unknown);
+
+  snapshot.imm_open_result = 0;
+  const auto closed = diag::EvaluatePreflight(snapshot, 42);
+  EXPECT_EQ(closed.ime_open, Ng);
+  EXPECT_EQ(closed.status, Ng);
+
+  snapshot.imm_open_result = 1;
+  const auto open = diag::EvaluatePreflight(snapshot, 42);
+  EXPECT_EQ(open.ime_open, Ok);
+  EXPECT_EQ(open.tip_active, Unknown);
+  EXPECT_EQ(open.status, Unknown);
+}
+
 TEST(DiagnosticsTest, PreflightCombinesTipImeAndHostReadiness) {
   using enum diag::PreflightStatus;
   diag::PreflightSnapshot snapshot;
   snapshot.foreground_window = true;
   snapshot.tip_active = true;
-  snapshot.ime_open = true;
+  snapshot.imm_open_result = 1;
   const auto without_host = diag::EvaluatePreflight(snapshot, 42);
   EXPECT_EQ(without_host.status, Unknown);
   EXPECT_EQ(without_host.host_status, Unknown);
@@ -112,9 +130,9 @@ TEST(DiagnosticsTest, PreflightCombinesTipImeAndHostReadiness) {
   host.fallback_state = "healthy";
   EXPECT_EQ(diag::EvaluatePreflight(snapshot, 42).status, Ok);
 
-  snapshot.ime_open = false;
+  snapshot.imm_open_result = 0;
   EXPECT_EQ(diag::EvaluatePreflight(snapshot, 42).status, Ng);
-  snapshot.ime_open.reset();
+  snapshot.imm_open_result.reset();
   snapshot.tip_active = false;
   EXPECT_EQ(diag::EvaluatePreflight(snapshot, 42).status, Ng);
   snapshot.tip_active.reset();
@@ -123,6 +141,7 @@ TEST(DiagnosticsTest, PreflightCombinesTipImeAndHostReadiness) {
     const auto report = diag::EvaluatePreflight(snapshot, 42);
     EXPECT_EQ(report.host_status, Ng);
     EXPECT_EQ(report.status, Ng);
+    EXPECT_EQ(report.model_loaded, false);
   }
 }
 
@@ -136,7 +155,7 @@ TEST(DiagnosticsTest, PreflightDoesNotExposeUnrecognizedHostValuesOrFreeText) {
   EXPECT_EQ(report.host_status, diag::PreflightStatus::Unknown);
   EXPECT_EQ(diag::SerializePreflightReport(report),
             R"({"cli_log_enabled":"ng","foreground_window":false,)"
-            R"("host":{"fallback_state":null,"model_loaded":false,"status":"unknown"},)"
+            R"("host":{"fallback_state":null,"model_loaded":null,"status":"unknown"},)"
             R"("ime_open":"unknown","status":"unknown","timestamp_ms":42,)"
             R"("tip_active":"unknown","tip_log_enabled":"unknown"})");
 

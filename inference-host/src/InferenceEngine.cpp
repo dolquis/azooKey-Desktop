@@ -3061,6 +3061,11 @@ InferenceEngine::CandidatesResult InferenceEngine::QueryCandidatesExImpl(
           }
         }
         const bool had_candidates = !result.empty();
+        // Section 12.16 (DEV-2406): the typed reading's conversion candidates, before the
+        // correction's words join them. A lead's reconversion that writes one of them withdraws.
+        std::vector<std::string> conversion_surfaces;
+        if (typo_mode == TypoCorrectionMode::Aggressive)
+          for (const auto& candidate : result) conversion_surfaces.push_back(candidate.surface);
         frame_head =
             PlaceTypoHypothesisWords(result, std::move(words), typo_mode, top1_strength, guards,
                                      config.typo_max_reading_hypotheses, suggestions_only,
@@ -3073,17 +3078,19 @@ InferenceEngine::CandidatesResult InferenceEngine::QueryCandidatesExImpl(
         // Section 12.16 (DEV-2406): the request's one reconversion goes to the lead's reading.
         // Its first candidate leads, under the correction's mark, and the lead's dictionary word
         // follows the conversion's first candidate. A failed or kana-only reconversion, or one
-        // that writes the conversion's first candidate, withdraws the lead: the conversion's first
-        // candidate stays first and the dictionary word follows it.
+        // that writes any of the typed reading's conversion candidates, withdraws the lead: the
+        // conversion's first candidate stays first and the dictionary word follows it. Committing
+        // such a surface means the typed reading, and recording it as the correction's accept
+        // would feed the reading pair's history back into the lead.
         if (placed_lead && !canceled()) {
           lead_took_reconversion = true;
           const std::string reading = result.front().reading;
           const std::string lead_surface = result.front().surface;
           auto again = request_time_left() ? reconvert(reading) : std::vector<core::Candidate>{};
-          const bool withdraw =
-              canceled() || again.empty() || again.front().surface.empty() ||
-              !KanaSurfaceReading(again.front().surface).empty() ||
-              (had_candidates && result.size() > 1 && again.front().surface == result[1].surface);
+          const bool withdraw = canceled() || again.empty() || again.front().surface.empty() ||
+                                !KanaSurfaceReading(again.front().surface).empty() ||
+                                std::find(conversion_surfaces.begin(), conversion_surfaces.end(),
+                                          again.front().surface) != conversion_surfaces.end();
           auto old_lead = std::move(result.front());
           result.erase(result.begin());
           const auto after_top1 = result.begin() + (had_candidates && !result.empty() ? 1 : 0);
@@ -3118,6 +3125,7 @@ InferenceEngine::CandidatesResult InferenceEngine::QueryCandidatesExImpl(
               out.typo_words.push_back(std::move(again_word));
             }
             result.insert(after_top1, std::move(old_lead));
+            // Not a conversion candidate (that withdrew), but another reading's word may write it.
             std::erase_if(result, [&](const core::Candidate& existing) {
               return existing.surface == candidate.surface;
             });

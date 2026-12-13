@@ -6041,24 +6041,34 @@ TEST(EngineTypoCorrectionTest, AnAggressiveLeadsReconversionWithAndWithoutAConve
   }
 }
 
-// Section 12.16 (DEV-2406): the lead's reconversion writes 転機, the conversion's second
-// candidate, so 転機 moves to the front under the lead's reading and is shown once.
-TEST(EngineTypoCorrectionTest, AnAggressiveLeadsReconversionTakesAShownSurfaceToTheFront) {
+// Section 12.16 (DEV-2406): the lead's reconversion writes 転機, the typed reading's second
+// conversion candidate, so the lead withdraws as when it writes the first: committing 転機 means
+// てんき, not an accept of the correction. 転機 stays where the conversion put it, under てんき and
+// shown once, and no correction word is the first.
+TEST(EngineTypoCorrectionTest,
+     AnAggressiveLeadsReconversionToAConversionCandidateWithdrawsTheLead) {
   azookey::host::EngineConfig cfg;
   cfg.typo_correction_mode = "aggressive";
   TypoHypothesisEngine f(
       cfg, {{"てんき", "天気"}, {"てんき", "転機"}, {"でんき", "転機"}, {"てんぎ", "天儀"}});
   LearnDenki(f, 8);
-  const auto result = f.engine->QueryCandidatesEx("てんき", "", kNowBase, nullptr);
+  azookey::host::MixedConversionOptions options;
+  options.capture_typo_words = true;
+  const auto result = f.engine->QueryCandidatesEx("てんき", "", kNowBase, nullptr, 0, false,
+                                                  nullptr, nullptr, &options);
   std::vector<std::string> surfaces;
   for (const auto& candidate : result.candidates) surfaces.push_back(candidate.surface);
   EXPECT_EQ(std::count(surfaces.begin(), surfaces.end(), "転機"), 1);
-  const std::vector<std::string> expected = {"転機", "天気", "電気", "転義"};
+  const std::vector<std::string> expected = {"天気", "電気", "転義", "転機"};
   ASSERT_GE(surfaces.size(), expected.size());
   surfaces.resize(expected.size());
   EXPECT_EQ(surfaces, expected);
-  EXPECT_EQ(result.candidates[0].reading, "でんき");
-  EXPECT_EQ(result.candidates[0].debug_info, "typo-correction");
+  EXPECT_NE(result.candidates[0].debug_info, "typo-correction");
+  EXPECT_EQ(result.candidates[1].reading, "でんき");
+  EXPECT_EQ(result.candidates[3].reading, "てんき");
+  EXPECT_FALSE(result.typo_words.empty());
+  EXPECT_TRUE(std::none_of(result.typo_words.begin(), result.typo_words.end(),
+                           [](const auto& word) { return word.first; }));
 }
 
 // Section 12.16 (DEV-2234): the reconversion reads only the first candidate, so it asks for one,

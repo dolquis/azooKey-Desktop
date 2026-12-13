@@ -129,6 +129,15 @@ struct TypoPatternEvent {
   uint64_t now_epoch_sec{};
 };
 
+// The accepted and rejected corrections that typo_events holds for one typed reading and one
+// corrected reading, whatever their patterns (section 12.11 the aggressive lead's pair history).
+struct TypoEventReadingPair {
+  std::string observed_reading;
+  std::string corrected_reading;
+  uint32_t accept_count{};
+  uint32_t reject_count{};
+};
+
 enum class TypoForgetResult { Removed, NotFound, Failed };
 
 // The typo v2 store: an in-memory SQLite database saved whole, encrypted,
@@ -181,6 +190,10 @@ class TypoLearningStore {
   // The app with the most accepts of the pattern; nullopt when none or tied.
   std::optional<std::string> DominantApp(int64_t pattern_id) const;
   size_t EventCount() const;
+  // typo_events counted by observed_reading and corrected_reading, in the order of the two
+  // readings; empty under V1Fallback. It reads the table whole (typo_events has no index on the
+  // readings), so a caller keeps the result until the events change.
+  std::vector<TypoEventReadingPair> EventReadingPairs() const;
 
   // Section 12.8 "学習の削除". A reading pair is also removed from the v1
   // backup (and the v1 store while it remains) first; a pattern is identified

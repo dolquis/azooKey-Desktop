@@ -432,7 +432,7 @@ azookey_bench.exe --eval bench/data/kana_kanji_eval.jsonl \
 | `--typo-learn-accepts <N>` / `--typo-learn-rejects <M>` / `--typo-learn-age-days <D>` | 学習させるパターンごと（`--typo-learn-count row` では行ごと）の採用と拒否の回数（既定 3 / 0）と、基準時刻から何日前に記録するか（既定 0）。`--typo-snapshot` が要る |
 | `--typo-learn-rows reachable\|all` | 学習させる行。`reachable`（既定）は空のストアで正解の語が候補に出た行だけ、`all` は仮説が正解の語を作った行すべて。Host のエンジンが返す語は候補に出た語だけなので（下記）、同梱のスナップショットでは両者は同じ行を選ぶ |
 | `--typo-learn-split all\|half` | `half` は、選んだ行のパターンをキーの順に並べて 1 つおきに学習させる。学習した行と学習していない行（汎化）を分けて測る |
-| `--typo-learn-count pattern\|row` | `pattern`（既定）はパターンごとに回数を数える。`row` は行ごとに数え、同じパターンの行の回数を合算する |
+| `--typo-learn-count pattern\|row` | `pattern`（既定）はパターンごとに回数を数える。`row` は行ごとに数え、同じパターンの行の回数を合算する。`pattern` はパターンの最初の行の読みの組でイベントを記録するので、同じパターンの他の行は `aggressive` の先頭化に要る読みの組の採用履歴（`docs/typo-correction-learning-spec.md` §12.11）を持たない |
 | `--typo-snapshot-build <jsonl>` | 空のストアの評価に加え、typo ケースごとに、正解の表層を書く仮説の語のパターンをスナップショットに書き出す |
 | `--typo-min-count <N>` / `--typo-min-confidence-ranking <X>` / `--typo-min-confidence-top <X>` | 計測のために `docs/typo-correction-learning-spec.md` §12.11 の閾値を上書きする。`0 < ranking < top <= 1` を求める。`config.typo_guards` に記録（§14.1 互換キー） |
 | `--typo-hyp-nll off\|typed\|hypothesis` | 打ち間違えの仮説の語を Zenzai の NLL で並べ替える（`docs/neural-reranker-nll-spec.md` §B13）。`typed` は打った読みのプロンプト、`hypothesis` は仮説ごとの読みのプロンプトで採点する。CLI の既定は `off` で、`typo_score` の順のまま置く。並べ替えには `--eval`、`--model`、`--typo-mode rank` か `aggressive` が要る。この構成で手動計測する場合は製品の Host の `QueryCandidates` に合わせて `--typo-hyp-nll typed` を指定し、N と予算は既定の 3 と 30 ms を使う。`config.typo_hyp_nll` は `typed;n=3;budget=30` となり、`off` の結果とは baseline 比較しない（§14.1）。結果に診断（下記）を足す |
@@ -498,7 +498,7 @@ baseline とは比べない。対象は `typo_type` を持つケースで、最�
 - `intended`: 意図した読みの語の位置の内訳
   - `none`: その語が無い
   - `shown`: 既に候補に出ている
-  - `lead`: aggressive の第一候補になった
+  - `lead`: aggressive の第一候補に選ばれた（`typo-correction-learning-spec.md` §12.16 の変換し直しで置き換わるか取り消す前）
   - `ineligible`: 並べ替えの対象になれない
   - `eligible_top3` / `eligible_top5` / `eligible_top8` / `eligible_any`: 対象になれる語の中で、`typo_score` の順で何位以内か
 - `applied_intended`: 並べ替えた要求のうち、意図した読みの語が対象に入ったケースの内訳

@@ -53,6 +53,7 @@ namespace azookey::host {
 
 class Dispatcher;
 class TypoPatternIndex;
+class TypoReadingPairHistory;
 
 // Removes candidates whose surface holds a Private Use Area character (U+E000..U+F8FF), the
 // last filter before a candidate list is returned. The rest keep their order.
@@ -1033,6 +1034,12 @@ class InferenceEngine {
   // (DEV-2197 with each pattern event). Both expect typo_store_mutex_ held.
   std::shared_ptr<const TypoPatternIndex> TypoPatternIndexLocked(
       const learning::TypoLearningStore& store);
+  // Section 12.11 (DEV-2406): the reading pair history of `store` for the aggressive lead, kept
+  // and invalidated with the pattern index (the same writes change both). Expects
+  // typo_store_mutex_ held.
+  std::shared_ptr<const TypoReadingPairHistory> TypoReadingPairHistoryLocked(
+      const learning::TypoLearningStore& store);
+  // Drops the pattern index and the reading pair history.
   void InvalidateTypoPatternIndexLocked();
   // Asks the flush worker to save the typo store after
   // learning_flush_interval_sec; takes state_mutex_ alone.
@@ -1116,6 +1123,9 @@ class InferenceEngine {
   std::unordered_map<const Dispatcher*, TypoConnectionState> typo_connections_;
   uint64_t next_typo_capture_generation_{};
   const learning::TypoLearningStore* typo_pattern_index_store_{nullptr};
+  // Guarded by typo_store_mutex_, as typo_pattern_index_ is.
+  std::shared_ptr<const TypoReadingPairHistory> typo_reading_pair_history_;
+  const learning::TypoLearningStore* typo_reading_pair_history_store_{nullptr};
   mutable std::mutex state_mutex_;
   mutable std::mutex converter_call_mutex_;
   // Serializes commits with erasure across disk writes and the reset's final

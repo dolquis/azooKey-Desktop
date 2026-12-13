@@ -4803,6 +4803,7 @@ TEST(TypoCorrectionPolicyTest, OnlyAWarmedUpConfidentPatternMayLead) {
   auto strong = general;
   strong.confidence = 0.92;
   strong.pattern = azookey::host::TypoPatternHistory{3, 0};
+  strong.reading_pair_accepted = true;
   EXPECT_TRUE(azookey::host::IsStrongTypoPattern(strong, guards));
   EXPECT_TRUE(azookey::host::TypoHypothesisMayLead(strong, 0.0, guards));
   EXPECT_FALSE(azookey::host::TypoHypothesisMayLead(strong, 1.0, guards));
@@ -4820,6 +4821,40 @@ TEST(TypoCorrectionPolicyTest, OnlyAWarmedUpConfidentPatternMayLead) {
   ranked_only.confidence = 0.80;
   EXPECT_TRUE(azookey::host::IsStrongTypoPattern(ranked_only, guards));
   EXPECT_FALSE(azookey::host::TypoHypothesisMayLead(ranked_only, 0.0, guards));
+  // DEV-2406: a pattern also leads only for a reading pair the user has accepted.
+  auto unaccepted_pair = strong;
+  unaccepted_pair.reading_pair_accepted = false;
+  EXPECT_TRUE(azookey::host::IsStrongTypoPattern(unaccepted_pair, guards));
+  EXPECT_FALSE(azookey::host::TypoHypothesisMayLead(unaccepted_pair, 0.0, guards));
+  EXPECT_NEAR(azookey::host::TypoScore(unaccepted_pair, 0.0, guards),
+              azookey::host::TypoScore(strong, 0.0, guards), 1e-12);
+}
+
+// Section 12.11 (DEV-2406): a reading pair counts as accepted from one accept on, unless its
+// rejects outnumber its accepts, whatever patterns its events went to.
+TEST(TypoCorrectionPolicyTest, AReadingPairIsAcceptedWhenItsAcceptsAreNotOutnumbered) {
+  using azookey::host::TypoReadingPairAccepted;
+  EXPECT_FALSE(TypoReadingPairAccepted(0, 0));
+  EXPECT_TRUE(TypoReadingPairAccepted(1, 0));
+  EXPECT_TRUE(TypoReadingPairAccepted(1, 1));
+  EXPECT_FALSE(TypoReadingPairAccepted(1, 2));
+  EXPECT_TRUE(TypoReadingPairAccepted(2, 1));
+  EXPECT_FALSE(TypoReadingPairAccepted(0, 3));
+
+  const azookey::host::TypoReadingPairHistory history({
+      {"こうじしょう", "こうしょう", 2, 1},
+      {"こんちには", "こんにちは", 1, 2},
+      {"てんき", "でんき", 0, 1},
+  });
+  EXPECT_TRUE(history.Accepted("こうじしょう", "こうしょう"));
+  EXPECT_FALSE(history.Accepted("こんちには", "こんにちは"));
+  EXPECT_FALSE(history.Accepted("てんき", "でんき"));
+  // A pair without events, and the reverse of a known pair, are not accepted.
+  EXPECT_FALSE(history.Accepted("てんき", "てんぎ"));
+  EXPECT_FALSE(history.Accepted("こうしょう", "こうじしょう"));
+  const azookey::host::TypoReadingPairHistory empty(
+      std::vector<azookey::learning::TypoEventReadingPair>{});
+  EXPECT_FALSE(empty.Accepted("てんき", "でんき"));
 }
 
 // Sections 12.7 and 12.11: rank puts the words after the first candidate, best typo_score
@@ -4840,6 +4875,7 @@ TEST(TypoCorrectionPolicyTest, PlacementFollowsTheModeAndSkipsShownSurfaces) {
   auto strong = general;
   strong.confidence = 0.92;
   strong.pattern = azookey::host::TypoPatternHistory{3, 0};
+  strong.reading_pair_accepted = true;
   const std::vector<azookey::host::TypoHypothesisWord> words = {
       {make("電気", "でんき", 1.0), general},
       {make("転機", "てんぎ", 1.0), general},
@@ -4896,6 +4932,7 @@ TEST(TypoCorrectionPolicyTest, PlacementReturnsWhereTheFrameStarts) {
   auto strong = general;
   strong.confidence = 0.92;
   strong.pattern = azookey::host::TypoPatternHistory{3, 0};
+  strong.reading_pair_accepted = true;
   const std::vector<azookey::host::TypoHypothesisWord> words = {{{"電気", "でんき", 1.0}, general},
                                                                 {{"伝記", "でんき", 1.0}, strong}};
   const std::vector<azookey::core::Candidate> converted = {{"天気", "てんき", 3.0}};
@@ -4960,6 +4997,7 @@ TEST(TypoCorrectionPolicyTest, TheNllPlanKeepsTheLeadAndCutsAtTopN) {
   strong.confidence = 0.92;
   strong.reading_similarity = 0.9;
   strong.pattern = azookey::host::TypoPatternHistory{3, 0};
+  strong.reading_pair_accepted = true;
   const std::vector<azookey::host::TypoHypothesisWord> words = {
       {{"電気", "でんき", 1.0}, general},   // 0
       {{"伝記", "でんき", 1.0}, strong},    // 1: may lead, best typo_score
@@ -5029,6 +5067,7 @@ TEST(TypoCorrectionPolicyTest, SuggestionsOnlyRequiresAnAnchorAndLabelsEveryWord
   azookey::host::TypoHypothesisEvidence strong;
   strong.confidence = 0.92;
   strong.pattern = azookey::host::TypoPatternHistory{3, 0};
+  strong.reading_pair_accepted = true;
   strong.reading_similarity = 2.0 / 3.0;
   ASSERT_TRUE(azookey::host::TypoHypothesisMayLead(strong, 0.0, guards));
   const std::vector<azookey::host::TypoHypothesisWord> words = {{{"電気", "でんき", 1.0}, strong},
@@ -5247,8 +5286,11 @@ TEST(TypoCorrectionPolicyTest, ThePatternIndexFindsWhatAHypothesisLearned) {
   }
 }
 
-// Records `accepts` accepted corrections of てんき to でんき (電気) in the fixture's store.
-void LearnDenki(TypoHypothesisEngine& f, uint32_t accepts) {
+// Records `count` corrections of てんき's pattern to でんき with `outcome` in the fixture's store,
+// under the reading pair given (the pair an aggressive lead reads, section 12.11).
+void RecordDenkiPattern(TypoHypothesisEngine& f, uint32_t count,
+                        const std::string& observed_reading, const std::string& corrected_reading,
+                        azookey::learning::TypoPatternOutcome outcome) {
   const auto denki = DenkiHypothesis();
   ASSERT_TRUE(denki.has_value());
   const auto patterns = azookey::host::AbstractCorrectionEdits(denki->edits);
@@ -5257,13 +5299,19 @@ void LearnDenki(TypoHypothesisEngine& f, uint32_t accepts) {
   event.observed_pattern = patterns->observed;
   event.intended_pattern = patterns->intended;
   event.typo_type = std::string(azookey::correction::TypoTypeName(*denki->typo_type));
-  event.observed_reading = "てんき";
-  event.corrected_reading = "でんき";
+  event.observed_reading = observed_reading;
+  event.corrected_reading = corrected_reading;
   event.selected_surface = "電気";
+  event.outcome = outcome;
   event.now_epoch_sec = kNowBase;
-  for (uint32_t i = 0; i < accepts; ++i) ASSERT_TRUE(f.typo.RecordPatternEvent(event).has_value());
+  for (uint32_t i = 0; i < count; ++i) ASSERT_TRUE(f.typo.RecordPatternEvent(event).has_value());
   // Until DEV-2197 records the events through the engine, a store change rebuilds the index.
   f.engine->SetTypoStore(&f.typo);
+}
+
+// Records `accepts` accepted corrections of てんき to でんき (電気) in the fixture's store.
+void LearnDenki(TypoHypothesisEngine& f, uint32_t accepts) {
+  RecordDenkiPattern(f, accepts, "てんき", "でんき", azookey::learning::TypoPatternOutcome::Accept);
 }
 
 // Sections 12.7 and 12.11: a word of a strong pattern shows unlabelled, first in the frame under
@@ -5291,7 +5339,8 @@ TEST(EngineTypoCorrectionTest, AStrongPatternsWordShowsUnlabelledAndMayLead) {
   cfg.typo_correction_mode = "aggressive";
   for (const uint32_t accepts : {3u, 8u}) {
     SCOPED_TRACE(accepts);
-    TypoHypothesisEngine f(cfg);
+    // でんき converts to 電気, so the lead's reconversion (section 12.16) keeps it.
+    TypoHypothesisEngine f(cfg, {{"てんき", "天気"}, {"でんき", "電気"}});
     LearnDenki(f, accepts);
     const auto result = query(f);
     // Not the v1 replacement: the conversion stays the reading as typed.
@@ -5301,6 +5350,97 @@ TEST(EngineTypoCorrectionTest, AStrongPatternsWordShowsUnlabelledAndMayLead) {
     EXPECT_EQ(result.candidates[accepts == 8 ? 1 : 0].surface, "天気");
     // Decision 4: the word that leads carries the corrected reading as its own.
     EXPECT_EQ(result.candidates[accepts == 8 ? 0 : 1].reading, "でんき");
+  }
+}
+
+// Section 12.11 (DEV-2406): a confident pattern leads only for a typed reading and corrected
+// reading the user has accepted (at least once, and no more rejects than accepts). The pattern's
+// accepts under another reading pair leave its word first in the frame, unlabelled.
+TEST(EngineTypoCorrectionTest, AnAggressiveLeadNeedsAnAcceptedReadingPair) {
+  using azookey::learning::TypoPatternOutcome;
+  azookey::host::EngineConfig cfg;
+  cfg.typo_correction_mode = "aggressive";
+  const auto surfaces = [](TypoHypothesisEngine& f) {
+    const auto result = f.engine->QueryCandidatesEx("てんき", "", kNowBase, nullptr);
+    std::vector<std::string> out;
+    for (const auto& c : result.candidates) out.push_back(c.surface);
+    out.resize((std::min)(out.size(), size_t{2}));
+    return out;
+  };
+  const std::vector<std::string> unled = {"天気", "電気"};
+  const std::vector<std::string> led = {"電気", "天気"};
+  TypoHypothesisEngine f(cfg, {{"てんき", "天気"}, {"でんき", "電気"}});
+  // 16 accepts keep the pattern confident through the 2 rejects below (section 12.9).
+  RecordDenkiPattern(f, 16, "とうき", "どうき", TypoPatternOutcome::Accept);
+  EXPECT_EQ(surfaces(f), unled);
+  EXPECT_EQ(f.Suggested("てんき").front(), "電気");
+  RecordDenkiPattern(f, 2, "てんき", "でんき", TypoPatternOutcome::Reject);
+  RecordDenkiPattern(f, 1, "てんき", "でんき", TypoPatternOutcome::Accept);
+  // The pair's rejects outnumber its accept.
+  EXPECT_EQ(surfaces(f), unled);
+  RecordDenkiPattern(f, 1, "てんき", "でんき", TypoPatternOutcome::Accept);
+  EXPECT_EQ(surfaces(f), led);
+}
+
+// Section 12.11 (DEV-2406): only aggressive reads the reading pair history. With the pair
+// accepted, rank keeps 電気 first in the frame and converts the frame's head again (電機 before
+// it), and suggest shows no hypothesis word.
+TEST(EngineTypoCorrectionTest, AnAcceptedReadingPairLeavesRankAndSuggestAsTheyWere) {
+  azookey::host::EngineConfig cfg;
+  for (const std::string mode : {"rank", "suggest"}) {
+    SCOPED_TRACE(mode);
+    cfg.typo_correction_mode = mode;
+    TypoHypothesisEngine f(cfg, {{"てんき", "天気"}, {"でんき", "電機"}});
+    LearnDenki(f, 8);
+    const auto result = f.engine->QueryCandidatesEx("てんき", "", kNowBase, nullptr);
+    std::vector<std::string> surfaces;
+    for (const auto& c : result.candidates) surfaces.push_back(c.surface);
+    ASSERT_FALSE(surfaces.empty());
+    EXPECT_EQ(surfaces.front(), "天気");
+    if (mode == "suggest") {
+      for (const char* word : {"電気", "電機", "転義"})
+        EXPECT_EQ(std::count(surfaces.begin(), surfaces.end(), word), 0) << word;
+      continue;
+    }
+    const std::vector<std::string> expected = {"天気", "電機", "電気", "転義"};
+    ASSERT_GE(surfaces.size(), expected.size());
+    surfaces.resize(expected.size());
+    EXPECT_EQ(surfaces, expected);
+    // The reconverted word takes the reading and the (strong pattern's empty) label of 電気.
+    EXPECT_EQ(result.candidates[1].reading, "でんき");
+    EXPECT_TRUE(result.candidates[1].description.empty());
+  }
+}
+
+// Section 12.16 (DEV-2406): a lead's reconversion that writes kana only (the reading itself, or
+// デンキ) or writes the conversion's first candidate withdraws the lead: the first candidate stays
+// first, the lead's dictionary word follows it, and the frame's head is not converted again.
+// AnAggressiveLeadsReconversionWithAndWithoutAConversionCandidate covers a failed one.
+TEST(EngineTypoCorrectionTest, AnAggressiveLeadsReconversionMayWithdrawTheLead) {
+  azookey::host::EngineConfig cfg;
+  cfg.typo_correction_mode = "aggressive";
+  const std::vector<std::vector<std::pair<std::string, std::string>>> converters = {
+      // でんき is unknown: the converter answers with the reading itself.
+      {{"てんき", "天気"}, {"てんぎ", "天儀"}},
+      {{"てんき", "天気"}, {"でんき", "デンキ"}, {"てんぎ", "天儀"}},
+      {{"てんき", "天気"}, {"でんき", "天気"}, {"てんぎ", "天儀"}},
+  };
+  for (const auto& words : converters) {
+    SCOPED_TRACE(words[1].second);
+    TypoHypothesisEngine f(cfg, words);
+    LearnDenki(f, 8);
+    const auto result = f.engine->QueryCandidatesEx("てんき", "", kNowBase, nullptr);
+    std::vector<std::string> surfaces;
+    for (const auto& c : result.candidates) surfaces.push_back(c.surface);
+    const std::vector<std::string> expected = {"天気", "電気", "転義"};
+    ASSERT_GE(surfaces.size(), expected.size());
+    surfaces.resize(expected.size());
+    EXPECT_EQ(surfaces, expected);
+    EXPECT_EQ(result.candidates[1].reading, "でんき");
+    EXPECT_EQ(result.candidates[1].debug_info, "typo-correction");
+    // 天儀, the conversion of the frame's head てんぎ, is not shown.
+    EXPECT_TRUE(std::none_of(result.candidates.begin(), result.candidates.end(),
+                             [](const auto& c) { return c.surface == "天儀"; }));
   }
 }
 
@@ -5447,9 +5587,11 @@ TEST(EngineTypoCorrectionTest, AShownOrKanaReconversionAddsNothing) {
   }
 }
 
-// Under aggressive a word that leads is not the frame's head, and it counts toward
-// maxReadingHypotheses: the frame's word that the reconversion pushes past the cap leaves.
-TEST(EngineTypoCorrectionTest, AnAggressiveLeadIsNotReconvertedAndCountsTowardTheCap) {
+// Section 12.16 (DEV-2406): under aggressive the request's one reconversion goes to the lead's
+// reading. Its first candidate leads with the lead's reading, unlabelled; the lead's dictionary
+// word follows the conversion's first candidate; the frame's head is not converted again; and
+// the lead counts toward maxReadingHypotheses, so the word pushed past the cap leaves.
+TEST(EngineTypoCorrectionTest, AnAggressiveLeadIsReconvertedAndCountsTowardTheCap) {
   azookey::host::EngineConfig cfg;
   cfg.typo_correction_mode = "aggressive";
   for (const uint32_t max_words : {3u, 2u}) {
@@ -5457,18 +5599,33 @@ TEST(EngineTypoCorrectionTest, AnAggressiveLeadIsNotReconvertedAndCountsTowardTh
     cfg.typo_max_reading_hypotheses = max_words;
     TypoHypothesisEngine f(cfg, {{"てんき", "天気"}, {"でんき", "電機"}, {"てんぎ", "天儀"}});
     LearnDenki(f, 8);
-    const auto result = f.engine->QueryCandidatesEx("てんき", "", kNowBase, nullptr);
+    azookey::host::MixedConversionOptions options;
+    options.capture_typo_words = true;
+    const auto result = f.engine->QueryCandidatesEx("てんき", "", kNowBase, nullptr, 0, false,
+                                                    nullptr, nullptr, &options);
     std::vector<std::string> surfaces;
     for (const auto& c : result.candidates) surfaces.push_back(c.surface);
     const std::vector<std::string> expected =
-        max_words == 3 ? std::vector<std::string>{"電気", "天気", "天儀", "転義"}
-                       : std::vector<std::string>{"電気", "天気", "天儀"};
+        max_words == 3 ? std::vector<std::string>{"電機", "天気", "電気", "転義"}
+                       : std::vector<std::string>{"電機", "天気", "電気"};
     ASSERT_GE(surfaces.size(), expected.size());
     surfaces.resize(expected.size());
     EXPECT_EQ(surfaces, expected);
-    ASSERT_GE(result.candidates.size(), 3u);
-    EXPECT_EQ(result.candidates[2].reading, "てんぎ");
-    EXPECT_EQ(result.candidates[2].description, "もしかして: てんぎ");
+    EXPECT_TRUE(std::none_of(result.candidates.begin(), result.candidates.end(),
+                             [](const auto& c) { return c.surface == "天儀"; }));
+    const auto& lead = result.candidates[0];
+    EXPECT_EQ(lead.reading, "でんき");
+    EXPECT_EQ(lead.debug_info, "typo-correction");
+    EXPECT_TRUE(lead.description.empty());
+    EXPECT_DOUBLE_EQ(lead.score, result.candidates[1].score);
+    EXPECT_EQ(result.candidates[2].reading, "でんき");
+    EXPECT_EQ(result.candidates[2].debug_info, "typo-correction");
+    // The commit match reads the reconverted word as the shown first correction.
+    std::vector<std::pair<std::string, bool>> words;
+    for (const auto& word : result.typo_words)
+      if (word.reading == "でんき") words.emplace_back(word.surface, word.first);
+    std::sort(words.begin(), words.end());
+    EXPECT_EQ(words, (std::vector<std::pair<std::string, bool>>{{"電機", true}, {"電気", false}}));
   }
 }
 
@@ -5679,7 +5836,8 @@ TEST(EngineTypoCorrectionTest, TheHypothesisNllOrderKeepsTheAggressiveLead) {
     cfg.typo_correction_mode = "aggressive";
     cfg.typo_max_reading_hypotheses = 2;
     cfg.typo_hypothesis_nll.enabled = enabled;
-    TypoHypothesisEngine f(cfg);
+    // でんき converts to 電気, so the lead's reconversion (section 12.16) keeps it.
+    TypoHypothesisEngine f(cfg, {{"てんき", "天気"}, {"でんき", "電気"}});
     azookey::learning::UserWord extra_word;
     extra_word.word = "甲語";
     extra_word.ruby = extra_readings.front();
@@ -5748,7 +5906,7 @@ TEST(EngineTypoCorrectionTest, TheTypedWordsScoreGradesActivationAndTheLead) {
   cfg.typo_correction_mode = "aggressive";
   for (const double value : {1.5, 1.0}) {
     SCOPED_TRACE(value);
-    TypoHypothesisEngine f(cfg);
+    TypoHypothesisEngine f(cfg, {{"てんき", "天気"}, {"でんき", "電気"}});
     add_tenki(f, value);
     LearnDenki(f, 8);
     const auto result = f.engine->QueryCandidatesEx("てんき", "", kNowBase, nullptr);
@@ -5768,7 +5926,7 @@ TEST(EngineTypoCorrectionTest, TheStrongestTypedWordOfTheFirstSurfaceHoldsTheLea
   azookey::host::EngineConfig cfg;
   cfg.typo_correction_mode = "aggressive";
   cfg.auto_word_default_score = 1.5;
-  TypoHypothesisEngine f(cfg);
+  TypoHypothesisEngine f(cfg, {{"てんき", "天気"}, {"でんき", "電気"}});
   f.engine->SetAutoWordStore(&auto_words);
   azookey::learning::UserWord tenki;
   tenki.word = "天気";
@@ -5842,6 +6000,45 @@ TEST(EngineTypoCorrectionTest, WithoutAConversionCandidateTheFrontWordIsConverte
   EXPECT_EQ(added.debug_info, "typo-correction");
   EXPECT_EQ(result.candidates[2].debug_info, "typo-correction");
   EXPECT_NE(result.candidates[2].reading, head.reading);
+}
+
+// Section 12.16 (DEV-2406): the converter has no candidate for でんき, so the lead's reconversion
+// fails and withdraws the lead like a kana-only one. Without a candidate of the conversion, a
+// reconverted lead still leads with the dictionary word after it, and a withdrawn lead's
+// dictionary word stays at the front but is no longer the first correction. In every case the
+// frame's head is not converted again.
+TEST(EngineTypoCorrectionTest, AnAggressiveLeadsReconversionWithAndWithoutAConversionCandidate) {
+  azookey::host::EngineConfig cfg;
+  cfg.typo_correction_mode = "aggressive";
+  struct Case {
+    std::map<std::string, std::string> table;
+    std::vector<std::string> expected;
+    std::vector<std::pair<std::string, bool>> words;
+  };
+  const std::vector<Case> cases = {
+      {{{"てんき", "天気"}, {"てんぎ", "天儀"}}, {"天気", "電気", "転義"}, {{"電気", false}}},
+      {{{"でんき", "電機"}, {"てんぎ", "天儀"}},
+       {"電機", "電気", "転義"},
+       {{"電機", true}, {"電気", false}}},
+      {{{"てんぎ", "天儀"}}, {"電気", "転義"}, {{"電気", false}}},
+  };
+  for (const auto& c : cases) {
+    SCOPED_TRACE(c.expected.front() + "," + std::to_string(c.table.size()));
+    TypoHypothesisEngine f(cfg, std::make_unique<ReadingTableConverter>(c.table));
+    LearnDenki(f, 8);
+    azookey::host::MixedConversionOptions options;
+    options.capture_typo_words = true;
+    const auto result = f.engine->QueryCandidatesEx("てんき", "", kNowBase, nullptr, 0, false,
+                                                    nullptr, nullptr, &options);
+    std::vector<std::string> surfaces;
+    for (const auto& candidate : result.candidates) surfaces.push_back(candidate.surface);
+    EXPECT_EQ(surfaces, c.expected);
+    std::vector<std::pair<std::string, bool>> words;
+    for (const auto& word : result.typo_words)
+      if (word.reading == "でんき") words.emplace_back(word.surface, word.first);
+    std::sort(words.begin(), words.end());
+    EXPECT_EQ(words, c.words);
+  }
 }
 
 // Section 12.16 (DEV-2234): the reconversion reads only the first candidate, so it asks for one,

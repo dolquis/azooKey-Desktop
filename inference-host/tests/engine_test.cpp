@@ -6005,8 +6005,9 @@ TEST(EngineTypoCorrectionTest, WithoutAConversionCandidateTheFrontWordIsConverte
 // Section 12.16 (DEV-2406): the converter has no candidate for でんき, so the lead's reconversion
 // fails and withdraws the lead like a kana-only one. Without a candidate of the conversion, a
 // reconverted lead still leads with the dictionary word after it, and a withdrawn lead's
-// dictionary word stays at the front but is no longer the first correction. In every case the
-// frame's head is not converted again.
+// dictionary word stays at the front but is no longer the first correction. A reconversion that
+// writes another reading's word (転義 of てんぎ) leads and that word is shown once. In every case
+// the frame's head is not converted again.
 TEST(EngineTypoCorrectionTest, AnAggressiveLeadsReconversionWithAndWithoutAConversionCandidate) {
   azookey::host::EngineConfig cfg;
   cfg.typo_correction_mode = "aggressive";
@@ -6021,6 +6022,9 @@ TEST(EngineTypoCorrectionTest, AnAggressiveLeadsReconversionWithAndWithoutAConve
        {"電機", "電気", "転義"},
        {{"電機", true}, {"電気", false}}},
       {{{"てんぎ", "天儀"}}, {"電気", "転義"}, {{"電気", false}}},
+      {{{"てんき", "天気"}, {"でんき", "転義"}, {"てんぎ", "天儀"}},
+       {"転義", "天気", "電気"},
+       {{"転義", true}, {"電気", false}}},
   };
   for (const auto& c : cases) {
     SCOPED_TRACE(c.expected.front() + "," + std::to_string(c.table.size()));

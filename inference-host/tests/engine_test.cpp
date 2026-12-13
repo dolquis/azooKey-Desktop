@@ -6041,6 +6041,26 @@ TEST(EngineTypoCorrectionTest, AnAggressiveLeadsReconversionWithAndWithoutAConve
   }
 }
 
+// Section 12.16 (DEV-2406): the lead's reconversion writes 転機, the conversion's second
+// candidate, so 転機 moves to the front under the lead's reading and is shown once.
+TEST(EngineTypoCorrectionTest, AnAggressiveLeadsReconversionTakesAShownSurfaceToTheFront) {
+  azookey::host::EngineConfig cfg;
+  cfg.typo_correction_mode = "aggressive";
+  TypoHypothesisEngine f(
+      cfg, {{"てんき", "天気"}, {"てんき", "転機"}, {"でんき", "転機"}, {"てんぎ", "天儀"}});
+  LearnDenki(f, 8);
+  const auto result = f.engine->QueryCandidatesEx("てんき", "", kNowBase, nullptr);
+  std::vector<std::string> surfaces;
+  for (const auto& candidate : result.candidates) surfaces.push_back(candidate.surface);
+  EXPECT_EQ(std::count(surfaces.begin(), surfaces.end(), "転機"), 1);
+  const std::vector<std::string> expected = {"転機", "天気", "電気", "転義"};
+  ASSERT_GE(surfaces.size(), expected.size());
+  surfaces.resize(expected.size());
+  EXPECT_EQ(surfaces, expected);
+  EXPECT_EQ(result.candidates[0].reading, "でんき");
+  EXPECT_EQ(result.candidates[0].debug_info, "typo-correction");
+}
+
 // Section 12.16 (DEV-2234): the reconversion reads only the first candidate, so it asks for one,
 // under the instruction profile the conversion of the typed reading used.
 TEST(EngineTypoCorrectionTest, TheReconversionAsksForOneCandidateUnderTheConversionsProfile) {

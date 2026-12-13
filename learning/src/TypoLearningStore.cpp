@@ -1442,6 +1442,24 @@ size_t TypoLearningStore::EventCount() const {
   return static_cast<size_t>(db_->CountRows("typo_events").value_or(0));
 }
 
+std::vector<TypoEventReadingPair> TypoLearningStore::EventReadingPairs() const {
+  std::vector<TypoEventReadingPair> pairs;
+  if (!db_ || mode_ == TypoLearningMode::V1Fallback) return pairs;
+  auto statement = db_->Prepare(
+      "SELECT observed_reading, corrected_reading, SUM(event_type = ?1), SUM(event_type = ?2) "
+      "FROM typo_events GROUP BY observed_reading, corrected_reading "
+      "ORDER BY observed_reading, corrected_reading");
+  if (!statement) return pairs;
+  BindText(statement.get(), 1, kEventAccept);
+  BindText(statement.get(), 2, kEventReject);
+  while (sqlite3_step(statement.get()) == SQLITE_ROW) {
+    pairs.push_back({ColumnText(statement.get(), 0), ColumnText(statement.get(), 1),
+                     CountFromSql(sqlite3_column_int64(statement.get(), 2)),
+                     CountFromSql(sqlite3_column_int64(statement.get(), 3))});
+  }
+  return pairs;
+}
+
 // --- Deletion ----------------------------------------------------------------
 
 // Removes the pair's rows from the v1 backup, then from the v1 store if it is

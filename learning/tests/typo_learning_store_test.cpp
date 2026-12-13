@@ -10,6 +10,7 @@
 #include <optional>
 #include <random>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -876,6 +877,42 @@ TEST_F(TypoLearningStoreTest, ForgettingAPatternRemovesItsEvents) {
   EXPECT_FALSE(Contains(DecryptedText(paths_.v2_store), "j_insert_after_u"));
   EXPECT_EQ(store->ForgetPattern("j_insert_after_u", "j_delete_after_u", kNow),
             TypoForgetResult::NotFound);
+}
+
+// Section 12.11 (DEV-2406): the events counted by their two readings, whatever their patterns.
+TEST_F(TypoLearningStoreTest, EventReadingPairsCountTheEventsOfEachReadingPair) {
+  auto store = MakeStore();
+  ASSERT_EQ(store->Load(kNow).mode, TypoLearningMode::V2);
+  EXPECT_TRUE(store->EventReadingPairs().empty());
+  const auto record = [&](const char* observed_pattern, const char* intended_pattern,
+                          TypoPatternOutcome outcome, const char* observed_reading,
+                          const char* corrected_reading) {
+    auto event = PatternEvent(observed_pattern, intended_pattern, outcome, kNow);
+    event.observed_reading = observed_reading;
+    event.corrected_reading = corrected_reading;
+    ASSERT_TRUE(store->RecordPatternEvent(event).has_value());
+  };
+  record("j_insert_after_u", "j_delete_after_u", TypoPatternOutcome::Accept, "こんちには",
+         "こんにちは");
+  record("j_insert_after_u", "j_delete_after_u", TypoPatternOutcome::Accept, "こうじしょう",
+         "こうしょう");
+  record("j_insert_after_u", "j_delete_after_u", TypoPatternOutcome::Accept, "こうじしょう",
+         "こうしょう");
+  record("z_sub_x", "x_sub_z", TypoPatternOutcome::Reject, "こうじしょう", "こうしょう");
+  using Row = std::tuple<std::string, std::string, uint32_t, uint32_t>;
+  const auto rows = [&store] {
+    std::vector<Row> out;
+    for (const auto& pair : store->EventReadingPairs())
+      out.emplace_back(pair.observed_reading, pair.corrected_reading, pair.accept_count,
+                       pair.reject_count);
+    return out;
+  };
+  EXPECT_EQ(rows(), (std::vector<Row>{{"こうじしょう", "こうしょう", 2u, 1u},
+                                      {"こんちには", "こんにちは", 1u, 0u}}));
+  // Forgetting a pattern takes its events, and so its share of the pair, with it.
+  ASSERT_EQ(store->ForgetPattern("z_sub_x", "x_sub_z", kNow), TypoForgetResult::Removed);
+  EXPECT_EQ(rows(), (std::vector<Row>{{"こうじしょう", "こうしょう", 2u, 0u},
+                                      {"こんちには", "こんにちは", 1u, 0u}}));
 }
 
 TEST_F(TypoLearningStoreTest, ResetRemovesV1FilesAndLearningButKeepsSettings) {

@@ -106,11 +106,16 @@ double TypoScore(const TypoHypothesisEvidence& evidence, double top1_strength,
   return std::clamp(score, 0.0, 1.0);
 }
 
+bool TypoReadingPairAccepted(uint32_t accept_count, uint32_t reject_count) {
+  return accept_count >= kTypoLeadPairMinAccepts && accept_count >= reject_count;
+}
+
 bool TypoHypothesisMayLead(const TypoHypothesisEvidence& evidence, double top1_strength,
                            const TypoGuards& guards) {
   return IsStrongTypoPattern(evidence, guards) &&
          evidence.confidence >= guards.min_confidence_for_top_candidate &&
-         NetReject(evidence) == 0 && top1_strength < kTypoStrongTop1;
+         NetReject(evidence) == 0 && top1_strength < kTypoStrongTop1 &&
+         evidence.reading_pair_accepted;
 }
 
 namespace {
@@ -292,6 +297,24 @@ TypoPatternIndex::TypoPatternIndex(const std::vector<learning::TypoPatternRecord
     key_by_id_.insert_or_assign(std::to_string(row.id), std::move(key));
     max_accept_count_ = (std::max)(max_accept_count_, row.accept_count);
   }
+}
+
+TypoReadingPairHistory::TypoReadingPairHistory(
+    const std::vector<learning::TypoEventReadingPair>& pairs) {
+  for (const auto& pair : pairs) {
+    auto& row = by_readings_[pair.observed_reading][pair.corrected_reading];
+    row.accept_count = SaturatingAdd(row.accept_count, pair.accept_count);
+    row.reject_count = SaturatingAdd(row.reject_count, pair.reject_count);
+  }
+}
+
+bool TypoReadingPairHistory::Accepted(std::string_view observed_reading,
+                                      std::string_view corrected_reading) const {
+  const auto observed = by_readings_.find(observed_reading);
+  if (observed == by_readings_.end()) return false;
+  const auto corrected = observed->second.find(corrected_reading);
+  return corrected != observed->second.end() &&
+         TypoReadingPairAccepted(corrected->second.accept_count, corrected->second.reject_count);
 }
 
 const learning::TypoPatternRecord* TypoPatternIndex::Find(std::string_view typo_type,

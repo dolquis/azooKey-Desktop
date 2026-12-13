@@ -6478,8 +6478,10 @@ TEST_F(DispatcherTest, CodeProfileKeepsStrongTypoHypothesesInTheSuggestionFrame)
   event.now_epoch_sec = now;
   for (int i = 0; i < 8; ++i) ASSERT_TRUE(typo.RecordPatternEvent(event));
 
-  azookey::host::InferenceEngine profile_engine(std::make_unique<azookey::core::SimpleConverter>(),
-                                                nullptr, {});
+  // でんき converts to 電気, so an aggressive lead's reconversion (section 12.16) keeps it.
+  auto profile_converter = std::make_unique<azookey::core::SimpleConverter>();
+  profile_converter->Learn(event.selected_surface, event.corrected_reading);
+  azookey::host::InferenceEngine profile_engine(std::move(profile_converter), nullptr, {});
   profile_engine.SetTypoStore(&typo);
   profile_engine.SetUserDictionary(&user_dict);
   azookey::learning::UserWord word;
@@ -6771,7 +6773,12 @@ class DispatcherTypoLearningTest : public DispatcherTest {
     return apps;
   }
 
-  void SeedAggressiveLead() {
+  // Records `accepts` accepts of てんき's pattern to でんき under the reading pair given (the pair
+  // an aggressive lead reads, section 12.11) and switches to aggressive. でんき converts to
+  // `reconverted`, the surface the lead's reconversion (section 12.16) writes.
+  void SeedAggressiveLead(int accepts = 8, const char* observed_reading = kTyped,
+                          const char* corrected_reading = kCorrected,
+                          const char* reconverted = kWord) {
     // Use the same kana hypothesis as a batch query without raw keys.
     host_engine.SetTypoStore(nullptr);
     const auto hypotheses = azookey::correction::GenerateReadingHypotheses({kTyped, ""});
@@ -6785,14 +6792,16 @@ class DispatcherTypoLearningTest : public DispatcherTest {
     event.observed_pattern = pattern->observed;
     event.intended_pattern = pattern->intended;
     event.typo_type = azookey::correction::TypoTypeName(*hypothesis->typo_type);
-    event.observed_reading = kTyped;
-    event.corrected_reading = kCorrected;
+    event.observed_reading = observed_reading;
+    event.corrected_reading = corrected_reading;
     event.selected_surface = kWord;
     event.now_epoch_sec =
         static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(
                                   std::chrono::system_clock::now().time_since_epoch())
                                   .count());
-    for (int i = 0; i < 8; ++i) ASSERT_TRUE(typo.RecordPatternEvent(event));
+    for (int i = 0; i < accepts; ++i) ASSERT_TRUE(typo.RecordPatternEvent(event));
+    // By default でんき converts to 電気, so the lead's reconversion keeps it.
+    converter->Learn(reconverted, kCorrected);
     host_engine.SetTypoStore(&typo);
     SetPolicy("aggressive");
   }
@@ -7055,6 +7064,86 @@ TEST_F(DispatcherTypoLearningTest, ReselectingAfterUndoRecordsOnlyOneReject) {
   ASSERT_NE(Row(kCorrected), nullptr);
   EXPECT_EQ(Row(kCorrected)->reject_count, 1u);
   EXPECT_FALSE(Row(kTyped));
+}
+
+// Section 12.11 (DEV-2406): a commit records the reading pair that the aggressive lead reads,
+// and the next query reads it. The pattern's accepts under another pair do not let 電気 lead;
+// accepting 電気 for てんき does; passing over the lead more often than it was accepted takes the
+// lead away again. 16 accepts keep the pattern confident through the two rejects.
+TEST_F(DispatcherTypoLearningTest, ACommitRecordsTheReadingPairTheAggressiveLeadReads) {
+  ASSERT_NO_FATAL_FAILURE(SeedAggressiveLead(16, "とうき", "どうき"));
+  auto shown = Query();
+  ASSERT_FALSE(shown.empty());
+  EXPECT_NE(shown.front().surface, kWord);
+  const auto chosen = CorrectionIn(shown);
+  ASSERT_TRUE(chosen);
+  ASSERT_TRUE(Commit(*chosen, "accepted", shown));
+
+  shown = Query();
+  ASSERT_FALSE(shown.empty());
+  EXPECT_EQ(shown.front().surface, kWord);
+  ASSERT_TRUE(Commit({kTyped, kTyped, 1.0, "heuristic"}, "passed-over-1", shown));
+  // One accept and one reject: the lead stays.
+  shown = Query();
+  ASSERT_FALSE(shown.empty());
+  EXPECT_EQ(shown.front().surface, kWord);
+  ASSERT_TRUE(Commit({kTyped, kTyped, 1.0, "heuristic"}, "passed-over-2", shown));
+
+  shown = Query();
+  ASSERT_FALSE(shown.empty());
+  EXPECT_NE(shown.front().surface, kWord);
+  EXPECT_TRUE(CorrectionIn(shown));
+  const auto patterns = Patterns();
+  ASSERT_EQ(patterns.size(), 1u);
+  EXPECT_EQ(patterns.front().accept_count, 17u);
+  EXPECT_EQ(patterns.front().reject_count, 2u);
+}
+
+// Sections 12.9.1 and 12.16 (DEV-2406): the lead's reconversion writes 電機, another surface of
+// でんき, so 電機 leads and 電気 follows the conversion's first candidate. Passing over both
+// records R1's reject against the reconverted lead.
+TEST_F(DispatcherTypoLearningTest, PassingOverAReconvertedLeadRecordsAReject) {
+  ASSERT_NO_FATAL_FAILURE(SeedAggressiveLead(8, kTyped, kCorrected, "電機"));
+  const auto shown = Query();
+  ASSERT_GE(shown.size(), 3u);
+  ASSERT_EQ(shown[0].surface, "電機");
+  EXPECT_EQ(shown[0].reading, kCorrected);
+  EXPECT_EQ(shown[2].surface, kWord);
+  ASSERT_TRUE(Commit({kTyped, kTyped, 1.0, "heuristic"}, "ordinary", shown));
+  const auto patterns = Patterns();
+  ASSERT_EQ(patterns.size(), 1u);
+  EXPECT_EQ(patterns.front().accept_count, 8u);
+  EXPECT_EQ(patterns.front().reject_count, 1u);
+}
+
+// Section 12.16 (DEV-2406): committing the reconverted lead accepts the pattern.
+TEST_F(DispatcherTypoLearningTest, CommittingAReconvertedLeadRecordsAnAccept) {
+  ASSERT_NO_FATAL_FAILURE(SeedAggressiveLead(8, kTyped, kCorrected, "電機"));
+  const auto shown = Query();
+  ASSERT_FALSE(shown.empty());
+  ASSERT_EQ(shown.front().surface, "電機");
+  ASSERT_TRUE(Commit(shown.front(), "reconverted", shown));
+  const auto patterns = Patterns();
+  ASSERT_EQ(patterns.size(), 1u);
+  EXPECT_EQ(patterns.front().accept_count, 9u);
+  EXPECT_EQ(patterns.front().reject_count, 0u);
+}
+
+// Sections 12.9.1 and 12.16 (DEV-2406): committing 電気 under the reconverted lead 電機 takes the
+// correction to でんき that the lead made, so it records the accept and no R1 reject.
+TEST_F(DispatcherTypoLearningTest,
+       CommittingTheDictionaryWordUnderAReconvertedLeadRecordsNoReject) {
+  ASSERT_NO_FATAL_FAILURE(SeedAggressiveLead(8, kTyped, kCorrected, "電機"));
+  const auto shown = Query();
+  ASSERT_FALSE(shown.empty());
+  ASSERT_EQ(shown.front().surface, "電機");
+  const auto chosen = CorrectionIn(shown);
+  ASSERT_TRUE(chosen);
+  ASSERT_TRUE(Commit(*chosen, "dictionary-word", shown));
+  const auto patterns = Patterns();
+  ASSERT_EQ(patterns.size(), 1u);
+  EXPECT_EQ(patterns.front().accept_count, 9u);
+  EXPECT_EQ(patterns.front().reject_count, 0u);
 }
 
 TEST_F(DispatcherTypoLearningTest, ReconvertWithoutTargetIdDoesNotMatchTheRecord) {

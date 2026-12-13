@@ -59,7 +59,16 @@ struct TypoHypothesisEvidence {
   std::optional<TypoPatternHistory> pattern;
   double reading_similarity{0.0};
   double dictionary_hit_score{1.0};
+  // Section 12.11 (DEV-2406): the user took this hypothesis's reading for the typed reading
+  // before (TypoReadingPairAccepted on their typo_events).
+  bool reading_pair_accepted{false};
 };
+
+// Section 12.11 (DEV-2406) the aggressive lead's pair history: the typed reading and the
+// hypothesis's reading were accepted together at least this often, and no less often than they
+// were rejected. Not calibrated yet (section 12.16).
+inline constexpr uint32_t kTypoLeadPairMinAccepts = 1;
+bool TypoReadingPairAccepted(uint32_t accept_count, uint32_t reject_count);
 
 // Section 12.5 dict_best and section 12.10 s1_strength of a word of the typed reading whose
 // dictionary score (learning::DictionaryStore) is `word_score`: the score over that of a Sudachi
@@ -76,8 +85,8 @@ bool IsStrongTypoPattern(const TypoHypothesisEvidence& evidence, const TypoGuard
 // s1_strength.
 double TypoScore(const TypoHypothesisEvidence& evidence, double top1_strength,
                  const TypoGuards& guards);
-// Section 12.11 under aggressive: every guard passes, so the hypothesis may become the first
-// candidate.
+// Section 12.11 under aggressive: every guard passes, the pair history included, so the
+// hypothesis may become the first candidate.
 bool TypoHypothesisMayLead(const TypoHypothesisEvidence& evidence, double top1_strength,
                            const TypoGuards& guards);
 
@@ -163,6 +172,21 @@ class TypoPatternIndex {
   std::map<std::string, learning::TypoPatternRecord, std::less<>> by_key_;
   std::map<std::string, std::string, std::less<>> key_by_id_;
   uint32_t max_accept_count_{0};
+};
+
+// Section 12.11 (DEV-2406): the typo_events of a typo store by their two readings
+// (TypoLearningStore::EventReadingPairs()).
+class TypoReadingPairHistory {
+ public:
+  explicit TypoReadingPairHistory(const std::vector<learning::TypoEventReadingPair>& pairs);
+  // TypoReadingPairAccepted for the events of `observed_reading` corrected to `corrected_reading`;
+  // false without any.
+  bool Accepted(std::string_view observed_reading, std::string_view corrected_reading) const;
+
+ private:
+  // By observed_reading, then corrected_reading.
+  std::map<std::string, std::map<std::string, TypoPatternHistory, std::less<>>, std::less<>>
+      by_readings_;
 };
 
 // The personalized patterns of one query: section 12.9 confidence at `now_epoch_sec` without the

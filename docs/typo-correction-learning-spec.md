@@ -634,8 +634,9 @@ v1 の `auto_replace` モードは v2 の `aggressive` 相当として読み替�
 `rank` と `aggressive` は、仮説の語（§12.4.4）を、§12.10 の `typo_score` の順（`QueryCandidates` で Zenzai の NLL による
 並べ替えが有効なときはその順。`docs/neural-reranker-nll-spec.md` §B13）に第一候補の直後へ最大 `maxReadingHypotheses` 件置く。
 `aggressive` で §12.11 の全ガードを満たす語（`typo_score` の順で最初のもの。NLL による並べ替えの前に選ぶ）は、その前の
-第一候補に置く。
-枠の先頭の語の読みを変換し直した候補を、同じ件数の中で枠の先頭に足す（§12.16）。
+第一候補に置く（§12.16 の変換し直しで、変換し直した語に置き換わるか、先頭化を取り消すことがある）。
+枠の先頭の語の読みを変換し直した候補を、同じ件数の中で枠の先頭に足す（§12.16）。`aggressive` で語が先頭に出る要求では、
+変換し直しを先頭に出る語の読みに使い、枠の先頭には足さない（§12.16）。
 このときも `corrected_reading`（§5-3）は返さず、候補の reading を仮説の読みとする。TIP の preedit は打った読みのまま残る。
 warm-up を満たし confidence が `minConfidenceForRanking` 以上の個人パターンの語は通常候補として示し、それ以外の語には
 「もしかして: <読み>」を付ける。v1 の読みの組の候補（§5-2）は、`suggest` と `rank` でこれらより前の先頭に置き、
@@ -979,6 +980,12 @@ skipped に数える。
 
 どれも初期値であり、M52 で校正する。
 
+`typo_events` は §12.11 の `aggressive` の第一候補化の判定（読みの組の採用履歴）にも使う。上限や忘却、
+全削除で組の行が消えると、その組の仮説は第一候補にならない側に倒れる（通常の枠には置く）。backup の item は
+`typo_events` を持たないので、取り込んだパターンも、その後に組の採用が記録されるまでは第一候補にならない。
+Host は組ごとの採用・拒否の数を `typo_events` の全体から読み、パターンの索引と同じ契機（パターンのイベントの
+記録、保存、ストアの差し替え、削除、取り込み）で読み直す。
+
 ### 12.9 信頼度更新
 
 `confidence` は logit 空間で線形に積み上げ、sigmoid で `(0, 1)` に写してから
@@ -1054,6 +1061,8 @@ confidence = clamp(raw_conf, min_confidence, max_confidence)
   1 件までとする。
 - 拒否（`typo_reject`）は次の 2 つだけとする。
   - R1: `aggressive` で第一候補に置いた補正の語が `shown` にあり、別の語を確定したとき。その語のパターンに 1 件記録する。
+    確定した語が、第一候補の語と同じ読み・同じパターンの補正の語（§12.16 で変換し直した語が先頭に出たときの辞書の語など）
+    なら、第一候補の補正を受け入れたので記録しない（採用だけを記録する。DEV-2406）。
   - R2: 採用を記録した確定を、`CommitCorrection`（`docs/user-learning-enhancement-spec.md` §4.1 の `undo` と `reconvert`）で
     取り消したとき。採用を記録したパターンに 1 件記録する。
 - 表示しただけで選ばれなかった補正の語（`rank` の枠と「もしかして」の枠）は記録しない。表示のたびに拒否を記録すると、
@@ -1202,6 +1211,7 @@ overcorrection_penalty =
 | 元 top1 が十分強い（`s1_strength >= S_STRONG`、既定 0.85） | 補正候補を元 top1 より上にしない（rank cap = 2 位以下） |
 | 補正 confidence が低い（`typo_confidence < minConfidenceForRanking`、0.70） | 「もしかして」枠のみ（rank 非混在） |
 | top 候補化の信頼不足（`typo_confidence < minConfidenceForTopCandidate`、0.90） | 第一候補にしない（**`typo_score` ではなく `typo_confidence` で判定**） |
+| 読みの組の採用履歴が無い（打った読みと仮説の読みの組で、`typo_events` の採用が `kTypoLeadPairMinAccepts`（既定 1）未満か、拒否が採用を上回る） | 第一候補にしない（`typo_confidence` が足りていても、通常の枠に置く） |
 | ユーザーが過去に拒否（`net_reject >= 1`） | `overcorrection_penalty` で強く減点（§12.10）し top 化不可 |
 | 入力が短すぎる（`Utf8CharLength(reading) <= LEN_MIN`、既定 2 = 2 文字以下） | 補正しない（§12.5 で生成前に遮断） |
 | M46 で secure と判定された入力 | 補正・学習ともに無効（§12.12.1 のゲートで遮断） |
@@ -1226,6 +1236,15 @@ overcorrection_penalty =
   M52 で `--typo-mode rank`（FP 率）と `--typo-mode aggressive`（overcorrection
   率）を別管理する受け入れ基準（§12.15）と対応する。
   M48 の `code` プロファイルでは、§12.11 のガードに従い仮説の語を「もしかして」枠にのみ置く。
+- **読みの組の採用履歴（DEV-2406）**: 抽象化したパターン（§12.9）は、学習した打ち間違いの読みだけでなく、
+  正しく打った読みにも当たる。`typo_confidence` はパターン単位の信頼度なので、それだけで第一候補にすると、
+  学習していない読みでも辞書の語が元の第一候補の前に出る。そこで `aggressive` の第一候補化には、打った読み
+  （`observed_reading`）と仮説の読み（`corrected_reading`）の組で `typo_events`（§12.8）を数え、採用が
+  `kTypoLeadPairMinAccepts` 以上で、かつ拒否の数を下回らないことを足す（採用と拒否が同数なら先頭化できる）。
+  数えるのは組のイベントで、どのパターンに記録されたかは問わない。組の履歴が無い仮説も通常の枠には置く
+  （`typo_score` と表示は変えない）。`typo_reading_pairs`（v1 の組）は打ち直しの検出だけが書き、仮説の語の
+  採用は `typo_events` にしか入らないので、判定には使わない。`kTypoLeadPairMinAccepts`（1）と「拒否が採用を
+  上回らない」の境界は未校正の定数で、§12.16 の計測で受け入れ案を満たした値を初期値とする。
 
 ### 12.12 プライバシー（v2）
 
@@ -1543,6 +1562,7 @@ M48 §6 の `promptPrefixByApp` と同じ段階的廃止ポリシー。
 | `P_lowconf`（§12.10） | 0.50 | — | overcorrection 率（aggressive） |
 | `minConfidenceForRanking`（§12.14） | 0.70 | `< minConfidenceForTopCandidate` | FP 率（rank） |
 | `minConfidenceForTopCandidate`（§12.14） | 0.90 | `> minConfidenceForRanking` | overcorrection 率（aggressive） |
+| `kTypoLeadPairMinAccepts`（§12.11） | 1 | `>= 1`。拒否が採用を上回る組は先頭化しない。設定キーではない | clean の押し出しと typo top1（aggressive、学習済みストア） |
 | `D_FULL`（§12.5/§12.10） | 1.4 | `D_FULL > 0`。頻度が最大の Sudachi の語の辞書スコア（頻度 + 層の優先度 + 完全一致の加点 + カテゴリの補正 − 1。カテゴリの補正が 1 の語で 1.0 + 0.30 + 0.10 + 1 − 1）に合わせ、その語で `dict_best` と `s1_strength` が 1 になる | top5 accuracy（rank）、overcorrection 率（aggressive） |
 | `personal_cost_reduction`（§12.4.1） | 0.5 | `0 <= personal_cost_reduction <= 1` | top5 accuracy（rank） |
 | `HYP_MAX_READING` / `HYP_MAX_KEYS`（§12.4） | 10 / 20 | `HYP_MAX_READING > LEN_MIN`。読みがこのコードポイント数を、または `raw_keys` がこのキー数を超えると、`rank` / `aggressive` でも仮説を作らず v1 の読みの組だけを引く。設定キーではない | 候補表示の p95 と top5 accuracy（rank） |
@@ -1572,12 +1592,35 @@ M48 §6 の `promptPrefixByApp` と同じ段階的廃止ポリシー。
     値を動かしても、先頭に出るまでの採用回数が変わるだけである。
   - `typo_min_count` は `minConfidenceForRanking` と同時にまたがり（採用 2 回の直後で 0.690）、単独の効きは分離していない。
   運用での校正は、`typo_accept` / `typo_reject` を記録する経路（§12.9.1）で行う。
-- **aggressive の先頭化による clean の押し出し（既知の制約）**: 抽象化したパターン（§12.9）は、学習した打ち間違いの
-  読みだけでなく、正しく打った読みにも当たる。`minConfidenceForTopCandidate` を超えたパターンの仮説は、元の第一候補が
-  `S_STRONG` に届かない一般語なら、その前に出る。先頭に出た語は変換し直さない（下の箇条）ので辞書の語のまま出て、
-  変換し直しで枠に入っていた正解が top5 から外れることもある。DEV-2233 の測定では、採用 8 回の `aggressive` で clean の
-  top1 が 94% から 52% に、typo の top5 が 44% から 34% に下がった。`typo_overcorrection_rate` は clean の正解が
-  候補から消えた行だけを数えるので、この押し出しを数えない。先頭化のガードは DEV-2406 で扱う。
+- **aggressive の先頭化と clean の押し出し（DEV-2406）**: 抽象化したパターン（§12.9）は、学習した打ち間違いの
+  読みだけでなく、正しく打った読みにも当たる。パターンの信頼度だけで先頭化すると、元の第一候補が `S_STRONG` に
+  届かない一般語のとき、その前に仮説の辞書の語がそのまま出る。DEV-2233 の測定では、採用 8 回の `aggressive` で
+  clean の top1 が 94% から 52%（clean の 42 行が 2 位へ押し出された）に、typo の top5 が 44% から 34% に下がった。
+  `typo_overcorrection_rate` は clean の正解が候補から消えた行だけを数えるので、この押し出しを数えない。
+  そこで先頭化を、読みの組の採用履歴がある仮説に限り（§12.11）、先頭化する語の読みを変換し直す（下の箇条）。
+  DEV-2406 の測定（受け入れ構成、`--typo-snapshot` の採用 8 回。評価データの学習 39 行、学習していない 61 行）では、
+  次のとおりだった。旧来の経路は、DEV-2406 より前の、パターンの信頼度だけで先頭化し、先頭化した語を変換し直さない
+  経路を指す。
+  - `aggressive` の clean の top1 は 94%（押し出し 0 行、FP 0 件）、typo の top1 / top5 は 30% / 46% だった。
+    `--typo-hyp-nll typed` では 30% / 54% だった。学習していない 61 行の top5 は 7 行（typed では 15 行）で、
+    空のストア（5 行、typed では 14 行）を下回らなかった。行ごとに記録したストア（`--typo-learn-count row`）では、
+    typo の top1 / top5 は 42% / 46%（学習した 39 行はすべて top1）で、clean の押し出しは 0 行だった。
+  - 半分だけ学習させたストア（`--typo-learn-split half`）でも clean の押し出しは 0 行だった。学習していない 78 行の
+    top5 は 24 行（typed では 30 行）で、空のストア（22 行、typed では 30 行）を下回らなかった。拒否が勝つストア
+    （採用 3・拒否 4）と、採用 8 回から 30 日・60 日経ったストアでは、`minConfidenceForTopCandidate` に届かず
+    先頭化しないので、旧来の経路と全行で同じ結果だった。経過日数の後も先頭化するストア（採用 10 回から 30 日、
+    採用 12 回から 60 日）では、採用 8 回と同じ結果だった（旧来の経路では押し出し 42 行）。
+  - 空のストアの `rank` / `aggressive`、採用 8 回の `rank`、空のストアの `suggest` は、旧来の経路と全行で同じ結果だった。
+  - 旧来の経路と比べて typo の top5 から外れた行は、採用 8 回で 3 行（typed では 4 行）、半分学習で 1 行（typed では
+    4 行）あった。組の採用履歴が無い仮説の語は先頭化せず §12.7 の枠の先頭に残るので、旧来の経路でその語が先頭化して
+    枠の先頭を空け、次の語の変換し直しが正解に当たっていた行が元に戻るためである。空のストアと比べて外れた行は、
+    typed の 1 行（美味しい。採用 8 回の `rank` の typed でも外れる）だけだった。
+  - 遅延は、同じマシンで旧来の経路と交互に 5 周ずつ測り、各周の p95 の中央値を比べた。採用 8 回の typo の p95 は
+    39.8 ms（typed では 42.8 ms）で、clean は旧来の経路より +0.4 ms（+1.6 ms）、全体は +2.1 ms（+2.5 ms）だった。
+    clean の p50 は約 2 ms 延びた。延びたのは旧来の経路で先頭化していた 46 行（行ごとの差の中央値 +1.9 ms、
+    typed では +3.1 ms）で、その他の行は変わらなかった。行ごとの記録（`--typo-learn-count row`）では typed の
+    全体が +3.5 ms だった。先頭化した行の再変換の回数と打ち切りは、DEV-2406 の比較用の build で数えた
+    （先頭化した typo 26 行の再変換はすべて成功した）。
 - 空のストアには v1 の組も個人パターンも無く、`rank` で補正の候補が第一候補にならないので、`rank` の
   `typo_false_positive_rate` は変換の候補が 0 件の読みを除いて 0 となる。FP 率を指標とする定数（`S_WEAK`、`G_GAP`、`LEN_MIN`、
   `minConfidenceForRanking`）も、ベンチの FP 率では校正できない。
@@ -1592,12 +1635,28 @@ M48 §6 の `promptPrefixByApp` と同じ段階的廃止ポリシー。
   足した候補は先頭の語と同じ「もしかして: <読み>」の表示を持ち、枠は `maxReadingHypotheses` 語に保つ（あふれた
   末尾の語を外す）。かなだけの候補を足さないのは、誤った読みのかながそのまま正解を top5 から押し出すためである。
   変換し直しは元の変換と同じ時間予算で打ち切り、失敗したときは枠を変えない。Zenzai が fallback の変換器の候補で
-  答えたとき（`zenzai-degraded`、`zenzai-deadline-fallback`）も失敗として扱う。aggressive で先頭に出た語は変換し
-  直さず、変換の第一候補の後ろの最初の語を枠の先頭とする。変換の候補が無いときは、先頭（先頭に出た語があればその後ろ）の語を枠の先頭とする。先頭に出た語も `maxReadingHypotheses` の語数に数える。
+  答えたとき（`zenzai-degraded`、`zenzai-deadline-fallback`）も失敗として扱う。変換の第一候補の後ろ（先頭に出た語が
+  あればさらにその後ろ）の最初の語を枠の先頭とする。変換の候補が無いときは、先頭（先頭に出た語があればその後ろ）の
+  語を枠の先頭とする。先頭に出た語も `maxReadingHypotheses` の語数に数える。
+- `aggressive` で語が先頭に出るときは、1 回の変換し直しを枠の先頭ではなく先頭に出る語の読みに使う（DEV-2406）。
+  その第一候補を、先頭に出る語の読みと補正の印を付け、「もしかして」の表示なしで先頭に置く。先頭に出るはずだった
+  辞書の語は、変換の第一候補のすぐ後ろに移す。ほかの読みの補正の語に同じ表層があれば先頭へ寄せて 1 つにし、
+  `maxReadingHypotheses` の語数を保つ（あふれた末尾の語を外す）。採用・拒否の記録（§12.9.1）では、先頭に置いた語を
+  先頭の補正として扱い、後ろへ移した辞書の語を確定したときは R1 を記録しない。変換し直しが失敗したとき
+  （上の箇条と同じ扱い）、かなだけで書かれているとき、打った読みの変換の候補と同じ表層のとき（第一候補に限らない）は、
+  先頭化を取り消す。変換の第一候補が先頭のまま残り、辞書の語はその後ろに置く。変換の候補と同じ表層の語は、
+  打った読みのつもりで確定することが多い。これを先頭の補正の採用として記録すると、読みの組の採用履歴（§12.11）が
+  増えて先頭化が自らを強めるため、取り消す。
+  変換の候補が無い要求で取り消したときは、辞書の語が先頭に残るが、先頭の補正としては扱わない。
+  かなだけの判定は同じ表層の判定より先に当てるので、変換し直しが先頭に出る語と同じかなだけの表層を返したときも
+  先頭化を取り消す（かなだけで書かれた辞書の語が、そのまま先頭に出ることはない）。
+  変換し直しが先頭に出る語と同じ表層を返したときは、その語をそのまま先頭に置く。どの場合も枠の先頭は変換し直さず、
+  変換し直しは 1 要求につき 1 回に保つ。
 - M55 の受け入れでは `typo_correction_top5_accuracy` の目標を 40% とする（roadmap M55）。M55 は合格基準 v1
   （`conversion-quality-benchmark-spec.md` §9）の 85% の例外で、85% は M53〜M57 完了時点の目標として残す。学習済みストアでの評価
   （DEV-2233、上の箇条）では学習による伸びが最大 2 ポイント（採用だけのストア。拒否が勝つストアでは下がる）だったので、残りは Zenzai の NLL による読みの仮説の順位付け
-  （DEV-2308、`docs/neural-reranker-nll-spec.md` §B13。既定で有効）で扱う。`aggressive` の clean の押し出しは DEV-2406 で扱う。
+  （DEV-2308、`docs/neural-reranker-nll-spec.md` §B13。既定で有効）で扱う。`aggressive` の clean の押し出しは、
+  M55 の受け入れ条件には含めず、上の箇条の DEV-2406 の測定で扱う。
 - 変換し直しは第一候補だけを読むので、Zenzai には 1 候補（単一の beam）を求め、元の変換と同じ instruction profile を
   渡す。時間予算の打ち切りで beam が途中で切れたとき（`unfinished`）も失敗として扱う。受け入れ構成
   （`conversion-quality-benchmark-spec.md` §7）の `rank` での DEV-2234 の採取（2 回）では、変換し直しの 1 回分が遅延に

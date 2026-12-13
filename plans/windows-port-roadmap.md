@@ -2693,7 +2693,8 @@ Host の分割器（spec §6）が、生ローマ字の上の混合ラティス�
     （`conversion-quality-benchmark-spec.md` §9）の 85% の例外とし、85% は M53〜M57 完了時点の目標として残す。
     学習済みストアでの評価（DEV-2233、`docs/typo-correction-learning-spec.md` §12.16）では学習による伸びが
     最大 2 ポイント（採用だけのストア。拒否が勝つストアでは下がる）だったので、残りは Zenzai の NLL による読みの仮説の順位付け（DEV-2308）で扱う。`--typo-mode aggressive`
-    の先頭化による clean の第一候補の押し出しは、本条件の指標が数えないため DEV-2406 の受け入れ条件で扱う
+    の先頭化による clean の第一候補の押し出しは、本条件の指標が数えないため本条件には含めず、
+    `docs/typo-correction-learning-spec.md` §12.16 の DEV-2406 の測定で扱う
   - M52 ベンチ（`--typo-mode rank`）で typo_false_positive_rate が 1% 未満
   - M52 ベンチ（`--typo-mode aggressive`）で typo_overcorrection_rate が
     0.5% 未満

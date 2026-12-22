@@ -54,7 +54,7 @@ tokenizer と語彙が `sbintuitions/sarashina2-13b` に由来することを記
 ## データ採用ワークフロー
 
 1. 採用可否を判定する（ライセンス互換性・配布条項・来歴の明確さ）。
-   MIT / Apache-2.0 / BSD-2-Clause / BSD-3-Clause / CC0 / CC-BY-3.0 / CC-BY-4.0 / 権利主張なし（PD 相当）は同梱可、
+   MIT / Apache-2.0 / BSD-2-Clause / BSD-3-Clause / CC0 / CC-BY-2.0（FR） / CC-BY-3.0 / CC-BY-4.0 / 権利主張なし（PD 相当）は同梱可、
    コピーレフト・来歴不透明は不可（`plans/windows-port-roadmap.md` の配布ガード方針に整合）。
 2. データを azooKey 形式へ再ポートする（逐語コピーせず、原典準拠で変換）。
 3. 三層 attribution を付す（上記）。
@@ -80,6 +80,18 @@ tokenizer と語彙が `sbintuitions/sarashina2-13b` に由来することを記
   - 全文: `dictbuild/notices/CC-BY-3.0.txt` に置き、配布物へ同梱する。
   - 頻度の集計値は元データの改変（Adaptation）として扱い、元データを逐語では再配布しない。
   - 採用例: 英単語辞書の出典決定（DEV-1594）。
+- **CC-BY-2.0（FR）（Tatoeba の日本語文。Tiny Neural Reranker の学習コーパス）**:
+  Creative Commons Attribution 2.0 France。帰属表示を条件に再配布・改変を認める。条文はフランス語で
+  フランス法を準拠法とするフランス版であり、CC-BY-3.0 や 4.0 の全文では代替できない。
+  SPDX の識別子が無いため `LicenseRef-CC-BY-2.0-FR` と書く。
+  - 帰属表示: 原著作者（文の寄稿者の Tatoeba ユーザー名）、入手元 URI、ライセンスの URI または写し
+    （§4(a)）、改変の旨を `THIRD_PARTY_LICENSES` と学習の receipt に記す。寄稿者は文の id との対で
+    一覧ファイルに置き、`THIRD_PARTY_LICENSES` から参照する。
+  - 全文: `reranker/training/notices/CC-BY-2.0-FR.txt` に置く。配布物には
+    `THIRD_PARTY_LICENSES` に書くライセンスの URI で条件を伝える。
+  - 文の抜粋と読みの付与、モデルの学習は改変として扱い、文を逐語のコーパスとしては再配布しない。
+  - 版: 取得元の export は URL に版が無いため、取得日と SHA-256 で固定する。
+  - 採用例: Tiny Neural Reranker の学習コーパス（DEV-2153、DEV-2228）。
 - **Apache-2.0（SudachiDict）**: `NOTICE` の継承が必要。内包 UniDic（BSD-3-Clause）の
   ライセンス連鎖も併記する。standalone NEologd は同梱せず別 DL pack とする方針
   （`plans/windows-port-roadmap.md` M53）。

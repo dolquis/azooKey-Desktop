@@ -25,6 +25,7 @@ SudachiDict は配布物の静的辞書層の原典であり、生成手順は�
 `data/english-words.tsv` の 3 出典は「英単語辞書」節に記す。
 `data/homophone-notes.tsv` の出典は「japanese-usage-dictionary」節に記す。
 `core/src/` の内蔵ローマ字表と AZIK の表は「AzooKeyKanaKanjiConverter」節に記す。
+`models/tiny_reranker.onnx` の学習データは「Tiny Neural Reranker の学習データ」節に記す。
 
 ### Mozc（記号・絵文字）
 
@@ -677,6 +678,37 @@ TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF TH
 ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 SPDX-License-Identifier: BSD-2-Clause
+
+### Tiny Neural Reranker の学習データ（`models/tiny_reranker.onnx`）
+
+`models/tiny_reranker.onnx` の重みは次のコーパスから学習した。コーパスの原文は同梱しない。
+取得元の版と SHA-256 の全件は `reranker/training/sources.json` と
+`models/tiny_reranker.receipt.json` にある。
+
+- Source:
+  - Tatoeba の日本語文 20,000 件（https://tatoeba.org 。export
+    `https://downloads.tatoeba.org/exports/per_language/jpn/jpn_sentences_detailed.tsv.bz2`、
+    2026-12-22 取得、SHA-256 `4b4079757844ea2512d8bca1ee2348a8ba01f46cc1a7432b105c5349b4794c04`）
+  - 青空文庫の著作権が切れた作品 300 件（https://www.aozora.gr.jp/ ）。作品の選定に使った
+    「公開中作家別作品一覧」（`list_person_all_extended_utf8.zip`）は青空文庫が CC BY 4.0
+    （https://creativecommons.org/licenses/by/4.0/ ）で公開する。
+  - 読みの付与に SudachiPy 0.6.11 と SudachiDict core 20260723 を使った（Apache-2.0、内包 UniDic は
+    BSD-3-Clause を選択。standalone の NEologd は使わない。条項は「SudachiDict」節と同じ）
+- License: Tatoeba の文は CC BY 2.0 FR（https://creativecommons.org/licenses/by/2.0/fr/ ）。
+  青空文庫の作品は著作権が切れている
+- Copyright: Tatoeba の各文の寄稿者。文の id と寄稿者の対は
+  `models/tiny_reranker.tatoeba-contributors.tsv`
+  （https://github.com/dolquis/azooKey-Desktop/blob/main/models/tiny_reranker.tatoeba-contributors.tsv ）
+- Derived: yes。文から語句を抜き出して読みを付け、変換の正解例として特徴量に変換し、モデルを学習した。
+  手順は `reranker/training/README.md`
+- Notes: CC BY 2.0 FR の全文は `reranker/training/notices/CC-BY-2.0-FR.txt`。
+  学習の特徴 `zenzai_score` は `Miwa-Keita/zenz-v3.2-small-gguf`（revision
+  `c67e03e07d215c869f591b274c1631170d3e11fe`、`ggml-model-Q5_K_M.gguf`、SHA-256
+  `29c223d4c23327b80fd13ebb5ab2555057a46317997d5da391584ffbef0db673`）の推論値である。
+  このモデルの重みは学習物に含まれないので、本プロジェクトは `models/tiny_reranker.onnx` を
+  zenz の派生物と扱わない。版と用途は `models/tiny_reranker.receipt.json` にも記録する。
+
+SPDX-License-Identifier: LicenseRef-CC-BY-2.0-FR
 
 ## 同梱するプロジェクト自作データ
 

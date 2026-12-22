@@ -159,6 +159,12 @@ def build_exclusions(directory: Path) -> Exclusions:
                     raise TrainingError("invalid mixed-English expected segments")
                 surfaces = [field(segment, "surface") for segment in segments]
                 keys.update(_fingerprint("mixed-reading", _reading_key(reading)) for reading in readings)
+            elif "selected_surface" in row:
+                context = ""
+                readings = [field(row, "observed_reading"), field(row, "corrected_reading")]
+                surfaces = [field(row, "selected_surface")]
+            elif row.get("format") == "azookey-typo-learned-snapshot":
+                continue  # Header line of the learned typo snapshot, not a case.
             else:
                 raise TrainingError(f"unsupported evaluation case in {path.name}")
             keys.update(exclusion_keys(context, readings, surfaces))
@@ -205,7 +211,9 @@ class Label(TypedDict):
 
 def synthesize(
     queries: Iterable[dict[str, object]], batches: Iterable[dict[str, object]], exclusions: Exclusions,
+    split_of: dict[tuple[str, str], str] | None = None,
 ) -> tuple[list[Label], dict[str, int]]:
+    """Label shown candidates. split_of receives the split of each opportunity that is used."""
     indexed: dict[str, dict[str, object]] = {}
     for candidate_batch in batches:
         query_id = field(candidate_batch, "id")
@@ -213,7 +221,9 @@ def synthesize(
             raise TrainingError("duplicate candidate batch id")
         indexed[query_id] = candidate_batch
     denied = set(exclusions["keys"])
-    counts = Counter({"queries": 0, "chosen_not_shown": 0, "tied_labels": 0, "no_negatives": 0})
+    counts = Counter({
+        "queries": 0, "deadline_skipped": 0, "degraded_skipped": 0, "chosen_not_shown": 0, "tied_labels": 0, "no_negatives": 0,
+    })
     groups: dict[tuple[str, str, str], list[Example]] = defaultdict(list)
     m52_overlaps: set[tuple[str, str]] = set()
     for query in sorted(queries, key=lambda item: field(item, "id")):
@@ -221,6 +231,11 @@ def synthesize(
         batch = indexed.pop(field(query, "id"), None)
         if batch is None or not isinstance(batch.get("candidates"), list):
             raise TrainingError("a query is missing its unique candidate batch")
+        # The dumper left out a conversion that was cut off or fell back.
+        skipped = [flag for flag in ("deadline_skipped", "degraded_skipped") if batch.get(flag)]
+        if skipped:
+            counts[skipped[0]] += 1
+            continue
         work = field(query, "work")
         context = normalize(field(query, "left_context", allow_empty=True))
         reading = field(query, "input")
@@ -273,6 +288,8 @@ def synthesize(
         if len(splits) > 1:
             continue
         split = next(iter(splits))
+        if split_of is not None:
+            split_of[(context, reading)] = split
         votes = sum(row.label for row in rows)
         if votes * 2 == len(rows):
             counts["tied_labels"] += 1

@@ -383,7 +383,16 @@ TEST(ConversionQualityTest, ResultWithoutTinyRerankerIsUnchangedAndComparesAsOff
   options.tiny_reranker->enabled = true;
   options.tiny_reranker->model_path = model;
   EXPECT_FALSE(RunConversionQualityEvaluation(options, query, &error));
-  EXPECT_EQ(error, "baseline is incompatible: tiny_reranker, tiny_reranker_model_sha256");
+  // The error names only the first key that differs.
+  EXPECT_EQ(error, "baseline is incompatible: tiny_reranker");
+
+  options.baseline_path.clear();
+  ASSERT_TRUE(RunConversionQualityEvaluation(options, query, &error)) << error;
+  WriteBytes(baseline, ReadText(options.output_path));
+  options.baseline_path = baseline;
+  WriteBytes(model, "another synthetic model");
+  EXPECT_FALSE(RunConversionQualityEvaluation(options, query, &error));
+  EXPECT_EQ(error, "baseline is incompatible: tiny_reranker_model_sha256");
 #endif
 }
 

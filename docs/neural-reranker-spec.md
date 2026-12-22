@@ -150,7 +150,7 @@ v1 の `app_profile_score` は **0.0** に固定する。M48 のタグ加点は
    breaker により**条件付きにしか起動しない**（`docs/modernbert-ja-scoring-spec.md` §4.0 / §6.1）。embedder の
    可用性が実行時条件に左右されると、M56 の特徴量パイプラインが非決定的になり、
    M52 ベンチの再現性（baseline +3%）を測れない。
-3. **配置フェーズが異なる**: M57 は v1.0 後トラックで、モデルを同梱せずダウンロードで
+3. **配置フェーズが異なる**: M57 は v1.0 後トラックで、モデルは同梱せず、利用者が手元で変換して
    配置する（`docs/modernbert-ja-scoring-spec.md` §6）。M56 を M57 配置に従属させると M56 単独で acceptance を
    満たせない（roadmap M56 の前提は M52 / M53 / M54 / M55 のみで M57 を含まない）。
 4. **IME の embedder として過剰**: 70M BERT を rerank の embedding 供給に常用する
@@ -458,6 +458,8 @@ M52 ベンチの精度評価を歪めるため、採否条件まで spec で固�
   取り消しや要求の deadline で終わった場合は、まだ実行中の forward の開始から tiny 自身の timeout に
   達するまではスキップし、達した後は新しい要求ごとに `timeout` として数える。スキップは失敗回数に含めない。
   このスキップは下記の fallback reason にも含めない。
+- **ロード中の要求はスキップ**: ONNX のロードは背景の thread で行い、変換の要求を待たせない。
+  ロードが終わるまでに来た要求は上記と同じスキップとし、失敗回数にも fallback reason にも含めない。
 - **ロード失敗は即時無効化（breaker とは別経路）**: ONNX load 失敗時は §7.1 の
   とおり当該セッションで reranker を**即時無効化**し、`reason=load_failed` で
   fallback する。使えるセッションが残らず後続のリクエスト失敗を生まないため、
@@ -499,17 +501,18 @@ M56 の `tiny_reranker.onnx` と M57 の `modernbert-ja-70m` の ONNX モデル�
 |---|---|
 | ランタイム | Microsoft が配布する ONNX Runtime（ORT）を、C API で使う。同梱する ORT で使う実行 EP は CPU EP だけとする。GPU / NPU の EP は、R2 の再開後に Windows ML の ORT へ移してから使う（下の行、M57 は `docs/modernbert-ja-scoring-spec.md` §6.3）。DirectML EP は入れない（DirectML は Microsoft が新しい機能を足さない maintenance mode にある） |
 | Zenzai の R2 との関係 | R2（`docs/copilot-pc-backend-spec.md` §4.1 の ONNX Runtime GenAI + Windows ML）が止まっている間は、ランタイムを共有しない。R2 を再開した後も、同梱する素の `onnxruntime.dll` は MSI に残す。Host は 1 つのプロセスで ORT を 1 つだけ読む。Windows ML の ORT を読める Host（OS build が 26100 以上で、Windows App SDK の bootstrap に成功した Host）は、M56 と M57 の CPU EP を含め、すべて Windows ML の ORT で動かす。読めない Host（26100 未満、bootstrap の失敗）は、素の ORT を読み、CPU EP だけを使う。どちらを読むかは Host が最初に ORT を使うときに決め、そのプロセスの間は変えない。Windows ML の ORT は ORT と同じ API を持つので、どちらでも推論の呼び出しは変えない |
-| 依存の取り込み | ORT の公式の prebuilt を、URL と SHA256 で固定して取得する（`docs/build-ci-spec.md` §3.1 の 3）。取得は opt-in の `AZOOKEY_FETCH_ONNXRUNTIME`（既定 OFF）で行う。取得しない build は、reranker を mock の runtime で組む（llama.cpp を取り込まない build と同じ扱い）。既定の dev の configure は OFF のままとし、ネットワークに触れない。release 系の preset（`windows-release` など）は ON にし、release 系の preset で OFF のときは configure を失敗させる（Vulkan の preset が llama.cpp を要求するのと同じ扱い）。preset の変更は取り込む PR で行う。Linux の build は mock だけとする。NuGet restore を CMake に足すことと vcpkg は採らない。ORT のソースビルドは、テレメトリの無効化が効かないと確認した場合の切り替えに限る（同節「テレメトリ」行） |
-| x64 / ARM64 | x64 と ARM64 の両方の prebuilt を固定する。取得元は ORT の GitHub release の zip とし、その arch の zip が無ければ NuGet の `Microsoft.ML.OnnxRuntime` の nupkg とする（どちらも公式の配布物）。ARM64 の配布物への同梱は M27 の出荷に合わせる |
-| 配布 | `onnxruntime.dll` を base MSI の `azookey_inference_host.exe` の隣に置く。増えるサイズは取り込む PR で実測して記録する。M56 のモデルの配置は §5.3 に従う。M57 のモデルは同梱せずダウンロードする（`docs/modernbert-ja-scoring-spec.md` §6）。取り込む PR で、base MSI の内容（`docs/sideload-packaging-spec.md` §4.1・§4.4）と配布チャネルごとの同梱物の表（`docs/msix-packaging-spec.md` §1.6、`docs/copilot-pc-backend-spec.md` §8.3）に `onnxruntime.dll` を足す。`onnxruntime.dll` が MSVC runtime の DLL を import するなら、同じ PR で `scripts/check-app-local-runtime.ps1` の検査対象に加える |
+| 依存の取り込み | ORT の公式の prebuilt を、URL と SHA256 で固定して取得する（`docs/build-ci-spec.md` §3.1 の 3）。取得は opt-in の `AZOOKEY_FETCH_ONNXRUNTIME`（既定 OFF）で行う。取得しない build の reranker は推論の実体を持たず、有効にしても `load_failed` で fallback する。既定の dev の configure は OFF のままとし、ネットワークに触れない。release 系の preset（`windows-release` と、それを継承する preset）は ON にし、OFF で上書きすると configure を失敗させる（Vulkan の preset が llama.cpp を要求するのと同じ扱い）。Linux の build は取得に対応せず、推論の実体を持たない。NuGet restore を CMake に足すことと vcpkg は採らない。ORT のソースビルドは、テレメトリの無効化が効かないと確認した場合の切り替えに限る（同節「テレメトリ」行） |
+| x64 / ARM64 | x64 と ARM64 の両方の prebuilt を固定する。取得元は ORT の GitHub release の zip とする。版、zip の SHA256、取り出す `onnxruntime.dll` と第三者表記の SHA256 は `cmake/OnnxRuntime.cmake` に固定し、configure のたびに取り出したファイルを照合する。ARM64 の配布物への同梱は M27 の出荷に合わせる |
+| 配布 | `onnxruntime.dll` を base MSI の `azookey_inference_host.exe` の隣に置く。base MSI は約 6 MB 増える（1.32.0 の x64 で 45.5 MB から 51.4 MB。DLL の展開後は約 21 MB）。M56 のモデルの配置は §5.3 に従う。M57 のモデルは同梱せず、利用者が手元で変換して配置する（`docs/modernbert-ja-scoring-spec.md` §6）。base MSI の内容は `docs/sideload-packaging-spec.md` §4.1・§4.4、配布チャネルごとの同梱物の表は `docs/msix-packaging-spec.md` §1.6 と `docs/copilot-pc-backend-spec.md` §8.3 が持つ。`onnxruntime.dll` は MSVC runtime の DLL（`msvcp140_1.dll` を含む）を import するので、Host の隣の `onnxruntime.dll` も `scripts/check-app-local-runtime.ps1` の検査対象とする |
 | 読み込み | `onnxruntime.dll` を import library でリンクせず、実行時に `LoadLibraryExW` で読む。Host の隣の絶対パスと `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR \| LOAD_LIBRARY_SEARCH_DEFAULT_DIRS` を渡し、ORT の入口 `OrtGetApiBase` を `GetProcAddress` で得る（ORT の C API はこの関数が返す表だけを入口にする）。import しないので delay-load の仕組みは要らない。絶対パスで読むのは、Windows の `System32` に別の版の `onnxruntime.dll` があり、名前だけで読むと取り違えるためである。`LOAD_LIBRARY_SEARCH_APPLICATION_DIR` だけを渡すと、依存 DLL の探索から `System32` が外れるため、`DEFAULT_DIRS` を合わせて渡す（Microsoft Learn の `LoadLibraryExW`）。Host は ORT の env を作った直後、他のスレッドが ORT を使う前に `OrtApi::DisableTelemetryEvents` を 1 回呼ぶ。DLL の読み込み時と env 作成時には、API で止められない最小の初期化イベントが ETW に出る場合がある。DLL が無い、要求する API の版を返さない、session を作れないときは Host を落とさず、reranker を無効にする |
-| fallback | 上の読み込みの失敗は、§7.1 と §7.2 の `reason=load_failed` に含める（M57 は `docs/modernbert-ja-scoring-spec.md` §4.0 順 4 の `not_loaded`）。原因の内訳（DLL が無い、API の版が合わない、など）は構造化ログにだけ出し、`reason` の値の集合と IPC・設定は変えない |
+| 寿命と終了 | DLL と env はプロセスの終了まで解放しない。session は、それを使う forward が終わった後にだけ解放する。timeout した forward には `OrtApi::RunOptionsSetTerminate` で打ち切りを要求するが、ORT はグラフのノードの間でしか打ち切らないので、forward が残ることを前提にする（残っている間の要求の扱いは §7.2）。reranker を破棄するときは、実行中の forward に打ち切りを要求し、forward とロードの終わりを合わせて最長 100 ms だけ待つ。それでも終わらなければ session を解放せずにプロセスを終える |
+| fallback | 上の読み込みの失敗は、§7.1 と §7.2 の `reason=load_failed` に含める（M57 は `docs/modernbert-ja-scoring-spec.md` §4.0 順 4 の `not_loaded`）。原因の内訳（DLL が無い、API の版が合わない、など）は構造化ログ `tiny_rerank` の `load_error` にだけ出し、`reason` の値の集合と IPC・設定は変えない |
 | BackendSelector | M24 の `BackendSelector`（Zenzai の backend の判定）には加えない。reranker は自分のロードの成否で使えるかを決める |
 | テレメトリ | 同梱する ORT の受入検証（DEV-2154 PR-2）では、実機で `Microsoft.ML.ONNXRuntime` provider の ETW を取得し、`DisableTelemetryEvents` の呼び出し後に session を作成して推論を実行し、同 provider のイベントが出ないことを確かめる。無効化が効かないと確認した場合は、ソースから `--no_telemetry` を指定してビルドする方式に切り替え、決定記録を改める。経緯は [decisions/2026-12-04-onnx-runtime-telemetry.md](decisions/2026-12-04-onnx-runtime-telemetry.md) を参照する |
-| ライセンス | ORT は MIT License（© Microsoft）。prebuilt に同梱される第三者表記（ThirdPartyNotices）は、配布物の第三者表記へ全文を引き継ぐ。取り込む PR で `THIRD_PARTY_LICENSES` に同梱の節を足し、リリース SBOM の生成（`scripts/complete-release-sbom.py` の source の種別）を URL と hash の pin に対応させる。表記の範囲は Human Gate の DEV-2174 で確定し、取り込む PR は DEV-2174 の確定の後に出す |
+| ライセンス | ORT は MIT License（© Microsoft）。prebuilt に同梱される第三者表記（ThirdPartyNotices）は、固定した版の全文を MSI の `ThirdPartyNotices.txt` へ引き継ぐ（連結の方法は `docs/sideload-packaging-spec.md` §4.1）。`THIRD_PARTY_LICENSES` には同梱の節を置き、リリース SBOM は `scripts/complete-release-sbom.py` が pin と DLL の SHA256 を照合して `MIT` で宣言する。ORT の版を上げるときは第三者表記も全文を差し替える。表記の範囲は DEV-2174 の決定による |
 | opset | ONNX export の opset は、固定した版の ORT が読める範囲で、M56 は学習パイプラインが、M57 は変換スクリプト（`docs/modernbert-ja-scoring-spec.md` §6.4）が 1 つの値に固定する。ORT の版を上げるときは、固定した opset を読めることと latency を確かめる（`docs/build-ci-spec.md` §3.4 の比較項目） |
 | 量子化 | M56 のモデルは fp32 とする。M57 の量子化は `docs/modernbert-ja-scoring-spec.md` §6.3（ロードする量子化）と §6.4（作り方）に従う |
-| スレッド数 | ORT の intra-op / inter-op のスレッド数は明示して設定し、ORT の既定（全コア）は使わない。llama.cpp の推論スレッド数（`docs/copilot-pc-backend-spec.md` §6.2）と合わせて論理コア数を超えない値にする。M56 の値は取り込む PR の計測で、M57 の CPU EP の値は `docs/modernbert-ja-scoring-spec.md` §6.3 の計測ゲートで決める |
+| スレッド数 | ORT の intra-op / inter-op のスレッド数は明示して設定し、ORT の既定（全コア）は使わない。llama.cpp の推論スレッド数（`docs/copilot-pc-backend-spec.md` §6.2）と合わせて論理コア数を超えない値にする。M56 は intra-op、inter-op とも 1 とする（v1 の MLP を 30 候補で動かす計測では、2 と 4 に増やしても速くならない）。M57 の CPU EP の値は `docs/modernbert-ja-scoring-spec.md` §6.3 の計測ゲートで決める |
 
 ## 8. 設定スキーマ
 
@@ -587,6 +590,10 @@ M57 を適用する場合は `0.05 * normalize(modernbert_score)` を加える�
 - unit: 最大 30 件の選定・同点順、加算の上限、出力の件数不一致や非有限値での全件 fallback
 - unit: timeout 時の fallback
 - unit: 連続失敗で circuit breaker が開き、再ロードで閉じる（§7.2）
+- unit: ロード中の要求のスキップと、ロード中の設定変更、ロード失敗の内訳（§7.2 / §7.3）
+- unit: 学習ストアの非 0 の `user_frequency` / `recency_score` が、変換・予測・訂正の各経路で forward の入力に届く
+- unit: 実物の ORT で小さな `features_v1` モデルを推論し、schema・`model_version` の不一致を拒否し、
+  打ち切りと、forward 中・ロード中のプロセス終了が安全なこと（ORT を取得した Windows の build だけで実行）
 - integration: M52 ベンチで top1 +3% / p95 latency +10ms 以内
 - unit: M55 から値が渡らない場合は `typo_confidence`=0.0、
   `is_typo_corrected`=false

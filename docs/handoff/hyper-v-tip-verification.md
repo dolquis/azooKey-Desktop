@@ -13,6 +13,7 @@ azooKey TIP（`tsf-tip`）と inference-host を Hyper-V の Windows 11 VM 上�
 - VM 構成、3 層の検証フロー、エージェントへの委任の条件と範囲は本書の各節が定める。
   検証資産の一覧と、エージェント（Claude Code / Codex）が VM を操作する前提とリスクは
   [`hyper-v-vm-verification-plan.md`](./hyper-v-vm-verification-plan.md) を参照。
+- 層 1 のケースを続けて実行し、中断から再開するバッチランナーの設計は [`../vm-batch-runner-design.md`](../vm-batch-runner-design.md) が定める。
 
 ## なぜ VM で検証するか
 
@@ -66,7 +67,7 @@ preedit が出ない状態で得た観測は候補ウィンドウの位置を示
 
 | 層 | 内容 | 実行者 |
 |---|---|---|
-| **層 1: 自動先行検証** | Release ビルド → `make-vm-verify-package.ps1` → 検証用 checkpoint 取得 → zip 転送 → `verify-bootstrap.ps1 -Json` → `compat_test.exe`（3 target）→ `report.json` とログの回収 → 判定サマリ作成 | エージェント補助可（「エージェントへの委任」） |
+| **層 1: 自動先行検証** | Release ビルド → `make-vm-verify-package.ps1` → 検証用 checkpoint 取得 → zip 転送 → `verify-bootstrap.ps1 -Json` → `compat_test.exe`（4 target）→ `report.json` とログの回収 → 判定サマリ作成 | エージェント補助可（「エージェントへの委任」） |
 | **層 2: 半自動打鍵確認** | 基本セッションでチェックリスト A1〜A8 と B 系を打鍵。ログとスクリーンショットの整理、チェックリスト下書きはエージェントが補助 | 人間 + エージェント |
 | **層 3: 人間ゲート** | 候補ウィンドウの見え方、DPI、切替の体感などの視覚判断。チェックリスト確定、Linear への検証メモ、`gate:human-required` の Done 判定。最後に checkpoint 復元 | 人間 |
 
@@ -297,7 +298,7 @@ powershell -ExecutionPolicy Bypass -File .\verify-bootstrap.ps1 `
   分ける順序（Host を停止しないケースの先行実行、打鍵確認、C-013、C-010）と `-Run` のコマンド例、
   表示スケールを変える順序は [`human-gate-batch-runbook.md`](./human-gate-batch-runbook.md)「レーン 2」が正典である。
 
-  C-013 の実行では対話タスクが TIP の info ログを有効にする。それより前から Edge や VS Code の
+  C-013 の実行では対話タスクが TIP の info ログを有効にする。それより前から Edge、Chrome、VS Code の
   プロセスが常駐していると、対話タスクで設定した TIP ログ環境変数は既存プロセスに届かない。
   C-013 の結果が `tip-info-log-not-confirmed-for-target` の failing-skip なら、未保存の作業を
   確認して対象アプリの全プロセスを人手で終了し、C-013 を再実行する。

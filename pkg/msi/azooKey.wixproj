@@ -10,6 +10,10 @@
     <TipDllPath Condition="'$(TipDllPath)' == ''">$(MSBuildThisFileDirectory)..\..\build\windows-release\tsf-tip\azookey_tsf_tip.dll</TipDllPath>
     <ImeSwitchExePath Condition="'$(ImeSwitchExePath)' == ''">$([System.IO.Path]::GetDirectoryName('$(TipDllPath)'))\azookey_ime_switch.exe</ImeSwitchExePath>
     <HostExePath Condition="'$(HostExePath)' == ''">$(MSBuildThisFileDirectory)..\..\build\windows-release\inference-host\azookey_inference_host.exe</HostExePath>
+    <!-- inference-host/CMakeLists.txt copies both files beside the host. -->
+    <OnnxRuntimeDllPath Condition="'$(OnnxRuntimeDllPath)' == ''">$([System.IO.Path]::GetDirectoryName('$(HostExePath)'))\onnxruntime.dll</OnnxRuntimeDllPath>
+    <OnnxRuntimeNoticesPath Condition="'$(OnnxRuntimeNoticesPath)' == ''">$([System.IO.Path]::GetDirectoryName('$(HostExePath)'))\onnxruntime-ThirdPartyNotices.txt</OnnxRuntimeNoticesPath>
+    <CombinedNoticesPath>$(MSBuildThisFileDirectory)obj\ThirdPartyNotices.txt</CombinedNoticesPath>
     <SettingsPayloadDir Condition="'$(SettingsPayloadDir)' == ''">$(MSBuildThisFileDirectory)..\..\build\windows-release\settings-app\Release</SettingsPayloadDir>
     <SettingsExePath Condition="'$(SettingsExePath)' == ''">$(SettingsPayloadDir)\azookey_settings.exe</SettingsExePath>
     <SettingsIconPath Condition="'$(SettingsIconPath)' == ''">$(MSBuildThisFileDirectory)..\..\settings-app\Assets\azookey-settings.ico</SettingsIconPath>
@@ -32,6 +36,8 @@
       ProductVersion=$(ProductVersion);
       TipDllPath=$(TipDllPath);
       HostExePath=$(HostExePath);
+      OnnxRuntimeDllPath=$(OnnxRuntimeDllPath);
+      CombinedNoticesPath=$(CombinedNoticesPath);
       ImeSwitchExePath=$(ImeSwitchExePath);
       SettingsPayloadDir=$(SettingsPayloadDir);
       SettingsExePath=$(SettingsExePath);
@@ -67,6 +73,30 @@
     </Task>
   </UsingTask>
 
+  <UsingTask
+      TaskName="CombineAzooKeyNotices"
+      TaskFactory="RoslynCodeTaskFactory"
+      AssemblyFile="$(MSBuildToolsPath)\Microsoft.Build.Tasks.Core.dll">
+    <ParameterGroup>
+      <DictionaryNotices ParameterType="System.String" Required="true" />
+      <OnnxRuntimeNotices ParameterType="System.String" Required="true" />
+      <OutputPath ParameterType="System.String" Required="true" />
+    </ParameterGroup>
+    <Task>
+      <Code Type="Fragment" Language="cs"><![CDATA[
+        System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName(OutputPath));
+        using (var output = System.IO.File.Create(OutputPath)) {
+          foreach (var part in new[] {
+              System.IO.File.ReadAllBytes(DictionaryNotices),
+              System.Text.Encoding.ASCII.GetBytes("\n" + new string('=', 80) + "\nonnxruntime.dll (ONNX Runtime) third-party notices\n" + new string('=', 80) + "\n\n"),
+              System.IO.File.ReadAllBytes(OnnxRuntimeNotices) }) {
+            output.Write(part, 0, part.Length);
+          }
+        }
+      ]]></Code>
+    </Task>
+  </UsingTask>
+
   <Target Name="ValidateAzooKeyPayload" BeforeTargets="CoreCompile">
     <Error Condition="!Exists('$(SettingsIconPath)')" Text="Settings icon not found: $(SettingsIconPath)" />
     <Error Condition="!Exists('$(HostScriptsDir)\host-startup-log.ps1')" Text="Host startup logger missing" />
@@ -76,9 +106,12 @@
     <Error Condition="!Exists('$(TipDllPath)')" Text="TIP DLL not found: $(TipDllPath)" />
     <Error Condition="!Exists('$(ImeSwitchExePath)')" Text="Input method switch helper not found: $(ImeSwitchExePath)" />
     <Error Condition="!Exists('$(HostExePath)')" Text="Inference host not found: $(HostExePath)" />
+    <Error Condition="!Exists('$(OnnxRuntimeDllPath)')" Text="ONNX Runtime not found: $(OnnxRuntimeDllPath). Build the host with the windows-release preset (AZOOKEY_FETCH_ONNXRUNTIME=ON)." />
+    <Error Condition="!Exists('$(OnnxRuntimeNoticesPath)')" Text="ONNX Runtime notices not found: $(OnnxRuntimeNoticesPath)" />
     <Error Condition="!Exists('$(SettingsPayloadDir)')" Text="Settings payload directory not found: $(SettingsPayloadDir)" />
     <Error Condition="!Exists('$(SettingsExePath)')" Text="Settings executable not found: $(SettingsExePath)" />
     <Error Condition="!Exists('$(VCRuntimeDir)\msvcp140.dll')" Text="MSVC runtime not found: $(VCRuntimeDir)\msvcp140.dll. Set VCRuntimeDir to the x64 Microsoft.VC*.CRT directory." />
+    <Error Condition="!Exists('$(VCRuntimeDir)\msvcp140_1.dll')" Text="MSVC runtime not found: $(VCRuntimeDir)\msvcp140_1.dll. Set VCRuntimeDir to the x64 Microsoft.VC*.CRT directory." />
     <Error Condition="!Exists('$(VCRuntimeDir)\vcruntime140.dll')" Text="MSVC runtime not found: $(VCRuntimeDir)\vcruntime140.dll. Set VCRuntimeDir to the x64 Microsoft.VC*.CRT directory." />
     <Error Condition="!Exists('$(VCRuntimeDir)\vcruntime140_1.dll')" Text="MSVC runtime not found: $(VCRuntimeDir)\vcruntime140_1.dll. Set VCRuntimeDir to the x64 Microsoft.VC*.CRT directory." />
     <Error Condition="!Exists('$(VCOpenMPDir)\vcomp140.dll')" Text="MSVC runtime not found: $(VCOpenMPDir)\vcomp140.dll. Set VCOpenMPDir to the x64 Microsoft.VC*.OpenMP directory." />
@@ -91,6 +124,17 @@
     <Error Condition="!Exists('$(BundledDictionaryDir)\dict\sudachi_lexicon.azdic')" Text="Bundled dictionary not found: $(BundledDictionaryDir)\dict\sudachi_lexicon.azdic. Run dictbuild/build_bundled.py." />
     <Error Condition="!Exists('$(BundledDictionaryDir)\dict\lattice_core.azdic')" Text="Bundled dictionary not found: $(BundledDictionaryDir)\dict\lattice_core.azdic. Run dictbuild/build_bundled.py." />
     <Error Condition="!Exists('$(BundledDictionaryDir)\ThirdPartyNotices.txt')" Text="Bundled dictionary notices not found: $(BundledDictionaryDir)\ThirdPartyNotices.txt" />
+  </Target>
+
+  <!--
+    One installed file carries the notices of the dictionaries and of onnxruntime.dll
+    (docs/neural-reranker-spec.md section 7.3). Both inputs are copied byte for byte.
+  -->
+  <Target Name="CombineAzooKeyNotices" BeforeTargets="CoreCompile" DependsOnTargets="ValidateAzooKeyPayload">
+    <CombineAzooKeyNotices
+        DictionaryNotices="$(BundledDictionaryDir)\ThirdPartyNotices.txt"
+        OnnxRuntimeNotices="$(OnnxRuntimeNoticesPath)"
+        OutputPath="$(CombinedNoticesPath)" />
   </Target>
 
   <!--

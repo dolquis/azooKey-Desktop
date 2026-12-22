@@ -562,7 +562,7 @@ R1 の enum は `enum class BackendKind { Cpu, Cuda, Vulkan };`
 
 配布形態の決定は `docs/msix-packaging-spec.md` §1.6 に反映する（R2 の EP は Windows
 Update 配信で非バンドル、CUDA は optional add-on、base MSIX は llama.cpp CPU ランタイム
-+ Windows ML bootstrap。**モデル本体（GGUF / ONNX）は MSIX 非同梱で初回起動時 DL**＝
++ reranker 用の ONNX Runtime + Windows ML bootstrap。**モデル本体（GGUF / ONNX）は MSIX 非同梱で初回起動時 DL**＝
 同 §1.2 と一貫）。
 
 ### 4.6 R2 の EP 取得・登録（first-run フロー）
@@ -948,6 +948,7 @@ endif()
 | payload / エンジン | x64 | ARM64 | 備考 |
 |---|---|---|---|
 | llama.cpp（R1）CPU ランタイム | ◎ AVX2 等 | ◎ NEON（§8.2） | base MSIX 同梱（§1.6）。両アーキの **v1.0 既定** |
+| ONNX Runtime（reranker 用。CPU EP） | ◎ | ◎ | base 同梱（§1.6）。R2 の ORT とは別（`docs/neural-reranker-spec.md` §7.3） |
 | ggml-cuda（R1 CUDA） | ○ optional add-on | **✕ N/A** | Windows on ARM に NVIDIA CUDA は無い。ARM64 では add-on を**作らない** |
 | ggml-vulkan（R1 ベンダ横断 GPU） | ○ | △ 後続（Adreno）優先度低 | x64 を先行。ARM64 GPU 経路は v1.0 後に評価 |
 | Windows ML bootstrap（R2） | ◎ | ◎ | base MSIX 同梱（薄い）。EP 本体は含めない（§1.6） |

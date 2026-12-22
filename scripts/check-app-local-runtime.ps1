@@ -13,7 +13,7 @@
   結果、クリーン環境で 0xC0000135 終了した。
 
   照合先は redist ディレクトリではなく MSI の同梱一覧である。redist ディレクトリは
-  `msvcp140_1.dll` や `concrt140.dll` のように MSI が同梱しないファイルも持つため、
+  `msvcp140_2.dll` や `concrt140.dll` のように MSI が同梱しないファイルも持つため、
   そちらと突き合わせると「取得元にはあるが MSI に入らない」依存を見逃す。
 
   同梱一覧は 2 つの経路から集める。
@@ -25,6 +25,10 @@
 
   判定対象は MSVC ランタイムの命名規則に一致する import だけで、OS が常に提供する
   DLL は対象にしない。allowlist を持ち込まないための制限である。
+
+  Host は `onnxruntime.dll` を実行時に絶対パスで読むので、Host の import には現れない
+  （docs/neural-reranker-spec.md §7.3）。渡したバイナリと同じディレクトリにあれば、
+  検査対象へ自動で加える。
 
   Release workflow は MSI をビルドする前にこれを実行する。dumpbin は MSVC 開発者
   環境の PATH から解決する。
@@ -158,6 +162,26 @@ function Get-AppLocalRuntimeGap {
   return $missing
 }
 
+function Add-RuntimeLoadedBinary {
+  <#
+    .SYNOPSIS
+      渡されたバイナリの隣にある onnxruntime.dll を検査対象に加えて返す。
+  #>
+  param(
+    [Parameter(Mandatory = $true)]
+    [string[]]$BinaryPath
+  )
+
+  $paths = @($BinaryPath)
+  foreach ($binary in $BinaryPath) {
+    $sibling = Join-Path (Split-Path -Parent $binary) "onnxruntime.dll"
+    if ((Test-Path -LiteralPath $sibling -PathType Leaf) -and ($paths -notcontains $sibling)) {
+      $paths += $sibling
+    }
+  }
+  return $paths
+}
+
 function Get-AppLocalPayloadFileName {
   <#
     .SYNOPSIS
@@ -247,7 +271,8 @@ if ($MyInvocation.InvocationName -ne ".") {
   $shipped = @(Get-MsiShippedFileName -PackagePath $PackagePath)
   $shipped += @(Get-AppLocalPayloadFileName -PayloadDirectory $PayloadDirectory)
 
-  $result = Assert-AppLocalRuntime -BinaryPath $BinaryPath -ShippedName $shipped
+  $result = Assert-AppLocalRuntime `
+    -BinaryPath @(Add-RuntimeLoadedBinary -BinaryPath $BinaryPath) -ShippedName $shipped
   foreach ($entry in $result) {
     $imports = if ($entry.runtimeImports) { $entry.runtimeImports -join ", " } else { "(none)" }
     Write-Output "$($entry.path): $imports"

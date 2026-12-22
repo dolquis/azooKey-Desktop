@@ -546,9 +546,9 @@ Unicode / 絵文字 / Undo / Redo が壊れないことを半自動で検証し�
 | Electron | VS Code | full |
 | Electron | Discord | best-effort |
 | Electron | Slack | best-effort |
-| Office | Word | recorder |
-| Office | Excel | recorder |
-| Office | Outlook | recorder |
+| Office | Word | manual |
+| Office | Excel | manual |
+| Office | Outlook | manual |
 | Terminal | Windows Terminal | full |
 | Terminal | PowerShell ISE | best-effort |
 | UWP / WinUI | Windows Settings | full |
@@ -556,19 +556,23 @@ Unicode / 絵文字 / Undo / Redo が壊れないことを半自動で検証し�
 
 `full` = UI Automation + SendInput + screenshot による完全自動。
 `best-effort` = 自動化可能な範囲のみ、残りは checklist。
-`recorder` = キーボード操作の記録・再生（Office は UI Automation の
-信頼性が低い）。
+`manual` = 自動化せず、人が §13.3.1 の手動チェックリストで確かめる
+（Office は UI Automation の信頼性が低い）。
 
-M50 の自動ゲートは次の target 定義を使う。
+WordPad は Windows 11 バージョン 24H2 と Windows Server 2025 以降の Windows には含まれない。
+確認できるのは、それより前のバージョンに限る。
+
+自動化する target の定義は次のとおりとする。M50 完了ゲートの必須対象は §13.3 が定める。
 runner は target ごとに新規ウィンドウと一時文書を作り、既存の文書やタブを操作しない。
 
 | target | AppId | トップレベル window class | 優先する UI Automation control |
 |---|---|---|---|
 | Notepad | `Microsoft.WindowsNotepad_8wekyb3d8bbwe!App` | `Notepad` | Document |
 | Edge | `MSEdge` | `Chrome_WidgetWin_1` | Edit + Name `azooKey compatibility editor` |
+| Chrome | `Chrome` | `Chrome_WidgetWin_1` | Edit + Name `azooKey compatibility editor` |
 | VS Code | `Microsoft.VisualStudioCode` | `Chrome_WidgetWin_1` | Document |
 
-Edge は ControlType だけで Edit を探索するとアドレスバーへ一致し得るため、テスト HTML の
+Edge と Chrome は ControlType だけで Edit を探索するとアドレスバーへ一致し得るため、テスト HTML の
 `aria-label` が公開する UIA Name との AND 条件で textarea を特定する。
 
 ### 13.3 テストケース
@@ -606,34 +610,21 @@ C-013 は DEV-1364 の追加ケースであり、M50 の C-001〜C-012 受け入
 ただし M50 完了ゲートの**必須対象は Notepad / VS Code / Edge**（M50 受け入れ
 条件）であり、その他の `full` アプリ（Chrome / Windows Terminal /
 Windows Settings 等）は実行可能な範囲で自動判定する best-effort 対象とする。
-`best-effort` / `recorder` アプリでは自動化できないケースを §13.3.1 の
+`best-effort` / `manual` アプリでは自動化できないケースを §13.3.1 の
 手動チェックリストで補完する。
 TSF の描画責務を見る実機の手動チェックリスト（M3 の表示属性、M5 の `pbShow`）は `compat-test/` に置き、
 一覧は `compat-test/README.md`「手動チェックリスト」が持つ。
 
-### 13.3.1 Office 手動チェックリスト（recorder 補完）
+### 13.3.1 Office 手動チェックリスト
 
 Office（Word / Excel / Outlook）は UI Automation の TSF テキストパターン
-信頼性が低く（§13.2 `recorder`）、キー操作の記録・再生 + 目視チェック
-リストで代替する。各行は「対象」列のアプリでのみ確認し、対象外アプリでは
-N/A（`report.md` に `N/A` と記録し pass/fail 判定に含めない）とする。pass /
-fail を手動記録して `report.md` の Office セクション（§13.5）へ転記する。
-
-| ID | 対象 | チェック項目 | 期待 |
-|---|---|---|---|
-| O-01 | Word / Excel / Outlook | 本文（Word 段落 / Excel セル / Outlook 本文）で `nihongo`→Space→Enter | 「日本語」確定、文字化けなし |
-| O-02 | Word / Excel / Outlook | 候補ウィンドウがキャレット付近に出る | キャレット下に出て、セル / 行移動に追従 |
-| O-03 | Excel | セル編集（F2）と数式バーの双方で composition が成立 | 双方で確定できる |
-| O-04 | Excel | 未確定中の矢印キーが preedit 内移動になる | preedit 内で動く（確定後はセル移動） |
-| O-05 | Word | オートコレクト / オートフォーマットが composition を破壊しない | preedit 中は介入しない |
-| O-06 | Outlook | 宛先（To / Cc）欄と本文の双方で入力できる | 双方で確定できる |
-| O-07 | Word / Excel / Outlook | 絵文字 / サロゲートペア確定後の表示（C-007 相当） | 正しく表示される |
-| O-08 | Word / Excel / Outlook | ESC で composition 破棄 / Backspace で 1 文字戻る（C-002 / C-003 相当） | preedit が消える / 1 文字戻る |
-| O-09 | Word / Excel / Outlook | Host kill 中の入力（C-010 相当） | 固まらず DegradedSimple で継続 |
-| O-10 | Word / Excel / Outlook | Release 既定で本文がログ / 成果物に残らない（`observability-spec.md` §7.6） | 残らない |
-
-recorder スクリプトは各アプリの対象行（O-01〜O-09 のうち対象列に該当する
-もの）のキー列を記録・再生し、結果は目視 + screenshot で判定する。
+信頼性が低く（§13.2 `manual`）、人の打鍵と目視で確かめる。
+チェック項目（O-01〜O-10）と操作の正典は
+[`handoff/office-compat-checklist.md`](handoff/office-compat-checklist.md) である。
+各行は「対象」列のアプリでのみ確認し、対象外アプリでは
+N/A（`N/A` と記録し pass/fail 判定に含めない）とする。pass /
+fail は Human Gate の課題（DEV-2606）のコメントに記録し、runner の `report.md` には載せない。
+O-01〜O-09 は目視とスクリーンショットで判定し、画像を同じコメントに添える。
 
 ### 13.3.2 アプリ別 workaround / 既知の差異
 
@@ -647,7 +638,7 @@ recorder スクリプトは各アプリの対象行（O-01〜O-09 のうち対�
 | Firefox | TSF サポートが best-effort。`GetTextExt` が空矩形を返すことがある | 空矩形時は直近 caret rect のキャッシュへフォールバック |
 | VS Code / Electron | Monaco が composition 中に独自補完を出す | preedit 中は IME 候補を優先し、Electron 側 IME イベント順序に依存しない |
 | Discord / Slack（Electron） | `contenteditable` で `GetTextExt` 精度が低い | best-effort。位置ずれ時はキャレット位置 fallback |
-| Word / Excel / Outlook | UI Automation TextPattern の信頼性が低い | recorder + §13.3.1 チェックリスト。Excel はセル編集と数式バーで context が切り替わる点に注意 |
+| Word / Excel / Outlook | UI Automation TextPattern の信頼性が低い | §13.3.1 の手動チェックリスト。Excel はセル編集と数式バーで context が切り替わる点に注意 |
 | Windows Terminal / PowerShell | conhost 系で TSF level 3 非対応の場面がある | level 1（最小 composition）で確定を優先、候補位置はキャレット概算 |
 | UWP / WinUI（Store apps） | AppContainer ACL、Windows アプリ互換カテゴリ、第三者 IME の署名がロード前提 | `ALL APPLICATION PACKAGES`（S-1-15-2-1）RX、`GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT` 登録、署名済み TIP を揃える（正典は `docs/msix-packaging-spec.md` §1.7）。本ハーネスは Windows Settings を `full`、その他 Store apps を `best-effort` とし、署名済み成果物の確認は Human Gate で行う |
 
@@ -738,10 +729,10 @@ handle に限る。
 回帰テストは「起動 process の新規ウィンドウ」「既存 process が生成した新規ウィンドウ」
 「既存ウィンドウ内の新規 tab」「ウィンドウ未生成」を区別する。
 
-Edge と VS Code は `Chrome_WidgetWin_1` の新規ウィンドウだけを操作する。
-Edge は外部通信を行わない一時 HTML の textarea、VS Code は拡張機能を無効にした
+Edge、Chrome、VS Code は `Chrome_WidgetWin_1` の新規ウィンドウだけを操作する。
+Edge と Chrome は外部通信を行わない一時 HTML の textarea、VS Code は拡張機能を無効にした
 一時テキストファイルを使う。
-3 target とも C-013、C-010 の順に最後に実行し、Host の停止を後続ケースへ波及させない。
+どの target も C-013、C-010 の順に最後に実行し、Host の停止を後続ケースへ波及させない。
 
 ### 13.5 出力
 
@@ -802,7 +793,7 @@ jobs:
 ```
 
 ジョブは Release の `compat_test` を一度だけビルドし、Notepad、VS Code、Edge の
-3 target を順に実行する。
+3 target を順に実行する。Chrome の target は含めない。
 各 target の非 0 終了を記録しても残りの target を続行し、`compat-report-*/`、
 `compat-run-*.log`、`compat-summary.json` を
 `compat-report-<run-id>-<run-attempt>` artifact としてアップロードする。

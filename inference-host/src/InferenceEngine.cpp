@@ -1528,6 +1528,11 @@ void InferenceEngine::SetTinyRerankerRuntimeFactoryForTests(
   tiny_reranker_.SetFactoryForTests(std::move(factory), watchdog_timeout);
 }
 
+bool InferenceEngine::WaitForTinyRerankerLoad(std::chrono::milliseconds timeout) {
+  std::lock_guard<std::mutex> lock(state_mutex_);
+  return !tiny_reranker_privacy_secure_ && tiny_reranker_.WaitForLoad(timeout);
+}
+
 void InferenceEngine::SetTinyRerankerPrivacyMode(bool secure) {
   std::lock_guard<std::mutex> lock(state_mutex_);
   tiny_reranker_privacy_secure_ = secure;
@@ -1550,6 +1555,14 @@ void InferenceEngine::ApplyTinyRerankerLocked(std::vector<core::Candidate>& cand
 void InferenceEngine::LogTinyRerankOutcome(reranker::TinyRerankOutcome outcome) const {
   if (!runtime_logger_ || !runtime_logger_->enabled()) return;
   if (const char* reason = reranker::TinyRerankReason(outcome)) {
+    const char* load_error = tiny_reranker_.load_error();
+    if (outcome == reranker::TinyRerankOutcome::LoadFailed && load_error) {
+      runtime_logger_->Log(logging::RuntimeLogLevel::Info, "tiny_rerank",
+                           {{"tiny_used", false},
+                            {"reason", logging::RuntimeLogSafeText(reason)},
+                            {"load_error", logging::RuntimeLogSafeText(load_error)}});
+      return;
+    }
     runtime_logger_->Log(logging::RuntimeLogLevel::Info, "tiny_rerank",
                          {{"tiny_used", false}, {"reason", logging::RuntimeLogSafeText(reason)}});
   } else if (outcome == reranker::TinyRerankOutcome::Applied) {

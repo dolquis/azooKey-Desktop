@@ -169,6 +169,7 @@ TIP は `AZOOKEY_LOG=1` のとき、TIP の生成ごとに `event=tip_created` �
 - secure 中（`docs/privacy-and-secure-input-spec.md` §8）は、フォーカスした文書ごとに `secure=true` と `seq` だけの 1 件を書き、
   メタ項目も本文項目も `dropped` も書かない。件数や長さも入力の手がかりになるためである。
   この 1 件で `seq` を 1 つ進め、その後の secure 中の状態の変化は数えず、`seq` も進めない。
+- `autoSecureInput` が有効で入力 scope の読み取りに失敗した欄（`session_failed` / `read_failed`）では、ほかの条件で secure と決まる場合を除き、`tip_state` を書かず、`seq` と `dropped` も進めない。
 - レコードは打鍵と同じスレッドで、他のレコードと同じ同期の経路で書く。打鍵から preedit までの時間への影響は §7.7 の trace で確かめる。
 
 トレンド語取得の `trending_word_fetch` と固定 `reason` は

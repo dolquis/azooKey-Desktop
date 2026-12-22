@@ -54,6 +54,7 @@ STDMETHODIMP CandidateListUIElement::GetGUID(GUID* pguid) {
 STDMETHODIMP CandidateListUIElement::Show(BOOL bShow) {
   shown_ = bShow != FALSE;
   if (show_callback_) show_callback_(shown_);
+  if (state_observer_) state_observer_(state_context_);
   return S_OK;
 }
 
@@ -127,6 +128,7 @@ STDMETHODIMP CandidateListUIElement::SetPageIndex(UINT* pIndex, UINT uPageCnt) {
     if (!core::IsValidCandidatePageStarts(starts, items_.size())) return E_INVALIDARG;
     // Kept while the TIP draws too; AppPageSplit applies it once the app does.
     app_page_starts_ = std::move(starts);
+    if (state_observer_) state_observer_(state_context_);
     return S_OK;
   } catch (const std::bad_alloc&) {
     return E_OUTOFMEMORY;

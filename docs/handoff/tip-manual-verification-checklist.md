@@ -55,7 +55,7 @@ A 系・B 系の各行は次の 3 分類のどれかに属する。
 | B4 | (c) | C-010 | host の後起動と、再接続後に候補が戻ること。C-010 は kill 後の pipe 復帰までを見る |
 | B5 | (c) | C-010 | host の無応答と、host 異常中の IME 切替とアプリ終了 |
 | B6 | (c) | C-004 / C-006 | 可読性と高 DPI での崩れ。ケースは候補ウィンドウの位置だけを見る |
-| B7 | (c) | Notepad / Edge / VS Code の各 target の登録ケース | 32 bit アプリと Office。Office は同 spec §13.3.1 の手動チェックリストが扱う |
+| B7 | (c) | Notepad / Edge / Chrome / VS Code の各 target の登録ケース | 32 bit アプリと Office。Office は同 spec §13.3.1 の手動チェックリストが扱う |
 
 M13〜M15 のゲートでも、同じ commit・target・設定で得た report を操作の補助根拠に使う。
 機械判定へ移す操作と人が残す判断は次のとおり。ゲート全体の合否は各課題の担当者が判断する。

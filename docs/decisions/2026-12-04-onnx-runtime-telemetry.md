@@ -27,7 +27,7 @@ Host は ORT に推論の特徴量とモデルを渡す。
 公式 main の `telemetry.cc` は未確認であり、fork と一致するかは分からない。
 
 通信の実捕捉と `DisableTelemetryEvents` 呼び出し後の ETW 採取は未実施であり、実際のイベント項目も未確認である。
-GitHub release の zip に入る DLL と調査対象の DLL が同一かどうかも未確認である。
+GitHub release v1.32.0 の zip に入る DLL は、x64、ARM64 とも調査対象の DLL と SHA256 が一致する（DEV-2154 PR-2 で確認）。
 
 ## 比べた候補と結論
 

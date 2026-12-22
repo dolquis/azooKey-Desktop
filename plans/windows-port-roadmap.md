@@ -2019,10 +2019,8 @@ Host の分割器（spec §6）が、生ローマ字の上の混合ラティス�
 
 ### M72: 確定した文字列の読みのプロパティ
 
-> 確定した文字列に、TSF のプロパティ `GUID_PROP_READING` で読みを付ける。Windows 版は確定した文字列に読みを付けない
-> ので、Excel のふりがなのように入力したときの読みを使うアプリの機能が働かない可能性がある。アプリがこのプロパティを
-> 読むかは一次情報で確かめられないので、実機の観測で採否を決めてから実装する。正典仕様は
-> `docs/tsf-deep-integration-spec.md` §5.8 とし、本節は定義・依存・受け入れ条件・リスクだけを持つ。
+> TIP は、Excel のふりがななどに入力時の読みを渡すため、確定した文字列に TSF のプロパティ
+> `GUID_PROP_READING` で読みを付ける。採用の根拠と設定の仕様は `docs/tsf-deep-integration-spec.md` §5.8 に置く。
 
 - **目的**: 入力したときの読みを、TSF を通してアプリへ渡す。
 - **前提**: M23（確定の edit session での property の扱い）、M46（secure の判定）、M64（字種指定確定）、M66（部分確定）、
@@ -2353,7 +2351,7 @@ Host の分割器（spec §6）が、生ローマ字の上の混合ラティス�
 - **受け入れ条件**:
   - Notepad / VS Code / Edge で C-001〜C-012 の自動テストが通る
   - Office（Word / Excel / Outlook）が手動チェックリスト（spec §13.3.1）で
-    検証され、結果が `report.md` の Office セクションに記録される
+    検証され、結果が Human Gate の課題（DEV-2606）のコメントに記録される
   - 失敗時にスクリーンショットとログが `failures/` に保存される
   - `report.json` が CI artifact としてアップロードできる
   - `report.md` が PR コメント用に整形されている
@@ -2718,9 +2716,9 @@ Host の分割器（spec §6）が、生ローマ字の上の混合ラティス�
   欠けると acceptance を満たせない。
   学習データ収集（§6）は M54 / M55 の出力を使い、効果は M52 ベンチで固定した baseline と比べる。
 - **変更対象**: `reranker/`（新規ディレクトリ）、
-  `reranker/include/azookey/reranker/TinyReranker.h`、`reranker/src/TinyRerankerOnnx.cpp`、 <!-- lint:allow path -->
+  `reranker/src/TinyRerankerRuntime.cpp`、`reranker/src/OnnxTinyReranker.cpp`、
   `models/tiny_reranker.onnx`（新規アセット）、
-  ONNX Runtime の取り込み（`CMakeLists.txt` の取得と pin、MSI への `onnxruntime.dll` の同梱、
+  ONNX Runtime の取り込み（`cmake/OnnxRuntime.cmake` の取得と pin、MSI への `onnxruntime.dll` の同梱、
   `THIRD_PARTY_LICENSES`。方式は `docs/neural-reranker-spec.md` §7.3）、
   `inference-host/src/Dispatcher.cpp`（rerank フェーズに統合）、
   `docs/neural-reranker-spec.md`。

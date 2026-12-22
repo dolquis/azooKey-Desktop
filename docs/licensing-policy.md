@@ -134,7 +134,7 @@ tokenizer と語彙が `sbintuitions/sarashina2-13b` に由来することを記
 `docs/zenzai-gpu-route.md`「配布ライセンス」）から attribution の正典として参照される。
 
 > **SBOM は attribution の代替ではない。** Release 成果物には SBOM（SPDX）が添付される
-> （`docs/sideload-packaging-spec.md` §4.4）。syft の出力に、CMake の pin、NuGet lock、
+> （`docs/sideload-packaging-spec.md` §4.4）。syft の出力に、CMake の pin（ONNX Runtime の prebuilt を含む）、NuGet lock、
 > 同梱 MSVC runtime のバージョンとハッシュを使ってビルド依存を補完する。
 > 第三者資産の列挙とライセンス表記の正典は、本表のとおりルート `THIRD_PARTY_LICENSES`
 > のままであり、SBOM の依存・ライセンス対応も同ファイルの `sbom` 注記から生成する。

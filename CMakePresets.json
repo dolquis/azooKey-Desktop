@@ -58,6 +58,8 @@
       "generator": "Ninja",
       "binaryDir": "${sourceDir}/build/windows-release",
       "cacheVariables": {
+        "AZOOKEY_FETCH_ONNXRUNTIME": "ON",
+        "AZOOKEY_REQUIRE_ONNXRUNTIME": "ON",
         "CMAKE_BUILD_TYPE": "Release",
         "AZOOKEY_BUILD_TESTS": "ON",
         "AZOOKEY_BUILD_BENCH": "ON"

@@ -436,8 +436,10 @@ Major Upgrade は `afterInstallInitialize` で旧版を先に削除し、旧版�
 
 base MSI には TIP、Inference Host、`LICENSE`、`THIRD_PARTY_LICENSES` に加え、
 配布バイナリが直接依存する MSVC ランタイムを app-local で同梱する。
-`msvcp140.dll`、`vcruntime140.dll`、`vcruntime140_1.dll` はビルドに使用した MSVC
-toolset の x64 `Microsoft.VC*.CRT` から取得する。llama.cpp を組み込んだ Host は
+`msvcp140.dll`、`msvcp140_1.dll`、`vcruntime140.dll`、`vcruntime140_1.dll` は
+ビルドに使用した MSVC toolset の x64 `Microsoft.VC*.CRT` から取得する。
+`msvcp140_1.dll` は、base MSI に置く `onnxruntime.dll`
+（`neural-reranker-spec.md` §7.3）が import する。llama.cpp を組み込んだ Host は
 ggml の OpenMP 経路により `vcomp140.dll` も暗黙インポートするため、これを
 x64 `Microsoft.VC*.OpenMP` から取得して同じく同梱する。OpenMP は CRT とは別の
 redist ディレクトリであり、`VCRuntimeDir` と `VCOpenMPDir` の 2 つの MSBuild
@@ -446,19 +448,24 @@ property で取得元を渡す。いずれも TIP と Host と同じ `%ProgramFi
 起動可能にする。同梱漏れは、配布先で
 `STATUS_DLL_NOT_FOUND`（`0xC0000135`）による即時終了として表面化する。
 
+base MSI は、reranker の推論ランタイム `onnxruntime.dll` も Host と同じディレクトリへ配置する
+（固定した版と読み込み方は `neural-reranker-spec.md` §7.3）。Host は import せず実行時に読むので、
+この DLL や、その DLL が依存する MSVC ランタイムが欠けても Host は起動し、reranker だけが `load_failed` になる。
+
 同梱一覧は `Package.wxs` の手書き `<File>` なので、ビルド構成の変更が増やした
 ランタイム依存は静かに漏れうる。`scripts/check-app-local-runtime.ps1` は配布する PE の
 import を `dumpbin /dependents`（delay load を含む）で読み、MSVC ランタイムの命名規則
 （`msvcp` / `msvcr` / `vcruntime` / `vcomp` / `concrt` / `vccorlib` で始まり、
 `msvcp140_atomic_wait` のような非数値の接尾辞も含む）に一致する名前が、MSI の同梱一覧に
-あるかを検査する。Release workflow は MSI をビルドする前にこれを実行する。
+あるかを検査する。Host の隣に `onnxruntime.dll` があれば、import に現れなくても検査対象に加える。Release workflow は MSI をビルドする前にこれを実行する。
 Build workflow の `windows-llama-build` も、Release / CPU / llama.cpp 構成の TIP・Host・
 self-contained 設定アプリに同じ検査を実行する（実行条件は `build-ci-spec.md` §4.3）。
 本節は同 spec の app-local MSVC runtime 検査から参照される。
 
 base MSI は静的辞書層の `.azdic` と lattice_core（層ではなくラティス変換だけが読む。`lattice-conversion-spec.md` §8.2）を
 `%ProgramFiles%\azooKey\dict\` へ、その帰属を
-`%ProgramFiles%\azooKey\ThirdPartyNotices.txt` へ配置する。Host はこの `dict` だけを
+`%ProgramFiles%\azooKey\ThirdPartyNotices.txt` へ配置する。この文書は、辞書の帰属と、固定した版の
+ONNX Runtime に付属する第三者表記の全文を、MSI のビルドが区切りの見出しを挟んで連結したものである（どちらの本文も変えない）。Host はこの `dict` だけを
 探索する。同梱する層、配布判定、取得元とサイズ予算の正典は
 `docs/auto-word-registration-spec.md` §14.9 / §14.10 と `docs/azdic-physical-layer-spec.md` §15.9 / §15.12 であり、本節は
 配置先だけを持つ。辞書は release workflow が `dictbuild/build_bundled.py` で SHA256 固定の
@@ -470,7 +477,7 @@ MSI をビルドする前に、standalone の `neologd_lexicon` pack の混入�
 本節の帰属文書の配置先は、設定アプリのライセンス導線（`native-ui-spec.md` §4.6）から参照される。
 
 照合先は取得元の redist ディレクトリではなく MSI の同梱一覧とする。redist
-ディレクトリは `msvcp140_1.dll` や `concrt140.dll` のように MSI が同梱しないファイルも
+ディレクトリは `msvcp140_2.dll` や `concrt140.dll` のように MSI が同梱しないファイルも
 持つため、そちらと突き合わせると「取得元にはあるが MSI に入らない」依存を見逃す。
 同梱一覧は `Package.wxs` が個別に列挙する `<File>` と、`<Files Include="...\**">` で
 ツリーごと harvest する設定アプリ payload の実ファイルから組み立てる。OS が常に提供する
@@ -573,7 +580,9 @@ root が曖昧、別のファイル名、またはハッシュが不一致の場
 - llama.cpp / WIL: `CMakeLists.txt` のフル SHA と、それを参照する `FetchContent_Declare`
   を読み、CMake cache と取得した Git checkout の HEAD・追跡ファイルの変更有無を照合する。
   改行の比較は checkout の Git 属性に従い、stage 済み・未 stage の両方を HEAD と比較する。
-- MSVC runtime: MSI へ渡す 3 DLL それぞれの数値ファイルバージョンと SHA256 を記録する。
+- ONNX Runtime: `cmake/OnnxRuntime.cmake` の版と zip の SHA256 を取得元 URL とともに記録し、
+  ビルドした Host の隣の `onnxruntime.dll` が pin の SHA256 と一致することを照合する。
+- MSVC runtime: MSI へ渡す DLL それぞれの数値ファイルバージョンと SHA256 を記録する。
   runner の Visual Studio 更新に追随するため、固定バージョンを別の台帳へ転記せず、
   そのビルドで選択したファイルをハッシュで同定する。
 - Windows App SDK、C++/WinRT、WebView2 loader: `settings-app/packages.lock.json`

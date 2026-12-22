@@ -86,6 +86,7 @@
 
         <Component Id="VCRuntimeComponent" Guid="A6B28239-BB59-4013-9BCA-6FE5E35B4A57">
           <File Id="Msvcp140Dll" Source="$(VCRuntimeDir)\msvcp140.dll" />
+          <File Id="Msvcp140_1Dll" Source="$(VCRuntimeDir)\msvcp140_1.dll" />
           <File Id="Vcruntime140Dll" Source="$(VCRuntimeDir)\vcruntime140.dll" />
           <File
               Id="Vcruntime140_1Dll"

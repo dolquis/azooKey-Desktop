@@ -37,7 +37,7 @@ Describe "App-local MSVC runtime coverage check" {
     $script:binary = Join-Path $TestDrive "azookey_inference_host.exe"
     "host" | Set-Content -LiteralPath $script:binary
     # MSI が実際に同梱する CRT / OpenMP ランタイム。
-    $script:shipped = @("msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll", "vcomp140.dll")
+    $script:shipped = @("msvcp140.dll", "msvcp140_1.dll", "vcruntime140.dll", "vcruntime140_1.dll", "vcomp140.dll")
   }
 
   It "reads the indented import names out of both dependency sections" {
@@ -70,12 +70,12 @@ Describe "App-local MSVC runtime coverage check" {
   }
 
   It "reports a runtime that the redist provides but the MSI does not ship" {
-    # msvcp140_1.dll は Microsoft.VC*.CRT に実在するが Package.wxs は列挙しない。
+    # msvcp140_2.dll は Microsoft.VC*.CRT に実在するが Package.wxs は列挙しない。
     # 取得元ディレクトリと突き合わせると見逃す経路。
     Get-AppLocalRuntimeGap `
-      -ImportName @("MSVCP140.dll", "msvcp140_1.dll") `
+      -ImportName @("MSVCP140.dll", "msvcp140_2.dll") `
       -ShippedName $script:shipped |
-      Should -Be @("msvcp140_1.dll")
+      Should -Be @("msvcp140_2.dll")
   }
 
   It "accepts a shipped binary whose runtime imports are all packaged" {
@@ -155,7 +155,7 @@ Describe "App-local MSVC runtime coverage check" {
       $names | Should -Contain "azookey_tsf_tip.dll"
       $names | Should -Contain "azookey_inference_host.exe"
       # redist にあるが Package.wxs が列挙しないものは含まれない。
-      $names | Should -Not -Contain "msvcp140_1.dll"
+      $names | Should -Not -Contain "msvcp140_2.dll"
       $names | Should -Not -Contain "concrt140.dll"
     }
 

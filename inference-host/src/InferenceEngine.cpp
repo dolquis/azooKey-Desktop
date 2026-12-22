@@ -4107,14 +4107,15 @@ bool InferenceEngine::SaveTypoStoreLocked() {
   // (typo-correction-learning-spec section 12.8); typo_store_load reported it,
   // and its observations stay in memory without a retry or a warning each time.
   if (typo_store_->save_blocked()) return false;
+  // Save applies the retention limits in memory before it writes, so a failed one may have
+  // dropped patterns and events as well.
+  InvalidateTypoPatternIndexLocked();
   if (!typo_store_->Save(typo_last_observation_epoch_sec_)) {
     if (runtime_logger_) {
       runtime_logger_->Log(logging::RuntimeLogLevel::Warn, "typo_store_save_failed", {});
     }
     return false;
   }
-  // The retention limits may have dropped patterns and events.
-  InvalidateTypoPatternIndexLocked();
   typo_unsaved_observations_ = 0;
   last_successful_typo_save_steady_ = std::chrono::steady_clock::now();
   return true;

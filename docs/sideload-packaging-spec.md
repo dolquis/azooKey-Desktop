@@ -582,7 +582,7 @@ root が曖昧、別のファイル名、またはハッシュが不一致の場
   改行の比較は checkout の Git 属性に従い、stage 済み・未 stage の両方を HEAD と比較する。
 - ONNX Runtime: `cmake/OnnxRuntime.cmake` の版と zip の SHA256 を取得元 URL とともに記録し、
   ビルドした Host の隣の `onnxruntime.dll` が pin の SHA256 と一致することを照合する。
-- MSVC runtime: MSI へ渡す 3 DLL それぞれの数値ファイルバージョンと SHA256 を記録する。
+- MSVC runtime: MSI へ渡す DLL それぞれの数値ファイルバージョンと SHA256 を記録する。
   runner の Visual Studio 更新に追随するため、固定バージョンを別の台帳へ転記せず、
   そのビルドで選択したファイルをハッシュで同定する。
 - Windows App SDK、C++/WinRT、WebView2 loader: `settings-app/packages.lock.json`

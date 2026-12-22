@@ -263,4 +263,30 @@ if(AZOOKEY_BUILD_TESTS)
     tests/query_interface_contract_test.cpp
     LABEL tsf-com
     TIMEOUT 15)
+
+  # The operation test (docs/conversion-quality-benchmark-spec.md section 16.5):
+  # the policy on a scripted session, and the TIP on an in-process Host.
+  add_executable(tsf_tip_interaction_policy_tests tests/interaction_policy_test.cpp)
+  target_link_libraries(tsf_tip_interaction_policy_tests PRIVATE
+    azookey_core GTest::gtest_main azookey_project_options azookey_project_warnings)
+  azookey_discover_tests(tsf_tip_interaction_policy_tests)
+  add_tsf_tip_unit_test(tsf_tip_interaction_driver_tests tests/interaction_driver_test.cpp
+    TIMEOUT 180)
+  target_sources(tsf_tip_interaction_driver_tests PRIVATE tests/InteractionDriver.cpp)
+  target_link_libraries(tsf_tip_interaction_driver_tests PRIVATE azookey_host icu)
+  target_compile_definitions(tsf_tip_interaction_driver_tests PRIVATE
+    AZOOKEY_INTERACTION_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests")
+
+  if(AZOOKEY_BUILD_BENCH)
+    # Run by hand on bench/data/interaction_eval.jsonl; not a CTest entry.
+    add_executable(azookey_interaction_eval
+      tests/interaction_eval_main.cpp tests/InteractionDriver.cpp)
+    add_dependencies(azookey_interaction_eval azookey_benchmark_commit_header)
+    target_include_directories(azookey_interaction_eval PRIVATE
+      "${PROJECT_BINARY_DIR}/bench/generated")
+    target_link_libraries(azookey_interaction_eval PRIVATE
+      azookey_tsf_tip_test_objects azookey_host azookey_conversion_quality icu)
+    target_compile_definitions(azookey_interaction_eval PRIVATE
+      AZOOKEY_BENCH_CONFIG="$<IF:$<BOOL:$<CONFIG>>,$<CONFIG>,unknown>")
+  endif()
 endif()

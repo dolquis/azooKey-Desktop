@@ -9,6 +9,7 @@ import argparse
 import hashlib
 import importlib.util
 import json
+import math
 from pathlib import Path
 import sys
 import unicodedata
@@ -20,6 +21,10 @@ QUALITY = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(QUALITY)
 
 SUBGROUPS = ("digit", "latin", "symbol", "long", "katakana")
+# The same data and the same learning state on both sides (spec section 16.2), and the same
+# selection of cases.
+FIXED_KEYS = ("eval_dataset_sha256", "eval_source", "category_filter", "learning_state",
+              "typo_learning")
 MIN_GROUP_SIZE = 20
 LONG_READING = 20
 NEW_OVERCORRECTION = "新規の誤補正"
@@ -76,7 +81,8 @@ def reading(case):
 
 
 def accepted(case):
-    return {answer(case), *case.get("acceptable", ())}
+    # azookey_bench does not read acceptable for the typo cases.
+    return {answer(case)} if is_typo(case) else {answer(case), *case.get("acceptable", ())}
 
 
 def is_symbol(char):
@@ -132,6 +138,8 @@ def check_compatible(before, after, changed, dataset):
         if key not in changed and not QUALITY.compatible_value(new, old):
             raise InputError(f"{dataset}: compatibility key differs: {key} "
                              f"(name it with --changed-key if it is the change under comparison)")
+    if bool(before["config"]["model_sha256"]) != bool(after["config"]["model_sha256"]):
+        raise InputError(f"{dataset}: with and without a model belong to separate tables")
 
 
 def load_cases(dataset, category_filter):
@@ -154,9 +162,24 @@ def load_rows(path, cases):
             raise InputError(f"{path}: case is not in the dataset: {case_id}")
         if (row.get("expected") != answer(cases[case_id]) or type(row.get("rank")) is not int
                 or not isinstance(row.get("top1"), str)
-                or not isinstance(row.get("candidates"), list)):
+                or not isinstance(row.get("candidates"), list)
+                or type(row.get("cer")) not in (int, float)):
             raise InputError(f"{path}: row does not match the dataset: {case_id}")
     return rows
+
+
+def check_summary(result, rows, cases, path):
+    """Reject a per-case file that is not from the same evaluation as its --output file."""
+    summary = result.get("summary")
+    top1 = summary.get("top1_accuracy") if isinstance(summary, dict) else None
+    if type(top1) not in (int, float):
+        raise InputError(f"{path}: the result has no summary.top1_accuracy")
+    # The summary leaves typo_clean out. With missing rows it cannot be recomputed.
+    counted = [i for i, case in cases.items() if case["category"][0] != "typo_clean"]
+    if len(rows) == len(cases) and counted:
+        if not math.isclose(sum(rows[i]["rank"] == 1 for i in counted) / len(counted), top1,
+                            abs_tol=1e-9):
+            raise InputError(f"{path}: the per-case rows do not match the result")
 
 
 def compare_run(before_path, before_rows, after_path, after_rows, dataset, changed, repro_ids):
@@ -176,6 +199,9 @@ def compare_run(before_path, before_rows, after_path, after_rows, dataset, chang
         raise InputError(f"{dataset}: the results were not taken from this dataset (sha256)")
     cases = load_cases(dataset, before["config"]["category_filter"])
     old_rows, new_rows = load_rows(before_rows, cases), load_rows(after_rows, cases)
+
+    check_summary(before, old_rows, cases, before_rows)
+    check_summary(after, new_rows, cases, after_rows)
 
     records = {}
     for case_id, case in cases.items():
@@ -236,7 +262,8 @@ def summarize(name, records):
     rules = []
     if any(accidents.values()):
         rules.append(1)
-    if net_loss >= 2:
+    # A missing row can turn out to be an improvement, so only an accident is final.
+    if net_loss >= 2 and not pending:
         rules.append(2)
     group = {"group": name, "n": size, "pending": pending, **counts,
              "net": counts["improved"] - counts["regressed"], "accidents": accidents,
@@ -256,7 +283,7 @@ def summarize(name, records):
 def compare(runs, changed=(), repro_ids=()):
     """runs: (before_result, before_per_case, after_result, after_per_case, dataset) paths."""
     for key in changed:
-        if key not in QUALITY.COMPATIBLE_KEYS or key == "eval_dataset_sha256":
+        if key not in QUALITY.COMPATIBLE_KEYS or key in FIXED_KEYS:
             raise InputError(f"not a key that may differ: {key}")
     repro_ids = set(repro_ids)
     records, metadata = {}, []
@@ -269,6 +296,9 @@ def compare(runs, changed=(), repro_ids=()):
         metadata.append(info)
     if len({(info["model"], info["keys"]["model_sha256"]) for info in metadata}) != 1:
         raise InputError("runs with different models belong to separate tables")
+    for side in ("before_commit", "after_commit"):
+        if len({info[side] for info in metadata}) != 1:
+            raise InputError(f"runs differ in {side}")
     unknown = repro_ids - records.keys()
     if unknown:
         raise InputError(f"unknown reproduction id: {sorted(unknown)[0]}")
@@ -318,6 +348,8 @@ def accident_cell(group):
     found = [f"{kind} {count}" for kind, count in group["accidents"].items() if count]
     if found:
         return "、".join(found)
+    if group["pending"]:
+        return "0（未確定）"
     return f"0（上限 {group['upper_bound'] * 100:.2f}%）"
 
 
@@ -399,17 +431,17 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         report = compare(args.run, args.changed_key, args.repro_id)
-    except InputError as error:
+        text = markdown(report)
+        if args.markdown:
+            args.markdown.write_text(text, encoding="utf-8")
+        else:
+            sys.stdout.buffer.write(text.encode("utf-8"))
+        if args.json:
+            args.json.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n",
+                                 encoding="utf-8")
+    except (InputError, OSError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
-    text = markdown(report)
-    if args.markdown:
-        args.markdown.write_text(text, encoding="utf-8")
-    else:
-        sys.stdout.buffer.write(text.encode("utf-8"))
-    if args.json:
-        args.json.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n",
-                             encoding="utf-8")
     return 0
 
 

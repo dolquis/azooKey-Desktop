@@ -1,6 +1,8 @@
 """Per-case comparison of two quality evaluations (conversion-quality spec section 16)."""
 
+import contextlib
 import importlib.util
+import io
 import json
 from pathlib import Path
 import tempfile
@@ -58,9 +60,16 @@ class CompareQualityTests(unittest.TestCase):
             config = {key: "none" for key in COMPARE.QUALITY.COMPATIBLE_KEYS}
             config.update(model_sha256="", category_filter="all",
                           eval_dataset_sha256=COMPARE.dataset_sha256(dataset), build_id=side)
+            config.update({k: v for k, v in (override or {}).items() if k == "category_filter"})
             config.update(override or {})
+            ranks = {r["id"]: r["rank"] for r in rows}
+            selected = config["category_filter"]
+            counted = [c["id"] for c in cases if c["category"][0] != "typo_clean"
+                       and (selected == "all" or selected in c["category"])]
+            top1 = sum(ranks.get(i) == 1 for i in counted) / len(counted) if counted else 0
             result = self.root / f"{side}{self.runs}.json"
-            result.write_text(json.dumps({"version": 1, "config": config}), encoding="utf-8")
+            result.write_text(json.dumps({"version": 1, "config": config,
+                                          "summary": {"top1_accuracy": top1}}), encoding="utf-8")
             paths += [result, self.write(self.root / f"{side}{self.runs}.jsonl", rows)]
         return [*paths, dataset]
 
@@ -212,6 +221,70 @@ class CompareQualityTests(unittest.TestCase):
         self.write(run[4], [plain("a", expected="別")])
         with self.assertRaisesRegex(COMPARE.InputError, "sha256"):
             COMPARE.compare([run])
+
+    def test_net_loss_of_a_subgroup_is_not_offset_by_the_main_group(self):
+        cases = [plain("a", expected="1"), plain("b", expected="2"), plain("c"), plain("d", "よ")]
+        before = [row(cases[0]), row(cases[1]), row(cases[2], "違"), row(cases[3], "違")]
+        after = [row(cases[0], "違"), row(cases[1], "違"), row(cases[2]), row(cases[3])]
+        report = self.compare(cases, before, after)
+        self.assertEqual(self.group(report, "general")["rules"], [])
+        self.assertEqual(self.group(report, "digit")["rules"], [2])
+        self.assertEqual([c["id"] for c in report["cases"]], ["a", "b"])
+
+    def test_pending_group_claims_neither_rule_2_nor_a_bound(self):
+        cases = [plain(i, i) for i in ("a", "b", "c")]
+        before = [row(c) for c in cases]
+        report = self.compare(cases, before, [row(cases[0], "違"), row(cases[1], "違")])
+        self.assertEqual(report["rules"], [])
+        self.assertIn("0（未確定）", COMPARE.markdown(report))
+        self.assertNotIn("上限", COMPARE.markdown(report))
+
+    def test_cer_is_a_micro_average(self):
+        cases = [plain("a", expected="長い表層だ"), plain("b", expected="短")]
+        before = [row(c) for c in cases]
+        after = [before[0], row(cases[1], "違")]
+        group = self.group(self.compare(cases, before, after), "general")
+        self.assertAlmostEqual(group["after_cer"], 1 / 6)
+
+    def test_category_filter_narrows_the_denominator(self):
+        cases = [plain("a"), plain("b", category="homophone")]
+        rows = [row(cases[1])]
+        filtered = {"category_filter": "homophone"}
+        report = COMPARE.compare([self.run_files(cases, rows, rows, filtered, filtered)])
+        self.assertEqual([(g["group"], g["n"]) for g in report["groups"]], [("homophone", 1)])
+
+    def test_conditions_that_cannot_be_the_change(self):
+        cases = [plain("a")]
+        rows = [row(cases[0])]
+        for key in COMPARE.FIXED_KEYS:
+            with self.subTest(key), self.assertRaisesRegex(COMPARE.InputError, "may differ"):
+                COMPARE.compare([self.run_files(cases, rows, rows)], changed=[key])
+        run = self.run_files(cases, rows, rows, after_config={"model_sha256": "a" * 64})
+        with self.assertRaisesRegex(COMPARE.InputError, "separate tables"):
+            COMPARE.compare([run], changed=["model_sha256"])
+        other = [plain("b")]
+        second = self.run_files(other, [row(other[0])], [row(other[0])],
+                                after_config={"build_id": "another"})
+        with self.assertRaisesRegex(COMPARE.InputError, "after_commit"):
+            COMPARE.compare([self.run_files(cases, rows, rows), second])
+
+    def test_per_case_from_another_evaluation_is_rejected(self):
+        cases = [plain("a")]
+        run = self.run_files(cases, [row(cases[0])], [row(cases[0])])
+        self.write(run[3], [row(cases[0], "違")])
+        with self.assertRaisesRegex(COMPARE.InputError, "do not match"):
+            COMPARE.compare([run])
+
+    def test_unusable_input_exits_with_2(self):
+        cases = [plain("a")]
+        broken = row(cases[0])
+        del broken["cer"]
+        run = self.run_files(cases, [row(cases[0])], [broken])
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(COMPARE.main(["--run", *map(str, run)]), 2)
+            good = self.run_files(cases, [row(cases[0])], [row(cases[0])])
+            self.assertEqual(COMPARE.main(["--run", *map(str, good), "--markdown",
+                                           str(self.root / "missing/report.md")]), 2)
 
     def test_command_writes_markdown_and_json(self):
         cases = [plain("a")]

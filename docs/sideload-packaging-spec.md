@@ -436,8 +436,10 @@ Major Upgrade は `afterInstallInitialize` で旧版を先に削除し、旧版�
 
 base MSI には TIP、Inference Host、`LICENSE`、`THIRD_PARTY_LICENSES` に加え、
 配布バイナリが直接依存する MSVC ランタイムを app-local で同梱する。
-`msvcp140.dll`、`vcruntime140.dll`、`vcruntime140_1.dll` はビルドに使用した MSVC
-toolset の x64 `Microsoft.VC*.CRT` から取得する。llama.cpp を組み込んだ Host は
+`msvcp140.dll`、`msvcp140_1.dll`、`vcruntime140.dll`、`vcruntime140_1.dll` は
+ビルドに使用した MSVC toolset の x64 `Microsoft.VC*.CRT` から取得する。
+`msvcp140_1.dll` は、base MSI に置く `onnxruntime.dll`
+（`neural-reranker-spec.md` §7.3）が import する。llama.cpp を組み込んだ Host は
 ggml の OpenMP 経路により `vcomp140.dll` も暗黙インポートするため、これを
 x64 `Microsoft.VC*.OpenMP` から取得して同じく同梱する。OpenMP は CRT とは別の
 redist ディレクトリであり、`VCRuntimeDir` と `VCOpenMPDir` の 2 つの MSBuild
@@ -470,7 +472,7 @@ MSI をビルドする前に、standalone の `neologd_lexicon` pack の混入�
 本節の帰属文書の配置先は、設定アプリのライセンス導線（`native-ui-spec.md` §4.6）から参照される。
 
 照合先は取得元の redist ディレクトリではなく MSI の同梱一覧とする。redist
-ディレクトリは `msvcp140_1.dll` や `concrt140.dll` のように MSI が同梱しないファイルも
+ディレクトリは `msvcp140_2.dll` や `concrt140.dll` のように MSI が同梱しないファイルも
 持つため、そちらと突き合わせると「取得元にはあるが MSI に入らない」依存を見逃す。
 同梱一覧は `Package.wxs` が個別に列挙する `<File>` と、`<Files Include="...\**">` で
 ツリーごと harvest する設定アプリ payload の実ファイルから組み立てる。OS が常に提供する

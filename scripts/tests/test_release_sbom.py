@@ -211,7 +211,7 @@ class ReleaseSbomTests(unittest.TestCase):
             result = self.generate()
             self.assertEqual(result["documentDescribes"], [self.root_id])
             self.assertEqual(sum(p["name"].endswith(self.msi.name) for p in result["packages"]), 1)
-            self.assertEqual(len(result["packages"]), 16)
+            self.assertEqual(len(result["packages"]), 17)
             self.assertEqual(sum(r["relationshipType"] == "DESCRIBES" for r in result["relationships"]), len(relationships))
             self.assertTrue(all(r["spdxElementId"] == self.root_id for r in result["relationships"] if r["relationshipType"] == "DEPENDS_ON"))
 

@@ -47,6 +47,10 @@ dotnet build .\pkg\msi\azooKey.wixproj `
 `SettingsExePath`、`SettingsIconPath` を MSBuild property に絶対パスで指定します。`SettingsExePath` の既定値は
 `$(SettingsPayloadDir)\azookey_settings.exe` なので、通常は `SettingsPayloadDir` だけを
 変更すれば足ります。
+`onnxruntime.dll` と、その第三者表記 `onnxruntime-ThirdPartyNotices.txt` は、release 系の preset の
+ビルドが Inference Host の隣へ置いたものを使います。MSI は `onnxruntime.dll` を Inference Host と同じ
+ディレクトリへ配置します。別の場所のファイルを使う場合は `OnnxRuntimeDllPath` と `OnnxRuntimeNoticesPath` を
+指定します。どちらかが欠けるとビルドは失敗します（`docs/neural-reranker-spec.md` §7.3）。
 `VCRuntimeDir` には、使用した MSVC toolset の x64 `Microsoft.VC*.CRT`
 ディレクトリを、`VCOpenMPDir` には同じ redist の x64 `Microsoft.VC*.OpenMP`
 ディレクトリを指定します。MSI は `msvcp140.dll`、`msvcp140_1.dll`、
@@ -65,7 +69,8 @@ OpenMP 経路で暗黙インポートするため、欠けるとクリーン環�
 （Python 3.10 以降、初回は語彙の 2 本と連接行列の `matrix.def.zip` で約 165 MB をダウンロードし、生成に数分かかります）。MSI は
 `BundledDictionaryDir`（既定 `build\bundled-dictionaries`）の `dict\sudachi_lexicon.azdic`、
 `dict\technical_terms_lexicon.azdic`、`dict\lattice_core.azdic` を
-`INSTALLFOLDER\dict` へ、帰属の `ThirdPartyNotices.txt` を `INSTALLFOLDER` へ配置します。
+`INSTALLFOLDER\dict` へ配置します。帰属の `ThirdPartyNotices.txt` は、ONNX Runtime の第三者表記を
+後ろに連結したうえで `INSTALLFOLDER` へ配置します。
 3 つの `.azdic` と `ThirdPartyNotices.txt` のどれかが欠けるとビルドは失敗します。
 `lattice_core.azdic` は層ではなく、ラティス変換だけが読みます（`docs/lattice-conversion-spec.md` §8.2）。
 `dictbuild\check_bundle.py` は、生成物と `Package.wxs` の同梱一覧の差、lattice_core の欠落、

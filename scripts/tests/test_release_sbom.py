@@ -24,7 +24,8 @@ class ReleaseSbomTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
-        for name in ("CMakeLists.txt", "THIRD_PARTY_LICENSES", "settings-app/packages.lock.json"):
+        for name in ("CMakeLists.txt", "cmake/OnnxRuntime.cmake", "THIRD_PARTY_LICENSES",
+                     "settings-app/packages.lock.json"):
             target = self.root / name
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT / name, target)
@@ -44,6 +45,14 @@ class ReleaseSbomTests(unittest.TestCase):
         self.build.mkdir()
         for name in ("llama_cpp", "wil"):
             (self.build / "_deps" / (name + "-src") / ".git").mkdir(parents=True)
+        # The pin of the DLL is replaced by the hash of a stand-in for the 20 MB file.
+        self.onnxruntime = self.build / "inference-host" / "onnxruntime.dll"
+        self.onnxruntime.parent.mkdir()
+        self.onnxruntime.write_bytes(b"fixture, not a real DLL")
+        self.onnxruntime_cmake = self.root / "cmake/OnnxRuntime.cmake"
+        self.onnxruntime_cmake.write_text(
+            re.sub(r'(X64_DLL_SHA256\s+")[0-9a-f]{64}', r"\g<1>" + SBOM.sha256(self.onnxruntime),
+                   self.onnxruntime_cmake.read_text(encoding="utf-8")), encoding="utf-8")
         self.pins = dict(re.findall(r'set\((AZOOKEY_\w+_GIT_TAG)\s+"([0-9a-f]{40})"',
                                     (self.root / "CMakeLists.txt").read_text(encoding="utf-8")))
         self.cache = self.build / "CMakeCache.txt"
@@ -120,6 +129,45 @@ class ReleaseSbomTests(unittest.TestCase):
         self.assertEqual(package["downloadLocation"], "https://example.test/sqlite.zip")
         self.assertEqual(package["checksums"], [{"algorithm": "SHA256", "checksumValue": "b" * 64}])
         self.assertEqual(package["licenseDeclared"], "blessing")
+
+    def test_onnxruntime_declares_the_pinned_archive(self):
+        cmake = self.onnxruntime_cmake.read_text(encoding="utf-8")
+        version = re.search(r'ONNXRUNTIME_VERSION "([^"]+)"', cmake)[1]
+        archive = re.search(r'X64_ZIP_SHA256\s+"([^"]+)"', cmake)[1]
+        package = next(x for x in self.generate()["packages"] if x["name"] == "ONNX Runtime")
+        self.assertEqual(package["versionInfo"], version)
+        self.assertEqual(package["downloadLocation"], "https://github.com/microsoft/onnxruntime/releases/"
+                         f"download/v{version}/onnxruntime-win-x64-{version}.zip")
+        self.assertEqual(package["checksums"], [{"algorithm": "SHA256", "checksumValue": archive}])
+        self.assertEqual(package["licenseDeclared"], "MIT")
+
+    def test_onnxruntime_attribution_names_the_pins(self):
+        cmake = (ROOT / "cmake/OnnxRuntime.cmake").read_text(encoding="utf-8")
+        version = re.search(r'ONNXRUNTIME_VERSION "([^"]+)"', cmake)[1]
+        item = next(x for x in SBOM.inventory(ROOT) if x["source"] == SBOM.ONNXRUNTIME)
+        for arch in ("x64", "arm64"):
+            self.assertIn(f"/v{version}/onnxruntime-win-{arch}-{version}.zip", item["attribution"])
+        for name in ("X64_ZIP", "ARM64_ZIP", "NOTICES"):
+            self.assertIn(re.search(name + r'_SHA256\s+"([^"]+)"', cmake)[1], item["attribution"])
+
+    def test_onnxruntime_changed_missing_and_unpinned_are_rejected(self):
+        original = self.onnxruntime.read_bytes()
+        self.onnxruntime.write_bytes(original + b"changed")
+        with self.assertRaisesRegex(ValueError, "onnxruntime.dll differs from its pin"):
+            self.generate()
+        self.onnxruntime.unlink()
+        with self.assertRaises(FileNotFoundError):
+            self.generate()
+        self.onnxruntime.write_bytes(original)
+        cmake = self.onnxruntime_cmake.read_text(encoding="utf-8")
+        self.onnxruntime_cmake.write_text(re.sub(r'(X64_ZIP_SHA256\s+")[^"]+', r"\g<1>" + "0" * 64, cmake),
+                                          encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "attribution differs from its pin"):
+            self.generate()
+        self.onnxruntime_cmake.write_text(cmake.replace("ONNXRUNTIME_X64_ZIP_SHA256", "ONNXRUNTIME_X64_ZIP"),
+                                          encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "Missing ONNX Runtime pin"):
+            self.generate()
 
     def test_vendored_change_unrecorded_file_and_missing_attribution_are_rejected(self):
         source = self.vendored / "sqlite3.c"
@@ -211,7 +259,7 @@ class ReleaseSbomTests(unittest.TestCase):
             result = self.generate()
             self.assertEqual(result["documentDescribes"], [self.root_id])
             self.assertEqual(sum(p["name"].endswith(self.msi.name) for p in result["packages"]), 1)
-            self.assertEqual(len(result["packages"]), 17)
+            self.assertEqual(len(result["packages"]), 18)
             self.assertEqual(sum(r["relationshipType"] == "DESCRIBES" for r in result["relationships"]), len(relationships))
             self.assertTrue(all(r["spdxElementId"] == self.root_id for r in result["relationships"] if r["relationshipType"] == "DEPENDS_ON"))
 

@@ -111,6 +111,10 @@ option(AZOOKEY_FETCH_LLAMA_CPP
        "Download llama.cpp via FetchContent when no local source tree is provided" OFF)
 option(AZOOKEY_FETCH_WIL
        "Download WIL via FetchContent for Windows RAII helpers" OFF)
+option(AZOOKEY_FETCH_ONNXRUNTIME
+       "Download the pinned ONNX Runtime prebuilt for the neural reranker (Windows)" OFF)
+option(AZOOKEY_REQUIRE_ONNXRUNTIME
+       "Fail to configure without ONNX Runtime; the release presets set this" OFF)
 set(AZOOKEY_LLAMA_CPP_SOURCE_DIR "" CACHE PATH
     "Path to an existing llama.cpp source tree to add_subdirectory")
 set(AZOOKEY_WIL_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/wil" CACHE PATH
@@ -253,6 +257,18 @@ if(WIN32)
       "Run 'git submodule update --init third_party/wil' or configure with "
       "-DAZOOKEY_FETCH_WIL=ON.")
   endif()
+endif()
+
+set(AZOOKEY_ONNXRUNTIME_DIR "")
+if(AZOOKEY_FETCH_ONNXRUNTIME)
+  include(cmake/OnnxRuntime.cmake)
+  azookey_fetch_onnxruntime()
+elseif(AZOOKEY_REQUIRE_ONNXRUNTIME)
+  message(FATAL_ERROR "This preset ships ONNX Runtime; configure with AZOOKEY_FETCH_ONNXRUNTIME=ON")
+else()
+  message(STATUS
+    "ONNX Runtime not fetched; the tiny reranker reports load_failed. "
+    "Set AZOOKEY_FETCH_ONNXRUNTIME=ON for real inference on Windows.")
 endif()
 
 add_library(azookey_project_options INTERFACE)

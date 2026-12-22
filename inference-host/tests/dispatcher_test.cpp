@@ -1295,6 +1295,7 @@ TEST_F(DispatcherTest, SecureCandidateLiveAndBatchRequestsNeverCallTinyReranker)
   query_batch(9012);
   EXPECT_EQ(loads, 0);
   EXPECT_EQ(forwards->load(), 0);
+  ASSERT_TRUE(engine.WaitForTinyRerankerLoad(10s));
   candidates.secure = false;
   live.secure = false;
   batch.secure = false;
@@ -4299,6 +4300,7 @@ TEST_F(DispatcherExposureTest, UsesTheForwardBatchAndKeepsOnlyDisplayedRowsWithF
             });
       },
       seconds(2));
+  ASSERT_TRUE(trace_engine.WaitForTinyRerankerLoad(seconds(10)));
   const auto query = Query();
   ASSERT_TRUE(query.exposure_id);
   ASSERT_EQ(query.candidates.size(), 32u);

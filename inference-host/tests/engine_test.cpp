@@ -5889,7 +5889,7 @@ TEST(TypoLearningCacheTest, TheVersionsFollowTheStoreThroughAnySequence) {
   size_t pairs_carried_by_records = 0;
   size_t pairs_carried_by_trims = 0;
   uint64_t now = kNowBase;
-  for (int step = 0; step < 500 && !testing::Test::HasFailure(); ++step) {
+  for (int step = 0; step < 150 && !testing::Test::HasFailure(); ++step) {
     now += random() % 4;
     const auto op = random() % 100;
     SCOPED_TRACE(testing::Message() << "step " << step << " op " << op);

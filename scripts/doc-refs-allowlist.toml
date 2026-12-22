@@ -166,3 +166,25 @@ ref = "data/host_run_state.txt"
 kind = "runtime"
 reason = "%LOCALAPPDATA%\\azooKey\\ を基準にした表の中のパス。repo の data/ ではない"
 files = ["docs/learning-data-management-spec.md"]
+
+[[allow]]
+ref = "models/zenzai"
+kind = "runtime"
+reason = "インストール先を基準にした zenz モデルの配置先。repo の models/ ではない"
+files = [
+  "docs/debugging.md",
+  "docs/msix-packaging-spec.md",
+  "docs/test-inventory.md",
+]
+
+[[allow]]
+ref = "models/zenzai/.catalog-sha256.json"
+kind = "runtime"
+reason = "インストール先の中の SHA-256 キャッシュ。repo の models/ ではない"
+files = ["docs/copilot-pc-backend-spec.md"]
+
+[[allow]]
+ref = "models/modernbert-ja-70m"
+kind = "runtime"
+reason = "利用者が手元で変換して置くモデルの配置先。repo の models/ ではない"
+files = ["plans/windows-port-roadmap.md"]

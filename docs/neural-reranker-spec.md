@@ -211,9 +211,16 @@ Host 実行ファイルに隣接する `models/tiny_reranker.onnx` の順に解�
   正規化方針の根拠とする。importance は M52 ベンチ成果物として残す
   （roadmap M56 の v0 / v1 比較レポートに含める）。
   v0 はオフライン評価で使用し、Host の推論は v1 を使う。
+  公開コーパスで学習した v0 と v1 の比較は
+  [decisions/2026-12-23-tiny-reranker-corpus-comparison.md](decisions/2026-12-23-tiny-reranker-corpus-comparison.md) に記録している。
 - **v1（MLP）の重みは学習で決定する**: 隠れ 2 層 × 64 unit の重みは学習データ
   （§6）から学習し、手動調整しない。特徴の寄与は学習後の ablation（特徴を
   1 つ落として再評価）で確認し、roadmap M56 の比較レポートに記す。
+  学習分割で値が一定だった入力列は重みを学習できないので、export のときに
+  `重み × その値` を第 1 層の bias へ移して重みを 0 にし、推論でどの値が来ても出力が変わらないようにする。
+  これは重みの調整ではなく、学習していない入力を無効にする処理である。列は学習データから判定し、
+  列名と値を receipt に記録する。bundled v1 で重みが 0 になる列は、
+  `models/tiny_reranker.receipt.json` の `zeroed_inputs` にある 8 列である。
 - **特徴量の正規化を ONNX に焼き込む**: scalar 特徴（`zenzai_score` /
   `dictionary_score` / `user_frequency` / `recency_score` / `typo_confidence` /
   `app_profile_score`）は学習データ統計から推定した per-feature 標準化
@@ -242,7 +249,7 @@ Host 実行ファイルに隣接する `models/tiny_reranker.onnx` の順に解�
 
   一致する行が無いか分母が 0 なら両方とも 0.0 とする。app 補正と訂正ペナルティは
   この 2 特徴量に含めない。Host は同じ集約関数で推論と露出トレースに値を供給する。
-  bundled v1 の合成露出では両特徴量を 0 とし、標準化ではそのまま通す。
+  bundled v1 の合成露出では両特徴量を 0 とするので、v1 の第 1 層はこの 2 列の重みが 0 になる。
 - **欠損特徴の既定値**: Zenzai の平均 logprob が無い場合や有限でない場合は
   `zenzai_score` を −10.0 とする。
   `dictionary_score`、`user_frequency`、`recency_score`、`typo_confidence` は
@@ -267,7 +274,7 @@ bundled 学習データの概念例である。個人の露出トレースのフ
 }
 ```
 
-公開コーパスから合成する訂正ペアの概念例も同じデータ源を使う。
+公開コーパスから合成する訂正ペアの概念例も同じデータ源を使う。bundled v1 では合成しない。
 
 ```json
 {
@@ -349,8 +356,9 @@ undo は `event_type=correction_reject` の 1 レコードとする。再変換�
 
 - 個人ユーザーの学習データを **送信せず**、ローカルで reranker を個人 fine-tune（v2 で検討）。
   Zenzai 本体の個人 fine-tune は採らない（`docs/zenzai-inference-spec.md` §9.4）。
-- bundled モデルは公開コーパスから生成（青空文庫 / CC0・MIT 互換の IME 公開
-  データセット）。M52 §11 と同じく CC BY-SA / GFDL 系（Wikipedia 等）は採用しない。
+- bundled モデルは公開コーパスから生成する（青空文庫の著作権が切れた作品と Tatoeba の日本語文。
+  帰属表記は [ライセンス規約](licensing-policy.md) に従う）。
+  M52 §11 と同じく CC BY-SA / GFDL 系（Wikipedia 等）は採用しない。
   bundled 生成では露出（chosen / shown）を公開コーパスの正解 + distractor 候補から
   **合成的に構成**する（実ユーザーの露出トレースは使わない）。
 

@@ -89,12 +89,10 @@ int wmain(int argc, wchar_t** argv) {
         {"max_new_tokens", static_cast<uint64_t>(defaults.max_new_tokens)},
         {"model", "fallback"},
         {"model_sha256", ""},
-        {"n_best", static_cast<uint64_t>(defaults.n_best)},
         {"nll_breaker", defaults.nll_breaker},
         {"profile_sha256", defaults.profile_sha256},
         {"prompt_template_version", static_cast<uint64_t>(defaults.prompt_template_version)},
         {"typo_guards", defaults.typo_guards},
-        {"typo_hyp_nll", defaults.typo_hyp_nll},
         {"typo_learning", defaults.typo_learning},
     };
 
@@ -108,7 +106,6 @@ int wmain(int argc, wchar_t** argv) {
       config.insert_or_assign("model_sha256", FileSha256(host_options.model));
       // What azookey_bench records for the Zenzai decoder (bench/live_bench.cpp).
       config.insert_or_assign("batch_size", 512);
-      config.insert_or_assign("beam_width", 4);
       config.insert_or_assign("decode", "beam");
       config.insert_or_assign("max_new_tokens", 64);
       config.insert_or_assign("prompt_template_version", 1);

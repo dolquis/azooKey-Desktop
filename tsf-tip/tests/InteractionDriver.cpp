@@ -229,6 +229,7 @@ struct InteractionHost::Impl {
       const bool window = query && !query->live && query->emoji_trigger.empty();
       const auto start = Clock::now();
       auto response = dispatcher->Dispatch(request);
+      if (window && options.change_window_answer) options.change_window_answer(*query, response);
       if (window) Record(*query, response, Milliseconds(Clock::now() - start));
       return response;
     };
@@ -243,6 +244,7 @@ struct InteractionHost::Impl {
     query.left_context = request.left_context;
     query.mixed_english = request.mixed_english;
     query.learning_allowed = request.learning_allowed;
+    query.max_candidates = request.max_candidates;
     query.elapsed_ms = elapsed_ms;
     query.answered = response.has_value();
     // A cut-off can leave the error of an earlier query, so it goes first.
@@ -351,7 +353,11 @@ json::Object InteractionHost::EngineKeys() const {
   const auto config = impl_->engine->config();
   const auto model_threads = impl_->engine->model_thread_count();
   const int threads = model_threads ? *model_threads : config.inference_threads.value_or(1);
-  return {
+  // The Fast lane (a machine on battery) decodes one beam and runs no NLL pass.
+  const bool fast_lane = config.inference_lane == host::InferenceLane::Fast;
+  const bool has_model = !impl_->options.model.empty();
+  const auto& typo_nll = config.typo_hypothesis_nll;
+  json::Object keys = {
       {"backend", "cpu"},
       {"lattice", config.lattice.enabled ? "on" : "off"},
       {"lattice_with_model",
@@ -361,10 +367,25 @@ json::Object InteractionHost::EngineKeys() const {
                       ? "lowest"
                       : "best")
            : "off"},
+      {"n_best", static_cast<uint64_t>(config.max_candidates)},
       {"nll", config.nll.enabled ? "on" : "off"},
       {"thread_count", threads},
       {"typo_correction_mode", config.typo_correction_mode},
+      // The engine's setting, as for nll; without a model there is nothing to score with.
+      {"typo_hyp_nll",
+       has_model && typo_nll.enabled && !fast_lane
+           ? std::string(typo_nll.prompt == host::TypoHypothesisNllPrompt::TypedReading
+                             ? "typed"
+                             : "hypothesis") +
+                 ";n=" + std::to_string(typo_nll.top_n) +
+                 ";budget=" + std::to_string(typo_nll.budget_ms)
+           : "off"},
   };
+  // The Zenzai decoder's own limit is 4 beams (kMaxModelCandidates).
+  if (has_model)
+    keys.emplace("beam_width",
+                 static_cast<uint64_t>(fast_lane ? 1u : (std::min)(config.max_candidates, 4u)));
+  return keys;
 }
 
 namespace {
@@ -578,8 +599,15 @@ void WithSession(InteractionHost& host, const std::string& left_context,
       host.Stop();
       return host.ResetLearning();
     }
+    // The sentence has failed already; rows left behind fail the next one.
     ~Cleanup() {
-      if (!done && !Run()) std::fprintf(stderr, "failed to empty the learning stores\n");
+      try {
+        if (!done && !Run()) std::fprintf(stderr, "failed to empty the learning stores\n");
+      } catch (const std::exception& error) {
+        std::fprintf(stderr, "failed to empty the learning stores: %s\n", error.what());
+      } catch (...) {
+        std::fprintf(stderr, "failed to empty the learning stores: unknown error\n");
+      }
     }
   } cleanup{host};
   host.ClearQueries();
@@ -866,7 +894,7 @@ json::Object BuildInteractionReport(const std::vector<InteractionResult>& result
     return object;
   };
   return {
-      {"schema_version", 1},
+      {"version", 1},
       {"policy_version", std::string(kInteractionPolicyVersion)},
       {"config", std::move(config)},
       // 0 is no deadline. late_answers counts the answers over the product's.

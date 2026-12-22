@@ -19,6 +19,7 @@
 
 #include "InteractionPolicy.h"
 #include "azookey/ipc/Json.h"
+#include "azookey/ipc/Payloads.h"
 
 namespace azookey::tsf::test {
 
@@ -41,6 +42,10 @@ struct InteractionHostOptions {
   std::filesystem::path dictionary_directory;
   // A GGUF loaded on the CPU backend; empty converts without a model.
   std::filesystem::path model;
+  // Tests only: changes the Host's answer to a candidate window query, or drops
+  // it with nullopt. Called on the pipe's thread.
+  std::function<void(const ipc::QueryCandidatesRequest&, std::optional<ipc::Envelope>&)>
+      change_window_answer;
 };
 
 // One candidate window query, as the Host received and answered it.
@@ -50,6 +55,7 @@ struct InteractionQuery {
   std::string left_context;
   bool mixed_english{false};
   bool learning_allowed{false};
+  uint32_t max_candidates{0};
   // False when the Host sent no answer (a cancelled query).
   bool answered{false};
   std::string error;

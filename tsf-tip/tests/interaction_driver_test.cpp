@@ -10,6 +10,7 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -66,6 +67,9 @@ TEST(InteractionDriverTest, CountsTheSmokeSentencesTheSameTwice) {
   EXPECT_GT(whole.sentence_ms, 0.0);
   ASSERT_EQ(whole.queries.size(), 1u);
   EXPECT_EQ(whole.queries[0].left_context, "会議は");
+  const azookey::ipc::json::Value keys(host.EngineKeys());
+  EXPECT_EQ(keys.GetInt("n_best"), whole.queries[0].max_candidates);
+  EXPECT_EQ(keys.GetString("typo_hyp_nll"), "off");
 
   // わたしはいく: Shift+Left twice, down to the second candidate, and the first
   // segment is the context of the rest.
@@ -128,6 +132,51 @@ TEST(InteractionDriverTest, ReportsAFailedSentenceAndGoesOn) {
   EXPECT_EQ(summary->GetInt("committed"), 1);
   EXPECT_EQ(summary->GetInt("unedited"), 0);
   EXPECT_EQ(summary->GetNumber("corrections_median"), results[1].outcome.counts.Total());
+}
+
+TEST(InteractionDriverTest, FailsASentenceWithoutAnAnswerOrWithAHostError) {
+  const auto cases = LoadInteractionCases(Fixture("interaction_smoke.jsonl"));
+  ASSERT_EQ(cases.size(), 4u);
+  auto host_options = SmokeHost();
+  host_options.change_window_answer = [](const azookey::ipc::QueryCandidatesRequest& query,
+                                         std::optional<azookey::ipc::Envelope>& answer) {
+    if (query.reading == "あしたは") {
+      answer.reset();
+    } else if (query.reading == "ねこいぬ" && answer) {
+      azookey::ipc::QueryCandidatesResponse error;
+      error.ok = false;
+      error.error = "test error";
+      answer->payload_json = azookey::ipc::BuildQueryCandidatesResponse(error);
+    }
+  };
+  InteractionHost host(host_options);
+  // The whole limit passes once, for the lost answer.
+  InteractionRunOptions short_wait;
+  short_wait.wait_limit = std::chrono::seconds(5);
+  const std::vector<InteractionResult> results = {RunInteractionCase(host, cases[0], short_wait),
+                                                  RunInteractionCase(host, cases[2]),
+                                                  RunInteractionCase(host, cases[1])};
+  EXPECT_EQ(results[0].failure_kind, "candidates_timeout") << results[0].failure_detail;
+  EXPECT_EQ(results[1].failure_kind, "host_error") << results[1].failure_detail;
+  EXPECT_EQ(results[1].failure_detail, "test error");
+  EXPECT_FALSE(results[2].failed()) << results[2].failure_kind << ": " << results[2].failure_detail;
+
+  const azookey::ipc::json::Value report(BuildInteractionReport(results, {}, {}));
+  const auto* failures = report.GetArray("failures");
+  ASSERT_TRUE(failures);
+  ASSERT_EQ(failures->size(), 2u);
+  EXPECT_EQ(failures->at(0).GetString("kind"), "candidates_timeout");
+  EXPECT_EQ(failures->at(1).GetString("kind"), "host_error");
+  const auto* summary = report.Find("summary");
+  ASSERT_TRUE(summary);
+  EXPECT_EQ(summary->GetInt("failed"), 2);
+  EXPECT_EQ(summary->GetInt("unreachable"), 0);
+  EXPECT_EQ(summary->GetInt("committed"), 1);
+  const auto total = results[2].outcome.counts.Total();
+  EXPECT_EQ(summary->GetNumber("corrections_median"), total);
+  const auto* corrections = summary->Find("corrections");
+  ASSERT_TRUE(corrections);
+  EXPECT_EQ(corrections->GetInt("total"), total);
 }
 
 TEST(InteractionDriverTest, KeepsUnreachableSentencesOutOfTheSums) {

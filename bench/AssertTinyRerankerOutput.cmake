@@ -49,11 +49,27 @@ expect_output("${output}"
   "tiny_rerank_warmup mode=off requests=0 applied=0 unlogged=0 reasons=none first=none")
 expect_output("${output}" "tiny_rerank mode=off warmup=0 requests=${requests} ")
 
-# Without the option the run has no reranker output.
+# The result records the reranker and its counts.
+file(READ "${WORK_DIR}/result.json" report)
+string(JSON mode GET "${report}" config tiny_reranker)
+string(JSON model_sha GET "${report}" config tiny_reranker_model_sha256)
+string(JSON counted GET "${report}" tiny_reranker requests)
+string(JSON disabled GET "${report}" tiny_reranker not_applied disabled)
+if(NOT mode STREQUAL "off" OR NOT model_sha STREQUAL "none" OR
+   NOT counted EQUAL requests OR NOT disabled EQUAL requests)
+  message(FATAL_ERROR "unexpected tiny reranker record: ${report}")
+endif()
+
+# Without the option the run has no reranker output, and the result is the one of before.
 run_bench(result output error)
 string(FIND "${output}" "tiny_rerank" unexpected)
 if(NOT result EQUAL 0 OR NOT unexpected EQUAL -1)
   message(FATAL_ERROR "a run without --tiny-reranker changed: ${error}${output}")
+endif()
+file(READ "${WORK_DIR}/result.json" report)
+string(FIND "${report}" "tiny_reranker" unexpected)
+if(NOT unexpected EQUAL -1)
+  message(FATAL_ERROR "a result without --tiny-reranker names the reranker: ${report}")
 endif()
 
 function(expect_rejected message_text)
@@ -81,6 +97,12 @@ if(WITH_ONNXRUNTIME)
     message(FATAL_ERROR "--tiny-reranker on failed: ${error}${output}")
   endif()
   expect_output("${output}" "tiny_rerank mode=on warmup=0 requests=${requests} ")
+  file(READ "${WORK_DIR}/result.json" report)
+  string(JSON model_sha GET "${report}" config tiny_reranker_model_sha256)
+  file(SHA256 "${MODEL}" expected_sha)
+  if(NOT model_sha STREQUAL expected_sha)
+    message(FATAL_ERROR "unexpected model hash ${model_sha}, the file is ${expected_sha}")
+  endif()
   # A slow machine can time out every request, but the model must have loaded and run.
   string(REGEX MATCH "tiny_rerank mode=on [^\r\n]*first=(applied|timeout)" ran "${output}")
   if(ran STREQUAL "")

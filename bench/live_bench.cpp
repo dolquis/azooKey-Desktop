@@ -1295,6 +1295,15 @@ int main(int argc, char** argv) {
           }
           return output;
         };
+    if (tiny_reranker) {
+      auto& run = quality_options.tiny_reranker.emplace();
+      run.enabled = *tiny_reranker;
+      if (run.enabled) run.model_path = tiny_reranker_model;
+      run.warmup = tiny_warmup;
+      run.counts = [&tiny_log_file, &tiny_requests] {
+        return std::make_pair(ReadTinyRerankTally(tiny_log_file->Path()), tiny_requests);
+      };
+    }
     const bool ok = personal_eval ? azookey::bench::RunPersonalEvaluation(
                                         quality_options, personal_input, query, std::cerr, &error)
                                   : azookey::bench::RunConversionQualityEvaluation(quality_options,

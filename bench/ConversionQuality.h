@@ -31,6 +31,34 @@ struct CandidateMatchMetrics {
   double nfkc_cer{0.0};
 };
 
+// What the engine's tiny_rerank log lines say (spec section 7). A request the reranker skips (no
+// candidates, the model still loading, too little time left) writes no line.
+struct TinyRerankTally {
+  uint64_t applied{};
+  std::map<std::string, uint64_t> not_applied;  // by the line's reason
+  // The outcomes of the first lines in order ("applied" or the reason), and of the last one.
+  std::vector<std::string> first;
+  std::string last;
+  uint64_t Lines() const;
+  // The requests of `requests` without a line.
+  uint64_t Unlogged(uint64_t requests) const;
+};
+inline constexpr size_t kTinyRerankFirstOutcomes = 10;
+TinyRerankTally TallyTinyRerankLog(std::istream& log);
+// "requests=N applied=N unlogged=N reasons=R first=O". unlogged is the requests without a line;
+// reasons and first are "none" when empty.
+std::string FormatTinyRerankTally(const TinyRerankTally& tally, uint64_t requests);
+
+// --tiny-reranker (spec section 7). With it the result records whether the reranker was on, the
+// model's SHA-256 and the counts (spec sections 8 and 14.1); without it the result is unchanged.
+struct TinyRerankerRun {
+  bool enabled{false};
+  std::filesystem::path model_path;  // empty when off
+  size_t warmup{};
+  // The lines and the number of the measured requests, asked for after the last query.
+  std::function<std::pair<TinyRerankTally, uint64_t>()> counts;
+};
+
 struct ConversionQualityOptions {
   std::filesystem::path eval_path;
   std::filesystem::path output_path;
@@ -95,6 +123,7 @@ struct ConversionQualityOptions {
   size_t batch_size{1};
   size_t iterations{30};
   bool trace{false};
+  std::optional<TinyRerankerRun> tiny_reranker;
 };
 
 // The debug_info of a candidate the typo correction made (typo-correction-learning-spec section
@@ -213,22 +242,6 @@ double LatencyPercentile(std::vector<double> values, double fraction);
 // Spec section 7: throws std::invalid_argument when the learned typo store options do not fit the
 // run. The bench calls it before it starts the engine; both evaluations call it again.
 void ValidateTypoLearningOptions(const ConversionQualityOptions& options, bool personal_eval);
-
-// What the engine's tiny_rerank log lines say (spec section 7). A request the reranker skips (no
-// candidates, the model still loading, too little time left) writes no line.
-struct TinyRerankTally {
-  uint64_t applied{};
-  std::map<std::string, uint64_t> not_applied;  // by the line's reason
-  // The outcomes of the first lines in order ("applied" or the reason), and of the last one.
-  std::vector<std::string> first;
-  std::string last;
-  uint64_t Lines() const;
-};
-inline constexpr size_t kTinyRerankFirstOutcomes = 10;
-TinyRerankTally TallyTinyRerankLog(std::istream& log);
-// "requests=N applied=N unlogged=N reasons=R first=O". unlogged is the requests without a line;
-// reasons and first are "none" when empty.
-std::string FormatTinyRerankTally(const TinyRerankTally& tally, uint64_t requests);
 
 bool RunConversionQualityEvaluation(const ConversionQualityOptions& options,
                                     const CandidateQuery& query, std::string* error);

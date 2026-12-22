@@ -132,6 +132,23 @@ class QualityBenchTests(unittest.TestCase):
         state, reason, _ = QUALITY.baseline_status(current, self.baseline)
         self.assertEqual((state, reason), ("incompatible", "config differs: typo_hyp_nll"))
 
+    def test_result_without_tiny_reranker_keys_ran_without_the_reranker(self):
+        # Spec section 14.1: a run without --tiny-reranker writes neither key, as before DEV-2155,
+        # and compares with a run that records the reranker off.
+        baseline = result()
+        current = copy.deepcopy(baseline)
+        self.assertNotIn("tiny_reranker", baseline["config"])
+        self.write_baseline(baseline)
+        self.assertEqual(QUALITY.baseline_status(current, self.baseline)[0], "compatible")
+        current["config"].update(tiny_reranker="off", tiny_reranker_model_sha256="none")
+        self.assertEqual(QUALITY.baseline_status(current, self.baseline)[0], "compatible")
+        for key, other in (("tiny_reranker", "on"), ("tiny_reranker_model_sha256", "a" * 64)):
+            with self.subTest(key=key):
+                changed = copy.deepcopy(baseline)
+                changed["config"][key] = other
+                state, reason, _ = QUALITY.baseline_status(changed, self.baseline)
+                self.assertEqual((state, reason), ("incompatible", f"config differs: {key}"))
+
     def test_result_without_stage_two_or_probe_keys_takes_their_defaults(self):
         # Spec section 14.1: results kept before DEV-2102 ran without lattice stage 2 and the
         # first-clause probe, and with the product NLL breaker.

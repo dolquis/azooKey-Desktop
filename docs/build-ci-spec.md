@@ -241,6 +241,10 @@ clang-cl での内訳は傾向を示すものであり、MSVC での短縮幅の
 | GoogleTest | `CMakeLists.txt` の `FetchContent_Declare(googletest)` | リリースタグ |
 | SQLite | third_party/sqlite/ の版の記録（`typo-correction-learning-spec.md` §12.8） | 版と取得元 zip の SHA256 |
 | prebuilt バイナリ / GGUF モデル | 各取得経路（§3.1 の 3） | SHA256 |
+| ModernBERT-Ja-70M（利用者が取得・変換） | `scripts/modernbert-ja-70m.manifest.json`、`scripts/modernbert_model.py`、`scripts/modernbert_model.py.lock` | 上流のフル revision、入出力のサイズと SHA256、変換条件、toolchain と依存の版 |
+
+ModernBERT-Ja-70M の更新は `modernbert-ja-scoring-spec.md` §6.4 の再現性と検証の手順に従う。
+上流の revision や利用条件が変わる場合は、`THIRD_PARTY_LICENSES` と `licensing-policy.md` の配布方針も確認する。
 
 **GoogleTest も本手順の対象**である。テスト専用の依存でも、更新を思いつきで
 行えば CI が壊れた原因の切り分けが難しくなる。

@@ -28,6 +28,16 @@ azooKey-Desktop（Windows 版）へ第三者由来のデータ・コードを同
 - ビルド時のみの依存のうち、ライセンスとは別に利用条件への同意を要するものは
   「ビルドツールの利用条件」で扱う。
 
+### 取得して手元で変換するモデル
+
+利用者が上流から取得し、自分の端末で変換するモデルは、再配布する資産と区別する。
+上流の出典、固定 revision、ライセンス、著作権表記、派生元と変換手順への参照を `THIRD_PARTY_LICENSES` に記録する。
+
+`sbintuitions/modernbert-ja-70m` については、上流の MIT（Copyright (c) 2025 SB Intuitions）と、
+tokenizer と語彙が `sbintuitions/sarashina2-13b` に由来することを記す。
+重み、tokenizer、変換・量子化したモデルは同梱・配布・再ホストしない。配布を検討する場合は、
+新たな Human Gate で学習データの来歴、tokenizer の利用条件、配布時の帰属を確認し、配布の可否を判断する。
+
 ## 三層 attribution モデル
 
 第三者資産（特に派生・再ポートしたデータ）は、次の三層で出典を保持する。

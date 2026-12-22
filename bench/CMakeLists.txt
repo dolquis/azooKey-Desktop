@@ -80,6 +80,14 @@ target_compile_definitions(azookey_lattice_bench PRIVATE
 if(WIN32)
   target_link_libraries(azookey_lattice_bench PRIVATE psapi)
 endif()
+# DEV-2429: reading the typo store's caches again at its retention limits. Run by hand, not a CTest.
+add_executable(azookey_typo_store_bench typo_store_bench.cpp)
+target_link_libraries(azookey_typo_store_bench
+  PRIVATE azookey_benchmark_result azookey_host azookey_project_options azookey_project_warnings
+)
+target_compile_definitions(azookey_typo_store_bench PRIVATE
+  AZOOKEY_BENCH_CONFIG="$<IF:$<BOOL:$<CONFIG>>,$<CONFIG>,unknown>"
+)
 # M63-B section 15.2: the mixed lattice quality gate (no model).
 add_executable(azookey_mixed_english_eval mixed_english_eval.cpp)
 target_link_libraries(azookey_mixed_english_eval

@@ -1168,6 +1168,7 @@ class TextService final : public ITfTextInputProcessorEx,
     ITfContext* context = nullptr;
     std::optional<TfEditCookie> cookie = {};
     const StateAfter* previous = nullptr;
+    bool follow_focus = false;
 
     StateAfter(TextService& service, ITfContext* target = nullptr,
                std::optional<TfEditCookie> edit_cookie = {})
@@ -1180,7 +1181,10 @@ class TextService final : public ITfTextInputProcessorEx,
     }
     ~StateAfter() {
       if (!owner.state_log_) return;
-      owner.LogState(context, cookie);
+      if (follow_focus)
+        owner.LogState();
+      else
+        owner.LogState(context, cookie);
       if (owner.state_log_->edit == this) owner.state_log_->edit = previous;
     }
   };
@@ -1961,7 +1965,8 @@ class TextService final : public ITfTextInputProcessorEx,
     bool external_ai_needs_consent{false};
     std::string backend;
     bool detailed_logging_allowed{false};
-    // From the same input scope probe, for M67 only.
+    // The setting and scope result used by this decision.
+    bool auto_secure_input{true};
     InputScopeProbeStatus scope_status{InputScopeProbeStatus::NoContext};
     InputScopeField field{InputScopeField::None};
     bool show_secure_indicator{true};

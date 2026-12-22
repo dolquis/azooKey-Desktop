@@ -21445,6 +21445,34 @@ TEST(TsfTipStateLogTest, RejectedScopeReadNeverReleasesSecureMarker) {
   EXPECT_EQ(NumberField(records.front(), "seq"), 1u);
 }
 
+TEST(TsfTipStateLogTest, DisabledAutoSecureLogsAfterFailedScopeRead) {
+  for (const bool reject : {true, false}) {
+    SCOPED_TRACE(reject);
+    StateLogEnvironment env;
+    ScopedKeyPathLog log(false);
+    azookey::tsf::ScopedFocusClassificationForTest focus(azookey::tsf::InputScopeClass::Normal);
+    Microsoft::WRL::ComPtr<DocumentContext> context;
+    context.Attach(new HeapComFake<DocumentContext>);
+    DocumentPreeditHarness h(context.Get());
+    ConfigureTypoHarness(h);
+    StatePasswordField password(h.context);
+    h.context.reject_read = reject;
+    password.property.Get()->fail = !reject;
+    h.service.set_privacy_settings_for_test(
+        R"({"privacy":{"mode":"secure","autoSecureInput":false}})");
+    h.service.log_state_for_test(&h.context, {});
+    h.service.set_privacy_settings_for_test(
+        R"({"privacy":{"mode":"custom","autoSecureInput":false}})");
+    h.service.log_state_for_test(&h.context, {});
+    const auto records = log.Records("tip_state");
+    ASSERT_EQ(records.size(), 2u);
+    EXPECT_NE(records.front().find(R"("secure":true)"), std::string::npos);
+    EXPECT_EQ(NumberField(records.back(), "seq"), 2u);
+    EXPECT_NE(records.back().find(R"("input_mode":"hiragana")"), std::string::npos);
+    EXPECT_NE(records.back().find(R"("reading":"***redacted***")"), std::string::npos);
+  }
+}
+
 TEST(TsfTipStateLogTest, TerminationUsesWriteCookieForPasswordScope) {
   StateLogEnvironment env;
   ScopedKeyPathLog log(false);
@@ -21507,6 +21535,36 @@ TEST(TsfTipStateLogTest, PendingInputIsNotLoggedAgainstAnotherDocument) {
   EXPECT_EQ(log.Records("tip_state").size(), before);
   h.service.log_state_for_test(&h.context, {});
   EXPECT_EQ(log.Records("tip_state").size(), before + 1);
+}
+
+TEST(TsfTipStateLogTest, LateTerminationLogsFocusedDocumentWithItsOwnReadSession) {
+  StateLogEnvironment env;
+  ScopedKeyPathLog log(false);
+  azookey::tsf::ScopedFocusClassificationForTest focus(azookey::tsf::InputScopeClass::Normal);
+  Microsoft::WRL::ComPtr<DocumentContext> origin;
+  Microsoft::WRL::ComPtr<DocumentContext> focused;
+  origin.Attach(new HeapComFake<DocumentContext>);
+  focused.Attach(new HeapComFake<DocumentContext>);
+  DocumentPreeditHarness h(origin.Get());
+  ConfigureTypoHarness(h);
+  ASSERT_TRUE(h.Press('A'));
+  ASSERT_NE(h.service.composition_, nullptr);
+  const auto before = log.Records("tip_state").size();
+  ASSERT_GT(before, 0u);
+  StatePasswordField password(h.context);
+  h.service.set_text_edit_context_for_test(focused.Get());
+  h.service.log_state_for_test(focused.Get(), {});
+  ASSERT_EQ(log.Records("tip_state").size(), before);
+  focused->requested_flags.clear();
+  ASSERT_EQ(h.ExternallyTerminate(), S_OK);
+  // Passing the origin's write cookie would bypass the focused context's read request.
+  EXPECT_NE(std::find(focused->requested_flags.begin(), focused->requested_flags.end(),
+                      static_cast<DWORD>(TF_ES_SYNC | TF_ES_READ)),
+            focused->requested_flags.end());
+  const auto records = log.Records("tip_state");
+  ASSERT_EQ(records.size(), before + 1);
+  EXPECT_NE(records.back().find(R"("composing":false)"), std::string::npos);
+  EXPECT_EQ(NumberField(records.back(), "reading_code_points"), 0u);
 }
 
 TEST(TsfTipStateLogTest, FinalPunctuationEndsWithEmptyPreeditAndReading) {
@@ -21621,9 +21679,15 @@ TEST(TsfTipStateLogTest, BodyRequiresCurrentDocumentPermission) {
         R"({"privacy":{"mode":"custom","autoSecureInput":false,"redactLogs":false,"custom":{"aiCandidate":true,"detailedLogging":true}}})");
     if (reason != "no_property") h.context.input_scope_property = property.Get();
     if (reason == "app") h.service.set_foreground_app_for_test({});
-    if (reason == "private")
-      h.service.set_app_profiles_for_test(
+    if (reason == "private") {
+      const auto json = azookey::ipc::json::Parse(
           R"({"profilesByApp":{"notepad.exe":{"privacyMode":"private"}}})");
+      ASSERT_TRUE(json);
+      azookey::core::BracketSettings settings;
+      settings.profiles = std::make_shared<const azookey::core::AppProfileResolver>(
+          azookey::core::AppProfileResolver::FromSettings(*json));
+      h.service.set_bracket_settings_for_test(settings);
+    }
     h.service.preedit_kana_ = "かな";
     h.service.log_state_for_test(&h.context, {});
     const auto records = log.Records("tip_state");
@@ -23773,6 +23837,57 @@ TEST(TsfTipDeferredCommitTest, FirstSegmentClickCommitsWhenTheQueuedSessionRuns)
   EXPECT_EQ(h.context.document->text, L"夏季く");
   ExpectRemainingKuAwaited(h);
   ExpectFirstSegmentObserved(h, "夏季");
+}
+
+TEST(TsfTipStateLogTest, DeferredCloseNotificationBorrowsEditCookieForPasswordScope) {
+  class ClosingCompartment : public OpenCloseCompartment {
+   public:
+    STDMETHODIMP SetValue(TfClientId id, const VARIANT* value) override {
+      const HRESULT hr = OpenCloseCompartment::SetValue(id, value);
+      if (SUCCEEDED(hr) && !open && on_close) on_close();
+      return hr;
+    }
+    std::function<void()> on_close;
+  };
+
+  StateLogEnvironment env;
+  ScopedKeyPathLog log(false);
+  azookey::tsf::ScopedFocusClassificationForTest focus(azookey::tsf::InputScopeClass::Normal);
+  Microsoft::WRL::ComPtr<DocumentContext> context;
+  context.Attach(new HeapComFake<DocumentContext>);
+  Microsoft::WRL::ComPtr<ClosingCompartment> compartment;
+  compartment.Attach(new HeapComFake<ClosingCompartment>);
+  DocumentPreeditHarness h(context.Get());
+  h.service.set_keyboard_open_compartment_for_test(compartment.Get(), 7);
+  ConfigureTypoHarness(h);
+  OpenKakiku(h);
+  ShrinkToKaki(h);
+  h.context.refuse_sync_write = true;
+  h.service.click_candidate_for_test(1);
+  ASSERT_TRUE(ProbeTypoKey(h, VK_IME_OFF));
+  ASSERT_TRUE(h.Press(VK_IME_OFF));
+  ASSERT_TRUE(h.service.committing_);
+
+  // Switch scope at the synchronous notification, after the inner commit has logged.
+  // Check before SetKeyboardOpen and the outer edit session can log on return.
+  std::optional<StatePasswordField> password;
+  size_t before = 0;
+  compartment->on_close = [&] {
+    before = log.Records("tip_state").size();
+    password.emplace(h.context);
+    h.context.reject_read = true;
+    EXPECT_EQ(h.service.OnChange(GUID_COMPARTMENT_KEYBOARD_OPENCLOSE), S_OK);
+    const auto notified = log.Records("tip_state");
+    ASSERT_EQ(notified.size(), before + 1);
+    EXPECT_NE(notified.back().find(R"("secure":true)"), std::string::npos);
+  };
+  RunQueuedSessions(h);
+  compartment->on_close = {};
+  ASSERT_TRUE(password.has_value());
+  EXPECT_FALSE(h.service.keyboard_open());
+  const auto records = log.Records("tip_state");
+  ASSERT_EQ(records.size(), before + 1);
+  EXPECT_NE(records.back().find(R"("secure":true)"), std::string::npos);
 }
 
 TEST(TsfTipDeferredCommitTest, HeldImeOffKeyCommitsTheShownTextWholeAndCloses) {

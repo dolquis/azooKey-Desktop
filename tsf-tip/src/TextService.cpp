@@ -5244,6 +5244,9 @@ STDMETHODIMP TextService::OnCompositionTerminated(TfEditCookie ecWrite,
   if (state_log_) state_context = active_context_;
   StateAfter state_after{*this, state_context.Get(),
                          state_context ? std::optional<TfEditCookie>(ecWrite) : std::nullopt};
+  // A late termination can release the previous document's last pending text.
+  // Resolve focus on exit; LogState borrows ecWrite only for this same context.
+  state_after.follow_focus = true;
   if (discarding_first_key_composition_) {
     // DEV-1928: the input leaves with the TIP for the focused document.
     composition_->Release();
@@ -9840,6 +9843,7 @@ TextService::PrivacyDecision TextService::EvaluatePrivacy(ITfContext* context, b
   // Development body logging requires a scope that was actually read.
   decision.detailed_logging_allowed &= !decision.secure && app.resolved && gate.ai_allowed &&
                                        gate.scope.status == InputScopeProbeStatus::Read;
+  decision.auto_secure_input = ai_settings.auto_secure_input;
   decision.scope_status = gate.scope.status;
   decision.field = gate.scope.field;
   if (gate_out) *gate_out = std::move(gate);
@@ -10942,11 +10946,10 @@ void TextService::LogState(ITfContext* context, std::optional<TfEditCookie> cook
     RuntimeLog(level, "tip_state", {{"secure", true}, {"seq", ++log.seq}}, {true, false});
     return;
   }
-  // A rejected read cannot distinguish an ordinary field from IS_PASSWORD.
-  // Keep the secure marker and sequence intact until a reliable probe.
-  if (decision.scope_status == InputScopeProbeStatus::SessionFailed ||
-      (decision.scope_status == InputScopeProbeStatus::ReadFailed &&
-       (log.secure || local_settings_.AiSnapshot().auto_secure_input)))
+  // Only automatic secure detection needs a successful probe to rule out IS_PASSWORD.
+  if (decision.auto_secure_input &&
+      (decision.scope_status == InputScopeProbeStatus::SessionFailed ||
+       decision.scope_status == InputScopeProbeStatus::ReadFailed))
     return;
   // Never attribute an old document's pending text to a newly focused field.
   if (active_context_ && !SameComIdentity(active_context_, context) &&

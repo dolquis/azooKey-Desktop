@@ -1392,7 +1392,10 @@ TEST_F(TypoLearningStoreTest, ASaveReportsExactlyTheRowsTheLimitsTakeOut) {
       event.observed_reading = "た" + kana[random() % 7];
       event.corrected_reading = "だ" + kana[random() % 3];
       ASSERT_TRUE(store->RecordPatternEvent(event).has_value());
-      ASSERT_TRUE(store->ObserveReadingPair("た" + kana[random() % 7], "な" + kana[random() % 7],
+      // The store takes a pair of two kana only when exactly one differs.
+      const auto wrong = random() % 7;
+      const auto correct = (wrong + 1 + random() % 6) % 7;
+      ASSERT_TRUE(store->ObserveReadingPair("た" + kana[wrong], "た" + kana[correct],
                                             kNow - random() % 40));
     }
     ASSERT_TRUE(store->Save(kNow));

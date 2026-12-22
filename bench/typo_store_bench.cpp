@@ -8,6 +8,7 @@
 // directory. Prints, per store, the time of a query right after the caches were dropped and of
 // one that finds them, then the parts: reading the patterns and building their index, reading
 // the pairs and building their history, and saving the store (which holds the same lock).
+// Runs on Windows only: the stores are saved with DPAPI.
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
@@ -156,8 +157,9 @@ double TimeQuery(host::InferenceEngine& engine, const Query& query, bool hypothe
   return Ms(start, end);
 }
 
-// Each reading is queried equally often in both states, never right after itself, so what the
-// model keeps from the query before is the same for both.
+// Each reading is queried equally often in both states when iterations is a multiple of
+// kQueryCount, and never right after itself. The reading before it differs between the states,
+// which the model's prompt reuse can show; the small store's difference bounds that.
 void MeasureQueries(host::InferenceEngine& engine, learning::TypoLearningStore& store,
                     const StoreShape& shape, size_t iterations, bool hypothesis_nll) {
   std::vector<double> dropped, cached;

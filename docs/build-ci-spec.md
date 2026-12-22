@@ -337,6 +337,10 @@ GoogleTest と WIL は推論品質に影響しないため、比較は「CTest �
 依存更新は**機能変更と混ぜず、依存ごとに独立した PR** として出す。回帰したときに
 revert 対象を一意に決められるようにするためで、複数依存の更新を 1 本にまとめない。
 
+例外として、製品のバイナリへ入らない CI とパッケージ作成のツール（Pester、PSScriptAnalyzer、
+check-jsonschema、pre-commit、actionlint、yamlfmt、taplo、gitleaks、BinSkim、OpenCppCoverage、WiX）は、
+人間 lead の承認があれば 1 本の PR にまとめてよい。PR 本文にはツールごとの更新前後の版と確認結果を分けて書く。
+
 **1 つ以上の依存を更新する回は、pin 値・上流日付・モデル互換性の記録先を
 その更新 PR の本文**とする。専用の台帳ファイルは作らない（pin 値そのものは
 上表の所在が正典であり、台帳は必ず実体から乖離するため）。PR 本文には

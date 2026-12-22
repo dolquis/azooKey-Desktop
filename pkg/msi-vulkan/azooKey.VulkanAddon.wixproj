@@ -1,4 +1,4 @@
-<Project Sdk="WixToolset.Sdk/7.0.0">
+<Project Sdk="WixToolset.Sdk/7.0.1">
   <PropertyGroup>
     <!--
       WiX 7 fails with WIX7015 until the OSMF EULA is accepted. The terms and the

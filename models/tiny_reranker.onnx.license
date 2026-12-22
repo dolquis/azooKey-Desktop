@@ -1,0 +1,5 @@
+tiny_reranker.onnx
+由来: reranker/training/ の手順で公開コーパス（Tatoeba の日本語文、青空文庫の著作権が切れた作品）から学習した重み。
+ライセンス: 学習に使った Tatoeba の文は CC BY 2.0 FR で、帰属表示が要る。
+詳細: ルートの THIRD_PARTY_LICENSES「Tiny Neural Reranker の学習データ」節、
+tiny_reranker.receipt.json、tiny_reranker.tatoeba-contributors.tsv。

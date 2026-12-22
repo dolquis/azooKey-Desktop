@@ -1,16 +1,26 @@
-"""Pinned corpus inputs and Aozora reading extraction."""
+"""Pinned corpus inputs and query extraction from Aozora Bunko and Tatoeba.
+
+A query is one to three consecutive phrases (a content word with the particles and
+auxiliaries after it) of the source text: the user types its reading and chooses
+its surface. Readings come from Sudachi, overridden by Aozora ruby.
+"""
 
 from __future__ import annotations
 
+import bz2
+from collections import Counter
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+import csv
+from dataclasses import asdict, dataclass
 import hashlib
 from http.client import HTTPMessage
+import io
 import json
 from pathlib import Path, PurePosixPath
 import re
 import shutil
 import tempfile
+import time
 from typing import IO, BinaryIO, Protocol, cast
 import urllib.error
 import urllib.parse
@@ -20,6 +30,15 @@ import zipfile
 
 class TrainingError(ValueError):
     """Invalid training input or failed verification."""
+
+
+TATOEBA_LICENSE = "CC-BY-2.0-FR"
+AOZORA_HOST = "https://www.aozora.gr.jp/"
+AOZORA_WORKS = 300
+AOZORA_QUERIES_PER_WORK = 75
+TATOEBA_SENTENCES = 20000
+MAX_READING_LENGTH = 30
+MAX_LINE_BYTES = 40000  # SudachiPy rejects longer inputs.
 
 
 def sha256_file(path: Path) -> str:
@@ -42,7 +61,8 @@ class Asset:
     member: str
 
     def cache_path(self, cache: Path) -> Path:
-        return cache / f"asset-{self.id}.zip"
+        suffix = PurePosixPath(urllib.parse.urlsplit(self.url).path).suffix
+        return cache / f"asset-{self.id}{suffix}"
 
 
 def load_manifest(path: Path) -> tuple[list[Asset], Asset]:
@@ -77,7 +97,7 @@ def load_manifest(path: Path) -> tuple[list[Asset], Asset]:
             raise TrainingError("source asset license is outside the allowlist")
         return Asset(**row)
 
-    works = [parse(row, {"PD"}) for row in corpora]
+    works = [parse(row, {"PD", TATOEBA_LICENSE}) for row in corpora]
     dictionary = parse(manifest.get("reading_dictionary"), {"Apache-2.0"}, pending_hash=True)
     if len({asset.id for asset in [*works, dictionary]}) != len(works) + 1:
         raise TrainingError("duplicate source asset id")
@@ -115,7 +135,7 @@ def fetch_asset(
         return verify_cached(asset, cache)
     cache.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=cache) as scratch:
-        staged = Path(scratch) / "source.zip"
+        staged = Path(scratch) / "source"
         with opener(asset.url) as stream, staged.open("wb") as output:
             shutil.copyfileobj(stream, output)
         if sha256_file(staged) != asset.sha256:
@@ -124,15 +144,87 @@ def fetch_asset(
     return path
 
 
+def _work_rank(row: dict[str, str]) -> str:
+    return hashlib.sha256(f"aozora:{row['作品ID']}".encode()).hexdigest()
+
+
+def select_works(list_zip: Path, count: int = AOZORA_WORKS) -> list[dict[str, str]]:
+    """Pick public-domain works from the Aozora person-and-work list, one per author.
+
+    Eligible: every person of the work has no copyright on either flag, modern kana
+    usage, and a ruby text archive on the Aozora site. Order is a hash of the work id.
+    """
+    with zipfile.ZipFile(list_zip) as archive:
+        name = next(name for name in archive.namelist() if name.endswith(".csv"))
+        rows = list(csv.DictReader(io.StringIO(archive.read(name).decode("utf-8-sig"))))
+    works: dict[str, list[dict[str, str]]] = {}
+    for row in rows:
+        works.setdefault(row["作品ID"], []).append(row)
+    eligible = [
+        people for people in works.values()
+        if all(
+            row["作品著作権フラグ"] == "なし" and row["人物著作権フラグ"] == "なし"
+            and row["文字遣い種別"] == "新字新仮名" for row in people
+        )
+        and people[0]["テキストファイルURL"].startswith(AOZORA_HOST)
+        and "_ruby_" in people[0]["テキストファイルURL"]
+        and people[0]["テキストファイルURL"].endswith(".zip")
+    ]
+    selected: list[dict[str, str]] = []
+    authors: set[str] = set()
+    for people in sorted(eligible, key=lambda people: _work_rank(people[0])):
+        author = next((row for row in people if row["役割フラグ"] == "著者"), people[0])
+        if author["人物ID"] in authors:
+            continue
+        authors.add(author["人物ID"])
+        credits = "、".join(f"{row['役割フラグ']} {row['姓']}{row['名']}" for row in people)
+        first = people[0]
+        selected.append({
+            "id": f"aozora-{first['作品ID']}", "url": first["テキストファイルURL"],
+            "notice": (
+                f"青空文庫「{first['作品名']}」{credits}。底本: {first['底本名1']}。"
+                f"入力: {first['入力者']}、校正: {first['校正者']}。"
+            ),
+        })
+        if len(selected) == count:
+            break
+    return selected
+
+
+def pin_works(
+    selected: list[dict[str, str]], cache: Path, revision: str,
+    *, opener: Callable[[str], BinaryIO] | None = None, delay: float = 1.0,
+) -> list[dict[str, str | None]]:
+    """Download the selected archives once and return their manifest rows."""
+    cache.mkdir(parents=True, exist_ok=True)
+    rows = []
+    for work in selected:
+        asset = Asset(work["id"], work["url"], revision, None, "PD", work["notice"], "pending")
+        path = asset.cache_path(cache)
+        if not path.is_file():
+            with (opener or _open_url)(asset.url) as stream:
+                data = stream.read()
+            path.write_bytes(data)
+            time.sleep(delay)
+        with zipfile.ZipFile(path) as archive:
+            members = [name for name in archive.namelist() if name.lower().endswith(".txt")]
+        if len(members) != 1:
+            raise TrainingError(f"expected one text in the archive: {asset.id}")
+        rows.append({**asdict(asset), "sha256": sha256_file(path), "member": members[0]})
+    return rows
+
+
 @dataclass(frozen=True)
 class ReadingUnit:
     surface: str
     reading: str
+    pos: tuple[str, str] = ("", "")
 
 
 class _Morpheme(Protocol):
     def surface(self) -> str: ...
     def reading_form(self) -> str: ...
+    def part_of_speech(self) -> tuple[str, ...]: ...
 
 
 def sudachi_reader(dictionary: Asset, cache: Path) -> Callable[[str], list[ReadingUnit]]:
@@ -164,34 +256,194 @@ def sudachi_reader(dictionary: Asset, cache: Path) -> Callable[[str], list[Readi
 
     def read(text: str) -> list[ReadingUnit]:
         tokens: list[_Morpheme] = tokenizer.tokenize(text)
-        return [ReadingUnit(token.surface(), token.reading_form()) for token in tokens]
+        units = []
+        for token in tokens:
+            pos = token.part_of_speech()
+            units.append(ReadingUnit(token.surface(), token.reading_form(), (pos[0], pos[1])))
+        return units
 
     return read
 
 
 _ANNOTATION = re.compile(r"［＃[^］]*］")
 _RUBY = re.compile(r"｜([^｜《》\n]+)《([^《》\n]+)》|([一-龯㐀-䶿々〆〇ヶ仝]+)《([^《》\n]+)》")
+_KANA = re.compile(r"[ぁ-ゖァ-ヶー]")
+_ALNUM = re.compile(r"[0-9A-Za-z０-９Ａ-Ｚａ-ｚ]")
+_BREAK_POS = {"補助記号", "空白", "記号"}
+_DEPENDENT_POS = {"助詞", "助動詞", "接尾辞"}
 
 
 def to_hiragana(text: str) -> str:
     return "".join(chr(ord(char) - 0x60) if "ァ" <= char <= "ヶ" else char for char in text)
 
 
-def aozora_units(line: str, read: Callable[[str], list[ReadingUnit]]) -> Iterator[ReadingUnit]:
-    if "※［＃" in line:
-        return
+@dataclass(frozen=True)
+class Ruby:
+    start: int
+    end: int
+    reading: str
+
+
+def aozora_line(line: str) -> tuple[str, list[Ruby]] | None:
+    """Strip annotations and ruby, keeping the ruby spans over the plain text.
+
+    None for lines that lose text: gaiji notes, vertical repeat marks, unbalanced ruby.
+    """
+    if "※［＃" in line or "／＼" in line or "／″＼" in line or len(line.encode()) > MAX_LINE_BYTES:
+        return None
     line = _ANNOTATION.sub("", line)
-    matches = list(_RUBY.finditer(line))
     if any(marker in _RUBY.sub("", line) for marker in "｜《》"):
-        return
+        return None
+    plain = ""
+    rubies = []
     offset = 0
-    for match in matches:
-        if match.start() > offset:
-            yield from read(line[offset:match.start()])
-        yield ReadingUnit(match[1] or match[3], match[2] or match[4])
+    for match in _RUBY.finditer(line):
+        plain += line[offset:match.start()]
+        base = match[1] or match[3]
+        rubies.append(Ruby(len(plain), len(plain) + len(base), match[2] or match[4]))
+        plain += base
         offset = match.end()
-    if offset < len(line):
-        yield from read(line[offset:])
+    return plain + line[offset:], rubies
+
+
+@dataclass(frozen=True)
+class Phrase:
+    start: int
+    surface: str
+    reading: str | None  # None: not usable as a query.
+
+
+def _group_reading(plain: str, start: int, end: int, rubies: list[Ruby]) -> str | None:
+    """Ruby readings where they cover the text, and the kana between them as written."""
+    by_start = {ruby.start: ruby for ruby in rubies}
+    reading = ""
+    position = start
+    while position < end:
+        ruby = by_start.get(position)
+        if ruby is not None:
+            reading += ruby.reading
+            position = ruby.end
+        elif _KANA.fullmatch(plain[position]):
+            reading += plain[position]
+            position += 1
+        else:
+            return None
+    return reading
+
+
+def _units(
+    plain: str, rubies: list[Ruby], read: Callable[[str], list[ReadingUnit]],
+) -> Iterator[tuple[int, int, str | None, list[ReadingUnit]]]:
+    """Morphemes, merged where one ruby span crosses their boundary."""
+    offset = 0
+    group: list[ReadingUnit] = []
+    group_start = 0
+    for unit in read(plain):
+        if not group:
+            group_start = offset
+        group.append(unit)
+        offset += len(unit.surface)
+        if any(ruby.start < offset < ruby.end for ruby in rubies):
+            continue
+        inside = [ruby for ruby in rubies if group_start <= ruby.start and ruby.end <= offset]
+        if inside:
+            reading = _group_reading(plain, group_start, offset, inside)
+        else:
+            # Out-of-vocabulary words have no reading; only kana reads as written.
+            readings = [
+                part.reading or (part.surface if all(map(_KANA.fullmatch, part.surface)) else "")
+                for part in group
+            ]
+            reading = "".join(readings) if all(readings) else None
+        yield group_start, offset, reading, group
+        group = []
+    if group:
+        yield group_start, offset, None, group
+
+
+def _continues(previous: ReadingUnit, unit: ReadingUnit) -> bool:
+    pos, sub = unit.pos
+    before, before_sub = previous.pos
+    if before == "接頭辞" or pos in _DEPENDENT_POS:
+        return True
+    if sub == "非自立可能":
+        return (
+            before in {"動詞", "形容詞", "助動詞"} or before_sub == "接続助詞"
+            or (before == "名詞" and pos == "動詞" and unit.surface[:1] in ("し", "す", "さ", "せ"))
+        )
+    return pos == "名詞" and before == "名詞"
+
+
+def phrase_runs(
+    plain: str, rubies: list[Ruby], read: Callable[[str], list[ReadingUnit]], counts: Counter[str],
+) -> Iterator[list[Phrase]]:
+    """Phrases of a line, in runs that punctuation and spaces separate."""
+    run: list[list[tuple[int, int, str | None, list[ReadingUnit]]]] = []
+
+    def finish() -> Iterator[list[Phrase]]:
+        phrases = []
+        for members in run:
+            surface = plain[members[0][0]:members[-1][1]]
+            readings = [member[2] for member in members]
+            reading = (
+                None if any(value is None for value in readings)
+                else to_hiragana("".join(value for value in readings if value is not None))
+            )
+            if members[0][3][0].pos[0] in _DEPENDENT_POS:
+                reason = "fragment"
+            elif _ALNUM.search(surface):
+                reason = "alphanumeric"
+            elif reading is None:
+                reason = "ruby_unresolved"
+            elif not re.fullmatch(r"[ぁ-ゖー]+", reading):
+                reason = "non_kana_reading"
+            elif len(reading) > MAX_READING_LENGTH:
+                reason = "too_long"
+            else:
+                reason = ""
+            counts[f"phrase_{reason or 'usable'}"] += 1
+            phrases.append(Phrase(members[0][0], surface, None if reason else reading))
+        run.clear()
+        if phrases:
+            yield phrases
+
+    for member in _units(plain, rubies, read):
+        first = member[3][0]
+        if first.pos[0] in _BREAK_POS or not first.surface.strip():
+            yield from finish()
+        elif run and _continues(run[-1][-1][3][-1], first):
+            run[-1].append(member)
+        else:
+            run.append([member])
+    yield from finish()
+
+
+def _rank(identifier: str) -> str:
+    return hashlib.sha256(identifier.encode()).hexdigest()
+
+
+def line_queries(
+    prefix: str, work: str, context: str, plain: str, rubies: list[Ruby],
+    read: Callable[[str], list[ReadingUnit]], counts: Counter[str],
+) -> Iterator[dict[str, str]]:
+    """One query per usable phrase start, spanning one (60%), two (30%) or three phrases."""
+    for run in phrase_runs(plain, rubies, read, counts):
+        for index, first in enumerate(run):
+            if first.reading is None:
+                continue
+            query_id = f"{prefix}:{first.start}"
+            draw = int(_rank(query_id)[:8], 16) % 10
+            surface, reading = first.surface, first.reading
+            for phrase in run[index + 1:index + 1 + (draw >= 6) + (draw >= 9)]:
+                if phrase.reading is None or len(reading + phrase.reading) > MAX_READING_LENGTH:
+                    break
+                surface += phrase.surface
+                reading += phrase.reading
+            yield {
+                "id": query_id, "work": work,
+                "left_context": (context + plain[:first.start])[-200:],
+                "input": reading, "chosen": surface,
+            }
 
 
 def _body(text: str) -> list[str]:
@@ -206,25 +458,60 @@ def _body(text: str) -> list[str]:
 
 
 def read_work(
-    asset: Asset, cache: Path, read: Callable[[str], list[ReadingUnit]],
+    asset: Asset, cache: Path, read: Callable[[str], list[ReadingUnit]], counts: Counter[str],
 ) -> Iterator[dict[str, str]]:
+    """A fixed sample of the queries of one Aozora work, in text order."""
     with zipfile.ZipFile(verify_cached(asset, cache)) as archive:
         text = archive.read(asset.member).decode("cp932").replace("\r\n", "\n")
+    queries: list[dict[str, str]] = []
     context = ""
     for line_no, line in enumerate(_body(text), 1):
         if not line.strip():
             context = ""
             continue
-        units = list(aozora_units(line, read))
-        if not units:
+        parsed = aozora_line(line)
+        if parsed is None:
+            counts["lines_dropped"] += 1
             context = ""
             continue
-        for index, unit in enumerate(units, 1):
-            reading = to_hiragana(unit.reading)
-            if re.fullmatch(r"[ぁ-ゖー]+", reading) and unit.surface.strip():
-                yield {
-                    "id": f"{asset.id}:{line_no}:{index}", "work": asset.id,
-                    "left_context": context[-200:], "input": reading, "chosen": unit.surface,
-                }
-            context = (context + unit.surface)[-200:]
-        context = (context + "\n")[-200:]
+        plain, rubies = parsed
+        queries.extend(line_queries(
+            f"{asset.id}:{line_no}", asset.id, context, plain, rubies, read, counts,
+        ))
+        context = (context + plain + "\n")[-200:]
+    chosen = {query["id"] for query in sorted(queries, key=lambda q: _rank(q["id"]))[:AOZORA_QUERIES_PER_WORK]}
+    yield from (query for query in queries if query["id"] in chosen)
+
+
+def read_tatoeba(
+    asset: Asset, cache: Path, read: Callable[[str], list[ReadingUnit]], counts: Counter[str],
+    contributors: dict[str, str],
+) -> Iterator[dict[str, str]]:
+    """One query from each of a fixed sample of owned sentences.
+
+    Records the contributor of every sentence a query comes from: CC BY needs the
+    author, so ownerless sentences are left out.
+    """
+    with bz2.open(verify_cached(asset, cache), "rt", encoding="utf-8") as stream:
+        rows = [line.rstrip("\n").split("\t") for line in stream]
+    owned = []
+    for row in rows:
+        if len(row) != 6 or row[1] != "jpn":
+            raise TrainingError("unexpected Tatoeba export row")
+        if row[3] in ("", "\\N"):
+            counts["sentences_without_owner"] += 1
+        else:
+            owned.append((row[0], row[2], row[3]))
+    used = 0
+    for sentence_id, sentence, owner in sorted(owned, key=lambda row: _rank(f"{asset.id}:{row[0]}")):
+        if used == TATOEBA_SENTENCES:
+            return
+        queries = list(line_queries(
+            f"{asset.id}:{sentence_id}", f"tatoeba-{sentence_id}", "", sentence, [], read, counts,
+        ))
+        if not queries:
+            counts["sentences_without_query"] += 1
+            continue
+        used += 1
+        contributors[sentence_id] = owner
+        yield min(queries, key=lambda q: _rank(q["id"]))

@@ -683,6 +683,7 @@ SPDX-License-Identifier: BSD-2-Clause
 
 `models/tiny_reranker.onnx` の重みは次のコーパスから学習した。コーパスの原文は同梱しない。
 このモデルは MSI に含めていない。
+重み自体はルート `LICENSE` と同じ MIT で配布し、学習元の帰属を添える（以下の License の項は学習データのもの）。
 コーパスの取得元の版と SHA-256 の全件は `reranker/training/sources.json` と
 `models/tiny_reranker.receipt.json` にある。
 

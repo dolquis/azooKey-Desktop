@@ -442,10 +442,11 @@ azookey_bench.exe --eval bench/data/kana_kanji_eval.jsonl \
 | `--typo-min-count <N>` / `--typo-min-confidence-ranking <X>` / `--typo-min-confidence-top <X>` | 計測のために `docs/typo-correction-learning-spec.md` §12.11 の閾値を上書きする。`0 < ranking < top <= 1` を求める。`config.typo_guards` に記録（§14.1 互換キー） |
 | `--typo-hyp-nll off\|typed\|hypothesis` | 打ち間違えの仮説の語を Zenzai の NLL で並べ替える（`docs/neural-reranker-nll-spec.md` §B13）。`typed` は打った読みのプロンプト、`hypothesis` は仮説ごとの読みのプロンプトで採点する。CLI の既定は `off` で、`typo_score` の順のまま置く。並べ替えには `--eval`、`--model`、`--typo-mode rank` か `aggressive` が要る。この構成で手動計測する場合は製品の Host の `QueryCandidates` に合わせて `--typo-hyp-nll typed` を指定し、N と予算は既定の 3 と 30 ms を使う。`config.typo_hyp_nll` は `typed;n=3;budget=30` となり、`off` の結果とは baseline 比較しない（§14.1）。結果に診断（下記）を足す |
 | `--typo-hyp-nll-top-n <N>` / `--typo-hyp-nll-budget-ms <MS>` | 並べ替える語の数（1〜16、既定 3）と予算（5〜60 ms、既定 30）。`--typo-hyp-nll` が要る |
-| `--tiny-reranker on\|off` | Host の Tiny Reranker を ON か OFF にして評価する（M56 の計測、DEV-2155）。指定すると、エンジンの `tiny_rerank` ログを一時ディレクトリに取り、計測の前に warm-up の要求を 200 ms 間隔で送る。warm-up と計測の後に、要求数、並べ替えた件数、ログの無い件数（候補が無いなどで飛ばした要求）、並べ替えなかった理由ごとの件数、最初の 10 件の結果を 1 行ずつ標準出力に出す。warm-up は時間にも件数にも入らない。`config.tiny_reranker` と `config.tiny_reranker_model_sha256` に記録し（§14.1 互換キー）、結果に件数の節を足す（§8）。省略時は Tiny Reranker もログも使わず、出力は変わらない。`--eval` が要り、`--trace` と `--first-clause-probe` とは併用できない |
-| `--tiny-reranker-model <onnx>` | Tiny Reranker のモデルのファイル。`on` で必須。ONNX Runtime を含むビルド（Windows の `AZOOKEY_FETCH_ONNXRUNTIME=ON`）が要り、モデルを読めなければ exit 2 で止める |
-| `--tiny-reranker-warmup <N>` | warm-up の要求数（既定 3）。`on` で 1 以上のときは、最後の warm-up が並べ替えられなければ exit 2 で止める。timeout と失敗の上限は製品の既定（15 ms、3 回）のままで、失敗が 3 回続くと実行の終わりまで並べ替えが止まる |
+| `--tiny-reranker on\|off` | Host の Tiny Reranker を ON か OFF にして評価する（M56 の計測、DEV-2155）。指定すると、エンジンの `tiny_rerank` ログを一時ディレクトリに取り、計測の前に warm-up の要求を 200 ms 間隔で送る。warm-up と計測の後に、要求数、並べ替えた件数、ログの無い件数（候補が無いなどで飛ばした要求と、ログを書けなかった要求）、並べ替えなかった理由ごとの件数、最初の 10 件の結果を 1 行ずつ標準出力に出す。warm-up は時間にも件数にも入らない。`config.tiny_reranker` と `config.tiny_reranker_model_sha256` に記録し（§14.1 互換キー）、結果に件数の節を足す（§8）。省略時は Tiny Reranker もログも使わず、出力は変わらない。`--eval` が要り、`--trace` と `--first-clause-probe` とは併用できない |
+| `--tiny-reranker-model <onnx>` | Tiny Reranker のモデルのファイル。`on` で必須で、`on` の外では指定できない。ONNX Runtime を含むビルド（Windows の `AZOOKEY_FETCH_ONNXRUNTIME=ON`）が要り、モデルを読めなければ exit 2 で止める |
+| `--tiny-reranker-warmup <N>` | warm-up の要求数（既定 3）。`on` で 1 以上のときは、すべての warm-up が `tiny_rerank` のログを残し、最後の warm-up が並べ替えられなければ exit 2 で止める。timeout と失敗の上限は製品の既定（15 ms、3 回）のままで、失敗が 3 回続くと実行の終わりまで並べ替えが止まる。warm-up の後で止まっても終了コードは 0 なので、`on` の結果は `tiny_reranker` の `applied`、`not_applied`、`unlogged` を確かめてから使う |
 
+M56 の受け入れ条件（roadmap の M56 節）の合否は Zenzai の実モデルありの構成で決め、「+3%」は top-1 の絶対値で +3.0 ポイントと読む。
 Tiny Reranker の ON / OFF を比べた計測は [decisions/2026-12-23-tiny-reranker-m52.md](decisions/2026-12-23-tiny-reranker-m52.md) に記録する。
 
 **typo 評価のモード指定（マイルストーン別運用）**: §6.2 の typo 補正指標は

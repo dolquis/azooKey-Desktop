@@ -37,13 +37,18 @@ std::string Bytes(int field, const std::string& value) {
   return Varint((static_cast<uint64_t>(field) << 3) | 2) + Varint(value.size()) + value;
 }
 
-// ValueInfoProto of a float tensor.
-std::string Tensor(const std::string& name, std::initializer_list<int64_t> shape) {
+// TensorProto.DataType
+constexpr int kFloat = 1;
+constexpr int kDouble = 11;
+
+// ValueInfoProto of a tensor.
+std::string Tensor(const std::string& name, std::initializer_list<int64_t> shape,
+                   int type = kFloat) {
   std::string dimensions;
   for (const int64_t size : shape) {
     dimensions += Bytes(1, size == kDynamic ? Bytes(2, "batch") : Int(1, size));
   }
-  return Bytes(1, name) + Bytes(2, Bytes(1, Int(1, 1) + Bytes(2, dimensions)));
+  return Bytes(1, name) + Bytes(2, Bytes(1, Int(1, type) + Bytes(2, dimensions)));
 }
 
 // TensorProto of float data.
@@ -54,8 +59,18 @@ std::string Weights(const std::string& name, int64_t rows, int64_t columns,
   return Int(1, rows) + Int(1, columns) + Int(2, 1) + Bytes(8, name) + Bytes(9, raw);
 }
 
+std::string Node(const std::string& type, std::initializer_list<std::string> inputs,
+                 const std::string& output) {
+  std::string node;
+  for (const auto& input : inputs) node += Bytes(1, input);
+  return node + Bytes(2, output) + Bytes(4, type);
+}
+// An integer AttributeProto to append to a node.
+std::string Attribute(const std::string& name, int value) {
+  return Bytes(5, Bytes(1, name) + Int(3, static_cast<uint64_t>(value)) + Int(20, 2));
+}
 std::string MatMul(const std::string& left, const std::string& right, const std::string& output) {
-  return Bytes(1, left) + Bytes(1, right) + Bytes(2, output) + Bytes(4, "MatMul");
+  return Node("MatMul", {left, right}, output);
 }
 
 struct Graph {
@@ -179,8 +194,38 @@ TEST_F(OnnxTinyRerankerTest, RejectsAModelThatIsNotTheV1Graph) {
     graph.output = Tensor("rerank_score", {kDynamic, 2});
     graph.weights = {Weights("w", 12, 2, std::vector<float>(24, 1.0f))};
   });
+  rejects("input type", [](Graph& graph) {
+    graph.input = Tensor("features_v1", {kDynamic, 12}, kDouble);
+    graph.nodes = {Node("Cast", {"features_v1"}, "x") + Attribute("to", kFloat),
+                   MatMul("x", "w", "rerank_score")};
+  });
+  rejects("output type", [](Graph& graph) {
+    graph.output = Tensor("rerank_score", {kDynamic, 1}, kDouble);
+    graph.nodes = {MatMul("features_v1", "w", "x"),
+                   Node("Cast", {"x"}, "rerank_score") + Attribute("to", kDouble)};
+  });
+  // Its first two dimensions match, so only the rank tells it apart.
+  rejects("rank", [](Graph& graph) {
+    graph.input = Tensor("features_v1", {kDynamic, 12, 1});
+    graph.nodes = {Node("Flatten", {"features_v1"}, "x"), MatMul("x", "w", "rerank_score")};
+  });
   rejects("LightGBM baseline", [](Graph& graph) { graph.version = "v0"; });
   rejects("no version", [](Graph& graph) { graph.version.clear(); });
+}
+
+TEST_F(OnnxTinyRerankerTest, RejectsScoresThatDoNotMatchTheRows) {
+  Graph graph;
+  // Doubles the rows. The declared schema cannot show it, because the batch size is dynamic.
+  graph.nodes = {Node("Concat", {"features_v1", "features_v1"}, "x") + Attribute("axis", 0),
+                 MatMul("x", "w", "rerank_score")};
+  const auto runtime = LoadOnnxTinyReranker(dll_, Write(graph.Model()));
+  const std::atomic<bool> stop{false};
+  try {
+    (void)runtime->Infer(std::vector<Row>(2), stop);
+    FAIL() << "four scores for two rows were accepted";
+  } catch (const TinyRerankerError& error) {
+    EXPECT_STREQ(error.code(), "infer_error");
+  }
 }
 
 TEST_F(OnnxTinyRerankerTest, NamesTheReasonThatNothingCanBeLoaded) {
@@ -197,19 +242,15 @@ TEST_F(OnnxTinyRerankerTest, NamesTheReasonThatNothingCanBeLoaded) {
   EXPECT_EQ(LoadError(dll_, Write("not a model")), "session_failed");
 }
 
-TEST_F(OnnxTinyRerankerTest, RunsBehindTheWatchdogAndReportsWhyTheDefaultLoadFailed) {
+TEST_F(OnnxTinyRerankerTest, RunsBehindTheWatchdogWithTheDllBesideTheExecutable) {
   TinyRerankerRuntime owner;
   TinyRerankerConfig config;
   config.enabled = true;
   config.model_path = core::PathToUtf8(Write(Graph{}.Model()));
   owner.SetConfig(config);
-  // No onnxruntime.dll sits beside this test executable.
-  EXPECT_FALSE(owner.WaitForLoad(10s));
-  EXPECT_STREQ(owner.load_error(), "dll_not_found");
-
-  owner.SetFactoryForTests(
-      [dll = dll_](const auto& model) { return LoadOnnxTinyReranker(dll, model); }, 2s);
-  ASSERT_TRUE(owner.WaitForLoad(10s));
+  // The production factory, with a watchdog that a slow machine does not trip.
+  owner.SetFactoryForTests(OnnxTinyRerankerFactory(), 2s);
+  ASSERT_TRUE(owner.WaitForLoad(10s)) << owner.load_error();
   std::vector<core::Candidate> candidates{{"先", "", 1.0}, {"後", "", 0.9}};
   const std::array user{UserSignals{0.0, 0.0}, UserSignals{1.0, 0.0}};
   const auto batch = PrepareTinyRerankerBatch(candidates, user);

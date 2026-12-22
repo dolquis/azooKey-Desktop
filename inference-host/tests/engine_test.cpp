@@ -2976,6 +2976,42 @@ TEST(InferenceEngineTest, TinyRerankerReceivesLearnedUserSignalsOnEveryRoute) {
   }
 }
 
+TEST(InferenceEngineTest, TinyRerankerLoadFailureLogsItsCauseWithoutThePath) {
+  using namespace std::chrono_literals;
+  ScopedTempDirectory temp;
+  const auto model = azookey::core::Utf8Path(temp.File("tiny.onnx"));
+  std::ofstream(model).put('x');
+  const auto log_path = temp.File("host.jsonl");
+  azookey::logging::RuntimeLoggerOptions log_options;
+  log_options.enabled = true;
+  log_options.component = "host";
+  log_options.output_path = log_path;
+  azookey::logging::RuntimeLogger logger(log_options);
+  azookey::host::EngineConfig cfg;
+  cfg.tiny_reranker.enabled = true;
+  cfg.tiny_reranker.model_path = azookey::core::PathToUtf8(model);
+  azookey::host::InferenceEngine engine(std::make_unique<azookey::core::SimpleConverter>(), nullptr,
+                                        cfg, &logger);
+  engine.SetTinyRerankerRuntimeFactoryForTests(
+      [](const auto&) -> std::shared_ptr<azookey::reranker::ITinyRerankerRuntime> {
+        throw azookey::reranker::TinyRerankerError("dll_not_found");
+      });
+  EXPECT_FALSE(engine.WaitForTinyRerankerLoad(10s));
+  EXPECT_FALSE(engine.QueryCandidates("にほん", "", kNowBase).empty());
+
+  std::ifstream stream(log_path);
+  int samples = 0;
+  for (std::string line; std::getline(stream, line);) {
+    if (line.find("\"tiny_rerank\"") == std::string::npos) continue;
+    ++samples;
+    EXPECT_NE(line.find("\"tiny_used\":false"), std::string::npos) << line;
+    EXPECT_NE(line.find("\"reason\":\"load_failed\""), std::string::npos) << line;
+    EXPECT_NE(line.find("\"load_error\":\"dll_not_found\""), std::string::npos) << line;
+    EXPECT_EQ(line.find("tiny.onnx"), std::string::npos) << line;
+  }
+  EXPECT_EQ(samples, 1);
+}
+
 TEST(InferenceEngineTest, TinyRerankerPredictionFailuresCountOnceAndKeepBothBatchesUnchanged) {
   using azookey::core::Candidate;
   using azookey::reranker::test::MockTinyRerankerRuntime;

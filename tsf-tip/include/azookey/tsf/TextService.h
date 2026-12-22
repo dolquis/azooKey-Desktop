@@ -10,6 +10,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
 #include <memory>
 #include <mutex>
@@ -747,6 +748,12 @@ class TextService final : public ITfTextInputProcessorEx,
   }
   // As Activate leaves it for TF_TMF_UIELEMENTENABLEDONLY (Edge and other
   // UI-less hosts), without a thread manager.
+  void log_state_for_test(ITfContext* context, std::chrono::steady_clock::time_point now,
+                          std::string trace = {}) {
+    active_key_trace_id_ = std::move(trace);
+    LogState(context, {}, now);
+    active_key_trace_id_.clear();
+  }
   void set_ui_less_mode_for_test(bool ui_less) {
     ui_less_mode_ = ui_less;
     candidate_ui_.SetUiLessMode(ui_less);
@@ -1140,6 +1147,28 @@ class TextService final : public ITfTextInputProcessorEx,
   // AZOOKEY_LOG_KEYS=1 at construction: key_path records trace how each key
   // reached the composition (DEV-1637). They never carry the key or text.
   bool key_path_logging_{false};
+  struct StateLog {
+    using Clock = std::chrono::steady_clock;
+    uint64_t seq = 0;
+    uint64_t dropped = 0;
+    bool secure = false;
+    bool busy = false;
+    std::string previous;
+    std::string_view ui_trace;
+    std::deque<Clock::time_point> writes;
+    bool Admit(std::string payload, Clock::time_point now);
+  };
+  std::unique_ptr<StateLog> state_log_;
+  void LogState(ITfContext* context = nullptr, std::optional<TfEditCookie> cookie = {},
+                std::optional<StateLog::Clock::time_point> now = {}) noexcept;
+  struct StateAfter {
+    TextService& owner;
+    ITfContext* context = nullptr;
+    std::optional<TfEditCookie> cookie = {};
+    ~StateAfter() {
+      if (owner.state_log_) owner.LogState(context, cookie);
+    }
+  };
   // Document and reasons (bits) already reported for keys that are not
   // traced one by one: typed while the IME is off, or into a secure field.
   std::optional<const void*> key_path_quiet_document_;

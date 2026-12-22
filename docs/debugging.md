@@ -239,7 +239,7 @@ TIP は環境変数を TIP の生成時に読むので、設定より前から�
 `tasklist` で確かめてから、設定の後に開いたシェルかエクスプローラーから起動する。最初の打鍵で
 `event=key_path` が出なければ、その打鍵を処理したプロセスは `AZOOKEY_LOG_KEYS` を見ていない。
 `AZOOKEY_LOG=1` だけで、TIP は生成時に `event=tip_created` を書く。`process_id`、`thread_id`、
-`key_path_logging`（`key_path` 系を書くか）を持つので、どのプロセスが記録を出さないかをここで確かめる。
+`key_path_logging`（`key_path` 系を書くか）、`state_logging`（`tip_state` を書くか）を持つので、どのプロセスが記録を出さないかをここで確かめる。
 
 - `event=key_path`: `OnTestKeyDown`（`sink=test`）と `OnKeyDown`（`sink=key`）が返した答え。
   `key_class`（`char` / `control`）、`eaten`、`reason`（`input` / `keyboard_disabled` /
@@ -306,6 +306,21 @@ TIP は環境変数を TIP の生成時に読むので、設定より前から�
 `key_path_hold`・`key_path_commit`・`key_path_terminated_commit`・`key_path_external_edit`・
 `key_path_commit_undo` も出さない。キーごとの経路を採るときは、対象アプリを secure の設定から外して再現する。
 収集後は `AZOOKEY_LOG_KEYS` も削除する。
+
+### 入力の状態を収集する
+
+1. PowerShell で `$env:AZOOKEY_LOG = '1'` と `$env:AZOOKEY_LOG_STATE = '1'` を設定する。
+2. 対象アプリを終了し、同じ PowerShell から起動し直す。TIP のログで対象プロセスの
+   `tip_created` に `state_logging=true` があることを確認する。
+3. 入力や候補の選択を再現し、`event=tip_state` を読む。収集後は両変数を元に戻し、アプリを起動し直す。
+
+`seq` は TIP ごとの連番で、直前と同じ状態では進まない。1 秒に 20 件を超えて捨てた分も番号は進み、
+次の非 secure レコードの `dropped` に件数が載る。secure 中はフォーカスした文書ごとに
+`secure=true` と `seq` だけを 1 件書く。この 1 件は上限に含めず、その後の変化では番号も進まない。
+
+`observability-spec.md` §7.6 の本文出力条件を満たさないときは、`preedit_text`、`reading`、
+`candidate_text_0`〜`candidate_text_8` が `***redacted***` になる。長さはそれぞれ
+`preedit_code_points`、`reading_code_points`、同じ番号の `candidate_code_points_*` で確認する。
 
 ### 再変換の候補の確定を収集する
 

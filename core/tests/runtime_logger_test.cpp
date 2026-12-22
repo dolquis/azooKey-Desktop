@@ -450,6 +450,26 @@ TEST(RuntimeLoggerTest, BodyLoggingRequiresEveryPermissionAndPreservesNonBodyPro
   }
 }
 
+TEST(RuntimeLoggerTest, StateCandidateBodyPermissionIsLimitedToNineSlots) {
+  RuntimeLoggerOptions options;
+  options.component = "tip";
+  options.body_opt_in = true;
+  RuntimeLogger logger(options);
+  for (int slot = 0; slot <= 10; ++slot) {
+    const auto key = "candidate_text_" + std::to_string(slot);
+    for (bool detailed : {false, true}) {
+      const auto line = logger.FormatRecord(RuntimeLogLevel::Info, "tip_state",
+                                            {{key, SafeLogText("sample")}}, {false, detailed});
+#if defined(_DEBUG) && !defined(NDEBUG)
+      const bool allowed = detailed && slot < 9;
+#else
+      const bool allowed = false;
+#endif
+      EXPECT_NE(line.find(allowed ? "sample" : "***redacted***"), std::string::npos);
+    }
+  }
+}
+
 TEST(RuntimeLoggerTest, RawKeysStayRedactedEvenWhenBodyLoggingIsAllowed) {
   for (const bool opt_in : {false, true}) {
     RuntimeLoggerOptions options;

@@ -1062,6 +1062,7 @@ struct BracketDocument {
   int composition_shift_ends{0};
   LONG last_write_start{-1};
   std::wstring last_write_text;
+  std::optional<std::chrono::steady_clock::time_point> write_time;
   bool fail_read{false};
   bool fail_write{false};
   bool short_shift{false};
@@ -1104,6 +1105,7 @@ class DocumentRange final : public FakeRange {
     document->last_write_text.assign(text, static_cast<size_t>(length));
     document->text.replace(static_cast<size_t>(start), static_cast<size_t>(end - start), text,
                            static_cast<size_t>(length));
+    if (document->write_time) document->write_time = std::chrono::steady_clock::now();
     DocumentRange* composition = document->composition_range;
     if (document->composition_follows_writes && composition && composition != this && start < end &&
         composition->start <= start && composition->end == end)
@@ -9397,7 +9399,7 @@ class PrivateInputScope final : public ITfInputScope {
   bool include_private{false};
 };
 
-class PrivateScopeProperty final : public ITfReadOnlyProperty {
+class PrivateScopeProperty : public ITfReadOnlyProperty {
  public:
   STDMETHODIMP QueryInterface(REFIID riid, void** out) override {
     if (!out) return E_POINTER;
@@ -10724,7 +10726,7 @@ TEST(TsfTipLangBarMenuTest, PredictionSetByTheFocusedAppsProfileIsNamedButStaysG
 // set or cleared for the service constructed while this is alive.
 class ScopedKeyPathLog {
  public:
-  explicit ScopedKeyPathLog(bool keys) {
+  explicit ScopedKeyPathLog(bool keys, bool enabled = true) {
     char previous[16] = {};
     const DWORD length = GetEnvironmentVariableA("AZOOKEY_LOG_KEYS", previous, sizeof(previous));
     if (length > 0 && length < sizeof(previous)) previous_ = std::string(previous, length);
@@ -10734,7 +10736,7 @@ class ScopedKeyPathLog {
                            std::to_string(GetTickCount64()) + "-" + std::to_string(sequence++);
     root_ = std::filesystem::temp_directory_path() / component;
     azookey::logging::RuntimeLoggerOptions options;
-    options.enabled = true;
+    options.enabled = enabled;
     options.body_opt_in = true;
     options.component = component;
     options.logs_directory = root_;
@@ -21215,6 +21217,260 @@ void OpenCandidateWindow(DocumentPreeditHarness& h,
   h.service.set_cached_candidates_for_test(std::move(candidates), std::move(exposure_id));
   h.service.show_candidate_window_from_cache_for_test();
   ASSERT_TRUE(h.service.candidate_window_showing_for_test());
+}
+
+class StateLogEnvironment {
+ public:
+  explicit StateLogEnvironment(const char* value = "1") {
+    const DWORD size = GetEnvironmentVariableA("AZOOKEY_LOG_STATE", nullptr, 0);
+    if (size) {
+      previous_.resize(size);
+      GetEnvironmentVariableA("AZOOKEY_LOG_STATE", previous_.data(), size);
+    }
+    SetEnvironmentVariableA("AZOOKEY_LOG_STATE", value);
+  }
+  ~StateLogEnvironment() {
+    SetEnvironmentVariableA("AZOOKEY_LOG_STATE", previous_.empty() ? nullptr : previous_.c_str());
+  }
+
+ private:
+  std::string previous_;
+};
+
+TEST(TsfTipStateLogTest, SyntheticKeyLatencyWithAndWithoutState) {
+  using Clock = std::chrono::steady_clock;
+  using Microseconds = std::chrono::duration<double, std::micro>;
+  char enabled[2]{};
+  const bool benchmark =
+      GetEnvironmentVariableA("AZOOKEY_TSF_STATE_BENCH", enabled, 2) == 1 && enabled[0] == '1';
+
+  // Calibrate both paced runs with a separate TIP so its quota cannot affect samples.
+  size_t interval_ms = 60;
+  if (benchmark) {
+    StateLogEnvironment env;
+    ScopedKeyPathLog log(false);
+    DocumentPreeditHarness h;
+    ConfigureTypoHarness(h);
+    ASSERT_TRUE(h.Press('A'));
+    auto previous = log.Records("tip_state").size();
+    for (const WPARAM key : std::array<WPARAM, 2>{'A', VK_BACK}) {
+      ASSERT_TRUE(h.Press(key));
+      const auto current = log.Records("tip_state").size();
+      interval_ms = std::max(interval_ms, 60 * (current - previous));
+      previous = current;
+    }
+  }
+
+  for (const bool paced : {true, false}) {
+    if (paced && !benchmark) continue;
+    const size_t samples = benchmark ? (paced ? 300 : 5000) : 4;
+    const size_t delay = paced ? interval_ms : 0;
+    for (const bool state : {false, true}) {
+      StateLogEnvironment env(state ? "1" : nullptr);
+      ScopedKeyPathLog log(false);
+      DocumentPreeditHarness h;
+      ConfigureTypoHarness(h);
+      ASSERT_TRUE(h.Press('A'));  // Keep one character throughout the measured composition.
+      ASSERT_EQ(h.context.document->text, L"あ");
+      const auto before = log.Records("tip_state").size();
+      std::vector<double> returns;
+      std::vector<double> writes;
+      returns.reserve(samples);
+      writes.reserve(samples);
+      auto& written = h.context.document->write_time;
+      for (size_t i = 0; i < samples; ++i) {
+        if (paced) std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+        h.keyboard_state.Reapply();
+        const WPARAM key = i % 2 == 0 ? 'A' : VK_BACK;
+        BOOL eaten = FALSE;
+        written = Clock::time_point{};
+        const auto start = Clock::now();
+        const HRESULT hr = h.service.OnKeyDown(&h.context, key, 0, &eaten);
+        const auto end = Clock::now();
+        ASSERT_EQ(hr, S_OK);
+        ASSERT_TRUE(eaten);
+        ASSERT_NE(h.service.composition_, nullptr);
+        ASSERT_EQ(h.context.document->text, i % 2 == 0 ? L"ああ" : L"あ");
+        ASSERT_GE(*written, start);
+        returns.push_back(Microseconds(end - start).count());
+        writes.push_back(Microseconds(*written - start).count());
+      }
+      const size_t records = log.Records("tip_state").size() - before;
+      if (state) {
+        EXPECT_GT(records, 0u);
+      } else {
+        EXPECT_EQ(records, 0u);
+      }
+      if (!benchmark) continue;
+
+      const std::string condition =
+          std::string(state ? "on" : "unset") + (paced ? "_paced" : "_burst");
+      const std::string prefix = "state_bench_" + condition;
+      RecordProperty(prefix + "_interval_ms", std::to_string(delay));
+      RecordProperty(prefix + "_samples", std::to_string(samples));
+      RecordProperty(prefix + "_tip_state", std::to_string(records));
+      const auto report = [&](const char* metric, std::vector<double>& values) {
+        std::sort(values.begin(), values.end());
+        const auto percentile = [&](size_t p) { return values[(samples * p + 99) / 100 - 1]; };
+        const auto name = prefix + "_" + metric;
+        RecordProperty(name + "_p50_us", std::to_string(percentile(50)));
+        RecordProperty(name + "_p95_us", std::to_string(percentile(95)));
+        RecordProperty(name + "_p99_us", std::to_string(percentile(99)));
+        RecordProperty(name + "_max_us", std::to_string(values.back()));
+        std::printf(
+            "[ STATE_BENCH ] log=1 keys=unset state=%s interval_ms=%zu samples=%zu "
+            "tip_state=%zu metric=%s p50_us=%.3f p95_us=%.3f p99_us=%.3f max_us=%.3f\n",
+            state ? "1" : "unset", delay, samples, records, metric, percentile(50), percentile(95),
+            percentile(99), values.back());
+      };
+      report("on_key_down", returns);
+      report("preedit_write", writes);
+    }
+  }
+}
+
+TEST(TsfTipStateLogTest, OnlyExactOneEnablesState) {
+  for (const char* value : {"", "0", "01", "1 ", "1"}) {
+    StateLogEnvironment env(*value ? value : nullptr);
+    ScopedKeyPathLog log(false);
+    DocumentPreeditHarness h;
+    ConfigureTypoHarness(h);
+    ASSERT_TRUE(h.Press('A'));
+    const bool enabled = std::string_view(value) == "1";
+    EXPECT_EQ(CountContaining(log.Records("tip_created"),
+                              enabled ? "\"state_logging\":true" : "\"state_logging\":false"),
+              1u);
+    EXPECT_EQ(!log.Records("tip_state").empty(), enabled);
+  }
+}
+
+TEST(TsfTipStateLogTest, DisabledLoggerSuppressesCreationAndState) {
+  StateLogEnvironment env;
+  ScopedKeyPathLog log(false, false);
+  DocumentPreeditHarness h;
+  ConfigureTypoHarness(h);
+  ASSERT_TRUE(h.Press('A'));
+  EXPECT_TRUE(log.Records("tip_created").empty());
+  EXPECT_TRUE(log.Records("tip_state").empty());
+}
+
+TEST(TsfTipStateLogTest, DuplicateAndSecureDoNotConsumeQuotaOrPendingDrops) {
+  StateLogEnvironment env;
+  ScopedKeyPathLog log(false);
+  DocumentPreeditHarness h;
+  ConfigureTypoHarness(h);
+  const std::chrono::steady_clock::time_point now{};
+  for (int i = 0; i < 21; ++i) {
+    h.service.set_alnum_mode_for_test(i % 2 == 0);
+    h.service.log_state_for_test(&h.context, now);
+  }
+  // The last written mode remains hiragana, despite the dropped alnum.
+  h.service.set_alnum_mode_for_test(false);
+  h.service.log_state_for_test(&h.context, now, std::string(36, 'a'));
+  ASSERT_EQ(log.Records("tip_state").size(), 20u);
+  h.service.set_privacy_settings_for_test(R"({"privacy":{"mode":"secure"}})");
+  h.service.log_state_for_test(&h.context, now);
+  h.service.set_alnum_mode_for_test(true);
+  h.service.log_state_for_test(&h.context, now);
+  const auto secure = log.Records("tip_state");
+  ASSERT_EQ(secure.size(), 21u);
+  EXPECT_NE(secure.back().find(R"("secure":true)"), std::string::npos);
+  EXPECT_EQ(NumberField(secure.back(), "seq"), 22u);
+  for (const auto* field : {"count", "code_points", "window_", "dpi", "text", "reading", "dropped",
+                            "trace_id", "input_mode", "composing", "ui_less"})
+    EXPECT_EQ(secure.back().find(field), std::string::npos);
+  ConfigureTypoHarness(h);
+  h.service.log_state_for_test(&h.context, now + std::chrono::seconds(1));
+  const auto records = log.Records("tip_state");
+  ASSERT_EQ(records.size(), 22u);
+  EXPECT_EQ(NumberField(records.back(), "seq"), 23u);
+  EXPECT_EQ(NumberField(records.back(), "dropped"), 1u);
+}
+
+class StateScopeProperty final : public PrivateScopeProperty {
+ public:
+  STDMETHODIMP_(ULONG) AddRef() override { return ++refs_; }
+  STDMETHODIMP_(ULONG) Release() override {
+    const ULONG left = --refs_;
+    if (!left) delete this;
+    return left;
+  }
+  STDMETHODIMP GetValue(TfEditCookie cookie, ITfRange* range, VARIANT* result) override {
+    return fail ? E_FAIL : PrivateScopeProperty::GetValue(cookie, range, result);
+  }
+  bool fail = false;
+
+ private:
+  ULONG refs_ = 1;
+};
+
+TEST(TsfTipStateLogTest, BodyRequiresCurrentDocumentPermission) {
+  for (const std::string_view reason : {"no_property", "read_failed", "private", "app", "ok"}) {
+    SCOPED_TRACE(std::string(reason));
+    StateLogEnvironment env;
+    ScopedKeyPathLog log(false);
+    Microsoft::WRL::ComPtr<StateScopeProperty> property;
+    property.Attach(new StateScopeProperty);
+    property.Get()->scope.value = IS_DEFAULT;
+    property.Get()->fail = reason == "read_failed";
+    azookey::tsf::ScopedFocusClassificationForTest focus(azookey::tsf::InputScopeClass::Normal);
+    DocumentPreeditHarness h;
+    ConfigureTypoHarness(h);
+    h.service.set_privacy_settings_for_test(
+        R"({"privacy":{"mode":"custom","autoSecureInput":false,"redactLogs":false,"custom":{"aiCandidate":true,"detailedLogging":true}}})");
+    if (reason != "no_property") h.context.input_scope_property = property.Get();
+    if (reason == "app") h.service.set_foreground_app_for_test({});
+    if (reason == "private")
+      h.service.set_app_profiles_for_test(
+          R"({"profilesByApp":{"notepad.exe":{"privacyMode":"private"}}})");
+    h.service.preedit_kana_ = "かな";
+    h.service.log_state_for_test(&h.context, {});
+    const auto records = log.Records("tip_state");
+    ASSERT_EQ(records.size(), 1u);
+    EXPECT_EQ(NumberField(records.front(), "reading_code_points"), 2u);
+#if defined(_DEBUG) && !defined(NDEBUG)
+    const bool allowed = reason == "ok";
+#else
+    const bool allowed = false;
+#endif
+    for (const auto* key : {"preedit_text", "reading"}) {
+      const auto expected =
+          std::string("\"") + key + "\":\"" + (allowed ? "かな" : "***redacted***") + "\"";
+      EXPECT_NE(records.front().find(expected), std::string::npos);
+    }
+  }
+}
+
+TEST(TsfTipStateLogTest, UiLessCandidateOmitsWindowAndPredictionIncludesIt) {
+  StateLogEnvironment env;
+  ScopedKeyPathLog log(false);
+  DocumentPreeditHarness h;
+  ConfigureTypoHarness(h);
+  TypeTypoRomaji(h, "KANA");
+  OpenCandidateWindow(h, KanaCandidates());
+  auto element = h.service.candidate_list_behavior_for_test();
+  ASSERT_TRUE(element);
+  h.service.set_ui_less_mode_for_test(true);
+  ASSERT_EQ(element->Show(FALSE), S_OK);
+  const auto records = log.Records("tip_state");
+  ASSERT_FALSE(records.empty());
+  EXPECT_NE(records.back().find(R"("ui":"candidate")"), std::string::npos);
+  EXPECT_NE(records.back().find(R"("tip_draws":false)"), std::string::npos);
+  EXPECT_NE(records.back().find(R"("candidate_text_0":"***redacted***")"), std::string::npos);
+  EXPECT_EQ(records.back().find("window_"), std::string::npos);
+  UINT starts[] = {0, 1};
+  ASSERT_EQ(element->SetPageIndex(starts, 2), S_OK);
+  const auto pages = log.Records("tip_state");
+  ASSERT_GT(pages.size(), records.size());
+  EXPECT_EQ(NumberField(pages.back(), "page_size"), 1u);
+  EXPECT_EQ(pages.back().find("candidate_text_1"), std::string::npos);
+  ASSERT_TRUE(h.Press(VK_ESCAPE));
+  ShowPredictionWhileComposing(h);
+  const auto predictions = log.Records("tip_state");
+  ASSERT_FALSE(predictions.empty());
+  for (const auto* field : {R"("ui":"prediction")", R"("ui_less":true)", R"("tip_draws":true)",
+                            "window_left", "window_top", "window_right", "window_bottom", "dpi"})
+    EXPECT_NE(predictions.back().find(field), std::string::npos);
 }
 
 // Types かな, opens the window and commits its candidate `index` with Enter.

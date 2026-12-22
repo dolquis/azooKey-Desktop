@@ -1,12 +1,15 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "azookey/core/Candidate.h"
@@ -155,12 +158,72 @@ std::optional<TypoPatternPair> AbstractCorrectionEdits(
 // this times its confidence off a hypothesis's cost.
 inline constexpr double kTypoPersonalCostReduction = 0.5;
 
+// A map in kPartCount parts. A copy shares them and an Edit copies only those it writes, so the
+// next version of a large map costs little while queries still read the one before (DEV-2429).
+template <typename Key, typename Value>
+class PartitionedMap {
+ public:
+  static constexpr size_t kPartCount = 64;
+  using Part = std::map<Key, Value>;
+
+  const Value* Find(const Key& key) const {
+    const auto& part = parts_[PartOf(key)];
+    if (!part) return nullptr;
+    const auto at = part->find(key);
+    return at == part->end() ? nullptr : &at->second;
+  }
+  // Calls `visit` with each value until it returns false.
+  template <typename Visit>
+  void VisitValues(const Visit& visit) const {
+    for (const auto& part : parts_) {
+      if (!part) continue;
+      for (const auto& [key, value] : *part)
+        if (!visit(value)) return;
+    }
+  }
+
+  // The next version of a map, which stays as it is.
+  class Edit {
+   public:
+    explicit Edit(const PartitionedMap& from) : map_(from) {}
+    const Value* Find(const Key& key) const { return map_.Find(key); }
+    // The part of `key`, copied on its first use.
+    Part& PartFor(const Key& key) {
+      const size_t at = PartOf(key);
+      if (!written_[at]) {
+        const auto& shared = map_.parts_[at];
+        written_[at] = shared ? std::make_shared<Part>(*shared) : std::make_shared<Part>();
+        map_.parts_[at] = written_[at];
+      }
+      return *written_[at];
+    }
+    // Ends the edit.
+    PartitionedMap Take() {
+      written_ = {};
+      return std::move(map_);
+    }
+
+   private:
+    PartitionedMap map_;
+    std::array<std::shared_ptr<Part>, kPartCount> written_;
+  };
+
+ private:
+  static size_t PartOf(const Key& key) { return std::hash<Key>{}(key) % kPartCount; }
+
+  std::array<std::shared_ptr<const Part>, kPartCount> parts_;
+};
+
 // The patterns of a typo store (TypoLearningStore::Patterns()), by typo_type and the two section
 // 12.12.1 patterns. Rows that differ only in keyboard_layout (NULL or auto, the one layout) count
 // together under the lowest id, their counts added and the later last_used_at kept.
 class TypoPatternIndex {
  public:
   explicit TypoPatternIndex(const std::vector<learning::TypoPatternRecord>& patterns);
+  // The index of the same store after `row` was added or changed, and after the rows `ids` were
+  // deleted. nullptr when this index does not hold what the change says: build it again.
+  std::shared_ptr<const TypoPatternIndex> WithRow(const learning::TypoPatternRecord& row) const;
+  std::shared_ptr<const TypoPatternIndex> WithoutRows(const std::vector<int64_t>& ids) const;
   const learning::TypoPatternRecord* Find(std::string_view typo_type,
                                           const TypoPatternPair& patterns) const;
   // `pattern_id` as correction::ReadingHypothesis::pattern_id holds it (the id in decimal).
@@ -169,8 +232,22 @@ class TypoPatternIndex {
   uint32_t max_accept_count() const { return max_accept_count_; }
 
  private:
-  std::map<std::string, learning::TypoPatternRecord, std::less<>> by_key_;
-  std::map<std::string, std::string, std::less<>> key_by_id_;
+  // The rows of one key.
+  struct Entry {
+    std::vector<learning::TypoPatternRecord> rows;        // by id, never empty
+    std::optional<learning::TypoPatternRecord> together;  // set for more than one row
+    const learning::TypoPatternRecord& record() const { return together ? *together : rows[0]; }
+  };
+  using EntryPtr = std::shared_ptr<const Entry>;
+  struct Edit;
+
+  static EntryPtr MakeEntry(std::vector<learning::TypoPatternRecord> rows);
+  // Takes the maps of `edit`; `max_may_drop` when a count that was the highest may be gone.
+  std::shared_ptr<const TypoPatternIndex> Next(Edit& edit, uint32_t max_accept_count,
+                                               bool max_may_drop) const;
+
+  PartitionedMap<std::string, EntryPtr> by_key_;
+  PartitionedMap<int64_t, EntryPtr> by_id_;  // every row, not only the lowest id of a key
   uint32_t max_accept_count_{0};
 };
 
@@ -179,14 +256,45 @@ class TypoPatternIndex {
 class TypoReadingPairHistory {
  public:
   explicit TypoReadingPairHistory(const std::vector<learning::TypoEventReadingPair>& pairs);
+  // The history of the same store after the events `added` were recorded and `removed` deleted.
+  // nullptr when this history does not hold what was removed: build it again.
+  std::shared_ptr<const TypoReadingPairHistory> With(
+      const std::vector<learning::TypoEventReadingPair>& added,
+      const std::vector<learning::TypoEventReadingPair>& removed) const;
+  // The events of `observed_reading` corrected to `corrected_reading`; nullopt without any.
+  std::optional<TypoPatternHistory> Find(std::string_view observed_reading,
+                                         std::string_view corrected_reading) const;
   // TypoReadingPairAccepted for the events of `observed_reading` corrected to `corrected_reading`;
   // false without any.
   bool Accepted(std::string_view observed_reading, std::string_view corrected_reading) const;
 
  private:
-  // By observed_reading, then corrected_reading.
-  std::map<std::string, std::map<std::string, TypoPatternHistory, std::less<>>, std::less<>>
-      by_readings_;
+  PartitionedMap<std::string, TypoPatternHistory> by_readings_;
+};
+
+// What the queries read of a typo store, kept until the store changes (DEV-2429). An event and a
+// save go through this class, which carries what they changed over to the next version; anything
+// else that may change the store's patterns or events takes a Drop, after which the next query
+// reads the store again. The caller serializes the calls with those on the store. A version that
+// was handed out never changes.
+class TypoLearningCache {
+ public:
+  std::shared_ptr<const TypoPatternIndex> Patterns(const learning::TypoLearningStore& store);
+  std::shared_ptr<const TypoReadingPairHistory> ReadingPairs(
+      const learning::TypoLearningStore& store);
+  // TypoLearningStore::RecordPatternEvent and Save, with their results.
+  std::optional<int64_t> Record(learning::TypoLearningStore& store,
+                                const learning::TypoPatternEvent& event);
+  bool Save(learning::TypoLearningStore& store, uint64_t now_epoch_sec);
+  void Drop();
+
+ private:
+  // Drops what another store left.
+  void Follow(const learning::TypoLearningStore& store);
+
+  const learning::TypoLearningStore* store_{nullptr};
+  std::shared_ptr<const TypoPatternIndex> patterns_;
+  std::shared_ptr<const TypoReadingPairHistory> reading_pairs_;
 };
 
 // The personalized patterns of one query: section 12.9 confidence at `now_epoch_sec` without the

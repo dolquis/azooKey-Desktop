@@ -388,7 +388,7 @@ void InferenceEngine::SetTypoStore(learning::TypoLearningStore* store) {
   ClearTypoLearningLocked();
   typo_store_ = store;
   if (store) store->SetWritesSuspended(typo_writes_suspended_);
-  InvalidateTypoPatternIndexLocked();
+  typo_learning_cache_.Drop();
   typo_unsaved_observations_ = 0;
   typo_last_observation_epoch_sec_ = 0;
   last_successful_typo_save_steady_.reset();
@@ -2346,9 +2346,9 @@ InferenceEngine::CandidatesResult InferenceEngine::QueryCandidatesExImpl(
         typo_hypotheses =
             !live && (!mixed || mixed->typo_hypotheses) &&
             (typo_mode == TypoCorrectionMode::Rank || typo_mode == TypoCorrectionMode::Aggressive);
-        if (typo_hypotheses) pattern_index = TypoPatternIndexLocked(*store);
+        if (typo_hypotheses) pattern_index = typo_learning_cache_.Patterns(*store);
         if (typo_hypotheses && typo_mode == TypoCorrectionMode::Aggressive)
-          reading_pair_history = TypoReadingPairHistoryLocked(*store);
+          reading_pair_history = typo_learning_cache_.ReadingPairs(*store);
       }
       if (corrected && *corrected != requested_kana) {
         if (typo_mode == TypoCorrectionMode::Aggressive) {
@@ -3897,10 +3897,9 @@ std::optional<int64_t> InferenceEngine::RecordTypoPatternLocked(
   event.left_context_hash = context_hash.substr(2);  // SQLite uses hex without the 0x prefix.
   event.outcome = outcome;
   event.now_epoch_sec = now_epoch_sec;
-  const auto id = typo_store_->RecordPatternEvent(event);
+  const auto id = typo_learning_cache_.Record(*typo_store_, event);
   if (!id) return {};
 
-  InvalidateTypoPatternIndexLocked();
   const auto now = std::chrono::steady_clock::now();
   const auto interval = std::chrono::seconds(config_.learning_flush_interval_sec);
   const bool burst_start =
@@ -4107,10 +4106,7 @@ bool InferenceEngine::SaveTypoStoreLocked() {
   // (typo-correction-learning-spec section 12.8); typo_store_load reported it,
   // and its observations stay in memory without a retry or a warning each time.
   if (typo_store_->save_blocked()) return false;
-  // Save applies the retention limits in memory before it writes, so a failed one may have
-  // dropped patterns and events as well.
-  InvalidateTypoPatternIndexLocked();
-  if (!typo_store_->Save(typo_last_observation_epoch_sec_)) {
+  if (!typo_learning_cache_.Save(*typo_store_, typo_last_observation_epoch_sec_)) {
     if (runtime_logger_) {
       runtime_logger_->Log(logging::RuntimeLogLevel::Warn, "typo_store_save_failed", {});
     }
@@ -4119,32 +4115,6 @@ bool InferenceEngine::SaveTypoStoreLocked() {
   typo_unsaved_observations_ = 0;
   last_successful_typo_save_steady_ = std::chrono::steady_clock::now();
   return true;
-}
-
-std::shared_ptr<const TypoPatternIndex> InferenceEngine::TypoPatternIndexLocked(
-    const learning::TypoLearningStore& store) {
-  if (!typo_pattern_index_ || typo_pattern_index_store_ != &store) {
-    typo_pattern_index_ = std::make_shared<const TypoPatternIndex>(store.Patterns());
-    typo_pattern_index_store_ = &store;
-  }
-  return typo_pattern_index_;
-}
-
-std::shared_ptr<const TypoReadingPairHistory> InferenceEngine::TypoReadingPairHistoryLocked(
-    const learning::TypoLearningStore& store) {
-  if (!typo_reading_pair_history_ || typo_reading_pair_history_store_ != &store) {
-    typo_reading_pair_history_ =
-        std::make_shared<const TypoReadingPairHistory>(store.EventReadingPairs());
-    typo_reading_pair_history_store_ = &store;
-  }
-  return typo_reading_pair_history_;
-}
-
-void InferenceEngine::InvalidateTypoPatternIndexLocked() {
-  typo_pattern_index_.reset();
-  typo_pattern_index_store_ = nullptr;
-  typo_reading_pair_history_.reset();
-  typo_reading_pair_history_store_ = nullptr;
 }
 
 bool InferenceEngine::FlushTypoStore() {

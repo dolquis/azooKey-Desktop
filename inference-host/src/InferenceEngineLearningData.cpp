@@ -217,7 +217,7 @@ learning::TypoForgetResult InferenceEngine::DeleteTypoV2(std::unique_lock<std::m
 
   const auto result = store->PublishDeletion(std::move(*deletion));
   if (result.database_written) {
-    InvalidateTypoPatternIndexLocked();
+    typo_learning_cache_.Drop();
     typo_unsaved_observations_ = 0;
     last_successful_typo_save_steady_ = std::chrono::steady_clock::now();
   }
@@ -434,7 +434,7 @@ InferenceEngine::ResetOutcome InferenceEngine::ResetLearningStore(LearningDataSt
                                                              : ResetOutcome::SaveFailed;
       }
       const bool reset = typo_store_->ResetAll(WallClockEpochSec());
-      InvalidateTypoPatternIndexLocked();
+      typo_learning_cache_.Drop();
       // The unsaved observations went with the rest.
       if (reset) typo_unsaved_observations_ = 0;
       typo_lock.unlock();
@@ -709,7 +709,7 @@ LearningImportResult InferenceEngine::ImportLearningData(
     const bool typo_merged = typo_store_ && (result.counts.count("typo_patterns") > 0 ||
                                              result.counts.count("typo_corrections") > 0);
     if (typo_merged) {
-      InvalidateTypoPatternIndexLocked();
+      typo_learning_cache_.Drop();
       typo_unsaved_observations_ = (std::max)(typo_unsaved_observations_, size_t{1});
       typo_last_observation_epoch_sec_ =
           (std::max)(typo_last_observation_epoch_sec_, stores.now_epoch_sec);

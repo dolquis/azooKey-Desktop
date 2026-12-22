@@ -810,8 +810,10 @@ class TypoLearningStore::Database {
     return record.id != 0 ? record.id : sqlite3_last_insert_rowid(db_);
   }
 
-  // Section 12.8 "保持上限": oldest rows first, by age and by count.
-  bool ApplyRetention(const TypoLearningLimits& limits, uint64_t now) const {
+  // Section 12.8 "保持上限": oldest rows first, by age and by count. Adds what it deletes to
+  // `removals`, which is complete only when this returns true.
+  bool ApplyRetention(const TypoLearningLimits& limits, uint64_t now,
+                      TypoRetentionRemovals& removals) const {
     const uint64_t cutoff = now > limits.max_age_sec ? now - limits.max_age_sec : 0;
     const auto as_limit = [](size_t value) {
       return static_cast<sqlite3_int64>(
@@ -819,20 +821,33 @@ class TypoLearningStore::Database {
     };
     const auto max_rows = as_limit(limits.max_rows);
     const auto max_patterns = as_limit(limits.max_patterns);
-    for (const char* sql : {
+    // What a statement returns for each row it deletes.
+    enum class Returns { Nothing, PatternId, Event };
+    struct Step {
+      const char* sql;
+      Returns returns;
+    };
+    for (const auto& [sql, returns] : {
              // Patterns by count only, least recently updated first, with the
              // events that point at them.
-             "DELETE FROM typo_events WHERE pattern_id IN (SELECT id FROM typo_patterns "
-             "WHERE id NOT IN (SELECT id FROM typo_patterns ORDER BY updated_at DESC, id DESC "
-             "LIMIT ?3))",
-             "DELETE FROM typo_patterns WHERE id NOT IN (SELECT id FROM typo_patterns "
-             "ORDER BY updated_at DESC, id DESC LIMIT ?3)",
-             "DELETE FROM typo_events WHERE created_at < ?1",
-             "DELETE FROM typo_events WHERE id NOT IN (SELECT id FROM typo_events "
-             "ORDER BY created_at DESC, id DESC LIMIT ?2)",
-             "DELETE FROM typo_reading_pairs WHERE last_updated_at < ?1",
-             "DELETE FROM typo_reading_pairs WHERE rowid NOT IN (SELECT rowid FROM "
-             "typo_reading_pairs ORDER BY last_updated_at DESC, rowid DESC LIMIT ?2)",
+             Step{"DELETE FROM typo_events WHERE pattern_id IN (SELECT id FROM typo_patterns "
+                  "WHERE id NOT IN (SELECT id FROM typo_patterns ORDER BY updated_at DESC, "
+                  "id DESC LIMIT ?3)) RETURNING observed_reading, corrected_reading, event_type",
+                  Returns::Event},
+             Step{"DELETE FROM typo_patterns WHERE id NOT IN (SELECT id FROM typo_patterns "
+                  "ORDER BY updated_at DESC, id DESC LIMIT ?3) RETURNING id",
+                  Returns::PatternId},
+             Step{"DELETE FROM typo_events WHERE created_at < ?1 "
+                  "RETURNING observed_reading, corrected_reading, event_type",
+                  Returns::Event},
+             Step{"DELETE FROM typo_events WHERE id NOT IN (SELECT id FROM typo_events "
+                  "ORDER BY created_at DESC, id DESC LIMIT ?2) "
+                  "RETURNING observed_reading, corrected_reading, event_type",
+                  Returns::Event},
+             Step{"DELETE FROM typo_reading_pairs WHERE last_updated_at < ?1", Returns::Nothing},
+             Step{"DELETE FROM typo_reading_pairs WHERE rowid NOT IN (SELECT rowid FROM "
+                  "typo_reading_pairs ORDER BY last_updated_at DESC, rowid DESC LIMIT ?2)",
+                  Returns::Nothing},
          }) {
       auto statement = Prepare(sql);
       if (!statement) return false;
@@ -842,7 +857,19 @@ class TypoLearningStore::Database {
       if (cutoff_index > 0) sqlite3_bind_int64(statement.get(), cutoff_index, ToSql(cutoff));
       if (rows_index > 0) sqlite3_bind_int64(statement.get(), rows_index, max_rows);
       if (patterns_index > 0) sqlite3_bind_int64(statement.get(), patterns_index, max_patterns);
-      if (sqlite3_step(statement.get()) != SQLITE_DONE) return false;
+      // The first step deletes every row; the steps to SQLITE_DONE hand out what RETURNING kept.
+      int step = sqlite3_step(statement.get());
+      for (; step == SQLITE_ROW; step = sqlite3_step(statement.get())) {
+        if (returns == Returns::PatternId) {
+          removals.pattern_ids.push_back(sqlite3_column_int64(statement.get(), 0));
+        } else if (returns == Returns::Event) {
+          const auto type = ColumnText(statement.get(), 2);
+          removals.events.push_back({ColumnText(statement.get(), 0), ColumnText(statement.get(), 1),
+                                     type == kEventAccept ? 1U : 0U,
+                                     type == kEventReject ? 1U : 0U});
+        }
+      }
+      if (step != SQLITE_DONE) return false;
     }
     return true;
   }
@@ -922,14 +949,19 @@ void TypoLearningStore::EnterV2(TypoLearningLoadResult& result) {
   result.mode = mode_;
 }
 
-bool TypoLearningStore::WriteDatabase(bool apply_limits, uint64_t now) {
-  return db_ && WriteDatabase(*db_, apply_limits, now);
+bool TypoLearningStore::WriteDatabase(bool apply_limits, uint64_t now,
+                                      std::optional<TypoRetentionRemovals>* removals) {
+  return db_ && WriteDatabase(*db_, apply_limits, now, removals);
 }
 
-bool TypoLearningStore::WriteDatabase(Database& db, bool apply_limits, uint64_t now) const {
-  if (apply_limits && db.Origin() != TypoStoreOrigin::None && !db.ApplyRetention(limits_, now)) {
+bool TypoLearningStore::WriteDatabase(Database& db, bool apply_limits, uint64_t now,
+                                      std::optional<TypoRetentionRemovals>* removals) const {
+  TypoRetentionRemovals removed;
+  if (apply_limits && db.Origin() != TypoStoreOrigin::None &&
+      !db.ApplyRetention(limits_, now, removed)) {
     return false;
   }
+  if (removals) *removals = std::move(removed);
   SqliteBuffer buffer;
   if (!db.Serialize(buffer)) return false;
   return WriteProtectedText(paths_.v2_store, buffer.view(), *crypto_);
@@ -1282,7 +1314,9 @@ void TypoLearningStore::RedoUnverifiedMigration(uint64_t now, TypoLearningLoadRe
   EnterV2(result);
 }
 
-bool TypoLearningStore::Save(uint64_t now_epoch_sec) {
+bool TypoLearningStore::Save(uint64_t now_epoch_sec,
+                             std::optional<TypoRetentionRemovals>* removals) {
+  if (removals) removals->reset();
   switch (mode_) {
     case TypoLearningMode::Blocked:
       return false;
@@ -1291,7 +1325,7 @@ bool TypoLearningStore::Save(uint64_t now_epoch_sec) {
     case TypoLearningMode::V2:
       break;
   }
-  return WriteDatabase(true, now_epoch_sec);
+  return WriteDatabase(true, now_epoch_sec, removals);
 }
 
 // --- Reading pairs -----------------------------------------------------------
@@ -1399,6 +1433,13 @@ std::optional<int64_t> TypoLearningStore::RecordPatternEvent(const TypoPatternEv
 std::vector<TypoPatternRecord> TypoLearningStore::Patterns() const {
   return db_ && mode_ != TypoLearningMode::V1Fallback ? db_->PatternRows(std::nullopt)
                                                       : std::vector<TypoPatternRecord>{};
+}
+
+std::optional<TypoPatternRecord> TypoLearningStore::Pattern(int64_t pattern_id) const {
+  if (!db_ || mode_ == TypoLearningMode::V1Fallback) return std::nullopt;
+  auto rows = db_->PatternRows(pattern_id);
+  if (rows.empty()) return std::nullopt;
+  return std::move(rows.front());
 }
 
 std::optional<std::string> TypoLearningStore::DominantApp(int64_t pattern_id) const {

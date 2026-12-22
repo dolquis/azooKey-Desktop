@@ -138,6 +138,14 @@ struct TypoEventReadingPair {
   uint32_t reject_count{};
 };
 
+// What the retention limits of one save took out of typo_patterns and typo_events, so that a
+// caller can follow the store without reading it again.
+struct TypoRetentionRemovals {
+  std::vector<int64_t> pattern_ids;
+  // One entry per deleted event, its outcome counted as 1.
+  std::vector<TypoEventReadingPair> events;
+};
+
 enum class TypoForgetResult { Removed, NotFound, Failed };
 
 // The typo v2 store: an in-memory SQLite database saved whole, encrypted,
@@ -160,8 +168,11 @@ class TypoLearningStore {
   // the .corrupt-<epoch> copy.
   TypoLearningLoadResult Load(uint64_t now_epoch_sec);
   // Applies the retention limits and persists the store. Returns false when
-  // the store is Blocked or the write fails.
-  bool Save(uint64_t now_epoch_sec);
+  // the store is Blocked or the write fails. `removals`, when given, gets what
+  // the limits took out, also when the write after them failed (the limits
+  // apply in memory first); nullopt when that is not known (the limits stopped
+  // part way, or the store is not in V2 mode).
+  bool Save(uint64_t now_epoch_sec, std::optional<TypoRetentionRemovals>* removals = nullptr);
 
   TypoLearningMode mode() const { return mode_; }
   bool save_blocked() const { return mode_ == TypoLearningMode::Blocked; }
@@ -184,6 +195,8 @@ class TypoLearningStore {
   // the event is refused (invalid fields, V1Fallback, suspended writes).
   std::optional<int64_t> RecordPatternEvent(const TypoPatternEvent& event);
   std::vector<TypoPatternRecord> Patterns() const;
+  // The one row of Patterns() with `pattern_id`; nullopt for an unknown id.
+  std::optional<TypoPatternRecord> Pattern(int64_t pattern_id) const;
   // Section 12.9 with the app bonus for `current_app`; nullopt for an unknown id.
   std::optional<double> PatternConfidence(int64_t pattern_id, std::string_view current_app,
                                           bool app_aware_learning, uint64_t now_epoch_sec) const;
@@ -285,8 +298,10 @@ class TypoLearningStore {
   void EnterV1Fallback(std::unique_ptr<TypoCorrectionStore> v1, TypoLearningLoadResult& result);
   void EnterV2(TypoLearningLoadResult& result);
   bool StartEmpty(TypoStoreOrigin origin, uint64_t now);
-  bool WriteDatabase(bool apply_limits, uint64_t now);
-  bool WriteDatabase(Database& db, bool apply_limits, uint64_t now) const;
+  bool WriteDatabase(bool apply_limits, uint64_t now,
+                     std::optional<TypoRetentionRemovals>* removals = nullptr);
+  bool WriteDatabase(Database& db, bool apply_limits, uint64_t now,
+                     std::optional<TypoRetentionRemovals>* removals = nullptr) const;
   std::unique_ptr<Database> CopyDatabase() const;
   std::optional<PreparedDeletion> PrepareDeletion(
       DeletionKind kind, uint64_t now, const std::function<bool(Database&, bool&)>& change) const;

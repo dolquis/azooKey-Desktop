@@ -2351,7 +2351,7 @@ Host の分割器（spec §6）が、生ローマ字の上の混合ラティス�
 - **受け入れ条件**:
   - Notepad / VS Code / Edge で C-001〜C-012 の自動テストが通る
   - Office（Word / Excel / Outlook）が手動チェックリスト（spec §13.3.1）で
-    検証され、結果が `report.md` の Office セクションに記録される
+    検証され、結果が Human Gate の課題（DEV-2606）のコメントに記録される
   - 失敗時にスクリーンショットとログが `failures/` に保存される
   - `report.json` が CI artifact としてアップロードできる
   - `report.md` が PR コメント用に整形されている

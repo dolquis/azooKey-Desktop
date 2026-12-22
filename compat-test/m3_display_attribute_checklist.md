@@ -50,9 +50,9 @@ C-001〜C-012 は `GUID_PROP_ATTRIBUTE` に載せた属性の描画を判定し�
 | VS Code | Electron | Chromium + Monaco | full | ✔ |
 | Discord | Electron | Chromium `contenteditable` | best-effort | |
 | Slack | Electron | Chromium `contenteditable` | best-effort | |
-| Word | Office | Office 独自 | recorder | ✔ |
-| Excel | Office | Office 独自（セル / 数式バー） | recorder | |
-| Outlook | Office | Office 独自 | recorder | |
+| Word | Office | Office 独自 | manual | ✔ |
+| Excel | Office | Office 独自（セル / 数式バー） | manual | |
+| Outlook | Office | Office 独自 | manual | |
 | Windows Terminal | ターミナル | conhost / TSF level 差あり | full | ✔ |
 
 「必須」列は TSF 実装系統ごとの代表 1 本で、実走時に必ず埋める対象。

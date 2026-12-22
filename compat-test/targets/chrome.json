@@ -1,0 +1,45 @@
+{
+  "id": "chrome",
+  "display_name": "Google Chrome",
+  "app_id": "Chrome",
+  "category": "browser",
+  "automation_level": "full",
+  "launch": {
+    "executable": "chrome.exe",
+    "args": [
+      "--new-window",
+      "--incognito",
+      "--no-first-run"
+    ],
+    "close_grace_period_ms": 5000,
+    "temporary_document": {
+      "extension": ".html",
+      "contents": "<!doctype html><meta charset=\"utf-8\"><title>azooKey compatibility test</title><textarea autofocus aria-label=\"azooKey compatibility editor\" style=\"width:80vw;height:70vh;font-size:20px\"></textarea>",
+      "save_before_close": false
+    }
+  },
+  "window": {
+    "class": "Chrome_WidgetWin_1",
+    "class_fallbacks": [],
+    "edit_control_class": "Chrome_RenderWidgetHostHWND",
+    "editor_control_type": "edit",
+    "editor_name": "azooKey compatibility editor",
+    "candidate_window_class": "azooKeyCandidateWnd"
+  },
+  "cases": [
+    "C-001", "C-002", "C-003", "C-004",
+    "C-005", "C-006", "C-007", "C-008",
+    "C-009", "C-011", "C-012", "C-014",
+    "C-015", "C-016", "C-017", "C-018", "C-019",
+    "C-013", "C-010"
+  ],
+  "workarounds": {
+    "require_new_window": true,
+    "prefer_get_text_ext": true,
+    "read_source": "value",
+    "clear_with_keyboard": true,
+    "display_attribute_fallback": "ime-default-rendering",
+    "redact_target_and_candidate_windows": true
+  },
+  "notes": "Chrome は M50 gate の必須対象に含めない full automation target。runner は外部通信を行わない一時 HTML をシークレットの新規ウィンドウで開き、UIA Name と ControlType の両方で textarea を特定してアドレスバーを除外する。読み取り、消去、候補位置、display attribute の扱いは Edge と同じ。C-013 と C-010 は最後に実行する。"
+}

@@ -24,6 +24,9 @@ cmake --build --preset windows-release --target compat_test
 .\build\windows-release\compat-test\compat_test.exe `
   --target .\compat-test\targets\edge.json `
   --output compat-report-edge
+.\build\windows-release\compat-test\compat_test.exe `
+  --target .\compat-test\targets\chrome.json `
+  --output compat-report-chrome
 ```
 
 `--cases` と `--skip` で実行するケースを選べる。C-013 は Host を一時停止し、
@@ -43,14 +46,16 @@ C-010 は終了するため、手動の打鍵確認後に分けて実行でき�
 指定しない限り合否判定は変わらない。
 
 Notepad は空の一時テキストファイル、VS Code は拡張機能を無効にした新規ウィンドウと
-一時テキストファイル、Edge は InPrivate の新規ウィンドウと外部通信を行わない一時 HTML
-を使う。runner は App Paths も検索するため、`Code.exe` / `msedge.exe` が `PATH` に無い
-標準インストールにも対応する。
-Edge の textarea は UIA ControlType と `aria-label` 由来の Name の両方で特定し、
+一時テキストファイル、Edge は InPrivate、Chrome はシークレットの新規ウィンドウと
+外部通信を行わない一時 HTML を使う。runner は App Paths も検索するため、
+`Code.exe` / `msedge.exe` / `chrome.exe` が `PATH` に無い標準インストールにも対応する。
+対象アプリが無い環境では、その target の全ケースが `target-launch-failed` の
+`failing-skip` になる。
+Edge と Chrome の textarea は UIA ControlType と `aria-label` 由来の Name の両方で特定し、
 同じ Edit control type を持つアドレスバーを対象から除外する。
 
 Chromium の textarea は、UIA の TextPattern が本文ではなく `aria-label` 由来の要素名を返し、
-UIA の `SetValue` で本文を消すと composition が文書の外（画面左上の別窓）へ出る。Edge の
+UIA の `SetValue` で本文を消すと composition が文書の外（画面左上の別窓）へ出る。Edge と Chrome の
 target は `workarounds` の `read_source: "value"` で本文を Value だけから読み（Value が空なら
 空として扱い、Value を読めないときだけ TextPattern へ切り替える）、`clear_with_keyboard: true`
 で本文を Ctrl+A → Delete だけで消す。どちらも既定（省略時）は従来どおりで、Notepad と
@@ -158,13 +163,14 @@ compat-test/
 ├── targets/
 │   ├── notepad.json
 │   ├── edge.json
+│   ├── chrome.json
 │   └── vscode.json
 └── tests/
     └── compat_test_unit_tests.cpp  # ハーネスの単体テスト（内容は docs/test-inventory.md）
 ```
 
 各 `targets/*.json` は AppId / window class / 自動化レベル
-（`full` / `best-effort` / `recorder`）を定義する（§13.2）。
+（`full` / `best-effort` / `manual`）を定義する（§13.2）。
 
 ## 出力
 
@@ -172,7 +178,7 @@ compat-test/
 §13.5 が正典である。
 
 テストケース一覧と CI 連携は §13.3 / §13.6 を参照。
-Notepad、VS Code、Edge では target 定義に登録されたケースを実行する。環境条件を満たせず自動判定できないケースも
+Notepad、VS Code、Edge、Chrome では target 定義に登録されたケースを実行する。環境条件を満たせず自動判定できないケースも
 silent skip せず `failing-skip` としてレポートへ残す。終了コードは
 全件 pass が `0`、fail を含む場合が `1`、fail は無いが failing-skip を含む場合が `2`。
 C-002〜C-010、C-012〜C-019 は、英数入力でも成立する誤 pass を避けるため、C-001 の変換成功で
@@ -195,12 +201,12 @@ C-011 はクリップボードの全 format を実行前に即時複製してか
 C-010 は正規の PowerShell supervisor が起動したHostだけを対象とし、再起動後の
 per-user named pipeへ接続できるまで復帰とは判定しない。runnerによる代替Host起動は
 行わず、再起動できない場合は `host-recovery-failed` とする。再接続待ちが他のケースへ
-波及しないよう、3 target とも C-013、C-010 の順に最後に実行する。
+波及しないよう、どの target も C-013、C-010 の順に最後に実行する。
 
 C-013 は同じ supervisor 配下の Host を一時停止し、停止中のかな入力とアプリ応答、
 同一 Host 再開後の漢字変換を確認する。TIP の `Degraded` → `Ready` は構造化ログでも
 照合するため、実行前に `AZOOKEY_LOG=1` と `AZOOKEY_LOG_LEVEL=info` を設定して
-対象アプリを起動し直す。既存の Edge / VS Code プロセスへ新しいウィンドウが委譲されると、
+対象アプリを起動し直す。既存の Edge / Chrome / VS Code プロセスへ新しいウィンドウが委譲されると、
 環境変数はそのプロセスに届かない。対象 PID の遷移ログが無い場合、runner が起動した
 プロセス自身なら `tip-transition-not-observed` で fail、既存プロセスへの委譲などで
 ログ設定を確認できなければ `tip-info-log-not-confirmed-for-target` で failing-skip とする。
@@ -224,6 +230,9 @@ runner 実装前でも実機で確認できる手動チェックリストを同�
   M50 のハーネス実装後は追加ケースとして取り込む。
 - [`m5_uiless_pbshow_checklist.md`](m5_uiless_pbshow_checklist.md) —
   M5 の候補 UI の両立方式（`BeginUIElement` の `pbShow` による描画責務の切替）のアプリ別確認。
+
+Office（Word / Excel / Outlook）は runner の対象にせず、
+[`docs/handoff/office-compat-checklist.md`](../docs/handoff/office-compat-checklist.md) で確かめる。
 
 ## 観測性との整合
 

@@ -5240,7 +5240,10 @@ STDMETHODIMP TextService::OnCompositionTerminated(TfEditCookie ecWrite,
   // DEV-1845: the mark of the last edit key belongs to this termination only.
   const bool edit_key_passed = std::exchange(app_edit_key_passed_, false);
   if (composition_ != pComposition) return S_OK;
-  StateAfter state_after{*this};
+  Microsoft::WRL::ComPtr<ITfContext> state_context;
+  if (state_log_) state_context = active_context_;
+  StateAfter state_after{*this, state_context.Get(),
+                         state_context ? std::optional<TfEditCookie>(ecWrite) : std::nullopt};
   if (discarding_first_key_composition_) {
     // DEV-1928: the input leaves with the TIP for the focused document.
     composition_->Release();
@@ -10928,6 +10931,7 @@ void TextService::LogState(ITfContext* context, std::optional<TfEditCookie> cook
     context = text_edit_context_ ? text_edit_context_ : active_context_;
   }
   if (!context) return;
+  if (!cookie && log.edit && SameComIdentity(context, log.edit->context)) cookie = log.edit->cookie;
   // ResolvePrivacy's decision without changing learning, UI or IPC state.
   const auto decision = EvaluatePrivacy(context, false, cookie, nullptr);
   constexpr auto level = logging::RuntimeLogLevel::Info;
@@ -10938,6 +10942,12 @@ void TextService::LogState(ITfContext* context, std::optional<TfEditCookie> cook
     RuntimeLog(level, "tip_state", {{"secure", true}, {"seq", ++log.seq}}, {true, false});
     return;
   }
+  // A rejected read cannot distinguish an ordinary field from IS_PASSWORD.
+  // Keep the secure marker and sequence intact until a reliable probe.
+  if (decision.scope_status == InputScopeProbeStatus::SessionFailed ||
+      (decision.scope_status == InputScopeProbeStatus::ReadFailed &&
+       (log.secure || local_settings_.AiSnapshot().auto_secure_input)))
+    return;
   // Never attribute an old document's pending text to a newly focused field.
   if (active_context_ && !SameComIdentity(active_context_, context) &&
       (composition_ || candidate_ui_.IsShowing() || candidate_ui_.IsShowingPredictions() ||
@@ -11629,6 +11639,7 @@ void TextService::ResolveFinalPunctuationHold(std::string_view route) {
   AZOOKEY_ASSERT_UI_THREAD();
   if (!final_punctuation_hold_) return;
   auto hold = std::move(*final_punctuation_hold_);
+  StateAfter state_after{*this, hold.context.get()};
   final_punctuation_hold_.reset();
   punctuation_timer_.Cancel(DelayedActionTimer::kFinal);
   if (hold.replay) {

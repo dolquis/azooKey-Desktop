@@ -1147,12 +1147,14 @@ class TextService final : public ITfTextInputProcessorEx,
   // AZOOKEY_LOG_KEYS=1 at construction: key_path records trace how each key
   // reached the composition (DEV-1637). They never carry the key or text.
   bool key_path_logging_{false};
+  struct StateAfter;
   struct StateLog {
     using Clock = std::chrono::steady_clock;
     uint64_t seq = 0;
     uint64_t dropped = 0;
     bool secure = false;
     bool busy = false;
+    const StateAfter* edit = nullptr;
     std::string previous;
     std::string_view ui_trace;
     std::deque<Clock::time_point> writes;
@@ -1165,8 +1167,21 @@ class TextService final : public ITfTextInputProcessorEx,
     TextService& owner;
     ITfContext* context = nullptr;
     std::optional<TfEditCookie> cookie = {};
+    const StateAfter* previous = nullptr;
+
+    StateAfter(TextService& service, ITfContext* target = nullptr,
+               std::optional<TfEditCookie> edit_cookie = {})
+        : owner(service), context(target), cookie(edit_cookie) {
+      // Synchronous compartment callbacks can run inside a deferred commit.
+      if (owner.state_log_ && context && cookie) {
+        previous = owner.state_log_->edit;
+        owner.state_log_->edit = this;
+      }
+    }
     ~StateAfter() {
-      if (owner.state_log_) owner.LogState(context, cookie);
+      if (!owner.state_log_) return;
+      owner.LogState(context, cookie);
+      if (owner.state_log_->edit == this) owner.state_log_->edit = previous;
     }
   };
   // Document and reasons (bits) already reported for keys that are not

@@ -10726,7 +10726,7 @@ TEST(TsfTipLangBarMenuTest, PredictionSetByTheFocusedAppsProfileIsNamedButStaysG
 // set or cleared for the service constructed while this is alive.
 class ScopedKeyPathLog {
  public:
-  explicit ScopedKeyPathLog(bool keys, bool enabled = true) {
+  explicit ScopedKeyPathLog(bool keys, bool enabled = true, bool body = true) {
     char previous[16] = {};
     const DWORD length = GetEnvironmentVariableA("AZOOKEY_LOG_KEYS", previous, sizeof(previous));
     if (length > 0 && length < sizeof(previous)) previous_ = std::string(previous, length);
@@ -10737,7 +10737,7 @@ class ScopedKeyPathLog {
     root_ = std::filesystem::temp_directory_path() / component;
     azookey::logging::RuntimeLoggerOptions options;
     options.enabled = enabled;
-    options.body_opt_in = true;
+    options.body_opt_in = body;
     options.component = component;
     options.logs_directory = root_;
     options.output_path = root_ / "tip.jsonl";
@@ -21403,6 +21403,207 @@ class StateScopeProperty final : public PrivateScopeProperty {
  private:
   ULONG refs_ = 1;
 };
+
+class StatePasswordField {
+ public:
+  explicit StatePasswordField(DocumentContext& context) : context_(context) {
+    property.Attach(new StateScopeProperty);
+    property.Get()->scope.value = IS_PASSWORD;
+    context_.input_scope_property = property.Get();
+  }
+  ~StatePasswordField() { context_.input_scope_property = nullptr; }
+
+  Microsoft::WRL::ComPtr<StateScopeProperty> property;
+
+ private:
+  DocumentContext& context_;
+};
+
+TEST(TsfTipStateLogTest, RejectedScopeReadNeverReleasesSecureMarker) {
+  StateLogEnvironment env;
+  ScopedKeyPathLog log(false);
+  azookey::tsf::ScopedFocusClassificationForTest focus(azookey::tsf::InputScopeClass::Normal);
+  auto harness = std::make_unique<DocumentPreeditHarness>();
+  auto& h = *harness;
+  ConfigureTypoHarness(h);
+  StatePasswordField password(h.context);
+  h.context.reject_read = true;
+  h.service.log_state_for_test(&h.context, {});
+  EXPECT_TRUE(log.Records("tip_state").empty());
+  h.context.reject_read = false;
+  h.service.log_state_for_test(&h.context, {});
+  h.context.reject_read = true;
+  h.service.log_state_for_test(&h.context, {});
+  h.context.reject_read = false;
+  password.property.Get()->fail = true;
+  h.service.log_state_for_test(&h.context, {});
+  password.property.Get()->fail = false;
+  h.service.log_state_for_test(&h.context, {});
+  const auto records = log.Records("tip_state");
+  ASSERT_EQ(records.size(), 1u);
+  EXPECT_EQ(CountContaining(records, R"("secure":true)"), 1u);
+  EXPECT_EQ(NumberField(records.front(), "seq"), 1u);
+}
+
+TEST(TsfTipStateLogTest, TerminationUsesWriteCookieForPasswordScope) {
+  StateLogEnvironment env;
+  ScopedKeyPathLog log(false);
+  azookey::tsf::ScopedFocusClassificationForTest focus(azookey::tsf::InputScopeClass::Normal);
+  auto harness = std::make_unique<DocumentPreeditHarness>();
+  auto& h = *harness;
+  ConfigureTypoHarness(h);
+  ASSERT_TRUE(h.Press('A'));
+  const auto before = log.Records("tip_state").size();
+  StatePasswordField password(h.context);
+  h.context.reject_read = true;
+  ASSERT_EQ(h.ExternallyTerminate(), S_OK);
+  const auto records = log.Records("tip_state");
+  ASSERT_EQ(records.size(), before + 1);
+  EXPECT_NE(records.back().find(R"("secure":true)"), std::string::npos);
+  EXPECT_EQ(records.back().find("code_points"), std::string::npos);
+}
+
+TEST(TsfTipStateLogTest, SecureMarkerIsPerFocusedDocument) {
+  StateLogEnvironment env;
+  ScopedKeyPathLog log(false);
+  azookey::tsf::ScopedFocusClassificationForTest focus(azookey::tsf::InputScopeClass::Normal);
+  auto first = std::make_unique<FakeDocumentMgr>();
+  auto second = std::make_unique<FakeDocumentMgr>();
+  auto other = std::make_unique<DocumentContext>();
+  other->run_edit_session = true;
+  auto harness = std::make_unique<DocumentPreeditHarness>();
+  auto& h = *harness;
+  ConfigureTypoHarness(h);
+  StatePasswordField password(h.context);
+  StatePasswordField next(*other);
+  first->context_ = &h.context;
+  second->context_ = other.get();
+  ASSERT_EQ(h.service.OnSetFocus(first.get(), nullptr), S_OK);
+  h.service.log_state_for_test(&h.context, {});
+  ASSERT_EQ(h.service.OnSetFocus(second.get(), first.get()), S_OK);
+  h.service.log_state_for_test(other.get(), {});
+  const auto records = log.Records("tip_state");
+  ASSERT_EQ(records.size(), 2u);
+  EXPECT_EQ(CountContaining(records, R"("secure":true)"), 2u);
+  EXPECT_EQ(NumberField(records.front(), "seq"), 1u);
+  EXPECT_EQ(NumberField(records.back(), "seq"), 2u);
+}
+
+TEST(TsfTipStateLogTest, PendingInputIsNotLoggedAgainstAnotherDocument) {
+  StateLogEnvironment env;
+  ScopedKeyPathLog log(false);
+  auto other = std::make_unique<DocumentContext>();
+  other->run_edit_session = true;
+  auto harness = std::make_unique<DocumentPreeditHarness>();
+  auto& h = *harness;
+  ConfigureTypoHarness(h);
+  ASSERT_TRUE(h.Press('A'));
+  ASSERT_NE(h.service.composition_, nullptr);
+  const auto before = log.Records("tip_state").size();
+  ASSERT_GT(before, 0u);
+  // A different mode makes this observable even with duplicate suppression.
+  h.service.set_alnum_mode_for_test(true);
+  h.service.log_state_for_test(other.get(), {});
+  EXPECT_EQ(log.Records("tip_state").size(), before);
+  h.service.log_state_for_test(&h.context, {});
+  EXPECT_EQ(log.Records("tip_state").size(), before + 1);
+}
+
+TEST(TsfTipStateLogTest, FinalPunctuationEndsWithEmptyPreeditAndReading) {
+  for (const bool timer : {true, false}) {
+    SCOPED_TRACE(timer);
+    StateLogEnvironment env;
+    ScopedKeyPathLog log(false);
+    auto harness = std::make_unique<DocumentPreeditHarness>();
+    auto& h = *harness;
+    ConfigureTypoHarness(h);
+    // Without an owner callback the outer commit clears the reading after EndComposition.
+    h.context.notify_owner_end = false;
+    StartLive(h, DynamicPunctuation());
+    TypeKaAndShow(h);
+    h.service.mark_pending_ipc_query_sent_for_test();
+    ASSERT_TRUE(h.Press(VK_RETURN));
+    ASSERT_TRUE(h.service.final_punctuation_hold_pending_for_test());
+    if (timer) {
+      h.service.fire_punctuation_timer_for_test(DelayedActionTimer::kFinal);
+    } else {
+      BOOL eaten = FALSE;
+      ASSERT_EQ(h.service.OnPreservedKey(&h.context, GUID{}, &eaten), S_OK);
+    }
+    ASSERT_FALSE(h.service.final_punctuation_hold_pending_for_test());
+    ASSERT_EQ(h.service.composition_, nullptr);
+    const auto records = log.Records("tip_state");
+    ASSERT_FALSE(records.empty());
+    EXPECT_NE(records.back().find(R"("composing":false)"), std::string::npos);
+    EXPECT_EQ(NumberField(records.back(), "preedit_code_points"), 0u);
+    EXPECT_EQ(NumberField(records.back(), "reading_code_points"), 0u);
+  }
+}
+
+TEST(TsfTipStateLogTest, KeyStateCarriesTheKeyDownTrace) {
+  StateLogEnvironment env;
+  ScopedKeyPathLog log(false);
+  auto harness = std::make_unique<DocumentPreeditHarness>();
+  ConfigureTypoHarness(*harness);
+  ASSERT_TRUE(harness->Press('A'));
+  const auto records = log.Records("tip_state");
+  ASSERT_FALSE(records.empty());
+  const auto phases = log.Records("trace_phase");
+  ASSERT_FALSE(phases.empty());
+  const auto key = azookey::ipc::json::Parse(phases.front());
+  const auto state = azookey::ipc::json::Parse(records.front());
+  ASSERT_TRUE(key && state);
+  const auto trace = key->GetString("trace_id");
+  ASSERT_TRUE(trace);
+  ASSERT_EQ(trace->size(), 36u);
+  EXPECT_EQ(state->GetString("trace_id"), trace);
+}
+
+TEST(TsfTipStateLogTest, CandidateBodyRequiresDebugAndEnvironmentOptIn) {
+  char* previous = nullptr;
+  size_t length = 0;
+  ASSERT_EQ(_dupenv_s(&previous, &length, "AZOOKEY_LOG_BODY"), 0);
+  struct RestoreBody {
+    std::string value;
+    ~RestoreBody() { _putenv_s("AZOOKEY_LOG_BODY", value.c_str()); }
+  } restore{previous ? previous : ""};
+  std::free(previous);
+  for (const bool opt_in : {false, true}) {
+    SCOPED_TRACE(opt_in);
+    ASSERT_EQ(_putenv_s("AZOOKEY_LOG_BODY", opt_in ? "1" : ""), 0);
+    StateLogEnvironment env;
+    ScopedKeyPathLog log(false, true, azookey::core::BodyLogOptInFromEnvironment());
+    azookey::tsf::ScopedFocusClassificationForTest focus(azookey::tsf::InputScopeClass::Normal);
+    Microsoft::WRL::ComPtr<StateScopeProperty> property;
+    property.Attach(new StateScopeProperty);
+    property.Get()->scope.value = IS_DEFAULT;
+    auto harness = std::make_unique<DocumentPreeditHarness>();
+    auto& h = *harness;
+    ConfigureTypoHarness(h);
+    h.context.input_scope_property = property.Get();
+    h.service.set_privacy_settings_for_test(
+        R"({"privacy":{"mode":"custom","autoSecureInput":false,"redactLogs":false,"custom":{"aiCandidate":true,"detailedLogging":true}}})");
+    TypeTypoRomaji(h, "KANA");
+    OpenCandidateWindow(h, KanaCandidates());
+    const auto records = log.Records("tip_state");
+    ASSERT_FALSE(records.empty());
+#if defined(_DEBUG) && !defined(NDEBUG)
+    const bool allowed = opt_in;
+#else
+    const bool allowed = false;
+#endif
+    const auto& line = records.back();
+    EXPECT_NE(line.find(allowed ? R"("candidate_text_0":"仮名")"
+                                : R"("candidate_text_0":"***redacted***")"),
+              std::string::npos);
+    EXPECT_NE(line.find(allowed ? R"("reading":"かな")" : R"("reading":"***redacted***")"),
+              std::string::npos);
+    if (!allowed) {
+      EXPECT_NE(line.find(R"("preedit_text":"***redacted***")"), std::string::npos);
+      EXPECT_EQ(line.find("仮名"), std::string::npos);
+    }
+  }
+}
 
 TEST(TsfTipStateLogTest, BodyRequiresCurrentDocumentPermission) {
   for (const std::string_view reason : {"no_property", "read_failed", "private", "app", "ok"}) {

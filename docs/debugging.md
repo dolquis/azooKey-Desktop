@@ -318,6 +318,10 @@ TIP は環境変数を TIP の生成時に読むので、設定より前から�
 次の非 secure レコードの `dropped` に件数が載る。secure 中はフォーカスした文書ごとに
 `secure=true` と `seq` だけを 1 件書く。この 1 件は上限に含めず、その後の変化では番号も進まない。
 
+上限で捨てた状態は次の記録契機まで出力されない。直前に書いた状態と異なる限り、同じ状態を
+繰り返し捨てた分も `dropped` に数える。フォーカス先がなくなるとき（`OnSetFocus(nullptr, prev)`、
+`OnUninitDocumentMgr`）は、閉じた状態を示すレコードが残るとは限らない。
+
 `observability-spec.md` §7.6 の本文出力条件を満たさないときは、`preedit_text`、`reading`、
 `candidate_text_0`〜`candidate_text_8` が `***redacted***` になる。長さはそれぞれ
 `preedit_code_points`、`reading_code_points`、同じ番号の `candidate_code_points_*` で確認する。

@@ -1059,6 +1059,7 @@ struct BracketDocument {
   // through another range that replaces text up to its end (DEV-1806).
   DocumentRange* composition_range{nullptr};
   bool composition_follows_writes{true};  // false models a store whose anchor stays put.
+  std::vector<std::string> reading_order;
   int composition_shift_ends{0};
   LONG last_write_start{-1};
   std::wstring last_write_text;
@@ -1163,6 +1164,14 @@ class DocumentRange final : public FakeRange {
     *equal = document == range->document && end == endpoint ? TRUE : FALSE;
     return S_OK;
   }
+  STDMETHODIMP CompareEnd(TfEditCookie, ITfRange* other, TfAnchor anchor, LONG* result) override {
+    if (!other || !result) return E_INVALIDARG;
+    const auto* range = static_cast<const DocumentRange*>(other);
+    if (document != range->document) return E_INVALIDARG;
+    const LONG endpoint = anchor == TF_ANCHOR_START ? range->start : range->end;
+    *result = end < endpoint ? -1 : end > endpoint ? 1 : 0;
+    return S_OK;
+  }
   STDMETHODIMP GetContext(ITfContext** out) override {
     if (!out) return E_POINTER;
     *out = context_;
@@ -1202,6 +1211,7 @@ class DocumentComposition final : public FakeComposition {
     return remaining;
   }
   STDMETHODIMP EndComposition(TfEditCookie cookie) override {
+    document_->reading_order.push_back("end");
     if (FAILED(end_result)) return end_result;
     if (!notify_owner_end) return S_OK;
     return sink_->OnCompositionTerminated(cookie, this);
@@ -1216,6 +1226,7 @@ class DocumentComposition final : public FakeComposition {
   // start past the end fails (ITfComposition::ShiftStart).
   STDMETHODIMP ShiftStart(TfEditCookie, ITfRange* range) override {
     if (!range) return E_INVALIDARG;
+    document_->reading_order.push_back("shift");
     if (FAILED(shift_start_result)) return shift_start_result;
     auto* own = static_cast<DocumentRange*>(range_);
     const LONG start = static_cast<DocumentRange*>(range)->start;
@@ -1251,7 +1262,7 @@ struct PreeditAttributeOperation {
   LONG end;
 };
 
-class PreeditAttributeRecorder final : public ITfProperty {
+class PreeditAttributeRecorder : public ITfProperty {
  public:
   STDMETHODIMP QueryInterface(REFIID, void** object) override {
     if (object) *object = nullptr;
@@ -1293,6 +1304,27 @@ class PreeditAttributeRecorder final : public ITfProperty {
   // A host that refuses the write (DEV-2065); a refused Clear is only counted.
   HRESULT clear_result{S_OK};
   int refused_clears{0};
+};
+
+class ReadingRecorder : public PreeditAttributeRecorder {
+ public:
+  struct Write {
+    LONG start;
+    LONG end;
+    std::wstring value;
+    bool operator==(const Write&) const = default;
+  };
+  BracketDocument* document{};
+  HRESULT set_result{S_OK};
+  std::vector<Write> readings;
+  STDMETHODIMP SetValue(TfEditCookie, ITfRange* range, const VARIANT* value) override {
+    if (!range || !value || value->vt != VT_BSTR || !value->bstrVal) return E_INVALIDARG;
+    const auto* slice = static_cast<DocumentRange*>(range);
+    document->reading_order.push_back("set");
+    readings.push_back(
+        {slice->start, slice->end, std::wstring(value->bstrVal, SysStringLen(value->bstrVal))});
+    return set_result;
+  }
 };
 
 class DocumentContext : public NoopContext, public ITfContextComposition {
@@ -1382,6 +1414,13 @@ class DocumentContext : public NoopContext, public ITfContextComposition {
   STDMETHODIMP GetProperty(REFGUID guid, ITfProperty** property) override {
     if (!property) return E_INVALIDARG;
     *property = nullptr;
+    if (guid == GUID_PROP_READING) {
+      ++reading_requests;
+      if (!reading_property) return E_FAIL;
+      reading_property.Get()->AddRef();
+      *property = reading_property.Get();
+      return S_OK;
+    }
     if (guid != GUID_PROP_ATTRIBUTE || !attribute_property) return E_NOTIMPL;
     attribute_property->AddRef();
     *property = attribute_property;
@@ -1414,6 +1453,8 @@ class DocumentContext : public NoopContext, public ITfContextComposition {
   std::vector<ITfEditSession*> deferred_writes;
   std::function<void()> before_write;
   // GUID_PROP_ATTRIBUTE; without it GetProperty fails as before.
+  int reading_requests{0};
+  Microsoft::WRL::ComPtr<ReadingRecorder> reading_property;
   ITfProperty* attribute_property{nullptr};
 };
 
@@ -1449,6 +1490,12 @@ class DocumentPreeditHarness {
     const HRESULT hr = RecordedKeyDown(service, &context, key, 0, &eaten, false, created);
     EXPECT_TRUE(SUCCEEDED(hr)) << "OnKeyDown failed for key " << key;
     return eaten;
+  }
+
+  ReadingRecorder& RecordReadings() {
+    context.reading_property.Attach(new HeapComFake<ReadingRecorder>());
+    context.reading_property->document = context.document.get();
+    return *context.reading_property.Get();
   }
 
   HRESULT ExternallyTerminate(std::optional<std::wstring_view> host_text = std::nullopt) {
@@ -3050,6 +3097,7 @@ TEST(TsfTipOnKeyDownPreeditTest, PredictionArrivesAfterAResponseMissesItsDeadlin
 
 TEST(TsfTipOnKeyDownPreeditTest, AcceptedPredictionRequeriesLiveConversionBeforeCommit) {
   DocumentPreeditHarness h;
+  const auto& readings = h.RecordReadings().readings;
   h.service.set_foreground_app_for_test({"notepad.exe", "Notepad", true});
   h.service.set_live_conversion_for_test(true);
   ASSERT_TRUE(h.Press('K'));
@@ -3078,6 +3126,8 @@ TEST(TsfTipOnKeyDownPreeditTest, AcceptedPredictionRequeriesLiveConversionBefore
   ASSERT_EQ(h.context.document->text, L"缶");
   ASSERT_TRUE(h.Press(VK_RETURN));
   EXPECT_EQ(h.context.document->text, L"缶");
+  ASSERT_FALSE(readings.empty());
+  EXPECT_EQ(readings.back(), (ReadingRecorder::Write{0, 1, L"ｶﾝ"}));
 }
 
 TEST(TsfTipOnKeyDownPreeditTest, CapsKeyTogglesAlphanumericPassThrough) {
@@ -15831,6 +15881,91 @@ TEST(TsfTipLiveCarryTest, EnterCommitsTheShownTextWithoutObservingIt) {
   EXPECT_FALSE(h.service.last_queued_commit_observation_for_test().has_value());
 }
 
+TEST(TsfTipCommitReadingTest, PunctuationRequestWithoutAnInsertedMarkNeedsAlignedSegments) {
+  for (bool focus_loss : {false, true}) {
+    for (int variant = 0; variant < 3; ++variant) {
+      SCOPED_TRACE(::testing::Message() << focus_loss << "/" << variant);
+      DocumentPreeditHarness h;
+      StartPlainLive(h);
+      const auto& readings = h.RecordReadings().readings;
+      TypeTypoRomaji(h, "YAMAFUJI");
+      std::vector<azookey::ipc::LiveSegment> segments;
+      if (variant == 0) segments.push_back(LiveSeg("山藤", "やまふじ", false));
+      if (variant == 2) segments.push_back(LiveSeg("山富", "やまふじ", false));
+      DeliverLiveAnswer(h, "やまふじ", "山藤", std::move(segments), true);
+      ASSERT_EQ(h.context.document->text, L"山藤");
+      if (focus_loss) {
+        ASSERT_EQ(h.service.OnSetFocus(FALSE), S_OK);
+      } else {
+        ASSERT_TRUE(h.Press(VK_RETURN));
+      }
+      ASSERT_EQ(h.service.composition_, nullptr);
+      EXPECT_EQ(h.context.document->text, L"山藤");
+      if (variant == 0) {
+        EXPECT_EQ(readings, (std::vector<ReadingRecorder::Write>{{0, 2, L"ﾔﾏﾌｼﾞ"}}));
+      } else {
+        EXPECT_EQ(h.context.reading_requests, 0);
+      }
+    }
+  }
+}
+
+TEST(TsfTipCommitReadingTest, FlushedKanaIgnoresThePunctuatedAnswerForPendingRomaji) {
+  DocumentPreeditHarness h;
+  StartPlainLive(h);
+  const auto& readings = h.RecordReadings().readings;
+  // The built-in table previews a pending n as ん. Keep the literal n
+  // pending until Enter by making it a prefix of the custom ni rule.
+  const auto table = azookey::core::CustomRomajiLoader::Parse("ho\tほ\nn\tん\nni\tに\n").table;
+  ASSERT_TRUE(table);
+  h.service.set_romaji_table_for_test(table);
+  TypeTypoRomaji(h, "HON");
+  ASSERT_EQ(h.context.document->text, L"ほn");
+  DeliverLiveAnswer(h, "ほn", "本。", {LiveSeg("本", "ほn", false), LiveSeg("。", "", true)}, true);
+  ASSERT_EQ(h.context.document->text, L"本。");
+  ASSERT_TRUE(h.Press(VK_RETURN));
+  EXPECT_EQ(h.context.document->text, L"ほん");
+  EXPECT_EQ(readings, (std::vector<ReadingRecorder::Write>{{0, 2, L"ﾎﾝ"}}));
+}
+
+TEST(TsfTipLiveCarryTest, EnterAndFocusLossRespectTheCarriedAnswer) {
+  for (bool focus_loss : {false, true}) {
+    for (int variant = 0; variant < 3; ++variant) {
+      SCOPED_TRACE(::testing::Message() << focus_loss << "/" << variant);
+      DocumentPreeditHarness h;
+      StartPlainLive(h);
+      const auto& readings = h.RecordReadings().readings;
+      TypeTypoRomaji(h, "KAKI");
+      auto first = LiveSeg("蚊", "か", false);
+      auto last = LiveSeg("木", "き", false);
+      if (variant == 0) {
+        auto english = LiveSeg("key", "key", false);
+        english.tag = kEnglishTag;
+        DeliverLiveAnswer(h, "かき", "蚊key", {first, english});
+      } else if (variant == 1) {
+        DeliverLiveAnswer(h, "かき", "蚊、木", {first, LiveSeg("、", "", true), last}, true);
+      } else {
+        DeliverLiveAnswer(h, "かき", "蚊木", {first, last});
+      }
+      TypeTypoRomaji(h, "KU");
+      const auto* expected = variant == 0 ? L"蚊keyく" : variant == 1 ? L"蚊、木く" : L"蚊木く";
+      ASSERT_EQ(h.context.document->text, expected);
+      if (focus_loss) {
+        ASSERT_EQ(h.service.OnSetFocus(FALSE), S_OK);
+      } else {
+        ASSERT_TRUE(h.Press(VK_RETURN));
+      }
+      EXPECT_EQ(h.service.composition_, nullptr);
+      EXPECT_EQ(h.context.document->text, expected);
+      if (variant == 2) {
+        EXPECT_EQ(readings, (std::vector<ReadingRecorder::Write>{{0, 3, L"ｶｷｸ"}}));
+      } else {
+        EXPECT_EQ(h.context.reading_requests, 0);
+      }
+    }
+  }
+}
+
 TEST(TsfTipLiveCarryTest, AnswerForAReadingWithPendingRomajiIsNotCarried) {
   DocumentPreeditHarness h;
   StartPlainLive(h);
@@ -21760,6 +21895,226 @@ size_t QueuedCorrections(DocumentPreeditHarness& h) {
 }
 }  // namespace
 
+TEST(TsfTipCommitReadingTest, ClassifiesCandidatesBeforeAppendingPunctuation) {
+  using azookey::tsf::CommitReadingSpans;
+  struct Case {
+    const char* source;
+    const char* surface;
+    const char* reading;
+    uint8_t tag;
+    const wchar_t* expected;
+  };
+  const Case cases[] = {
+      {"emoji", "🙂", "えがお", 0, L""},
+      {"symbol", "★", "ほし", 0, L""},
+      {"heuristic", "二十二", "22", 0, L""},
+      {"heuristic", "火曜日", "きょう", 0, L""},
+      {"heuristic", "12:00", "いま", 0, L""},
+      {"heuristic", "3", "1+2", 0, L""},
+      {"heuristic", "ｶﾞｯﾂﾎﾟｰｽﾞ", "がっつぽーず", 0, L"ｶﾞｯﾂﾎﾟｰｽﾞ､"},
+      {"heuristic", "ヴ", "ゔ", 0, L"ｳﾞ､"},
+      {"heuristic", "ｳﾞ", "ゔ", 0, L"ｳﾞ､"},
+      {"heuristic", "ヵ", "ゕ", 0, L"ゕ､"},
+      {"heuristic", "ヶ", "ゖ", 0, L"ゖ､"},
+      {"heuristic", "カー", "かー", 0, L"ｶｰ､"},
+      {"heuristic", "カ・ナ", "か・な", 0, L"ｶ･ﾅ､"},
+      {"heuristic", "カヽ", "かゝ", 0, L"ｶゝ､"},
+      {"heuristic", "カナ", "かな", 0, L"ｶﾅ､"},
+      {"heuristic", "かなー", "かな", 0, L""},
+      {"heuristic", "「かな」", "かな", 0, L""},
+      {"system", "meeting", "みーてぃんぐ", 4, L""},
+      {"system", "(^^)", "えがお", 5, L""},
+      {"system", "第3回", "だい3かい", 0, L"ﾀﾞｲ3ｶｲ､"},
+      {"user_dict", "東京駅A出口", "とうきょうえきAでぐち", 0, L"ﾄｳｷｮｳｴｷAﾃﾞｸﾞﾁ､"},
+      {"learning", "2026/12/22", "きょう", 0, L"ｷｮｳ､"},
+      {"model", "二十二", "22", 0, L""},
+      {"model", "abc", "abc", 0, L""},
+      {"model", "空", "", 0, L""},
+      {"model", "ゐ", "ゐ", 0, L"ゐ､"},
+      {"llm", "星。", "ほし。", 0, L"ﾎｼ｡､"},
+  };
+  for (const auto& row : cases) {
+    SCOPED_TRACE(row.surface);
+    auto field = ModelField(row.surface, row.reading);
+    field.source = row.source;
+    field.tag = row.tag;
+    const auto spans = CommitReadingSpans({{field, "、"}}, 8);
+    if (*row.expected) {
+      ASSERT_EQ(spans.size(), 1u);
+      EXPECT_EQ(spans.front().value, row.expected);
+    } else {
+      EXPECT_TRUE(spans.empty());
+    }
+  }
+  auto mixed = ModelField("今日はmeeting", "きょうはmeeting");
+  mixed.segments.emplace_back().tag = 4;
+  EXPECT_TRUE(CommitReadingSpans({{mixed, {}}}, 10).empty());
+}
+
+TEST(TsfTipCommitReadingTest, UnalignedSegmentsRequireEveryReading) {
+  using azookey::tsf::CommitReadingSpans;
+  auto first = ModelField("蚊", "か");
+  auto second = ModelField("二", "に");
+  auto spans = CommitReadingSpans({{first, {}}, {second, {}}}, 3);
+  ASSERT_EQ(spans.size(), 1u);
+  EXPECT_EQ(spans[0].start, 0);
+  EXPECT_EQ(spans[0].length, 3);
+  EXPECT_EQ(spans[0].value, L"ｶﾆ");
+  first.source = "symbol";
+  EXPECT_TRUE(CommitReadingSpans({{first, {}}, {second, {}}}, 3).empty());
+  spans = CommitReadingSpans({{first, {}}, {second, {}}}, 2);
+  ASSERT_EQ(spans.size(), 1u);
+  EXPECT_EQ(spans[0].start, 1);
+  EXPECT_EQ(spans[0].value, L"ﾆ");
+}
+
+TEST(TsfTipCommitReadingTest, BatchUsesIndividualUtf16Ranges) {
+  for (int variant = 0; variant < 3; ++variant) {
+    const bool mismatch = variant == 1;
+    DocumentPreeditHarness h;
+    ConfigureTypoHarness(h);
+    const auto& readings = h.RecordReadings().readings;
+    h.service.set_batch_romaji_options_for_test(true);
+    TypeTypoRomaji(h, "KANI");
+    ASSERT_TRUE(h.Press(VK_SPACE));
+    h.service.set_cached_batch_segments_for_test(
+        {{"か", {ModelField("蚊", "か")}}, {"に", {ModelField("二", "に")}}});
+    h.service.show_candidate_window_from_cache_for_test();
+    ASSERT_EQ(h.context.document->text, L"蚊二");
+    if (mismatch) {
+      // Simulate stale interval metadata after the final text has been chosen.
+      h.context.before_write = [&] {
+        ASSERT_EQ(h.service.commit_readings_.size(), 2u);
+        h.service.commit_readings_.front().candidate.surface = "蚊蚊";
+      };
+    }
+    if (variant == 2) {
+      ASSERT_EQ(h.service.OnSetFocus(FALSE), S_OK);
+    } else {
+      ASSERT_TRUE(h.Press(VK_RETURN));
+    }
+    EXPECT_EQ(h.context.document->text, L"蚊二");
+    if (mismatch) {
+      EXPECT_EQ(readings, (std::vector<ReadingRecorder::Write>{{0, 2, L"ｶﾆ"}}));
+    } else {
+      EXPECT_EQ(readings, (std::vector<ReadingRecorder::Write>{{0, 1, L"ｶ"}, {1, 2, L"ﾆ"}}));
+    }
+  }
+}
+
+TEST(TsfTipCommitReadingTest, ExcludedCandidateDoesNotQueryProperty) {
+  for (const auto* source : {"emoji", "symbol", "heuristic"}) {
+    SCOPED_TRACE(source);
+    DocumentPreeditHarness h;
+    ConfigureUndoHarness(h);
+    TypeTypoRomaji(h, "KANA");
+    auto field = ModelField("★", "かな");
+    field.source = source;
+    OpenCandidateWindow(h, {field, ModelField("仮名", "かな")});
+    ASSERT_TRUE(h.Press(VK_RETURN));
+    EXPECT_EQ(h.context.document->text, L"前★");
+    EXPECT_EQ(h.context.reading_requests, 0);
+  }
+}
+
+TEST(TsfTipCommitReadingTest, ReadingAndKanaFormsOnly) {
+  for (const auto key : {VK_RETURN, VK_F6, VK_F7, VK_F8, VK_F9, VK_F10}) {
+    SCOPED_TRACE(key);
+    DocumentPreeditHarness h;
+    ConfigureUndoHarness(h);
+    const auto& readings = h.RecordReadings().readings;
+    TypeTypoRomaji(h, "KANA");
+    ASSERT_TRUE(h.Press(key));
+    if (key == VK_F9 || key == VK_F10) {
+      EXPECT_EQ(h.context.reading_requests, 0);
+    } else {
+      EXPECT_EQ(readings, (std::vector<ReadingRecorder::Write>{{1, 3, L"ｶﾅ"}}));
+    }
+  }
+}
+
+TEST(TsfTipCommitReadingTest, WritesBeforeEndAndClearsOnUndo) {
+  DocumentPreeditHarness h;
+  ConfigureUndoHarness(h);
+  const auto& recorder = h.RecordReadings();
+  CommitKanaCandidate(h);
+  EXPECT_EQ(recorder.readings, (std::vector<ReadingRecorder::Write>{{1, 3, L"ｶﾅ"}}));
+  EXPECT_EQ(h.context.document->reading_order, (std::vector<std::string>{"set", "end"}));
+  ASSERT_TRUE(PressCtrlBackspace(h));
+  ASSERT_EQ(recorder.operations.size(), 1u);
+  EXPECT_TRUE(recorder.operations.front().clear);
+  EXPECT_EQ(recorder.operations.front().start, 1);
+  EXPECT_EQ(recorder.operations.front().end, 3);
+}
+
+TEST(TsfTipCommitReadingTest, ImmersiveSkipsPropertyEvenOnUndo) {
+  DocumentPreeditHarness h;
+  ConfigureUndoHarness(h);
+  h.service.immersive_mode_ = true;
+  CommitKanaCandidate(h);
+  ASSERT_TRUE(PressCtrlBackspace(h));
+  EXPECT_EQ(h.context.reading_requests, 0);
+}
+
+TEST(TsfTipCommitReadingTest, FocusLossCommitsTheSelectedCandidateLiveAnswerOrReading) {
+  for (int variant = 0; variant < 3; ++variant) {
+    SCOPED_TRACE(variant);
+    DocumentPreeditHarness h;
+    ConfigureTypoHarness(h);
+    const auto& readings = h.RecordReadings().readings;
+    if (variant == 1) StartPlainLive(h);
+    TypeTypoRomaji(h, "KANA");
+    if (variant == 0) {
+      OpenCandidateWindow(h, {ModelField("仮名", "かめい"), ModelField("カナ", "かな")});
+    } else if (variant == 1) {
+      DeliverLiveAnswer(h, "かな", "仮名");
+    }
+    ASSERT_EQ(h.service.OnSetFocus(FALSE), S_OK);
+    EXPECT_EQ(h.context.document->text, variant == 2 ? L"かな" : L"仮名");
+    EXPECT_EQ(readings,
+              (std::vector<ReadingRecorder::Write>{{0, 2, variant == 0 ? L"ｶﾒｲ" : L"ｶﾅ"}}));
+  }
+}
+
+TEST(TsfTipCommitReadingTest, TruncatedWriteNeverAnnotatesTheFollowingText) {
+  ScopedKeyPathLog log(false);
+  DocumentPreeditHarness h;
+  ConfigureUndoHarness(h);
+  const auto& readings = h.RecordReadings().readings;
+  h.context.document->text += L"後";
+  TypeTypoRomaji(h, "KANA");
+  OpenCandidateWindow(h, KanaCandidates());
+  h.context.document->transform_write = [](std::wstring text) { return text.substr(0, 1); };
+  ASSERT_TRUE(h.Press(VK_RETURN));
+  ASSERT_EQ(h.context.document->text, L"前仮後");
+  EXPECT_TRUE(readings.empty());
+  const auto records = log.Records("commit_reading_failed");
+  ASSERT_EQ(records.size(), 1u);
+  EXPECT_NE(records.front().find("range"), std::string::npos);
+}
+
+TEST(TsfTipCommitReadingTest, PropertyFailureDoesNotChangeCommitOrLogText) {
+  for (bool refuse_set : {false, true}) {
+    ScopedKeyPathLog log(false);
+    DocumentPreeditHarness h;
+    ConfigureUndoHarness(h);
+    if (refuse_set) h.RecordReadings().set_result = E_FAIL;
+    TypeTypoRomaji(h, "KANA");
+    OpenCandidateWindow(h, KanaCandidates());
+    h.keyboard_state.Reapply();
+    BOOL eaten = FALSE;
+    EXPECT_EQ(RecordedKeyDown(h.service, &h.context, VK_RETURN, 0, &eaten, false, h.created), S_OK);
+    EXPECT_TRUE(eaten);
+    EXPECT_EQ(h.context.document->text, L"前仮名");
+    EXPECT_EQ(h.service.composition_, nullptr);
+    const auto records = log.Records("commit_reading_failed");
+    ASSERT_EQ(records.size(), 1u);
+    EXPECT_NE(records.front().find(refuse_set ? "set_value" : "get_property"), std::string::npos);
+    for (const auto* text : {"仮名", "かな", "ｶﾅ", "length"})
+      EXPECT_EQ(records.front().find(text), std::string::npos);
+  }
+}
+
 // §4.1, §5, §6: the commit right before the caret becomes the reading's
 // composition, with the caret at its end, and core asks for its candidates.
 TEST(TsfTipCommitUndoTest, CtrlBackspaceRightAfterACommitPutsTheReadingBack) {
@@ -22152,12 +22507,15 @@ TEST(TsfTipCommitUndoTest, FormAndPunctuationCommitsPutTheReadingBack) {
   {
     SCOPED_TRACE("punctuation");
     DocumentPreeditHarness h;
+    const auto& readings = h.RecordReadings().readings;
     OemCompositionTranslationGuard oem_translation;
     ConfigureUndoHarness(h);
     StartPunctuationConversion(h);
     TypeTenkiWithCache(h);
     ASSERT_TRUE(h.Press(VK_OEM_COMMA));
     ASSERT_EQ(h.context.document->text, L"前天気、");
+    ASSERT_FALSE(readings.empty());
+    EXPECT_EQ(readings.back(), (ReadingRecorder::Write{1, 4, L"ﾃﾝｷ､"}));
     ASSERT_EQ(h.service.input_state_for_test().kind(), azookey::core::InputStateKind::Idle);
     ASSERT_TRUE(PressCtrlBackspace(h));
     EXPECT_EQ(h.context.document->text, L"前てんき、");
@@ -22326,6 +22684,7 @@ TEST(TsfTipCommitUndoTest, SecureContextUndoesWithoutLearning) {
   ASSERT_FALSE(h.service.last_queued_commit_observation_for_test());
   ASSERT_TRUE(PressCtrlBackspace(h));
   EXPECT_EQ(h.context.document->text, L"前かな");
+  EXPECT_EQ(h.context.reading_requests, 0);
   EXPECT_FALSE(h.service.pending_undo_correction_for_test());
   ASSERT_TRUE(
       PressSpaceAndDeliver(h, [&] { h.service.set_cached_candidates_for_test(KanaCandidates()); }));
@@ -22375,6 +22734,7 @@ TEST(TsfTipCommitUndoTest, FocusLossDropsTheTarget) {
 // §5: the reading after the typo correction comes back, not the one typed.
 TEST(TsfTipCommitUndoTest, CorrectedReadingComesBack) {
   DocumentPreeditHarness h;
+  const auto& readings = h.RecordReadings().readings;
   ConfigureUndoHarness(h);
   TypeTypoRomaji(h, "KANI");
   h.service.set_corrected_candidates_for_test("かに", "かみ", CorrectedTypoCandidates());
@@ -22383,6 +22743,8 @@ TEST(TsfTipCommitUndoTest, CorrectedReadingComesBack) {
   ASSERT_EQ(h.service.preedit_kana_, "かみ");
   ASSERT_TRUE(h.Press(VK_RETURN));
   ASSERT_EQ(h.context.document->text, L"前神");
+  ASSERT_FALSE(readings.empty());
+  EXPECT_EQ(readings.back(), (ReadingRecorder::Write{1, 2, L"ｶﾐ"}));
   ASSERT_TRUE(PressCtrlBackspace(h));
   EXPECT_EQ(h.context.document->text, L"前かみ");
   EXPECT_EQ(h.service.preedit_kana_, "かみ");
@@ -22400,6 +22762,7 @@ TEST(TsfTipCommitUndoTest, EnglishCandidateCommitPutsTheKanaReadingBack) {
       h, [&] { h.service.set_cached_candidates_for_test({english, ModelField("仮名", "かな")}); }));
   ASSERT_TRUE(h.Press(VK_RETURN));
   ASSERT_EQ(h.context.document->text, L"前Kana");
+  EXPECT_EQ(h.context.reading_requests, 0);
   ASSERT_TRUE(PressCtrlBackspace(h));
   EXPECT_EQ(h.context.document->text, L"前かな");
   EXPECT_EQ(h.service.preedit_kana_, "かな");
@@ -22410,6 +22773,7 @@ TEST(TsfTipCommitUndoTest, EnglishCandidateCommitPutsTheKanaReadingBack) {
 // back, and the undo names the pair before it.
 TEST(TsfTipCommitUndoTest, AutomaticPunctuationIsNeitherPutBackNorNamed) {
   DocumentPreeditHarness h;
+  const auto& readings = h.RecordReadings().readings;
   ConfigureUndoHarness(h);
   StartLive(h, DynamicPunctuation(), /*commit_segments=*/true);
   TypeKaAndShow(h);
@@ -22422,6 +22786,8 @@ TEST(TsfTipCommitUndoTest, AutomaticPunctuationIsNeitherPutBackNorNamed) {
       final_id, "か", "蚊。", {LiveSeg("蚊", "か", false), LiveSeg("。", "", true)}, true);
   h.service.apply_live_conversion_result_for_test();
   ASSERT_EQ(h.context.document->text, L"前蚊。");
+  ASSERT_FALSE(readings.empty());
+  EXPECT_EQ(readings.back(), (ReadingRecorder::Write{1, 2, L"ｶ"}));
   ASSERT_TRUE(h.service.last_queued_segments_observation_for_test());
   ASSERT_TRUE(PressCtrlBackspace(h));
   EXPECT_EQ(h.context.document->text, L"前か");
@@ -22580,11 +22946,14 @@ TEST(TsfTipCommitUndoTest, DigitAndFormCommitsAreUndone) {
   {
     SCOPED_TRACE("digit");
     DocumentPreeditHarness h;
+    const auto& readings = h.RecordReadings().readings;
     ConfigureUndoHarness(h);
     TypeTypoRomaji(h, "KANA");
     OpenCandidateWindow(h, KanaCandidates());
     ASSERT_TRUE(h.Press('2'));
     ASSERT_EQ(h.context.document->text, L"前カナ");
+    ASSERT_FALSE(readings.empty());
+    EXPECT_EQ(readings.back(), (ReadingRecorder::Write{1, 3, L"ｶﾅ"}));
     ASSERT_TRUE(PressCtrlBackspace(h));
     EXPECT_EQ(h.context.document->text, L"前かな");
   }
@@ -24348,6 +24717,7 @@ TEST(TsfTipSegmentEditingTest, EscapeOffKeysAlphanumericModeAndFocusLossEndTheWa
     OpenCloseCompartment compartment;  // Outlives the service, which releases it.
     DocumentPreeditHarness h;
     h.service.set_keyboard_open_compartment_for_test(&compartment, 7);
+    const auto& readings = h.RecordReadings().readings;
     ConfigureTypoHarness(h);
     OpenKakiku(h);
     PressShifted(h, VK_LEFT);
@@ -24374,6 +24744,11 @@ TEST(TsfTipSegmentEditingTest, EscapeOffKeysAlphanumericModeAndFocusLossEndTheWa
     EXPECT_FALSE(h.service.input_state_for_test().resizing_segment());
     EXPECT_EQ(h.context.document->text, variant == 0 ? L"" : L"かきく");
     EXPECT_FALSE(h.service.last_queued_commit_observation_for_test().has_value());
+    if (variant == 0) {
+      EXPECT_TRUE(readings.empty());  // Escape cancels the composition.
+    } else {
+      EXPECT_EQ(readings, (std::vector<ReadingRecorder::Write>{{0, 3, L"ｶｷｸ"}}));
+    }
     // A late answer changes nothing.
     AnswerLatestQuery(h, KakiCandidates());
     EXPECT_EQ(h.context.document->text, variant == 0 ? L"" : L"かきく");
@@ -24390,6 +24765,7 @@ TEST(TsfTipSegmentEditingTest, OffKeyAndFocusLossCommitTheShownText) {
     OpenCloseCompartment compartment;  // Outlives the service, which releases it.
     DocumentPreeditHarness h;
     h.service.set_keyboard_open_compartment_for_test(&compartment, 7);
+    const auto& readings = h.RecordReadings().readings;
     ConfigureTypoHarness(h);
     OpenKakiku(h);
     ShrinkToKaki(h);
@@ -24403,12 +24779,40 @@ TEST(TsfTipSegmentEditingTest, OffKeyAndFocusLossCommitTheShownText) {
       EXPECT_EQ(h.service.OnSetFocus(FALSE), S_OK);
     }
     EXPECT_EQ(h.context.document->text, L"柿く");
+    EXPECT_EQ(readings, (std::vector<ReadingRecorder::Write>{{0, 2, L"ｶｷｸ"}}));
     EXPECT_EQ(h.service.composition_, nullptr);
     EXPECT_EQ(h.service.input_state_for_test().kind(), azookey::core::InputStateKind::Idle);
     if (variant == 0)
       ExpectFirstSegmentObserved(h, "柿");
     else
       EXPECT_FALSE(h.service.last_queued_commit_observation_for_test().has_value());
+  }
+}
+
+TEST(TsfTipCommitReadingTest, PartialCommitRequiresNonSecureRequestAndEditSession) {
+  for (bool initially_secure : {false, true}) {
+    SCOPED_TRACE(initially_secure);
+    DocumentPreeditHarness h;
+    ConfigureTypoHarness(h);
+    OpenKakiku(h);
+    ShrinkToKaki(h);
+    const auto set_scope = [&](bool secure) {
+      h.service.set_foreground_app_for_test(
+          secure ? azookey::core::ForegroundApp{"KeePass.exe", "KeePass", true}
+                 : azookey::core::ForegroundApp{"notepad.exe", "Notepad", true});
+    };
+    set_scope(initially_secure);
+    // Partial commits have no pending typo observation to refresh secure_input_.
+    // Change only the app, leaving the cached decision at its request value.
+    h.context.before_write = [&] {
+      EXPECT_EQ(h.service.secure_input_for_test(), initially_secure);
+      set_scope(!initially_secure);
+    };
+    ASSERT_TRUE(h.Press(VK_RETURN));
+    EXPECT_FALSE(h.context.before_write);
+    EXPECT_EQ(h.context.document->text, L"柿く");
+    EXPECT_EQ(h.context.reading_requests, 0);
+    EXPECT_EQ(CompositionText(h), L"く");
   }
 }
 
@@ -24420,6 +24824,7 @@ TEST(TsfTipSegmentEditingTest, PartialCommitKeepsTheRemainingReadingInTheComposi
   using azookey::tsf::DisplayAttributeKind;
   PreeditAttributeRecorder recorder;  // Outlives the service.
   DocumentPreeditHarness h;
+  const auto& readings = h.RecordReadings().readings;
   ConfigureTypoHarness(h);
   AttachPreeditAttributeRecorder(h, recorder);
   OpenKakiku(h);
@@ -24442,6 +24847,9 @@ TEST(TsfTipSegmentEditingTest, PartialCommitKeepsTheRemainingReadingInTheComposi
   ASSERT_TRUE(h.Press(VK_RETURN));
   EXPECT_EQ(h.context.document->text, L"柿く");
   EXPECT_TRUE(CommittedTextKeepsNoAttribute(recorder, before, 0, 1));
+  ASSERT_FALSE(readings.empty());
+  EXPECT_EQ(readings.back(), (ReadingRecorder::Write{0, 1, L"ｶｷ"}));
+  EXPECT_EQ(h.context.document->reading_order, (std::vector<std::string>{"set", "shift"}));
   EXPECT_EQ(recorder.writes.back(),
             (PreeditAttributeWrite{1, 2, PreeditAtom(DisplayAttributeKind::Input)}));
   EXPECT_EQ(h.context.started_compositions, compositions) << "the composition was shifted";
@@ -24468,6 +24876,7 @@ TEST(TsfTipSegmentEditingTest, PartialCommitKeepsTheRemainingReadingInTheComposi
 // committed alone and the remaining reading in a new composition after it.
 TEST(TsfTipSegmentEditingTest, RefusedShiftStartStartsTheRemainingReadingOver) {
   DocumentPreeditHarness h;
+  const auto& readings = h.RecordReadings().readings;
   ConfigureTypoHarness(h);
   OpenKakiku(h);
   ShrinkToKaki(h);
@@ -24475,6 +24884,10 @@ TEST(TsfTipSegmentEditingTest, RefusedShiftStartStartsTheRemainingReadingOver) {
   const int compositions = h.context.started_compositions;
   ASSERT_TRUE(h.Press(VK_RETURN));
   EXPECT_EQ(h.context.document->text, L"柿く");
+  ASSERT_FALSE(readings.empty());
+  EXPECT_EQ(readings.back(), (ReadingRecorder::Write{0, 1, L"ｶｷ"}));
+  EXPECT_EQ(h.context.document->reading_order,
+            (std::vector<std::string>{"set", "shift", "set", "end"}));
   EXPECT_EQ(h.context.started_compositions, compositions + 1);
   ExpectRemainingKuAwaited(h);
   EXPECT_EQ(h.service.pending_ipc_left_context_for_test(), "柿");
@@ -24515,6 +24928,7 @@ TEST(TsfTipSegmentEditingTest, OffClickDuringARefusedPartialCommitCommitsTheShow
   OpenCloseCompartment compartment;  // Outlives the service, which releases it.
   DocumentPreeditHarness h;
   h.service.set_keyboard_open_compartment_for_test(&compartment, 7);
+  const auto& readings = h.RecordReadings().readings;
   ConfigureTypoHarness(h);
   OpenKakiku(h);
   ShrinkToKaki(h);
@@ -24527,6 +24941,7 @@ TEST(TsfTipSegmentEditingTest, OffClickDuringARefusedPartialCommitCommitsTheShow
   EXPECT_FALSE(h.service.committing_);
   EXPECT_FALSE(h.service.partial_commit_pending_for_test());
   EXPECT_EQ(h.context.document->text, L"柿く");
+  EXPECT_EQ(readings, (std::vector<ReadingRecorder::Write>{{0, 2, L"ｶｷｸ"}}));
   EXPECT_EQ(h.service.composition_, nullptr);
   EXPECT_FALSE(h.service.has_pending_ipc_query_for_test());
   ExpectFirstSegmentObserved(h, "柿");

@@ -19,6 +19,7 @@
 
 #include "InteractionPolicy.h"
 #include "azookey/ipc/Json.h"
+#include "azookey/ipc/Messages.h"
 #include "azookey/ipc/Payloads.h"
 
 namespace azookey::tsf::test {

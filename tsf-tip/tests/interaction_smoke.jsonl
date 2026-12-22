@@ -1,0 +1,4 @@
+{"id": "smoke_whole", "category": ["general"], "left_context": "会議は", "segments": [{"keys": "ashitaha", "reading": "あしたは", "surface": "明日は"}], "provenance": "authored"}
+{"id": "smoke_resize", "category": ["general"], "left_context": "", "segments": [{"keys": "watashiha", "reading": "わたしは", "surface": "私は"}, {"keys": "iku", "reading": "いく", "surface": "行く"}], "provenance": "authored"}
+{"id": "smoke_retype", "category": ["homophone"], "left_context": "", "segments": [{"keys": "neko", "reading": "ねこ", "surface": "根古"}, {"keys": "inu", "reading": "いぬ", "surface": "犬"}], "provenance": "authored"}
+{"id": "smoke_last", "category": ["homophone"], "left_context": "", "segments": [{"keys": "tori", "reading": "とり", "surface": "酉"}], "provenance": "authored"}

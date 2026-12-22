@@ -266,8 +266,12 @@ int main(int argc, char** argv) {
                                  {"distinct_pairs", rows, rows, rows},
                                  {"repeated_pairs", rows, rows / 25, rows}};
     for (const auto& shape : shapes) {
-      auto& store = *stores.emplace_back(std::make_unique<learning::TypoLearningStore>(
-          directory.path() / (std::string(shape.name) + ".tsv")));
+      // The v2 store has a fixed name in the folder of the v1 path, so each needs its own folder.
+      const auto folder = directory.path() / shape.name;
+      if (!std::filesystem::create_directory(folder))
+        throw std::runtime_error("cannot create a store folder");
+      auto& store =
+          *stores.emplace_back(std::make_unique<learning::TypoLearningStore>(folder / "typo.tsv"));
       Fill(store, shape);
       engine.SetTypoStore(&store);
       for (const auto& query : kQueries) (void)TimeQuery(engine, query, !model.empty());

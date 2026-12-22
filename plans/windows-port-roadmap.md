@@ -2718,9 +2718,9 @@ Host の分割器（spec §6）が、生ローマ字の上の混合ラティス�
   欠けると acceptance を満たせない。
   学習データ収集（§6）は M54 / M55 の出力を使い、効果は M52 ベンチで固定した baseline と比べる。
 - **変更対象**: `reranker/`（新規ディレクトリ）、
-  `reranker/include/azookey/reranker/TinyReranker.h`、`reranker/src/TinyRerankerOnnx.cpp`、 <!-- lint:allow path -->
+  `reranker/src/TinyRerankerRuntime.cpp`、`reranker/src/OnnxTinyReranker.cpp`、
   `models/tiny_reranker.onnx`（新規アセット）、
-  ONNX Runtime の取り込み（`CMakeLists.txt` の取得と pin、MSI への `onnxruntime.dll` の同梱、
+  ONNX Runtime の取り込み（`cmake/OnnxRuntime.cmake` の取得と pin、MSI への `onnxruntime.dll` の同梱、
   `THIRD_PARTY_LICENSES`。方式は `docs/neural-reranker-spec.md` §7.3）、
   `inference-host/src/Dispatcher.cpp`（rerank フェーズに統合）、
   `docs/neural-reranker-spec.md`。

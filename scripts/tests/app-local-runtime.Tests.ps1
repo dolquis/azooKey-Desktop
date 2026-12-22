@@ -106,6 +106,25 @@ Describe "App-local MSVC runtime coverage check" {
     } | Should -Throw "*pkg/msi/Package.wxs*imports VCOMP140.DLL*"
   }
 
+  It "inspects the onnxruntime.dll that the host loads at run time" {
+    $other = Join-Path $TestDrive "tsf-tip\azookey_tsf_tip.dll"
+    New-Item -ItemType Directory -Path (Split-Path -Parent $other) -Force | Out-Null
+    "tip" | Set-Content -LiteralPath $other
+    Add-RuntimeLoadedBinary -BinaryPath @($other, $script:binary) |
+      Should -Be @($other, $script:binary)
+
+    $onnxRuntime = Join-Path $TestDrive "onnxruntime.dll"
+    "ort" | Set-Content -LiteralPath $onnxRuntime
+    try {
+      Add-RuntimeLoadedBinary -BinaryPath @($other, $script:binary) |
+        Should -Be @($other, $script:binary, $onnxRuntime)
+      Add-RuntimeLoadedBinary -BinaryPath @($script:binary, $onnxRuntime) |
+        Should -Be @($script:binary, $onnxRuntime)
+    } finally {
+      Remove-Item -LiteralPath $onnxRuntime
+    }
+  }
+
   It "rejects a report with no import names instead of passing vacuously" {
     {
       Assert-AppLocalRuntime `

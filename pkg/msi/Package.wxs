@@ -75,6 +75,15 @@
               KeyPath="yes" />
         </Component>
 
+        <!-- The host loads it by its absolute path at run time, so its import table does not name it. -->
+        <Component Id="OnnxRuntimeComponent" Guid="*">
+          <File
+              Id="OnnxRuntimeDll"
+              Source="$(OnnxRuntimeDllPath)"
+              Name="onnxruntime.dll"
+              KeyPath="yes" />
+        </Component>
+
         <Component Id="VCRuntimeComponent" Guid="A6B28239-BB59-4013-9BCA-6FE5E35B4A57">
           <File Id="Msvcp140Dll" Source="$(VCRuntimeDir)\msvcp140.dll" />
           <File Id="Vcruntime140Dll" Source="$(VCRuntimeDir)\vcruntime140.dll" />
@@ -136,7 +145,7 @@
         <Component Id="DictionaryNoticesComponent" Guid="*">
           <File
               Id="DictionaryNoticesFile"
-              Source="$(BundledDictionaryDir)\ThirdPartyNotices.txt"
+              Source="$(CombinedNoticesPath)"
               Name="ThirdPartyNotices.txt"
               KeyPath="yes" />
         </Component>
@@ -175,6 +184,7 @@
       <ComponentRef Id="HostStartupLogComponent" />
       <ComponentRef Id="TipComponent" />
       <ComponentRef Id="HostComponent" />
+      <ComponentRef Id="OnnxRuntimeComponent" />
       <ComponentRef Id="ImeSwitchComponent" />
       <ComponentRef Id="HostSupervisorComponent" />
       <ComponentRef Id="InstalledHostWaiterComponent" />

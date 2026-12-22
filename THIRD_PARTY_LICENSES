@@ -804,6 +804,45 @@ The author disclaims copyright to this source code. In place of a legal notice, 
     May you find forgiveness for yourself and forgive others.
     May you share freely, never taking more than you give.
 
+## 配布物へ同梱する ONNX Runtime
+
+<!-- sbom: {"source":"prebuilt:onnxruntime","name":"ONNX Runtime","license":"MIT","packages":["base"]} -->
+
+- Source: `https://github.com/microsoft/onnxruntime` の GitHub release v1.32.0 の公式 prebuilt。版と SHA256 は
+  `cmake/OnnxRuntime.cmake` が固定する
+  - x64: `https://github.com/microsoft/onnxruntime/releases/download/v1.32.0/onnxruntime-win-x64-1.32.0.zip`
+    （SHA256 `aaa1d04fcf86bd31e84b90bc0cbde80e632bd0720dcc5d8ba05c4fe45c09d127`）
+  - ARM64: `https://github.com/microsoft/onnxruntime/releases/download/v1.32.0/onnxruntime-win-arm64-1.32.0.zip`
+    （SHA256 `5eacf4eb3bee0cc99e280ddef563c90c561de61b1e08809fe648922326e3ce50`）
+- License: MIT
+- Copyright: Copyright (c) Microsoft Corporation
+- azooKey path: リポジトリへはベンダリングしない。base MSI が x64 の `onnxruntime.dll` を
+  `azookey_inference_host.exe` の隣へ無改変で配置する。Vulkan add-on の MSI には入れない
+- Notes: ORT に組み込まれた第三者の表記は、zip に同梱の `ThirdPartyNotices.txt`（SHA256
+  `bf8073fd6a112ac2a656bb60799652127e881689e51d37ad20df446cd5188b2d`、x64 と ARM64 で同一）の全文を、
+  MSI がインストール先の `ThirdPartyNotices.txt` へ静的辞書の帰属に続けて入れる。版を上げるときは、
+  本節の版・URL・SHA256 と `cmake/OnnxRuntime.cmake` を同時に改める
+
+MIT License
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
 ## 配布物へ同梱する Vulkan-Headers（Vulkan add-on のみ）
 
 <!-- sbom: {"source":"vulkan-sdk:Include/vulkan/vulkan_core.h","name":"Vulkan-Headers","license":"Apache-2.0 OR MIT","packages":["vulkan-addon"]} -->
@@ -1052,7 +1091,7 @@ SOFTWARE.
 
 ## 想定される追記先（前提整備・現時点では未同梱）
 
-M62-C/D・M53・M56 / M57 で取り込む可能性がある資産と、取り込み時に必要な表記義務の目安。
+M62-C/D・M53 で取り込む可能性がある資産と、取り込み時に必要な表記義務の目安。
 **実際に取り込む段階で正式に追記する。現時点ではいずれも同梱していない。**
 
 | 想定資産 | 用途（M） | ライセンス | 追記時の要点 |
@@ -1060,7 +1099,6 @@ M62-C/D・M53・M56 / M57 で取り込む可能性がある資産と、取り込
 | Mozc `symbol.tsv` 由来データ | 記号リライター（M62-C） | BSD-3-Clause © Google | 名前条項（3rd clause）保持・原典表記の全文転記 |
 | Mozc `emoji_data.tsv` 由来データ | 絵文字リライター（M62-D） | BSD-3-Clause © Google | 同上 |
 | Unicode CLDR 由来データ | 絵文字リライター（M62-D） | Unicode License v3 | CLDR データ条項・出典バージョン明記 |
-| ONNX Runtime（`onnxruntime.dll`、公式 prebuilt） | M56 / M57 の reranker の推論（`docs/neural-reranker-spec.md` §7.3） | MIT © Microsoft | prebuilt に同梱の第三者表記を全文で引き継ぐ。sbom 注記と、URL + SHA256 の pin を扱う SBOM 生成の拡張を同じ PR で行う |
 
 > 上表は**将来取り込みの計画**であり、現時点で該当データを再配布していないことを再掲する。
-> 定義・受け入れ条件の正典は `plans/windows-port-roadmap.md`（M62 / M53 / M56 / M57）、進捗・状態は Linear。
+> 定義・受け入れ条件の正典は `plans/windows-port-roadmap.md`（M62 / M53）、進捗・状態は Linear。

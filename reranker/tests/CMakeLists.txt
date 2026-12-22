@@ -11,3 +11,13 @@ target_link_libraries(tiny_reranker_runtime_tests
   PRIVATE azookey_reranker GTest::gtest_main azookey_project_warnings
 )
 azookey_discover_tests(tiny_reranker_runtime_tests)
+
+if(AZOOKEY_ONNXRUNTIME_DIR)
+  add_executable(onnx_tiny_reranker_tests onnx_tiny_reranker_test.cpp)
+  target_link_libraries(onnx_tiny_reranker_tests
+    PRIVATE azookey_reranker GTest::gtest_main azookey_project_warnings
+  )
+  target_compile_definitions(onnx_tiny_reranker_tests PRIVATE
+    AZOOKEY_ONNXRUNTIME_DLL="${AZOOKEY_ONNXRUNTIME_DIR}/lib/onnxruntime.dll")
+  azookey_discover_tests(onnx_tiny_reranker_tests)
+endif()

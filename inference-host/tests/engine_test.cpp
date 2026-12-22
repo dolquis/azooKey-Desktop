@@ -2906,6 +2906,7 @@ TEST(InferenceEngineTest, TinyRerankerCoversEveryRouteAndOffPreservesOrderAndSco
 
     cfg.tiny_reranker.enabled = true;
     engine.ApplyConfig(cfg);
+    ASSERT_TRUE(engine.WaitForTinyRerankerLoad(10s));
     const auto reranked = route.query();
     ASSERT_FALSE(reranked.empty());
     EXPECT_EQ(reranked.front().surface, "下位");
@@ -2925,6 +2926,53 @@ TEST(InferenceEngineTest, TinyRerankerCoversEveryRouteAndOffPreservesOrderAndSco
     }
     EXPECT_EQ(calls->load(), expected_forwards);
     EXPECT_EQ(loads, expected_loads);
+  }
+}
+
+TEST(InferenceEngineTest, TinyRerankerReceivesLearnedUserSignalsOnEveryRoute) {
+  using azookey::core::Candidate;
+  using azookey::reranker::test::MockTinyRerankerRuntime;
+  using namespace std::chrono_literals;
+  ScopedTempDirectory temp;
+  const auto model = azookey::core::Utf8Path(temp.File("tiny.onnx"));
+  std::ofstream(model).put('x');
+  azookey::learning::LearningStore store(temp.File("learning.tsv"),
+                                         &azookey::learning::test::Crypto());
+  azookey::host::EngineConfig cfg;
+  cfg.lattice.enabled = false;
+  cfg.tiny_reranker.enabled = true;
+  cfg.tiny_reranker.model_path = azookey::core::PathToUtf8(model);
+  azookey::host::InferenceEngine engine(
+      std::make_unique<ScriptedConverter>(
+          std::vector<Candidate>{{"学習済", "かな", 1.0}, {"未学習", "かな", 0.5}}, true),
+      &store, cfg);
+  // One half-life after the only commit, so the recency is 0.5.
+  ASSERT_TRUE(engine.CommitObservation("かな", "学習済", kNowBase - 30 * 86400));
+  auto forward = std::make_shared<std::vector<std::array<float, 12>>>();
+  engine.SetTinyRerankerRuntimeFactoryForTests(
+      [forward](const auto&) {
+        return std::make_shared<MockTinyRerankerRuntime>([forward](auto rows, const auto&) {
+          forward->assign(rows.begin(), rows.end());
+          return std::vector<float>(rows.size(), 0.0f);
+        });
+      },
+      2s);
+  ASSERT_TRUE(engine.WaitForTinyRerankerLoad(10s));
+
+  const std::pair<const char*, std::function<void()>> routes[]{
+      {"conversion", [&] { (void)engine.QueryCandidates("かな", "", kNowBase); }},
+      {"predictions", [&] { (void)engine.QueryPredictions("かな", "", kNowBase); }},
+      {"corrections", [&] { (void)engine.QueryCorrections("かな", "", "誤り", kNowBase); }},
+  };
+  for (const auto& [name, query] : routes) {
+    SCOPED_TRACE(name);
+    forward->clear();
+    query();
+    ASSERT_EQ(forward->size(), 2u);
+    EXPECT_FLOAT_EQ((*forward)[0][2], std::log(2.0f));  // user_frequency
+    EXPECT_NEAR((*forward)[0][3], 0.5f, 1e-5);          // recency_score
+    EXPECT_EQ((*forward)[1][2], 0.0f);
+    EXPECT_EQ((*forward)[1][3], 0.0f);
   }
 }
 
@@ -2963,6 +3011,7 @@ TEST(InferenceEngineTest, TinyRerankerPredictionFailuresCountOnceAndKeepBothBatc
           return std::vector<float>(rows.size(), 1.0f);
         });
     engine.SetTinyRerankerRuntimeFactoryForTests([mock](const auto&) { return mock; }, 2s);
+    ASSERT_TRUE(engine.WaitForTinyRerankerLoad(10s));
     const int calls_per_request = dictionary_fails ? 1 : 2;
     for (int request = 1; request <= 3; ++request) {
       const auto candidates = engine.QueryPredictions("かな", "", kNowBase);

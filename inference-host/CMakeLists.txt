@@ -134,6 +134,21 @@ add_custom_command(TARGET azookey_inference_host POST_BUILD
     "${PROJECT_SOURCE_DIR}/data/homophone-notes.tsv"
     "$<TARGET_FILE_DIR:azookey_inference_host>/data"
 )
+if(AZOOKEY_ONNXRUNTIME_DIR)
+  # The reranker loads onnxruntime.dll from the executable's directory, and pkg/msi takes both
+  # files from there.
+  set_property(TARGET azookey_inference_host APPEND PROPERTY LINK_DEPENDS
+    "${AZOOKEY_ONNXRUNTIME_DIR}/lib/onnxruntime.dll"
+    "${AZOOKEY_ONNXRUNTIME_DIR}/ThirdPartyNotices.txt")
+  add_custom_command(TARGET azookey_inference_host POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+      "${AZOOKEY_ONNXRUNTIME_DIR}/lib/onnxruntime.dll"
+      "$<TARGET_FILE_DIR:azookey_inference_host>/onnxruntime.dll"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+      "${AZOOKEY_ONNXRUNTIME_DIR}/ThirdPartyNotices.txt"
+      "$<TARGET_FILE_DIR:azookey_inference_host>/onnxruntime-ThirdPartyNotices.txt"
+  )
+endif()
 target_link_libraries(azookey_inference_host
   PRIVATE
     azookey_host

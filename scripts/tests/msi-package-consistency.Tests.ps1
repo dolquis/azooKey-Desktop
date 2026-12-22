@@ -68,7 +68,6 @@ Describe "WiX MSI package consistency" {
     # lattice_core は層ではなくラティス変換だけが読む（lattice-conversion-spec §8.2、DEV-2099）。
     $script:package | Should -Match 'Id="LatticeCoreFile" Source="\$\(BundledDictionaryDir\)\\dict\\lattice_core\.azdic"'
     $script:package | Should -Match '<ComponentRef Id="LatticeCoreComponent" />'
-    $script:package | Should -Match 'Source="\$\(BundledDictionaryDir\)\\ThirdPartyNotices\.txt"[\s\S]*?Name="ThirdPartyNotices\.txt"'
     $script:package | Should -Not -Match 'neologd'
     $script:project | Should -Match '\$\(MSBuildThisFileDirectory\)\.\.\\\.\.\\build\\bundled-dictionaries</BundledDictionaryDir>'
     $script:project | Should -Match "Condition=`"!Exists\('\$\(BundledDictionaryDir\)\\dict\\sudachi_lexicon\.azdic'\)`""
@@ -120,6 +119,31 @@ Describe "WiX MSI package consistency" {
     $component.Guid | Should -Not -Be "*"
     $xml.SelectNodes("//w:Feature/w:ComponentRef[@Id='$($component.Id)']", $ns).Count |
       Should -Be 1
+  }
+
+  It "deploys the ONNX Runtime that the host loads, with its notices" {
+    [xml]$xml = $script:package
+    $ns = [Xml.XmlNamespaceManager]::new($xml.NameTable)
+    $ns.AddNamespace("w", "http://wixtoolset.org/schemas/v4/wxs")
+    $dll = $xml.SelectSingleNode('//w:Directory[@Id="INSTALLFOLDER"]/w:Component/w:File[@Name="onnxruntime.dll"]', $ns)
+    $dll.Source | Should -Be '$(OnnxRuntimeDllPath)'
+    $xml.SelectNodes("//w:Feature/w:ComponentRef[@Id='$($dll.ParentNode.Id)']", $ns).Count |
+      Should -Be 1
+    # 辞書と ORT の通知は 1 つのファイルに連結して配る（neural-reranker-spec §7.3）。
+    $notices = $xml.SelectSingleNode('//w:File[@Name="ThirdPartyNotices.txt"]', $ns)
+    $notices.Source | Should -Be '$(CombinedNoticesPath)'
+
+    [xml]$project = $script:project
+    $conditions = @($project.SelectNodes('/Project/Target[@Name="ValidateAzooKeyPayload"]/Error') |
+      ForEach-Object { $_.Condition })
+    $conditions | Should -Contain "!Exists('`$(OnnxRuntimeDllPath)')"
+    $conditions | Should -Contain "!Exists('`$(OnnxRuntimeNoticesPath)')"
+    $combine = $project.SelectSingleNode('/Project/Target[@Name="CombineAzooKeyNotices"]')
+    $combine.BeforeTargets | Should -Be "CoreCompile"
+    $combine.DependsOnTargets | Should -Be "ValidateAzooKeyPayload"
+    $combine.CombineAzooKeyNotices.DictionaryNotices |
+      Should -Be '$(BundledDictionaryDir)\ThirdPartyNotices.txt'
+    $combine.CombineAzooKeyNotices.OnnxRuntimeNotices | Should -Be '$(OnnxRuntimeNoticesPath)'
   }
 
   It "verifies the shipped PE imports against the MSI payload before packaging" {

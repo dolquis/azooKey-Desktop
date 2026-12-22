@@ -186,8 +186,8 @@ rewriter の合流を終えた後にこの関数を呼び、候補の順序と�
   派生である旨の節を足す。MSI は同ファイルを `THIRD_PARTY_LICENSES.txt` として同梱する（`pkg/msi/Package.wxs`）。
 - **再生成注記**: §3.3 の porter スクリプトが変換手順を残す。
 
-配布物の `ThirdPartyNotices.txt` は静的辞書層の帰属を集める生成物であり（`docs/sideload-packaging-spec.md` §4.1）、注記
-データは辞書層ではないので、その生成経路に載せない。注記データの帰属は `THIRD_PARTY_LICENSES` が担う。
+配布物の `ThirdPartyNotices.txt` は静的辞書層と ONNX Runtime の第三者表記を集める生成物であり（`docs/sideload-packaging-spec.md` §4.1）、注記
+データはどちらでもないので、その生成経路に載せない。注記データの帰属は `THIRD_PARTY_LICENSES` が担う。
 
 ## 9. secure とログ
 

@@ -333,10 +333,10 @@ DPI の違うモニターへ動かしたときは、OS が示す位置へ置き�
 
 ### 4.6 設定アプリの辞書ライセンス導線（M53）
 
-設定アプリの「バージョン」ペインにある「ライセンス」欄は、同梱辞書のライセンスと帰属を表示する文書を開く。
+設定アプリの「バージョン」ペインにある「ライセンス」欄は、同梱辞書のライセンスと帰属、ONNX Runtime の第三者表記を収めた文書を開く。
 参照先は設定アプリ実行ファイルと同じディレクトリの `ThirdPartyNotices.txt` とし、
 現在の作業ディレクトリには依存しない。文書の欠落や起動の失敗は InfoBar で知らせる。
-辞書ソースの配布判定と文書内容の正典は `docs/auto-word-registration-spec.md` §14.9 / §14.10、
+辞書ソースの配布判定と辞書の部分の内容の正典は `docs/auto-word-registration-spec.md` §14.9 / §14.10、
 配布先の正典は `docs/sideload-packaging-spec.md` §4.1 とする。
 
 別配布の `neologd_lexicon` pack の上流ライセンスと帰属は `ThirdPartyNotices.txt` に含めず、

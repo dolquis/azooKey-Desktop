@@ -56,7 +56,9 @@ cache 変数、`binaryDir`、継承関係など各 preset の値は `CMakePreset
 `cacheVariables` は `AZOOKEY_BUILD_TESTS=ON`, `AZOOKEY_BUILD_BENCH=ON` を既定とする。
 `AZOOKEY_FETCH_GOOGLETEST` は基本 preset の
 **既定で ON にしない**（オフラインビルド原則。CI ジョブ側で
-明示的に上書きする）。`binaryDir` は `${sourceDir}/build/<preset>` を原則とする。
+明示的に上書きする）。release 系の preset は出荷物に ONNX Runtime を含むため、例外として
+`AZOOKEY_FETCH_ONNXRUNTIME=ON` を既定とし、OFF での configure を拒否する（`neural-reranker-spec.md` §7.3）。
+`binaryDir` は `${sourceDir}/build/<preset>` を原則とする。
 目的別の preset はこれらを上書きしてよい（bench を OFF にする sanitizer・coverage、tests と bench を
 OFF にする ARM64・`windows-no-tests`、GoogleTest を取得し ggml-vulkan の shader compiler のパス長のために
 `build/vk` を使う `windows-vulkan-release` など）。各 preset の値は `CMakePresets.json` を正典とする。
@@ -213,7 +215,7 @@ clang-cl での内訳は傾向を示すものであり、MSVC での短縮幅の
 |---|---|---|---|
 | GoogleTest | テスト | `find_package` →（オプトイン時）`FetchContent` | 採用（本トラックで変更しない） |
 | llama.cpp | 推論 | `FetchContent` / submodule、`AZOOKEY_BACKEND` で制御 | 採用（M8 の範囲。本トラック対象外） |
-| ONNX Runtime | 推論（prebuilt バイナリ） | 公式 prebuilt を URL + SHA256 で固定して取得（オプトイン `AZOOKEY_FETCH_ONNXRUNTIME`）。取得しない build は mock | 採用（M56 / M57 の reranker。`neural-reranker-spec.md` §7.3） |
+| ONNX Runtime | 推論（prebuilt バイナリ） | 公式 prebuilt を URL + SHA256 で固定して取得（オプトイン `AZOOKEY_FETCH_ONNXRUNTIME`）。取得しない build の reranker は推論の実体を持たない | 採用（M56 / M57 の reranker。`neural-reranker-spec.md` §7.3） |
 | WIL | header-only | submodule または `FetchContent`（オプトイン） | 採用（M43 の範囲。§9） |
 | nlohmann-json | header-only | 任意・保留 | `ipc-persistence-hardening-spec.md` §6、`build-ci-spec.md` §11 参照（即時導入しない） |
 | spdlog | 要ビルド | 任意・保留 | `observability-spec.md` §7、`build-ci-spec.md` §11 参照（自前ロガーを優先評価） |
@@ -239,6 +241,7 @@ clang-cl での内訳は傾向を示すものであり、MSVC での短縮幅の
 | llama.cpp | `CMakeLists.txt` の `AZOOKEY_LLAMA_CPP_GIT_TAG` | フル SHA |
 | WIL | `CMakeLists.txt` の `AZOOKEY_WIL_GIT_TAG` | フル SHA |
 | GoogleTest | `CMakeLists.txt` の `FetchContent_Declare(googletest)` | リリースタグ |
+| ONNX Runtime | `cmake/OnnxRuntime.cmake` | 版と、zip・DLL・第三者表記の SHA256（x64 / ARM64） |
 | SQLite | third_party/sqlite/ の版の記録（`typo-correction-learning-spec.md` §12.8） | 版と取得元 zip の SHA256 |
 | prebuilt バイナリ / GGUF モデル | 各取得経路（§3.1 の 3） | SHA256 |
 | ModernBERT-Ja-70M（利用者が取得・変換） | `scripts/modernbert-ja-70m.manifest.json`、`scripts/modernbert_model.py`、`scripts/modernbert_model.py.lock` | 上流のフル revision、入出力のサイズと SHA256、変換条件、toolchain と依存の版 |
@@ -249,8 +252,8 @@ ModernBERT-Ja-70M の更新は `modernbert-ja-scoring-spec.md` §6.4 の再現�
 **GoogleTest も本手順の対象**である。テスト専用の依存でも、更新を思いつきで
 行えば CI が壊れた原因の切り分けが難しくなる。
 
-pin 値の正典は `CMakeLists.txt` と各取得経路（SQLite は third_party/sqlite/ の版の記録）であり、本 spec や README へ**転記
-しない**。転記すると二重管理になり、片側が必ず古くなる。
+pin 値の正典は `CMakeLists.txt` と各取得経路（ONNX Runtime は `cmake/OnnxRuntime.cmake`、SQLite は
+third_party/sqlite/ の版の記録）であり、本 spec や README へ**転記しない**。転記すると二重管理になり、片側が必ず古くなる。
 
 #### 更新 cadence
 

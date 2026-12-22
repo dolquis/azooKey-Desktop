@@ -3,8 +3,10 @@
 #include <algorithm>
 #include <fstream>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <thread>
+#include <utility>
 
 #include "MockTinyRerankerRuntime.h"
 #include "azookey/core/PlatformPaths.h"
@@ -20,6 +22,8 @@ using test::MockTinyRerankerRuntime;
 void WaitForStop(const std::atomic<bool>& stop) {
   while (!stop.load(std::memory_order_relaxed)) std::this_thread::sleep_for(1ms);
 }
+
+constexpr auto kWait = 10s;
 
 class TinyRerankerRuntimeTest : public testing::Test {
  protected:
@@ -50,6 +54,7 @@ class TinyRerankerRuntimeTest : public testing::Test {
   void Install(MockTinyRerankerRuntime::Forward forward, std::chrono::milliseconds timeout = 2s) {
     auto mock = std::make_shared<MockTinyRerankerRuntime>(std::move(forward));
     runtime_.SetFactoryForTests([mock](const auto&) { return mock; }, timeout);
+    ASSERT_TRUE(runtime_.WaitForLoad(kWait));
   }
 
   std::filesystem::path temp_;
@@ -91,6 +96,8 @@ TEST_F(TinyRerankerRuntimeTest, RelativeOverrideFailsEvenWhenItNamesAnExistingFi
   Install([](auto rows, const auto&) { return std::vector<float>(rows.size(), 1.0f); });
   config_.model_path = core::PathToUtf8(relative);
   runtime_.SetConfig(config_);
+  EXPECT_FALSE(runtime_.WaitForLoad(kWait));
+  EXPECT_STREQ(runtime_.load_error(), "model_not_found");
 
   std::vector<core::Candidate> candidates{{"先", "", 0.5}};
   EXPECT_EQ(runtime_.Apply(candidates, false), Outcome::LoadFailed);
@@ -99,6 +106,7 @@ TEST_F(TinyRerankerRuntimeTest, RelativeOverrideFailsEvenWhenItNamesAnExistingFi
 
 TEST_F(TinyRerankerRuntimeTest, DisabledSecureAndAbsentRuntimePreserveTheCandidates) {
   std::vector<core::Candidate> candidates{{"先", "さき", 0.5}, {"後", "あと", 1.0}};
+  EXPECT_FALSE(runtime_.WaitForLoad(kWait));
   EXPECT_EQ(runtime_.Apply(candidates, false), Outcome::LoadFailed);
   int loads = 0;
   runtime_.SetFactoryForTests([&loads](const auto&) {
@@ -107,6 +115,7 @@ TEST_F(TinyRerankerRuntimeTest, DisabledSecureAndAbsentRuntimePreserveTheCandida
   });
   EXPECT_EQ(runtime_.Apply(candidates, true), Outcome::SecureMode);
   EXPECT_EQ(loads, 0);
+  EXPECT_FALSE(runtime_.WaitForLoad(kWait));
   EXPECT_EQ(runtime_.Apply(candidates, false), Outcome::LoadFailed);
   EXPECT_EQ(runtime_.Apply(candidates, false), Outcome::LoadFailed);
   EXPECT_EQ(loads, 1);
@@ -296,6 +305,7 @@ TEST_F(TinyRerankerRuntimeTest, ChangedConfigClosesAnOpenBreaker) {
   EXPECT_EQ(runtime_.Apply(candidates, false), Outcome::CircuitOpen);
   config_.timeout_ms = kTinyTimeoutMaxMs;
   runtime_.SetConfig(config_);
+  ASSERT_TRUE(runtime_.WaitForLoad(kWait));
   EXPECT_EQ(runtime_.Apply(candidates, false), Outcome::Applied);
   EXPECT_EQ(calls->load(), 2);
 }
@@ -339,16 +349,12 @@ TEST_F(TinyRerankerRuntimeTest, RequestDeadlineStopsForwardAndPendingWorkDoesNot
   // Only the injected clock is before this deadline, so the real future wait
   // cannot block while waiting for the worker to advance the simulated time.
   const auto deadline = std::chrono::steady_clock::now();
-  auto now = deadline - 3s;
-  runtime_.SetFactoryForTests(
-      [&now, deadline, mock](const auto&) {
-        // Model loading uses most of the request budget.
-        now = deadline - 1ms;
-        return mock;
-      },
-      2s);
-  runtime_.SetClockForTests([&now, deadline, &entered] {
-    return entered.wait_for(0ms) == std::future_status::ready ? deadline : now;
+  runtime_.SetFactoryForTests([mock](const auto&) { return mock; }, 2s);
+  ASSERT_TRUE(runtime_.WaitForLoad(kWait));
+  // Preparing the batch uses most of the request budget: only the first reading is early.
+  runtime_.SetClockForTests([deadline, &entered, first = true]() mutable {
+    if (std::exchange(first, false)) return deadline - 3s;
+    return entered.wait_for(0ms) == std::future_status::ready ? deadline : deadline - 1ms;
   });
 
   std::vector<core::Candidate> candidates{{"先", "", 0.5}};
@@ -417,6 +423,204 @@ TEST_F(TinyRerankerRuntimeTest, PendingCanceledForwardCountsOnceItReachesTinyTim
   EXPECT_EQ(runtime_.Apply(candidates, false), Outcome::CircuitOpen);
   EXPECT_DOUBLE_EQ(candidates.front().score, 0.5);
   release.set_value();
+}
+
+// Reports the end of the thread that set it, after the thread released what it owned.
+struct ThreadExitSignal {
+  std::shared_ptr<std::promise<void>> ended;
+  ~ThreadExitSignal() {
+    if (ended) ended->set_value();
+  }
+};
+
+void SignalWhenThisThreadEnds(std::shared_ptr<std::promise<void>> ended) {
+  thread_local ThreadExitSignal signal;
+  signal.ended = std::move(ended);
+}
+
+std::shared_ptr<ITinyRerankerRuntime> ConstantScore(float score) {
+  return std::make_shared<MockTinyRerankerRuntime>(
+      [score](auto rows, const auto&) { return std::vector<float>(rows.size(), score); });
+}
+
+TEST_F(TinyRerankerRuntimeTest, RequestsSkipDuringTheLoadWithoutCountingAsFailures) {
+  config_.failure_threshold = 1;
+  runtime_.SetConfig(config_);
+  std::promise<void> release;
+  auto gate = release.get_future().share();
+  auto loads = std::make_shared<std::atomic<int>>(0);
+  runtime_.SetFactoryForTests(
+      [gate, loads](const auto&) {
+        ++*loads;
+        gate.wait();
+        return ConstantScore(1.0f);
+      },
+      2s);
+  std::vector<core::Candidate> candidates{{"先", "", 0.5}};
+  // A request without time for a forward still starts the load.
+  EXPECT_EQ(runtime_.Apply(candidates, false, nullptr, std::chrono::steady_clock::now()),
+            Outcome::Skipped);
+  for (int request = 0; request < 3; ++request) {
+    EXPECT_EQ(runtime_.Apply(candidates, false), Outcome::Skipped);
+  }
+  EXPECT_DOUBLE_EQ(candidates.front().score, 0.5);
+  release.set_value();
+  ASSERT_TRUE(runtime_.WaitForLoad(kWait));
+  EXPECT_EQ(runtime_.Apply(candidates, false), Outcome::Applied);
+  EXPECT_DOUBLE_EQ(candidates.front().score, 0.65);
+  EXPECT_EQ(loads->load(), 1);
+}
+
+TEST_F(TinyRerankerRuntimeTest, ChangesDuringTheLoadDiscardItsResultAndLoadOneAtATime) {
+  const auto replacement = temp_ / "replacement.onnx";
+  std::ofstream(replacement).put('x');
+  struct Shared {
+    std::mutex mutex;
+    std::vector<std::filesystem::path> paths;
+    std::weak_ptr<ITinyRerankerRuntime> first;
+  };
+  auto shared = std::make_shared<Shared>();
+  std::promise<void> release;
+  auto gate = release.get_future().share();
+  runtime_.SetFactoryForTests(
+      [shared, gate](const std::filesystem::path& path) {
+        bool is_first = false;
+        {
+          std::lock_guard<std::mutex> lock(shared->mutex);
+          is_first = shared->paths.empty();
+          shared->paths.push_back(path);
+        }
+        if (!is_first) return ConstantScore(1.0f);
+        gate.wait();
+        auto runtime = ConstantScore(0.0f);
+        shared->first = runtime;
+        return runtime;
+      },
+      2s);
+  std::vector<core::Candidate> candidates{{"先", "", 0.5}};
+  EXPECT_EQ(runtime_.Apply(candidates, false), Outcome::Skipped);
+  config_.enabled = false;
+  runtime_.SetConfig(config_);
+  EXPECT_EQ(runtime_.Apply(candidates, false), Outcome::Disabled);
+  config_.enabled = true;
+  config_.model_path = core::PathToUtf8(replacement);
+  runtime_.SetConfig(config_);
+  EXPECT_EQ(runtime_.Apply(candidates, false), Outcome::Skipped);
+  release.set_value();
+  ASSERT_TRUE(runtime_.WaitForLoad(kWait));
+  EXPECT_EQ(runtime_.Apply(candidates, false), Outcome::Applied);
+  EXPECT_DOUBLE_EQ(candidates.front().score, 0.65);  // The replacement's score, not the first's.
+  std::lock_guard<std::mutex> lock(shared->mutex);
+  EXPECT_EQ(shared->paths, (std::vector<std::filesystem::path>{model_, replacement}));
+  EXPECT_TRUE(shared->first.expired());
+}
+
+TEST_F(TinyRerankerRuntimeTest, LoadFailuresNameTheirCauseAndNeverOpenTheBreaker) {
+  config_.failure_threshold = 1;
+  runtime_.SetConfig(config_);
+  struct Case {
+    const char* error;
+    TinyRerankerRuntime::Factory factory;
+  };
+  const Case cases[]{
+      {"schema_mismatch",
+       [](const auto&) -> std::shared_ptr<ITinyRerankerRuntime> {
+         throw TinyRerankerError("schema_mismatch");
+       }},
+      {"unexpected_exception",
+       [](const auto&) -> std::shared_ptr<ITinyRerankerRuntime> {
+         throw std::runtime_error("mock failure");
+       }},
+      {"runtime_unavailable", [](const auto&) { return std::shared_ptr<ITinyRerankerRuntime>{}; }},
+      {"runtime_unavailable", {}},
+  };
+  std::vector<core::Candidate> candidates{{"先", "", 0.5}};
+  for (const auto& load : cases) {
+    SCOPED_TRACE(load.error);
+    runtime_.SetFactoryForTests(load.factory);
+    EXPECT_EQ(runtime_.load_error(), nullptr);
+    EXPECT_FALSE(runtime_.WaitForLoad(kWait));
+    EXPECT_STREQ(runtime_.load_error(), load.error);
+    EXPECT_EQ(runtime_.Apply(candidates, false), Outcome::LoadFailed);
+    EXPECT_EQ(runtime_.Apply(candidates, false), Outcome::LoadFailed);
+  }
+}
+
+TEST_F(TinyRerankerRuntimeTest, TimeoutCancelsARuntimeThatDoesNotPollTheStopFlag) {
+  class CancelableRuntime final : public ITinyRerankerRuntime {
+   public:
+    std::vector<float> Infer(std::span<const std::array<float, 12>> rows,
+                             const std::atomic<bool>& stop) override {
+      const bool woke = canceled_.get_future().wait_for(kWait) == std::future_status::ready;
+      finished.set_value(woke && stop.load(std::memory_order_relaxed));
+      return std::vector<float>(rows.size(), 1.0f);
+    }
+    void Cancel() noexcept override { canceled_.set_value(); }
+    std::promise<bool> finished;
+
+   private:
+    std::promise<void> canceled_;
+  };
+  auto runtime = std::make_shared<CancelableRuntime>();
+  auto finished = runtime->finished.get_future();
+  runtime_.SetFactoryForTests([runtime](const auto&) { return runtime; }, 10ms);
+  ASSERT_TRUE(runtime_.WaitForLoad(kWait));
+  std::vector<core::Candidate> candidates{{"先", "", 0.5}};
+  EXPECT_EQ(runtime_.Apply(candidates, false), Outcome::Timeout);
+  EXPECT_TRUE(finished.get());
+}
+
+TEST_F(TinyRerankerRuntimeTest, DestructionKeepsTheSessionOfAForwardThatIgnoresTheStop) {
+  std::promise<void> release;
+  auto gate = release.get_future().share();
+  auto ended = std::make_shared<std::promise<void>>();
+  auto worker_ended = ended->get_future();
+  auto session = std::make_shared<std::weak_ptr<ITinyRerankerRuntime>>();
+  {
+    TinyRerankerRuntime owner;
+    owner.SetConfig(config_);
+    owner.SetFactoryForTests(
+        [gate, ended, session](const auto&) {
+          auto runtime =
+              std::make_shared<MockTinyRerankerRuntime>([gate, ended](auto rows, const auto&) {
+                SignalWhenThisThreadEnds(ended);
+                gate.wait();
+                return std::vector<float>(rows.size(), 1.0f);
+              });
+          *session = runtime;
+          return runtime;
+        },
+        10ms);
+    ASSERT_TRUE(owner.WaitForLoad(kWait));
+    std::vector<core::Candidate> candidates{{"先", "", 0.5}};
+    ASSERT_EQ(owner.Apply(candidates, false), Outcome::Timeout);
+  }
+  release.set_value();
+  ASSERT_EQ(worker_ended.wait_for(kWait), std::future_status::ready);
+  EXPECT_FALSE(session->expired());
+}
+
+TEST_F(TinyRerankerRuntimeTest, DestructionKeepsTheSessionOfALoadThatFinishesLater) {
+  std::promise<void> release;
+  auto gate = release.get_future().share();
+  auto ended = std::make_shared<std::promise<void>>();
+  auto worker_ended = ended->get_future();
+  auto session = std::make_shared<std::weak_ptr<ITinyRerankerRuntime>>();
+  {
+    TinyRerankerRuntime owner;
+    owner.SetConfig(config_);
+    owner.SetFactoryForTests([gate, ended, session](const auto&) {
+      SignalWhenThisThreadEnds(ended);
+      gate.wait();
+      auto runtime = ConstantScore(1.0f);
+      *session = runtime;
+      return runtime;
+    });
+    EXPECT_FALSE(owner.WaitForLoad(0ms));
+  }
+  release.set_value();
+  ASSERT_EQ(worker_ended.wait_for(kWait), std::future_status::ready);
+  EXPECT_FALSE(session->expired());
 }
 
 }  // namespace

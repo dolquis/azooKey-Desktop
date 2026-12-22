@@ -80,22 +80,6 @@ reason = "辞書層の再設計で追加するインポータ。M53 で新設す
 files = ["plans/windows-port-roadmap.md"]
 
 [[allow]]
-ref = "reranker/include/azookey/reranker/TinyReranker.h"
-kind = "planned"
-milestone = "M56"
-spec = "docs/neural-reranker-spec.md §3"
-reason = "TinyNeuralReranker を Host から呼び出すためのヘッダ。M56 で新設する"
-files = ["plans/windows-port-roadmap.md"]
-
-[[allow]]
-ref = "reranker/src/TinyRerankerOnnx.cpp"
-kind = "planned"
-milestone = "M56"
-spec = "docs/neural-reranker-spec.md §7.3"
-reason = "TinyNeuralReranker の ONNX Runtime 実装。M56 で新設する"
-files = ["plans/windows-port-roadmap.md"]
-
-[[allow]]
 ref = "reranker/include/azookey/reranker/ModernBertScorer.h"
 kind = "planned"
 milestone = "M57"

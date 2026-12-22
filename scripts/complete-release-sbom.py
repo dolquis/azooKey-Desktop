@@ -2,8 +2,8 @@
 
 Attribution comes from THIRD_PARTY_LICENSES; versions are never copied here.
 Only the canonical release build (FetchContent, locked NuGet, app-local MSVC
-runtime, sources committed under third_party/ with a PROVENANCE.json record)
-is supported. Missing or inconsistent evidence fails before writing output.
+runtime, sources committed under third_party/ with a PROVENANCE.json record,
+the prebuilt ONNX Runtime pinned in cmake/OnnxRuntime.cmake) is supported. Missing or inconsistent evidence fails before writing output.
 """
 
 import argparse
@@ -22,6 +22,7 @@ RUNTIME_FILES = {"msvcp140.dll", "msvcp140_1.dll", "vcruntime140.dll", "vcruntim
 BUILD_ONLY = {"Microsoft.Windows.SDK.BuildTools", "Microsoft.Windows.SDK.BuildTools.MSIX"}
 # A source committed to the repo records its version and hashes beside it.
 VENDORED_RECORD = "PROVENANCE.json"
+ONNXRUNTIME = "prebuilt:onnxruntime"
 # Each release MSI has its own SBOM (docs/sideload-packaging-spec.md 1.6.3).
 # A selector without "packages" belongs to the base MSI only.
 PACKAGES = ("base", "vulkan-addon")
@@ -32,7 +33,7 @@ ANNOTATIONS = {
             "LicenseRef text is attribution from THIRD_PARTY_LICENSES, not a license grant.",
     "vulkan-addon": "Declared canonical build inputs of the Vulkan add-on host, not an exhaustive binary scan. "
                     "The Vulkan loader and GPU drivers come from the GPU vendor and are not shipped; "
-                    "the MSVC runtime ships in the base MSI. Vulkan SDK entries are headers compiled "
+                    "the MSVC runtime and ONNX Runtime ship in the base MSI. Vulkan SDK entries are headers compiled "
                     "into the host; the SDK tools are build-only.",
 }
 
@@ -91,11 +92,11 @@ def inventory(root, package="base"):
     if package == "base":
         if any(source.startswith("vulkan-sdk:") for source in sources):
             raise ValueError("Vulkan SDK attribution belongs to the Vulkan add-on")
-        if {source for source in sources if not source.startswith("nuget:")} != pinned | {"runtime"}:
+        if {source for source in sources if not source.startswith("nuget:")} != pinned | {"runtime", ONNXRUNTIME}:
             raise ValueError("CMake/runtime attribution coverage differs")
     else:
         # The add-on ships one host: the same pinned sources plus Vulkan SDK headers,
-        # and neither the MSVC runtime nor NuGet packages (both ship in the base).
+        # and neither the MSVC runtime, ONNX Runtime nor NuGet packages (all ship in the base).
         sdk = {source for source in sources if source.startswith("vulkan-sdk:")}
         if not sdk or set(sources) - sdk != pinned:
             raise ValueError("CMake/Vulkan SDK attribution coverage differs")
@@ -134,6 +135,28 @@ def vendored(root, selector):
         if sha256(directory / name) != expected:
             raise ValueError(f"Vendored file differs from its record: {selector}/{name}")
     return version, url, [{"algorithm": "SHA256", "checksumValue": digest}]
+
+
+def onnxruntime(root, build_dir):
+    """Return the version, archive URL and archive SHA256 of the pinned x64 prebuilt.
+
+    The DLL beside the built host is the one the MSI ships, so it must be the pinned one.
+    """
+    cmake = (root / "cmake/OnnxRuntime.cmake").read_text(encoding="utf-8")
+
+    def pin(name, pattern):
+        match = re.search(r"set\(AZOOKEY_ONNXRUNTIME_" + name + r'\s+"(' + pattern + r')"\)', cmake)
+        if not match:
+            raise ValueError(f"Missing ONNX Runtime pin: {name}")
+        return match[1]
+
+    version = pin("VERSION", r"\d+(?:\.\d+)+")
+    archive = pin("X64_ZIP_SHA256", "[0-9a-f]{64}")
+    if sha256(build_dir / "inference-host" / "onnxruntime.dll") != pin("X64_DLL_SHA256", "[0-9a-f]{64}"):
+        raise ValueError("Built onnxruntime.dll differs from its pin")
+    url = (f"https://github.com/microsoft/onnxruntime/releases/download/v{version}/"
+           f"onnxruntime-win-x64-{version}.zip")
+    return version, url, [{"algorithm": "SHA256", "checksumValue": archive}]
 
 
 def nuget_packages(root):
@@ -301,6 +324,11 @@ def complete(document, root, build_dir, runtime_info, runtime_dirs, msi, version
                                 [{"algorithm": "SHA256", "checksumValue": digest}]))
         elif source == "vendored":
             version, download, checksums = vendored(root, selector)
+            entries.append((item["name"], version, download, checksums))
+        elif item["source"] == ONNXRUNTIME:
+            version, download, checksums = onnxruntime(root, build_dir)
+            if any(pin not in item["attribution"] for pin in (download, checksums[0]["checksumValue"])):
+                raise ValueError("ONNX Runtime attribution differs from its pin")
             entries.append((item["name"], version, download, checksums))
         elif source == "vulkan-sdk":
             sdk_version, digest = vulkan_sdk_header(build_dir, vulkan_sdk, selector)

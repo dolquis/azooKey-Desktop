@@ -419,6 +419,9 @@ class InferenceEngine {
   void SetExposureClockForTests(std::function<std::chrono::steady_clock::time_point()> clock);
   void SetTinyRerankerModelDirectories(std::filesystem::path user_models,
                                        std::filesystem::path bundled_models);
+  // For tests and benchmarks: starts the model load if the settings need one and waits for it with
+  // the engine locked. Returns whether the reranker is ready. Requests never wait for the load.
+  bool WaitForTinyRerankerLoad(std::chrono::milliseconds timeout);
   // External, non-owning; nullptr disables new-word mining entirely (M36-A).
   void SetAutoWordStore(learning::AutoWordStore* store);
   // M60: the English learning channel (UserDataPaths::english_learning_path).

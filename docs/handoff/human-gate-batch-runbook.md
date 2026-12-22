@@ -13,6 +13,7 @@ VM 構成、checkpoint 運用、bootstrap、TIP 登録の各手順は既存文�
 - compat runner の実行：[`../../compat-test/README.md`](../../compat-test/README.md)。出力レイアウトは [`../diagnostics-compat-spec.md`](../diagnostics-compat-spec.md) §13.5
 - dump、ETW、Process Monitor の採取：[`windows-diagnostics-playbook.md`](./windows-diagnostics-playbook.md)
 - VM と開発機の振り分け基準、開発機での手順：[`dev-machine-verification.md`](./dev-machine-verification.md)
+- 機械判定できるケースを続けて実行し、中断から再開するバッチランナーの設計：[`../vm-batch-runner-design.md`](../vm-batch-runner-design.md)
 
 本書のレーンは VM で行う。
 対象の選定では、Linear で `env:vm` が付いた課題を本書のレーンへ、`env:dev-machine` が付いた課題を開発機へ割り当てる。

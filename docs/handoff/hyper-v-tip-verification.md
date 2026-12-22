@@ -13,6 +13,7 @@ azooKey TIP（`tsf-tip`）と inference-host を Hyper-V の Windows 11 VM 上�
 - VM 構成、3 層の検証フロー、エージェントへの委任の条件と範囲は本書の各節が定める。
   検証資産の一覧と、エージェント（Claude Code / Codex）が VM を操作する前提とリスクは
   [`hyper-v-vm-verification-plan.md`](./hyper-v-vm-verification-plan.md) を参照。
+- 層 1 のケースを続けて実行し、中断から再開するバッチランナーの設計は [`../vm-batch-runner-design.md`](../vm-batch-runner-design.md) が定める。
 
 ## なぜ VM で検証するか
 

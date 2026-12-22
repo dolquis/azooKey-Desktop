@@ -119,6 +119,18 @@ def _v0(
     return model, expected
 
 
+def _fold_constant_columns(network: nn.Sequential, x: Array, constant: NDArray[np.bool_]) -> None:
+    """Ignore the inputs that never varied in training, without changing the trained scores.
+
+    Such a column has untrained weights, or weights that only act as a bias. Move its
+    contribution into the bias, so that a value seen only at inference cannot change the ranking.
+    """
+    first = cast(nn.Linear, network[0])
+    for column in np.flatnonzero(constant).tolist():
+        first.bias.add_(first.weight[:, column] * float(x[0, column]))
+        first.weight[:, column].zero_()
+
+
 def _v1(
     x: Array, y: Array, weights: Array, probe: Array, mean: Array, scale: Array, dataset_hash: str,
     constant: NDArray[np.bool_],
@@ -135,13 +147,7 @@ def _v1(
         optimizer.step()
     network.eval()
     with torch.no_grad():
-        # A column that never varied in training has untrained weights (or weights that only
-        # act as a bias). Move its contribution into the bias and ignore the input, so that a
-        # value seen only at inference cannot change the ranking.
-        first = cast(nn.Linear, network[0])
-        for column in np.flatnonzero(constant).tolist():
-            first.bias.add_(first.weight[:, column] * float(x[0, column]))
-            first.weight[:, column].zero_()
+        _fold_constant_columns(network, x, constant)
         expected = torch.sigmoid(network(torch.from_numpy(probe))).numpy()
 
     # This fixed architecture maps directly to standard ONNX ops. Serializing the

@@ -65,6 +65,15 @@ uv run --no-config --locked --script $trainer select --list <list_person_all_ext
 
 出力の `sources.json` は、青空文庫の行を置き換えた manifest である。
 
+`sources.json` の 300 作品を選んだ一覧は次の版である。
+
+- URL: `https://www.aozora.gr.jp/index_pages/list_person_all_extended_utf8.zip`
+- 取得日: 2026-12-22
+- SHA-256: `a615fa6ddb6ef3e0ad598337f5d08f1570c3d2aa51cc5d43a62998ca904905be`
+
+`sources.json` の内容は hash で receipt に結び付くので、一覧の版はここと `THIRD_PARTY_LICENSES` に記録する。
+上流は一覧を差し替えるので、選定を同じ結果でやり直すには取得した一覧が要る。
+
 ### 抽出
 
 `prepare --cache-dir <cache> --output-dir <dir>` は `queries.jsonl`（`id`、`work`、`left_context`、

@@ -429,16 +429,26 @@ class ModelTests(TemporaryCase):
         import onnx
         from onnx import numpy_helper
         import onnxruntime as ort
+        import torch
 
-        from training_models import fit_v1
+        import training_models
 
         random = np.random.default_rng(1)
         raw = np.zeros((64, len(FEATURES)), dtype=np.float32)
-        raw[:, 7] = 1.0  # A constant other than zero.
+        raw[:, FEATURES.index("segment_count")] = 1.0  # A constant other than zero.
         varying = [0, 1, 6, 8]
         raw[:, varying] = random.uniform(0.0, 1.0, (64, len(varying)))
         labels = (raw[:, 0] > raw[:, 1]).astype(np.float32)
-        model = fit_v1(raw, labels, np.ones(64, dtype=np.float32), raw, "dataset")
+
+        trained: list[object] = []
+        fold = training_models._fold_constant_columns
+
+        def score_before_folding(network: object, x: object, constant: object) -> None:
+            trained.append(torch.sigmoid(network(torch.from_numpy(x))).numpy().copy())
+            fold(network, x, constant)
+
+        with patch.object(training_models, "_fold_constant_columns", score_before_folding):
+            model = training_models.fit_v1(raw, labels, np.ones(64, dtype=np.float32), raw, "dataset")
 
         constant = [column for column in range(len(FEATURES)) if column not in varying]
         weights = next(
@@ -453,12 +463,24 @@ class ModelTests(TemporaryCase):
         def score(features: object) -> object:
             return session.run(None, {"features_v1": features})[0]
 
+        # Folding keeps what the trained network answered for the values seen in training.
+        np.testing.assert_allclose(score(raw), trained[0], rtol=0.0, atol=1e-5)
+
         unseen = raw.copy()
         unseen[:, constant] = random.uniform(-50.0, 50.0, (64, len(constant))).astype(np.float32)
         np.testing.assert_array_equal(score(unseen), score(raw))
         changed = raw.copy()
         changed[:, 0] = 1.0 - changed[:, 0]
         self.assertFalse(np.array_equal(score(changed), score(raw)))
+
+    def test_sign_test_is_two_sided_and_exact(self) -> None:
+        from training_eval import sign_test_p
+
+        self.assertEqual(sign_test_p(5, 0), 2 / 32)
+        self.assertEqual(sign_test_p(0, 5), 2 / 32)
+        self.assertEqual(sign_test_p(15, 5), 2 * 21700 / 2**20)
+        self.assertEqual(sign_test_p(4, 4), 1.0)
+        self.assertEqual(sign_test_p(0, 0), 1.0)
 
     def test_host_order_boosts_only_the_leading_candidates(self) -> None:
         import numpy as np
@@ -498,6 +520,7 @@ class ModelTests(TemporaryCase):
         )
         self.assertEqual(set(report["splits"]), {"train_fixture", "holdout_fixture"})
         self.assertEqual(report["baseline"]["all"]["rescued"], 0)
+        self.assertEqual(report["baseline"]["all"]["sign_test_p"], 1.0)
         for variant in ("v0", "v1"):
             self.assertEqual(report[variant]["rankings_moved_by_user_signals"], 0)
             for kind in ("host", "model"):

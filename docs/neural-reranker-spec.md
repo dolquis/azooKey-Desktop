@@ -219,7 +219,8 @@ Host 実行ファイルに隣接する `models/tiny_reranker.onnx` の順に解�
   学習分割で値が一定だった入力列は重みを学習できないので、export のときに
   `重み × その値` を第 1 層の bias へ移して重みを 0 にし、推論でどの値が来ても出力が変わらないようにする。
   これは重みの調整ではなく、学習していない入力を無効にする処理である。列は学習データから判定し、
-  列名と値を receipt に記録する。
+  列名と値を receipt に記録する。bundled v1 で重みが 0 になる列は、
+  `models/tiny_reranker.receipt.json` の `zeroed_inputs` にある 8 列である。
 - **特徴量の正規化を ONNX に焼き込む**: scalar 特徴（`zenzai_score` /
   `dictionary_score` / `user_frequency` / `recency_score` / `typo_confidence` /
   `app_profile_score`）は学習データ統計から推定した per-feature 標準化
@@ -273,7 +274,7 @@ bundled 学習データの概念例である。個人の露出トレースのフ
 }
 ```
 
-公開コーパスから合成する訂正ペアの概念例も同じデータ源を使う。
+公開コーパスから合成する訂正ペアの概念例も同じデータ源を使う。bundled v1 では合成しない。
 
 ```json
 {

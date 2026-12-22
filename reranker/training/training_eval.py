@@ -6,6 +6,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 import hashlib
 import json
+import math
 from pathlib import Path
 from typing import cast
 
@@ -81,13 +82,23 @@ def _predictor(model: bytes) -> Predict:
     return predict
 
 
+def sign_test_p(wins: int, losses: int) -> float:
+    """Two-sided exact sign test: how likely a split this uneven is when both sides are even."""
+    total = wins + losses
+    tail = sum(math.comb(total, count) for count in range(min(wins, losses) + 1))
+    return min(1.0, 2 * tail / 2**total)
+
+
 def _summary(ranks: list[int], baseline: list[int]) -> dict[str, float | int]:
     pairs = list(zip(ranks, baseline))
+    rescued = sum(rank == 1 and before != 1 for rank, before in pairs)
+    harmed = sum(rank != 1 and before == 1 for rank, before in pairs)
     return {
         "top1": sum(rank == 1 for rank in ranks) / len(ranks),
         "mrr": sum(1.0 / rank for rank in ranks if rank) / len(ranks),
-        "rescued": sum(rank == 1 and before != 1 for rank, before in pairs),
-        "harmed": sum(rank != 1 and before == 1 for rank, before in pairs),
+        "rescued": rescued,
+        "harmed": harmed,
+        "sign_test_p": sign_test_p(rescued, harmed),
     }
 
 

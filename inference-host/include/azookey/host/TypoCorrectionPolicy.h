@@ -261,9 +261,9 @@ class TypoReadingPairHistory {
   std::shared_ptr<const TypoReadingPairHistory> With(
       const std::vector<learning::TypoEventReadingPair>& added,
       const std::vector<learning::TypoEventReadingPair>& removed) const;
-  // The events of `observed_reading` corrected to `corrected_reading`; nullopt without any.
-  std::optional<TypoPatternHistory> Find(std::string_view observed_reading,
-                                         std::string_view corrected_reading) const;
+  // The events of `observed_reading` corrected to `corrected_reading`; nullptr without any.
+  const TypoPatternHistory* Find(std::string_view observed_reading,
+                                 std::string_view corrected_reading) const;
   // TypoReadingPairAccepted for the events of `observed_reading` corrected to `corrected_reading`;
   // false without any.
   bool Accepted(std::string_view observed_reading, std::string_view corrected_reading) const;
@@ -275,8 +275,9 @@ class TypoReadingPairHistory {
 // What the queries read of a typo store, kept until the store changes (DEV-2429). An event and a
 // save go through this class, which carries what they changed over to the next version; anything
 // else that may change the store's patterns or events takes a Drop, after which the next query
-// reads the store again. The caller serializes the calls with those on the store. A version that
-// was handed out never changes.
+// reads the store again. A read that stopped before the last row serves its query and is not kept,
+// as no change to it would make it whole. The caller serializes the calls with those on the store.
+// A version that was handed out never changes.
 class TypoLearningCache {
  public:
   std::shared_ptr<const TypoPatternIndex> Patterns(const learning::TypoLearningStore& store);

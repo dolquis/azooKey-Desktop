@@ -700,6 +700,8 @@ LearningImportResult InferenceEngine::ImportLearningData(
     std::scoped_lock lock(state_mutex_, english_mutex_, typo_store_mutex_);
     auto stores = LearningDataStoresLocked();
     if (user_dict_copy) stores.user_dictionary = &*user_dict_copy;
+    // Before the merge, which may throw after a typo item is in the store.
+    typo_learning_cache_.Drop();
     result = ApplyImportedItems(stores, selected, std::move(*items), policy);
     // Before any return: a failed item may have left others applied.
     ClearEnglishSuppressedCache();
@@ -709,7 +711,6 @@ LearningImportResult InferenceEngine::ImportLearningData(
     const bool typo_merged = typo_store_ && (result.counts.count("typo_patterns") > 0 ||
                                              result.counts.count("typo_corrections") > 0);
     if (typo_merged) {
-      typo_learning_cache_.Drop();
       typo_unsaved_observations_ = (std::max)(typo_unsaved_observations_, size_t{1});
       typo_last_observation_epoch_sec_ =
           (std::max)(typo_last_observation_epoch_sec_, stores.now_epoch_sec);

@@ -730,8 +730,10 @@ class TypoLearningStore::Database {
     return QueryInt(sql.c_str());
   }
 
-  std::vector<TypoPatternRecord> PatternRows(std::optional<int64_t> id) const {
+  std::vector<TypoPatternRecord> PatternRows(std::optional<int64_t> id,
+                                             bool* complete = nullptr) const {
     std::vector<TypoPatternRecord> records;
+    if (complete) *complete = false;
     auto statement =
         Prepare(id ? "SELECT id, observed_pattern, intended_pattern, typo_type, keyboard_layout, "
                      "confidence, accept_count, reject_count, last_used_at, created_at, updated_at "
@@ -741,7 +743,8 @@ class TypoLearningStore::Database {
                      "FROM typo_patterns ORDER BY id");
     if (!statement) return records;
     if (id) sqlite3_bind_int64(statement.get(), 1, *id);
-    while (sqlite3_step(statement.get()) == SQLITE_ROW) {
+    int step = SQLITE_OK;
+    while ((step = sqlite3_step(statement.get())) == SQLITE_ROW) {
       TypoPatternRecord record;
       record.id = sqlite3_column_int64(statement.get(), 0);
       record.observed_pattern = ColumnText(statement.get(), 1);
@@ -758,6 +761,7 @@ class TypoLearningStore::Database {
       record.updated_at = FromSql(sqlite3_column_int64(statement.get(), 10));
       records.push_back(std::move(record));
     }
+    if (complete) *complete = step == SQLITE_DONE;
     return records;
   }
 
@@ -1430,9 +1434,10 @@ std::optional<int64_t> TypoLearningStore::RecordPatternEvent(const TypoPatternEv
   return id;
 }
 
-std::vector<TypoPatternRecord> TypoLearningStore::Patterns() const {
-  return db_ && mode_ != TypoLearningMode::V1Fallback ? db_->PatternRows(std::nullopt)
-                                                      : std::vector<TypoPatternRecord>{};
+std::vector<TypoPatternRecord> TypoLearningStore::Patterns(bool* complete) const {
+  if (complete) *complete = true;
+  if (!db_ || mode_ == TypoLearningMode::V1Fallback) return {};
+  return db_->PatternRows(std::nullopt, complete);
 }
 
 std::optional<TypoPatternRecord> TypoLearningStore::Pattern(int64_t pattern_id) const {
@@ -1483,9 +1488,11 @@ size_t TypoLearningStore::EventCount() const {
   return static_cast<size_t>(db_->CountRows("typo_events").value_or(0));
 }
 
-std::vector<TypoEventReadingPair> TypoLearningStore::EventReadingPairs() const {
+std::vector<TypoEventReadingPair> TypoLearningStore::EventReadingPairs(bool* complete) const {
   std::vector<TypoEventReadingPair> pairs;
+  if (complete) *complete = true;
   if (!db_ || mode_ == TypoLearningMode::V1Fallback) return pairs;
+  if (complete) *complete = false;
   auto statement = db_->Prepare(
       "SELECT observed_reading, corrected_reading, SUM(event_type = ?1), SUM(event_type = ?2) "
       "FROM typo_events GROUP BY observed_reading, corrected_reading "
@@ -1493,11 +1500,13 @@ std::vector<TypoEventReadingPair> TypoLearningStore::EventReadingPairs() const {
   if (!statement) return pairs;
   BindText(statement.get(), 1, kEventAccept);
   BindText(statement.get(), 2, kEventReject);
-  while (sqlite3_step(statement.get()) == SQLITE_ROW) {
+  int step = SQLITE_OK;
+  while ((step = sqlite3_step(statement.get())) == SQLITE_ROW) {
     pairs.push_back({ColumnText(statement.get(), 0), ColumnText(statement.get(), 1),
                      CountFromSql(sqlite3_column_int64(statement.get(), 2)),
                      CountFromSql(sqlite3_column_int64(statement.get(), 3))});
   }
+  if (complete) *complete = step == SQLITE_DONE;
   return pairs;
 }
 

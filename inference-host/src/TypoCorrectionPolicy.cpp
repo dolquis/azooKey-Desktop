@@ -450,15 +450,14 @@ std::shared_ptr<const TypoReadingPairHistory> TypoReadingPairHistory::With(
   return next;
 }
 
-std::optional<TypoPatternHistory> TypoReadingPairHistory::Find(
-    std::string_view observed_reading, std::string_view corrected_reading) const {
-  const auto* const known = by_readings_.Find(ReadingPairKey(observed_reading, corrected_reading));
-  return known ? std::optional<TypoPatternHistory>(*known) : std::nullopt;
+const TypoPatternHistory* TypoReadingPairHistory::Find(std::string_view observed_reading,
+                                                       std::string_view corrected_reading) const {
+  return by_readings_.Find(ReadingPairKey(observed_reading, corrected_reading));
 }
 
 bool TypoReadingPairHistory::Accepted(std::string_view observed_reading,
                                       std::string_view corrected_reading) const {
-  const auto known = Find(observed_reading, corrected_reading);
+  const auto* const known = Find(observed_reading, corrected_reading);
   return known && TypoReadingPairAccepted(known->accept_count, known->reject_count);
 }
 
@@ -477,16 +476,22 @@ void TypoLearningCache::Follow(const learning::TypoLearningStore& store) {
 std::shared_ptr<const TypoPatternIndex> TypoLearningCache::Patterns(
     const learning::TypoLearningStore& store) {
   Follow(store);
-  if (!patterns_) patterns_ = std::make_shared<const TypoPatternIndex>(store.Patterns());
-  return patterns_;
+  if (patterns_) return patterns_;
+  bool complete = false;
+  auto patterns = std::make_shared<const TypoPatternIndex>(store.Patterns(&complete));
+  if (complete) patterns_ = patterns;
+  return patterns;
 }
 
 std::shared_ptr<const TypoReadingPairHistory> TypoLearningCache::ReadingPairs(
     const learning::TypoLearningStore& store) {
   Follow(store);
-  if (!reading_pairs_)
-    reading_pairs_ = std::make_shared<const TypoReadingPairHistory>(store.EventReadingPairs());
-  return reading_pairs_;
+  if (reading_pairs_) return reading_pairs_;
+  bool complete = false;
+  auto reading_pairs =
+      std::make_shared<const TypoReadingPairHistory>(store.EventReadingPairs(&complete));
+  if (complete) reading_pairs_ = reading_pairs;
+  return reading_pairs;
 }
 
 // Record and Save take the held versions out before the store changes, so that a version comes

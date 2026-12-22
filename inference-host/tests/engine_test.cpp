@@ -5426,16 +5426,16 @@ TEST(TypoCorrectionPolicyTest, ALearningVersionRefusesAChangeItDoesNotHold) {
   const auto next = history.With({{"とうき", "とおき", 0, 1}},
                                  {{"てんき", "でんき", 1, 0}, {"てんき", "でんき", 0, 1}});
   ASSERT_NE(next, nullptr);
-  ASSERT_TRUE(next->Find("てんき", "でんき").has_value());
+  ASSERT_NE(next->Find("てんき", "でんき"), nullptr);
   EXPECT_EQ(next->Find("てんき", "でんき")->accept_count, 0u);
   EXPECT_EQ(next->Find("てんき", "でんき")->reject_count, 1u);
-  ASSERT_TRUE(next->Find("とうき", "とおき").has_value());
+  ASSERT_NE(next->Find("とうき", "とおき"), nullptr);
   const auto emptied = next->With({}, {{"てんき", "でんき", 0, 1}});
   ASSERT_NE(emptied, nullptr);
-  EXPECT_FALSE(emptied->Find("てんき", "でんき").has_value());
-  ASSERT_TRUE(history.Find("てんき", "でんき").has_value());
+  EXPECT_EQ(emptied->Find("てんき", "でんき"), nullptr);
+  ASSERT_NE(history.Find("てんき", "でんき"), nullptr);
   EXPECT_EQ(history.Find("てんき", "でんき")->reject_count, 2u);
-  EXPECT_FALSE(history.Find("とうき", "とおき").has_value());
+  EXPECT_EQ(history.Find("とうき", "とおき"), nullptr);
 }
 
 // Records `count` corrections of てんき's pattern to でんき with `outcome` in the fixture's store,
@@ -5826,9 +5826,9 @@ TEST(TypoLearningCacheTest, TheVersionsFollowTheStoreThroughAnySequence) {
     for (const auto& observed : observed_readings)
       for (const auto& corrected : corrected_readings) {
         SCOPED_TRACE(observed + " " + corrected);
-        const auto a = actual.Find(observed, corrected);
-        const auto e = expected.Find(observed, corrected);
-        ASSERT_EQ(a.has_value(), e.has_value());
+        const auto* const a = actual.Find(observed, corrected);
+        const auto* const e = expected.Find(observed, corrected);
+        ASSERT_EQ(a != nullptr, e != nullptr);
         if (!a) continue;
         EXPECT_EQ(a->accept_count, e->accept_count);
         EXPECT_EQ(a->reject_count, e->reject_count);
@@ -5842,6 +5842,19 @@ TEST(TypoLearningCacheTest, TheVersionsFollowTheStoreThroughAnySequence) {
       for (size_t i = 0; i < kPatterns; ++i) {
         const auto* const record = next.Find(type, patterns_of(i));
         if (record && record != previous.Find(type, patterns_of(i))) ++count;
+      }
+    return count;
+  };
+
+  // The reading pairs of `next` that are the very ones of `previous`. A change copies the other
+  // pairs of its part as well, so the test asks for some of them over all steps.
+  const auto carried_over = [&](const TypoReadingPairHistory& previous,
+                                const TypoReadingPairHistory& next) {
+    size_t count = 0;
+    for (const auto& observed : observed_readings)
+      for (const auto& corrected : corrected_readings) {
+        const auto* const pair = next.Find(observed, corrected);
+        if (pair && pair == previous.Find(observed, corrected)) ++count;
       }
     return count;
   };
@@ -5873,6 +5886,8 @@ TEST(TypoLearningCacheTest, TheVersionsFollowTheStoreThroughAnySequence) {
   size_t trimmed_patterns = 0;
   size_t trimmed_events = 0;
   size_t trimmed_by_failed_saves = 0;
+  size_t pairs_carried_by_records = 0;
+  size_t pairs_carried_by_trims = 0;
   uint64_t now = kNowBase;
   for (int step = 0; step < 500 && !testing::Test::HasFailure(); ++step) {
     now += random() % 4;
@@ -5897,6 +5912,7 @@ TEST(TypoLearningCacheTest, TheVersionsFollowTheStoreThroughAnySequence) {
       const auto id = cache.Record(store, event);
       ASSERT_TRUE(id.has_value());
       EXPECT_LE(replaced(*previous, *cache.Patterns(store)), 1u);
+      pairs_carried_by_records += carried_over(*previous_pairs, *cache.ReadingPairs(store));
     } else if (op < 74) {
       event.observed_pattern = "a raw key";
       EXPECT_FALSE(cache.Record(store, event).has_value());
@@ -5909,7 +5925,10 @@ TEST(TypoLearningCacheTest, TheVersionsFollowTheStoreThroughAnySequence) {
       const auto events_gone = events_before - store.EventCount();
       EXPECT_LE(replaced(*previous, *cache.Patterns(store)), rows_gone);
       if (rows_gone == 0) EXPECT_EQ(cache.Patterns(store), previous);
-      if (events_gone == 0) EXPECT_EQ(cache.ReadingPairs(store), previous_pairs);
+      if (events_gone == 0)
+        EXPECT_EQ(cache.ReadingPairs(store), previous_pairs);
+      else
+        pairs_carried_by_trims += carried_over(*previous_pairs, *cache.ReadingPairs(store));
       trimmed_patterns += rows_gone;
       trimmed_events += events_gone;
       if (crypto.fail_encrypt) trimmed_by_failed_saves += rows_gone + events_gone;
@@ -5945,6 +5964,8 @@ TEST(TypoLearningCacheTest, TheVersionsFollowTheStoreThroughAnySequence) {
   EXPECT_GT(trimmed_patterns, 0u);
   EXPECT_GT(trimmed_events, 0u);
   EXPECT_GT(trimmed_by_failed_saves, 0u);
+  EXPECT_GT(pairs_carried_by_records, 0u);
+  EXPECT_GT(pairs_carried_by_trims, 0u);
   for (const auto& version : held) {
     expect_same_patterns(*version.patterns, version.patterns_then);
     expect_same_pairs(*version.pairs, version.pairs_then);

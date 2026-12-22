@@ -194,7 +194,8 @@ class TypoLearningStore {
   // Patterns (sections 12.8 and 12.9). Returns the pattern id, or nullopt when
   // the event is refused (invalid fields, V1Fallback, suspended writes).
   std::optional<int64_t> RecordPatternEvent(const TypoPatternEvent& event);
-  std::vector<TypoPatternRecord> Patterns() const;
+  // `complete` tells whether the read reached the last row (it may stop, e.g. out of memory).
+  std::vector<TypoPatternRecord> Patterns(bool* complete = nullptr) const;
   // The one row of Patterns() with `pattern_id`; nullopt for an unknown id.
   std::optional<TypoPatternRecord> Pattern(int64_t pattern_id) const;
   // Section 12.9 with the app bonus for `current_app`; nullopt for an unknown id.
@@ -205,8 +206,9 @@ class TypoLearningStore {
   size_t EventCount() const;
   // typo_events counted by observed_reading and corrected_reading, in the order of the two
   // readings; empty under V1Fallback. It reads the table whole (typo_events has no index on the
-  // readings), so a caller keeps the result until the events change.
-  std::vector<TypoEventReadingPair> EventReadingPairs() const;
+  // readings), so a caller keeps the result and follows the events recorded and those a save
+  // removed. `complete` as for Patterns().
+  std::vector<TypoEventReadingPair> EventReadingPairs(bool* complete = nullptr) const;
 
   // Section 12.8 "学習の削除". A reading pair is also removed from the v1
   // backup (and the v1 store while it remains) first; a pattern is identified

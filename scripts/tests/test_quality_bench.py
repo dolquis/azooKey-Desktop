@@ -11,6 +11,9 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+# CI runs this file by name; unittest.main() below also runs the imported comparison tests.
+from test_compare_quality import CompareQualityTests  # noqa: F401
+
 
 ROOT = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location("quality_bench", ROOT / "scripts/run-quality-bench.py")

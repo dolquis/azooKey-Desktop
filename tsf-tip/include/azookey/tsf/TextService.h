@@ -10,6 +10,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
 #include <memory>
 #include <mutex>
@@ -747,6 +748,12 @@ class TextService final : public ITfTextInputProcessorEx,
   }
   // As Activate leaves it for TF_TMF_UIELEMENTENABLEDONLY (Edge and other
   // UI-less hosts), without a thread manager.
+  void log_state_for_test(ITfContext* context, std::chrono::steady_clock::time_point now,
+                          std::string trace = {}) {
+    active_key_trace_id_ = std::move(trace);
+    LogState(context, {}, now);
+    active_key_trace_id_.clear();
+  }
   void set_ui_less_mode_for_test(bool ui_less) {
     ui_less_mode_ = ui_less;
     candidate_ui_.SetUiLessMode(ui_less);
@@ -1140,6 +1147,47 @@ class TextService final : public ITfTextInputProcessorEx,
   // AZOOKEY_LOG_KEYS=1 at construction: key_path records trace how each key
   // reached the composition (DEV-1637). They never carry the key or text.
   bool key_path_logging_{false};
+  struct StateAfter;
+  struct StateLog {
+    using Clock = std::chrono::steady_clock;
+    uint64_t seq = 0;
+    uint64_t dropped = 0;
+    bool secure = false;
+    bool busy = false;
+    const StateAfter* edit = nullptr;
+    std::string previous;
+    std::string_view ui_trace;
+    std::deque<Clock::time_point> writes;
+    bool Admit(std::string payload, Clock::time_point now);
+  };
+  std::unique_ptr<StateLog> state_log_;
+  void LogState(ITfContext* context = nullptr, std::optional<TfEditCookie> cookie = {},
+                std::optional<StateLog::Clock::time_point> now = {}) noexcept;
+  struct StateAfter {
+    TextService& owner;
+    ITfContext* context = nullptr;
+    std::optional<TfEditCookie> cookie = {};
+    const StateAfter* previous = nullptr;
+    bool follow_focus = false;
+
+    StateAfter(TextService& service, ITfContext* target = nullptr,
+               std::optional<TfEditCookie> edit_cookie = {})
+        : owner(service), context(target), cookie(edit_cookie) {
+      // Synchronous compartment callbacks can run inside a deferred commit.
+      if (owner.state_log_ && context && cookie) {
+        previous = owner.state_log_->edit;
+        owner.state_log_->edit = this;
+      }
+    }
+    ~StateAfter() {
+      if (!owner.state_log_) return;
+      if (follow_focus)
+        owner.LogState();
+      else
+        owner.LogState(context, cookie);
+      if (owner.state_log_->edit == this) owner.state_log_->edit = previous;
+    }
+  };
   // Document and reasons (bits) already reported for keys that are not
   // traced one by one: typed while the IME is off, or into a secure field.
   std::optional<const void*> key_path_quiet_document_;
@@ -1917,7 +1965,8 @@ class TextService final : public ITfTextInputProcessorEx,
     bool external_ai_needs_consent{false};
     std::string backend;
     bool detailed_logging_allowed{false};
-    // From the same input scope probe, for M67 only.
+    // The setting and scope result used by this decision.
+    bool auto_secure_input{true};
     InputScopeProbeStatus scope_status{InputScopeProbeStatus::NoContext};
     InputScopeField field{InputScopeField::None};
     bool show_secure_indicator{true};

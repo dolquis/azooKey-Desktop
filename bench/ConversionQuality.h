@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <functional>
 #include <iosfwd>
+#include <map>
 #include <optional>
 #include <set>
 #include <string>
@@ -212,6 +213,22 @@ double LatencyPercentile(std::vector<double> values, double fraction);
 // Spec section 7: throws std::invalid_argument when the learned typo store options do not fit the
 // run. The bench calls it before it starts the engine; both evaluations call it again.
 void ValidateTypoLearningOptions(const ConversionQualityOptions& options, bool personal_eval);
+
+// What the engine's tiny_rerank log lines say (spec section 7). A request the reranker skips (no
+// candidates, the model still loading, too little time left) writes no line.
+struct TinyRerankTally {
+  uint64_t applied{};
+  std::map<std::string, uint64_t> not_applied;  // by the line's reason
+  // The outcomes of the first lines in order ("applied" or the reason), and of the last one.
+  std::vector<std::string> first;
+  std::string last;
+  uint64_t Lines() const;
+};
+inline constexpr size_t kTinyRerankFirstOutcomes = 10;
+TinyRerankTally TallyTinyRerankLog(std::istream& log);
+// "requests=N applied=N unlogged=N reasons=R first=O". unlogged is the requests without a line;
+// reasons and first are "none" when empty.
+std::string FormatTinyRerankTally(const TinyRerankTally& tally, uint64_t requests);
 
 bool RunConversionQualityEvaluation(const ConversionQualityOptions& options,
                                     const CandidateQuery& query, std::string* error);

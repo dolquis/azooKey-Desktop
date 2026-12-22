@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <chrono>
 #include <cstdint>
@@ -13,6 +14,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -27,6 +29,7 @@
 #include "azookey/core/DoubleArrayTrie.h"
 #include "azookey/core/LatticeDictionary.h"
 #include "azookey/core/LatticeSearch.h"
+#include "azookey/core/PlatformPaths.h"
 #include "azookey/core/SimpleConverter.h"
 #include "azookey/host/InferenceEngine.h"
 #include "azookey/host/UserDataPaths.h"
@@ -52,6 +55,31 @@ constexpr size_t kCurrentZenzaiBeamWidth = 4;
 constexpr size_t kCurrentZenzaiMaxNewTokens = 64;
 constexpr size_t kCurrentZenzaiContextBatchSize = 512;
 constexpr size_t kCurrentZenzaiPromptTemplateVersion = 1;
+// Spec section 7, --tiny-reranker: the requests before the measured ones, and the gap that lets an
+// inference past the engine's timeout finish.
+constexpr size_t kTinyRerankWarmupRequests = 3;
+constexpr auto kTinyRerankWarmupGap = std::chrono::milliseconds(200);
+
+class RemovedOnExit {
+ public:
+  explicit RemovedOnExit(std::filesystem::path path) : path_(std::move(path)) {}
+  ~RemovedOnExit() {
+    std::error_code error;
+    std::filesystem::remove(path_, error);
+  }
+  RemovedOnExit(const RemovedOnExit&) = delete;
+  RemovedOnExit& operator=(const RemovedOnExit&) = delete;
+
+  const std::filesystem::path& Path() const { return path_; }
+
+ private:
+  std::filesystem::path path_;
+};
+
+azookey::bench::TinyRerankTally ReadTinyRerankTally(const std::filesystem::path& path) {
+  std::ifstream input(path, std::ios::binary);
+  return azookey::bench::TallyTinyRerankLog(input);
+}
 
 void PrintUsage(const char* exe) {
   std::cerr
@@ -73,7 +101,8 @@ void PrintUsage(const char* exe) {
          " [--typo-snapshot-build JSONL] [--typo-min-count N]"
          " [--typo-min-confidence-ranking X] [--typo-min-confidence-top X]"
          " [--typo-hyp-nll off|typed|hypothesis [--typo-hyp-nll-top-n N]"
-         " [--typo-hyp-nll-budget-ms MS]]\n"
+         " [--typo-hyp-nll-budget-ms MS]]"
+         " [--tiny-reranker on|off [--tiny-reranker-model ONNX] [--tiny-reranker-warmup N]]\n"
       << "       " << exe
       << " --personal-eval --output JSON [--learning PATH] [--settings PATH] [--max-cases N]"
          " [--per-case JSONL --include-personal-text] [--baseline JSON] [--backend cpu|cuda]"
@@ -105,6 +134,11 @@ void PrintUsage(const char* exe) {
          "--typo-hyp-nll-top-n (1 to 16, default 3) within --typo-hyp-nll-budget-ms (5 to 60, "
          "default 30); it needs --model and --typo-mode rank or aggressive. off, the default, "
          "keeps the typo_score order, which the Host's QueryCandidates does not (typed, 3, 30). "
+         "--tiny-reranker on|off runs the Host's Tiny Reranker switched on or off and prints how "
+         "many requests it applied to and why it did not; on needs --tiny-reranker-model (an ONNX "
+         "file) and a build with ONNX Runtime. It first sends --tiny-reranker-warmup requests "
+         "(default 3) that are neither timed nor counted; with on, the last of them must have "
+         "been reranked. "
          "--personal-eval "
          "evaluates your own learning store, read without changing it, and writes aggregates "
          "only; --profile places a bench-only Zenzai profile in the prompt and needs --model.\n";
@@ -426,6 +460,11 @@ int main(int argc, char** argv) {
   std::optional<azookey::host::TypoHypothesisNllPrompt> typo_hyp_nll;
   std::optional<uint32_t> typo_hyp_nll_top_n;
   std::optional<int32_t> typo_hyp_nll_budget_ms;
+  // DEV-2155 (conversion-quality-benchmark-spec section 7): the Host's Tiny Reranker. Absent leaves
+  // the engine as it is, with no log and no warm-up.
+  std::optional<bool> tiny_reranker;
+  std::filesystem::path tiny_reranker_model;
+  std::optional<size_t> tiny_reranker_warmup;
   std::set<std::string, std::less<>> seen_options;
   // A personal run or a profile may put private words on the command line, so an unknown
   // token is reported by position only (spec section 15.7).
@@ -493,6 +532,21 @@ int main(int argc, char** argv) {
             ParseSize(RequireValue(argc, argv, i, "--iterations"), "--iterations");
       } else if (arg == "--typo-mode") {
         quality_options.typo_mode = RequireValue(argc, argv, i, "--typo-mode");
+      } else if (arg == "--tiny-reranker") {
+        const auto value = RequireValue(argc, argv, i, "--tiny-reranker");
+        if (value != "on" && value != "off") {
+          throw std::invalid_argument("--tiny-reranker must be on or off");
+        }
+        tiny_reranker = value == "on";
+      } else if (arg == "--tiny-reranker-model") {
+        const auto value = RequireValue(argc, argv, i, "--tiny-reranker-model");
+        if (value.empty()) {
+          throw std::invalid_argument("--tiny-reranker-model requires a non-empty path");
+        }
+        tiny_reranker_model = azookey::bench::Utf8Path(value);
+      } else if (arg == "--tiny-reranker-warmup") {
+        tiny_reranker_warmup = ParseCount(RequireValue(argc, argv, i, "--tiny-reranker-warmup"),
+                                          "--tiny-reranker-warmup");
       } else if (arg == "--trace") {
         quality_options.trace = true;
       } else if (arg == "--trace-output") {
@@ -731,6 +785,25 @@ int main(int argc, char** argv) {
       throw std::invalid_argument(
           "--typo-hyp-nll requires --eval, --model and --typo-mode rank or aggressive");
     }
+    if (!tiny_reranker && (!tiny_reranker_model.empty() || tiny_reranker_warmup)) {
+      throw std::invalid_argument(
+          "--tiny-reranker-model and --tiny-reranker-warmup require --tiny-reranker");
+    }
+    // The engine has one logger, and a first segment's request would add to the counts.
+    if (tiny_reranker &&
+        (quality_options.eval_path.empty() || quality_options.trace || first_clause_probe)) {
+      throw std::invalid_argument(
+          "--tiny-reranker requires --eval without --trace and --first-clause-probe");
+    }
+    if (tiny_reranker.value_or(false)) {
+      std::error_code error;
+      if (!std::filesystem::is_regular_file(tiny_reranker_model, error)) {
+        throw std::invalid_argument(
+            "--tiny-reranker on requires --tiny-reranker-model with a file");
+      }
+    } else if (!tiny_reranker_model.empty()) {
+      throw std::invalid_argument("--tiny-reranker-model requires --tiny-reranker on");
+    }
     if (!decode_stats_path.empty() &&
         (SamePath(decode_stats_path, output_path) ||
          SamePath(decode_stats_path, quality_options.per_case_path) ||
@@ -852,6 +925,15 @@ int main(int argc, char** argv) {
     }
   }
 
+  // The engine's tiny_rerank lines say what the reranker did with each request. Declared after
+  // learning_file and before the engine, so the file goes before the directory does.
+  std::optional<RemovedOnExit> tiny_log_file;
+  std::optional<azookey::logging::RuntimeLogger> tiny_logger;
+  if (tiny_reranker) {
+    tiny_log_file.emplace(learning_file->Path().parent_path() / "tiny_rerank.jsonl");
+    tiny_logger.emplace(TraceLoggerOptions(tiny_log_file->Path(), "bench_tiny_rerank"));
+  }
+
   // Keep store and engine after learning_file: engine shutdown flushes learning,
   // and the atomic writer would recreate the directory if cleanup ran first.
   azookey::learning::LearningStore store(learning_file->Path());
@@ -959,8 +1041,16 @@ int main(int argc, char** argv) {
     quality_options.lattice_with_model =
         "k=" + std::to_string(*lattice_with_model) + ";band=" + lattice_band.value_or("best");
   }
+  if (tiny_reranker.value_or(false)) {
+    engine_config.tiny_reranker.enabled = true;
+    engine_config.tiny_reranker.model_path =
+        azookey::core::PathToUtf8(std::filesystem::absolute(tiny_reranker_model));
+  }
+  azookey::logging::RuntimeLogger* engine_logger = nullptr;
+  if (trace_logger) engine_logger = &*trace_logger;
+  if (tiny_logger) engine_logger = &*tiny_logger;
   azookey::host::InferenceEngine engine(std::make_unique<azookey::core::SimpleConverter>(), &store,
-                                        engine_config, trace_logger ? &*trace_logger : nullptr);
+                                        engine_config, engine_logger);
   if (typo_store) engine.SetTypoStore(&*typo_store);
   if (!quality_options.model.empty() && !engine.LoadModel()) {
     std::cerr << "failed to load model" << std::endl;
@@ -1066,12 +1156,53 @@ int main(int argc, char** argv) {
     std::vector<double> probe_first_ms;
     std::vector<double> probe_sum_ms;
     size_t probe_first_deadline = 0;
+    uint64_t tiny_requests = 0;
+    const auto tiny_mode = std::string(tiny_reranker.value_or(false) ? "on" : "off");
+    const auto tiny_warmup = tiny_reranker_warmup.value_or(kTinyRerankWarmupRequests);
+    if (tiny_reranker) {
+      if (*tiny_reranker && !engine.WaitForTinyRerankerLoad(std::chrono::seconds(60))) {
+        std::cerr << "the tiny reranker did not load (a build without ONNX Runtime, or a model it "
+                     "cannot read)"
+                  << std::endl;
+        return 2;
+      }
+      // The first inference after the load can pass the engine's timeout, and three of those in a
+      // row stop the reranker for the whole run.
+      constexpr std::array<const char*, 3> readings = {"わたし", "にほん", "とうきょう"};
+      for (size_t i = 0; i < tiny_warmup; ++i) {
+        uint64_t unused_request_id = 0;
+        (void)QueryCandidates(
+            engine, readings[i % readings.size()], "",
+            static_cast<uint64_t>(
+                std::chrono::system_clock::to_time_t(std::chrono::system_clock::now())),
+            static_cast<uint32_t>(azookey::bench::kConversionQualityCandidateLimit), nullptr,
+            unused_request_id, quality_options.backend);
+        std::this_thread::sleep_for(kTinyRerankWarmupGap);
+      }
+      const auto warmed = ReadTinyRerankTally(tiny_log_file->Path());
+      std::cout << "tiny_rerank_warmup mode=" << tiny_mode << ' '
+                << azookey::bench::FormatTinyRerankTally(warmed, tiny_warmup) << std::endl;
+      if (*tiny_reranker && tiny_warmup > 0 &&
+          (warmed.Lines() != tiny_warmup || warmed.last != "applied")) {
+        std::cerr << "the tiny reranker did not apply to the last warm-up request; this run is not "
+                     "measured"
+                  << std::endl;
+        return 2;
+      }
+      std::error_code remove_error;
+      std::filesystem::remove(tiny_log_file->Path(), remove_error);
+      if (remove_error) {
+        std::cerr << "cannot reset the tiny reranker log" << std::endl;
+        return 2;
+      }
+    }
     const azookey::bench::CandidateQuery query =
         [&engine, &request_id, &trace_logger, &quality_options, &decode_stats, &decode_stats_call,
          &probe, &probe_queries, &probe_whole_ms, &probe_first_ms, &probe_sum_ms,
          &probe_first_deadline, nll_breaker_per_request, fixed_now, &hyp_nll_observed,
-         hyp_nll = typo_hyp_nll.has_value()](const std::string& input, const std::string& context,
-                                             const std::string& raw_keys) {
+         &tiny_requests, hyp_nll = typo_hyp_nll.has_value()](
+            const std::string& input, const std::string& context, const std::string& raw_keys) {
+          ++tiny_requests;
           if (nll_breaker_per_request) engine.ResetNllBreakerForBench();
           hyp_nll_observed.reset();
           // A learned store converts at the snapshot's reference time (section 12.9 recency).
@@ -1171,6 +1302,12 @@ int main(int argc, char** argv) {
     if (!ok) {
       std::cerr << error << std::endl;
       return 2;
+    }
+    if (tiny_reranker) {
+      std::cout << "tiny_rerank mode=" << tiny_mode << " warmup=" << tiny_warmup << ' '
+                << azookey::bench::FormatTinyRerankTally(ReadTinyRerankTally(tiny_log_file->Path()),
+                                                         tiny_requests)
+                << std::endl;
     }
     if (probe) {
       // The 750 ms is the TIP's wait for the candidate window (host-availability-spec

@@ -917,6 +917,47 @@ double LatencyPercentile(std::vector<double> values, double fraction) {
   return Percentile(std::move(values), fraction);
 }
 
+uint64_t TinyRerankTally::Lines() const {
+  uint64_t lines = applied;
+  for (const auto& [reason, count] : not_applied) lines += count;
+  return lines;
+}
+
+TinyRerankTally TallyTinyRerankLog(std::istream& log) {
+  TinyRerankTally tally;
+  for (std::string line; std::getline(log, line);) {
+    const auto value = j::Parse(line);
+    if (!value || value->GetString("event") != "tiny_rerank") continue;
+    if (value->GetBool("tiny_used").value_or(false)) {
+      ++tally.applied;
+      tally.last = "applied";
+    } else {
+      tally.last = value->GetString("reason").value_or("unknown");
+      ++tally.not_applied[tally.last];
+    }
+    if (tally.first.size() < kTinyRerankFirstOutcomes) tally.first.push_back(tally.last);
+  }
+  return tally;
+}
+
+std::string FormatTinyRerankTally(const TinyRerankTally& tally, uint64_t requests) {
+  std::string reasons;
+  for (const auto& [reason, count] : tally.not_applied) {
+    if (!reasons.empty()) reasons += ',';
+    reasons += reason + ':' + std::to_string(count);
+  }
+  std::string first;
+  for (const auto& outcome : tally.first) {
+    if (!first.empty()) first += ',';
+    first += outcome;
+  }
+  const auto lines = tally.Lines();
+  return "requests=" + std::to_string(requests) + " applied=" + std::to_string(tally.applied) +
+         " unlogged=" + std::to_string(requests > lines ? requests - lines : 0) +
+         " reasons=" + (reasons.empty() ? "none" : reasons) +
+         " first=" + (first.empty() ? "none" : first);
+}
+
 bool ContainsKatakana(const std::string& text) {
   const auto code_points = DecodeUtf8CodePoints(text);
   return std::any_of(code_points.begin(), code_points.end(),

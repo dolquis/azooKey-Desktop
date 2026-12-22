@@ -36,6 +36,16 @@ target_link_libraries(azookey_bench
 target_compile_definitions(azookey_bench PRIVATE
   AZOOKEY_BENCH_CONFIG="$<IF:$<BOOL:$<CONFIG>>,$<CONFIG>,unknown>"
 )
+if(AZOOKEY_ONNXRUNTIME_DIR)
+  # --tiny-reranker on: the reranker loads onnxruntime.dll from the executable's directory.
+  set_property(TARGET azookey_bench APPEND PROPERTY LINK_DEPENDS
+    "${AZOOKEY_ONNXRUNTIME_DIR}/lib/onnxruntime.dll")
+  add_custom_command(TARGET azookey_bench POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+      "${AZOOKEY_ONNXRUNTIME_DIR}/lib/onnxruntime.dll"
+      "$<TARGET_FILE_DIR:azookey_bench>/onnxruntime.dll"
+  )
+endif()
 
 add_executable(azookey_trace_viewer azookey_trace_viewer.cpp)
 target_link_libraries(azookey_trace_viewer
@@ -235,6 +245,16 @@ if(AZOOKEY_BUILD_TESTS)
                      "-DDECODE_STATS_PATH=${CMAKE_CURRENT_BINARY_DIR}/conversion-quality-decode-stats.jsonl"
                      -P "${CMAKE_CURRENT_SOURCE_DIR}/AssertDecodeStatsOutput.cmake")
     set_tests_properties(azookey_conversion_quality_decode_stats PROPERTIES TIMEOUT 10)
+    # DEV-2155: --tiny-reranker, with the model the repository ships.
+    add_test(NAME azookey_conversion_quality_tiny_reranker
+             COMMAND "${CMAKE_COMMAND}"
+                     "-DBENCH_EXE=$<TARGET_FILE:azookey_bench>"
+                     "-DEVAL_DATA=${CMAKE_CURRENT_SOURCE_DIR}/data/conversion_quality_smoke.jsonl"
+                     "-DMODEL=${PROJECT_SOURCE_DIR}/models/tiny_reranker.onnx"
+                     "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/conversion-quality-tiny-reranker"
+                     "-DWITH_ONNXRUNTIME=$<BOOL:${AZOOKEY_ONNXRUNTIME_DIR}>"
+                     -P "${CMAKE_CURRENT_SOURCE_DIR}/AssertTinyRerankerOutput.cmake")
+    set_tests_properties(azookey_conversion_quality_tiny_reranker PROPERTIES TIMEOUT 60)
     # DEV-2233: a learned typo snapshot of other evaluation data, or a missing one, exits 2.
     add_test(NAME azookey_conversion_quality_typo_snapshot_rejected
              COMMAND "${CMAKE_COMMAND}"

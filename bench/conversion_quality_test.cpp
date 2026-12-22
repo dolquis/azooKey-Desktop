@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -182,6 +183,38 @@ TEST(ConversionQualityTest, LatencyPercentilesTakeTheFlooredRank) {
   EXPECT_DOUBLE_EQ(LatencyPercentile(values, 0.99), 49.5);
   EXPECT_DOUBLE_EQ(LatencyPercentile({3.0, 1.0, 2.0}, 0.99), 2.0);  // floor(0.99 x 2) = 1
   EXPECT_DOUBLE_EQ(LatencyPercentile({}, 0.99), 0.0);
+}
+
+TEST(ConversionQualityTest, TinyRerankTallyCountsOutcomesAndUnloggedRequests) {
+  std::istringstream log(
+      "{\"event\":\"tiny_rerank\",\"tiny_used\":false,\"reason\":\"timeout\"}\n"
+      "{\"event\":\"nll_rerank\",\"reason\":\"deadline\"}\n"
+      "not json\n"
+      "{\"event\":\"tiny_rerank\",\"tiny_used\":true}\n"
+      "{\"event\":\"tiny_rerank\",\"tiny_used\":false,\"reason\":\"circuit_open\"}\n"
+      "{\"event\":\"tiny_rerank\",\"tiny_used\":false,\"reason\":\"timeout\"}\n");
+  const auto tally = TallyTinyRerankLog(log);
+  EXPECT_EQ(tally.applied, 1u);
+  EXPECT_EQ(tally.Lines(), 4u);
+  EXPECT_EQ(tally.last, "timeout");
+  EXPECT_EQ(FormatTinyRerankTally(tally, 6),
+            "requests=6 applied=1 unlogged=2 reasons=circuit_open:1,timeout:2 "
+            "first=timeout,applied,circuit_open,timeout");
+}
+
+TEST(ConversionQualityTest, TinyRerankTallyKeepsOnlyTheFirstOutcomes) {
+  std::string lines;
+  for (size_t i = 0; i < kTinyRerankFirstOutcomes + 2; ++i) {
+    lines += "{\"event\":\"tiny_rerank\",\"tiny_used\":true}\n";
+  }
+  std::istringstream log(lines);
+  const auto tally = TallyTinyRerankLog(log);
+  EXPECT_EQ(tally.applied, kTinyRerankFirstOutcomes + 2);
+  EXPECT_EQ(tally.first.size(), kTinyRerankFirstOutcomes);
+
+  std::istringstream empty;
+  EXPECT_EQ(FormatTinyRerankTally(TallyTinyRerankLog(empty), 0),
+            "requests=0 applied=0 unlogged=0 reasons=none first=none");
 }
 
 TEST(ConversionQualityTest, KatakanaMeansAKatakanaLetter) {

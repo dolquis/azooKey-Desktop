@@ -243,10 +243,10 @@ clang-cl での内訳は傾向を示すものであり、MSVC での短縮幅の
 | GoogleTest | `CMakeLists.txt` の `FetchContent_Declare(googletest)` | リリースタグ |
 | ONNX Runtime | `cmake/OnnxRuntime.cmake` | 版と、zip・DLL・第三者表記の SHA256（x64 / ARM64） |
 | SQLite | third_party/sqlite/ の版の記録（`typo-correction-learning-spec.md` §12.8） | 版と取得元 zip の SHA256 |
-| prebuilt バイナリ / GGUF モデル | 各取得経路（§3.1 の 3）。GGUF は、製品が `settings/default-model-catalog.json`、CI の実モデル試験が `.github/workflows/windows.yml` | SHA256（GGUF は上流のフル revision も） |
+| prebuilt バイナリ / GGUF モデル | 各取得経路（§3.1 の 3）。GGUF は、製品が `settings/default-model-catalog.json`、CI の実モデル試験が `.github/workflows/windows.yml`、M56 の学習の特徴量モデルが `reranker/training/sources.json` の `feature_model` | SHA256（GGUF は上流のフル revision も） |
 | ModernBERT-Ja-70M（利用者が取得・変換） | `scripts/modernbert-ja-70m.manifest.json`、`scripts/modernbert_model.py`、`scripts/modernbert_model.py.lock` | 上流のフル revision、入出力のサイズと SHA256、変換条件、toolchain と依存の版 |
 | M56 の学習・変換の Python 依存 | `reranker/training/tiny_reranker.py` の inline metadata、`reranker/training/tiny_reranker.py.lock` | 版と lock の hash |
-| SudachiDict（同梱辞書の原典） | `dictbuild/build_bundled.py`、`dictbuild/sources/sudachi_lexicon.metadata.json`（`azdic-physical-layer-spec.md` §15.12） | 版と取得ファイルの SHA256 |
+| SudachiDict（同梱辞書の原典） | `dictbuild/build_bundled.py`、`dictbuild/sources/sudachi_lexicon.metadata.json`（`azdic-physical-layer-spec.md` §15.12）、M56 の学習の読み辞書が `reranker/training/sources.json` の `reading_dictionary`、解析用の複製が `dictbuild/analyze_base_scores.py` | 版と取得ファイルの SHA256 |
 | Vulkan SDK | `.github/workflows/windows.yml` と `.github/workflows/release.yml` の `VULKAN_SDK_VERSION` / `VULKAN_SDK_SHA256` | 版と installer の SHA256 |
 | WiX | `pkg/msi/azooKey.wixproj` と `pkg/msi-vulkan/azooKey.VulkanAddon.wixproj` の `Sdk` 属性 | 版 |
 | settings-app の NuGet | `settings-app/azookey_settings.vcxproj` の `PackageReference`、`settings-app/packages.lock.json` | 版と contentHash |
@@ -337,12 +337,12 @@ GoogleTest と WIL は推論品質に影響しないため、比較は「CTest �
 依存更新は**機能変更と混ぜず、依存ごとに独立した PR** として出す。回帰したときに
 revert 対象を一意に決められるようにするためで、複数依存の更新を 1 本にまとめない。
 
-**1 つ以上の依存を更新する回は、pin SHA・上流日付・モデル互換性の記録先を
+**1 つ以上の依存を更新する回は、pin 値・上流日付・モデル互換性の記録先を
 その更新 PR の本文**とする。専用の台帳ファイルは作らない（pin 値そのものは
 上表の所在が正典であり、台帳は必ず実体から乖離するため）。PR 本文には
 最低限、次を記載する。
 
-* 更新前後の pin 値（フル SHA またはタグ）
+* 更新前後の pin 値（上表の「pin の形式」に従う）
 * 上流コミットの日付と、取り込む主な変更。セキュリティ修正の有無を明示する
 * 上表の比較結果。推論依存では実測値を数値で載せる
 * モデル互換性。既存 GGUF がそのまま使えるか、再変換が必要か

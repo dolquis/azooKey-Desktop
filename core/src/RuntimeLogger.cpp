@@ -160,6 +160,9 @@ RuntimeLogLevel ParseLevel(std::string value) {
 
 bool IsBodyField(std::string_view key) {
   const auto lower = LowerAscii(std::string(key));
+  if (lower.size() == sizeof("candidate_text_0") - 1 && lower.starts_with("candidate_text_") &&
+      lower.back() >= '0' && lower.back() <= '8')
+    return true;
   // raw_keys (the raw keystroke sequence) is deliberately absent: it stays
   // redacted even when body logging is opted in (typo-correction-learning-spec
   // §12.12.1 discards it right after abstraction).

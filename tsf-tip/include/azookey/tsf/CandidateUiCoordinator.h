@@ -64,6 +64,10 @@ class CandidateUiCoordinator {
   // indicator follows the state while show_indicator holds.
   void SetSecureState(bool secure, bool show_indicator);
   void SetOnCandidatesReady(CandidateWindow::OnCandidatesReadyFn fn, void* context);
+  void SetStateObserver(void (*observer)(void*) noexcept, void* context) {
+    state_observer_ = observer;
+    state_context_ = context;
+  }
   void SetBeginObserver(CandidateUiBeginObserver observer, void* context);
   // False when no message could be posted (no window, or a full queue).
   bool PostCandidatesReady();
@@ -107,6 +111,9 @@ class CandidateUiCoordinator {
   HRESULT MoveSelection(int delta);
   // Highlights row `selected_idx` in the window and the UI element alike.
   HRESULT SetSelection(int selected_idx);
+  const CandidateWindow& window() const { return own_window_; }
+  bool TipDraws() const { return IsShowingPredictions() || (showing_ && tip_draws_); }
+  const std::vector<CandidateViewItem>& items() const { return items_; }
   int GetSelected() const { return selected_idx_; }
   int GetCount() const { return static_cast<int>(items_.size()); }
 
@@ -131,6 +138,8 @@ class CandidateUiCoordinator {
 #endif
 
  private:
+  void (*state_observer_)(void*) noexcept = nullptr;
+  void* state_context_ = nullptr;
   static constexpr DWORD kInvalidUiElementId = 0xFFFFFFFF;
 
   HRESULT EnsureUiElementMgr(ITfThreadMgr* thread_mgr);

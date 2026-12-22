@@ -149,6 +149,7 @@ azooKey-Desktop（Windows ポート）の設計・計画ドキュメントの一
 | [`decisions/2026-12-03-linear-audit-delta-history.md`](decisions/2026-12-03-linear-audit-delta-history.md) | 決定記録 | [`linear-conventions.md`](linear-conventions.md) §13 |
 | [`decisions/2026-12-04-onnx-runtime-telemetry.md`](decisions/2026-12-04-onnx-runtime-telemetry.md) | 決定記録 | [`neural-reranker-spec.md`](neural-reranker-spec.md) §7.3 |
 | [`decisions/2026-12-23-tiny-reranker-corpus-comparison.md`](decisions/2026-12-23-tiny-reranker-corpus-comparison.md) | 測定記録 | [`neural-reranker-spec.md`](neural-reranker-spec.md) §5.4 |
+| [`decisions/2026-12-23-tiny-reranker-m52.md`](decisions/2026-12-23-tiny-reranker-m52.md) | 測定記録 | [`conversion-quality-benchmark-spec.md`](conversion-quality-benchmark-spec.md) §7 |
 
 ## Phase 一覧
 

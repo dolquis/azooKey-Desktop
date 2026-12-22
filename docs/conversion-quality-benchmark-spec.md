@@ -446,6 +446,8 @@ azookey_bench.exe --eval bench/data/kana_kanji_eval.jsonl \
 | `--tiny-reranker-model <onnx>` | Tiny Reranker のモデルのファイル。`on` で必須。ONNX Runtime を含むビルド（Windows の `AZOOKEY_FETCH_ONNXRUNTIME=ON`）が要り、モデルを読めなければ exit 2 で止める |
 | `--tiny-reranker-warmup <N>` | warm-up の要求数（既定 3）。`on` で 1 以上のときは、最後の warm-up が並べ替えられなければ exit 2 で止める。timeout と失敗の上限は製品の既定（15 ms、3 回）のままで、失敗が 3 回続くと実行の終わりまで並べ替えが止まる |
 
+Tiny Reranker の ON / OFF を比べた計測は [decisions/2026-12-23-tiny-reranker-m52.md](decisions/2026-12-23-tiny-reranker-m52.md) に記録する。
+
 **typo 評価のモード指定（マイルストーン別運用）**: §6.2 の typo 補正指標は
 補正が有効なモードでのみ意味を持つ。ただし**補正有効モード `suggest` /
 `rank` / `aggressive` は M55（打ち間違え統合）が提供する**。

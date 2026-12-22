@@ -5181,12 +5181,17 @@ struct TypoHypothesisEngine {
   explicit TypoHypothesisEngine(
       const azookey::host::EngineConfig& cfg,
       const std::vector<std::pair<std::string, std::string>>& converter_words = {{"てんき",
-                                                                                  "天気"}})
-      : TypoHypothesisEngine(cfg, MakeConverterWithDictionary(converter_words)) {}
-  TypoHypothesisEngine(const azookey::host::EngineConfig& cfg,
-                       std::unique_ptr<azookey::core::IConverter> converter)
+                                                                                  "天気"}},
+      const azookey::learning::ByteCrypto& typo_crypto = azookey::learning::test::Crypto(),
+      azookey::learning::TypoLearningLimits typo_limits = {})
+      : TypoHypothesisEngine(cfg, MakeConverterWithDictionary(converter_words), typo_crypto,
+                             typo_limits) {}
+  TypoHypothesisEngine(
+      const azookey::host::EngineConfig& cfg, std::unique_ptr<azookey::core::IConverter> converter,
+      const azookey::learning::ByteCrypto& typo_crypto = azookey::learning::test::Crypto(),
+      azookey::learning::TypoLearningLimits typo_limits = {})
       : store(temp.File("learning.tsv"), &azookey::learning::test::Crypto()),
-        typo(temp.File("typo.tsv"), &azookey::learning::test::Crypto()),
+        typo(temp.File("typo.tsv"), &typo_crypto, typo_limits),
         dictionary(temp.File("user.json"), &azookey::learning::test::Crypto()),
         engine(MakeEngineWithConverter(std::move(converter), store, cfg)) {
     EXPECT_EQ(typo.Load(kNowBase).mode, azookey::learning::TypoLearningMode::V2);
@@ -5375,7 +5380,8 @@ TEST(TypoCorrectionPolicyTest, ThePatternIndexFindsWhatAHypothesisLearned) {
 // under the reading pair given (the pair an aggressive lead reads, section 12.11).
 void RecordDenkiPattern(TypoHypothesisEngine& f, uint32_t count,
                         const std::string& observed_reading, const std::string& corrected_reading,
-                        azookey::learning::TypoPatternOutcome outcome) {
+                        azookey::learning::TypoPatternOutcome outcome,
+                        uint64_t now_epoch_sec = kNowBase) {
   const auto denki = DenkiHypothesis();
   ASSERT_TRUE(denki.has_value());
   const auto patterns = azookey::host::AbstractCorrectionEdits(denki->edits);
@@ -5388,7 +5394,7 @@ void RecordDenkiPattern(TypoHypothesisEngine& f, uint32_t count,
   event.corrected_reading = corrected_reading;
   event.selected_surface = "電気";
   event.outcome = outcome;
-  event.now_epoch_sec = kNowBase;
+  event.now_epoch_sec = now_epoch_sec;
   for (uint32_t i = 0; i < count; ++i) ASSERT_TRUE(f.typo.RecordPatternEvent(event).has_value());
   // Until DEV-2197 records the events through the engine, a store change rebuilds the index.
   f.engine->SetTypoStore(&f.typo);
@@ -5624,6 +5630,94 @@ TEST(EngineTypoCorrectionTest, AForgottenPatternLeavesTheIndex) {
   ASSERT_NE(pattern, listed.entries.end());
   EXPECT_EQ(f.engine->ForgetLearningEntry(azookey::host::LearningDataStore::Typo, pattern->id),
             azookey::host::InferenceEngine::ForgetOutcome::Forgotten);
+  EXPECT_EQ(denki_label(), "もしかして: でんき");
+}
+
+// The typo store's crypto with a switch that makes its saves fail at the write.
+class SwitchableTypoCrypto final : public azookey::learning::ByteCrypto {
+ public:
+  bool fail_encrypt{false};
+  bool Encrypt(const std::vector<uint8_t>& plain, std::vector<uint8_t>& cipher) const override {
+    return !fail_encrypt && azookey::learning::test::Crypto().Encrypt(plain, cipher);
+  }
+  bool Decrypt(const std::vector<uint8_t>& cipher, std::vector<uint8_t>& plain) const override {
+    return azookey::learning::test::Crypto().Decrypt(cipher, plain);
+  }
+};
+
+// Section 12.8 (DEV-2430): a save applies the retention limits in memory before it writes, so
+// one whose write fails has dropped events all the same, and the reading pair history (section
+// 12.11) must not count them. The observation that was not written is saved by the next flush.
+TEST(EngineTypoCorrectionTest, AFailedSaveLeavesNoTrimmedReadingPairInTheHistory) {
+  using azookey::learning::TypoPatternOutcome;
+  SwitchableTypoCrypto crypto;
+  azookey::learning::TypoLearningLimits limits;
+  limits.max_age_sec = 100;
+  azookey::host::EngineConfig cfg;
+  cfg.typo_correction_mode = "aggressive";
+  // Long enough that the flush worker does not save during the test.
+  cfg.learning_flush_interval_sec = 3600;
+  TypoHypothesisEngine f(cfg, {{"てんき", "天気"}, {"でんき", "電気"}}, crypto, limits);
+  const auto first_surface = [&f] {
+    const auto result = f.engine->QueryCandidatesEx("てんき", "", kNowBase, nullptr);
+    return result.candidates.empty() ? std::string() : result.candidates.front().surface;
+  };
+  const auto store_holds_pair = [&f] {
+    const auto pairs = f.typo.EventReadingPairs();
+    return std::any_of(pairs.begin(), pairs.end(),
+                       [](const auto& pair) { return pair.observed_reading == "てんき"; });
+  };
+  // The pair's only accept is past the age limit; the other pair's keep the pattern confident.
+  RecordDenkiPattern(f, 1, "てんき", "でんき", TypoPatternOutcome::Accept, kNowBase - 200);
+  RecordDenkiPattern(f, 16, "とうき", "どうき", TypoPatternOutcome::Accept);
+  ASSERT_TRUE(store_holds_pair());
+  ASSERT_EQ(first_surface(), "電気");
+
+  crypto.fail_encrypt = true;
+  // The start of a burst saves at once.
+  ASSERT_TRUE(f.engine->ObserveTypo("こんちには", "こんにちは", kNowBase));
+  ASSERT_FALSE(store_holds_pair());
+  EXPECT_EQ(first_surface(), "天気");
+
+  crypto.fail_encrypt = false;
+  EXPECT_TRUE(f.engine->FlushLearningStore());
+  EXPECT_EQ(SavedTypoPairs(f.temp.File("typo.tsv")), 1u);
+}
+
+// The same for the pattern index: a pattern over the count limit is gone from the store after a
+// failed save, so its word is a plain suggestion again.
+TEST(EngineTypoCorrectionTest, AFailedSaveLeavesNoTrimmedPatternInTheIndex) {
+  using azookey::learning::TypoPatternOutcome;
+  SwitchableTypoCrypto crypto;
+  azookey::learning::TypoLearningLimits limits;
+  limits.max_patterns = 1;
+  azookey::host::EngineConfig cfg;
+  cfg.typo_correction_mode = "rank";
+  cfg.typo_min_count = 3;
+  cfg.learning_flush_interval_sec = 3600;
+  TypoHypothesisEngine f(cfg, {{"てんき", "天気"}}, crypto, limits);
+  const auto denki_label = [&f] {
+    const auto result = f.engine->QueryCandidatesEx("てんき", "", kNowBase, nullptr);
+    for (const auto& c : result.candidates)
+      if (c.surface == "電気") return std::optional<std::string>(c.description);
+    return std::optional<std::string>();
+  };
+  azookey::learning::TypoPatternEvent newer;
+  newer.observed_pattern = "i_sub_u";
+  newer.intended_pattern = "u_sub_i";
+  newer.typo_type = "adjacent_key";
+  newer.observed_reading = "たべり";
+  newer.corrected_reading = "たべる";
+  newer.now_epoch_sec = kNowBase;
+  ASSERT_TRUE(f.typo.RecordPatternEvent(newer).has_value());
+  // Sets the store again, which drops the index.
+  RecordDenkiPattern(f, 3, "てんき", "でんき", TypoPatternOutcome::Accept, kNowBase - 1);
+  ASSERT_EQ(f.typo.Patterns().size(), 2u);
+  ASSERT_EQ(denki_label(), "");
+
+  crypto.fail_encrypt = true;
+  ASSERT_TRUE(f.engine->ObserveTypo("こんちには", "こんにちは", kNowBase));
+  ASSERT_EQ(f.typo.Patterns().size(), 1u);
   EXPECT_EQ(denki_label(), "もしかして: でんき");
 }
 

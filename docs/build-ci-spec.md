@@ -266,7 +266,7 @@ pin 値の正典は `CMakeLists.txt` と各取得経路（SQLite は third_party
 
 #### 比較項目
 
-推論に関わる依存（llama.cpp / GGUF モデル / ONNX Runtime）は、ビルドが通ることだけでは判断
+推論に関わる依存（llama.cpp / GGUF モデル / ONNX Runtime / ModernBERT-Ja-70M）は、ビルドが通ることだけでは判断
 しない。更新前後で次を比較する。
 
 | 項目 | 測り方 | 判断 |
@@ -277,6 +277,7 @@ pin 値の正典は `CMakeLists.txt` と各取得経路（SQLite は third_party
 | メモリ | 同 bench のピーク常駐 | 明確な増加があれば理由を特定する |
 | ライセンス | 上流 LICENSE と `THIRD_PARTY_LICENSES` の差分 | 変化があれば `docs/licensing-policy.md` を同時に更新する |
 | ONNX Runtime の opset と latency | 固定した opset の M56 / M57 のモデルを新しい版で読めるか、M52 ベンチの reranker の latency（`neural-reranker-spec.md` §7.3） | 読めない、または latency が既存のしきい値を超えるなら更新を保留する |
+| ModernBERT-Ja-70M の品質と latency | `modernbert-ja-scoring-spec.md` §6.3 の計測と M52 ベンチで、更新前後の homophone top1 と latency を比較する | §6.3 の品質と latency の合格条件を満たさない場合は更新を保留する |
 | ONNX Runtime のテレメトリ | 配布版に同梱される `Privacy.md` の差分、x64 / ARM64 の DLL の ETW provider・関連文字列・import・Microsoft telemetry group の GUID を比較する。実機の ETW で `DisableTelemetryEvents` の効果を `neural-reranker-spec.md` §7.3 の受入条件に従って確認する | テレメトリの方式が変わる場合、または無効化の効果を確認できない場合は更新を保留する |
 
 GoogleTest と WIL は推論品質に影響しないため、比較は「CTest 全件が緑」と

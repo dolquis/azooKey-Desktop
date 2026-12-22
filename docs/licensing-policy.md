@@ -13,6 +13,7 @@ azooKey-Desktop（Windows 版）へ第三者由来のデータ・コードを同
 
 - 対象: 保守対象の Windows 実装ツリー（`core/` `ipc/` `tsf-tip/` `inference-host/`
   `learning/` `settings/` `bench/` `scripts/` など）が**再配布**する資産。
+- 対象: 利用者が上流から取得して手元で変換するモデル（下記「取得して手元で変換するモデル」）。
 - 対象外: `legacy/`（未保守の macOS 実装・参照資産）。
 - 対象外: リポジトリ同梱のエージェントツール（`.claude/skills/` `.agents/skills/`）。
   このうち**第三者（外部）由来は `.claude/skills/doc-coauthoring` のみ**で、同ディレクトリ
@@ -109,6 +110,7 @@ tokenizer と語彙が `sbintuitions/sarashina2-13b` に由来することを記
 | -- | -- |
 | 集約 attribution の実体 | ルート `THIRD_PARTY_LICENSES` |
 | attribution 運用規約（本書） | `docs/licensing-policy.md` |
+| 取得して手元で変換するモデルの扱い | `docs/licensing-policy.md`「取得して手元で変換するモデル」 |
 | ビルドツールの利用条件と同意の記録場所 | `docs/licensing-policy.md`「ビルドツールの利用条件」 |
 | 評価データ（`bench/data/`）のライセンス宣言 | `docs/conversion-quality-benchmark-spec.md` §13 / §14（CC0 / PD / authored 限定） |
 | 配布物への同梱・再配布 attribution | `docs/sideload-packaging-spec.md`（Phase 7） |

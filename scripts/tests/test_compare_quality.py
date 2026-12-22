@@ -22,17 +22,19 @@ def plain(case_id, text="よみ", expected="表", category="general", **extra):
 
 def typo(case_id, expected, category="typo", raw_keys="yomi", observed="よみ"):
     return {"id": case_id, "raw_keys": raw_keys, "observed_reading": observed,
-            "expected_surface": expected, "category": [category]}
+            "expected_surface": expected, "category": [category],
+            "typo_type": None if category == "typo_clean" else "adjacent_key"}
 
 
-def row(case, top1=None, corrected=False, candidates=None):
-    """A per-case row whose top1 is the expected surface unless told otherwise."""
+def row(case, top1=None, corrected=False, candidates=None, rank=None, cer=None):
+    """A correct per-case row, or a wrong one when top1 is given without rank=1."""
     expected = COMPARE.answer(case)
+    rank = (1 if top1 is None else 0) if rank is None else rank
+    cer = (0.0 if top1 is None else 1.0) if cer is None else cer
     top1 = expected if top1 is None else top1
-    correct = top1 in COMPARE.accepted(case)
     result = {"id": case["id"], "expected": expected, "top1": top1,
               "candidates": [top1] if candidates is None else candidates,
-              "rank": 1 if correct else 0, "cer": 0.0 if correct else 1.0}
+              "rank": rank, "cer": cer}
     if COMPARE.is_typo(case):
         result["typo_corrected"] = corrected
     return result
@@ -62,14 +64,22 @@ class CompareQualityTests(unittest.TestCase):
                           eval_dataset_sha256=COMPARE.dataset_sha256(dataset), build_id=side)
             config.update({k: v for k, v in (override or {}).items() if k == "category_filter"})
             config.update(override or {})
-            ranks = {r["id"]: r["rank"] for r in rows}
+            written = {r["id"]: r for r in rows}
             selected = config["category_filter"]
-            counted = [c["id"] for c in cases if c["category"][0] != "typo_clean"
-                       and (selected == "all" or selected in c["category"])]
-            top1 = sum(ranks.get(i) == 1 for i in counted) / len(counted) if counted else 0
+            chosen = [c for c in cases if selected == "all" or selected in c["category"]]
+            clean = [c for c in chosen if "input" not in c and c["typo_type"] is None]
+            counted = [c for c in chosen if c not in clean]
+            correct = sum(written.get(c["id"], {}).get("rank") == 1 for c in counted)
+            lengths = [(written.get(c["id"], {}).get("cer", 0), len(COMPARE.answer(c)))
+                       for c in counted]
+            length = sum(n for _, n in lengths)
+            fired = sum(written.get(c["id"], {}).get("typo_corrected", False) for c in clean)
+            summary = {"top1_accuracy": correct / len(counted) if counted else 0,
+                       "cer": sum(round(c * n) for c, n in lengths) / length if length else 0,
+                       "typo_false_positive_rate": fired / len(clean) if clean else 0}
             result = self.root / f"{side}{self.runs}.json"
-            result.write_text(json.dumps({"version": 1, "config": config,
-                                          "summary": {"top1_accuracy": top1}}), encoding="utf-8")
+            result.write_text(json.dumps({"version": 1, "config": config, "summary": summary}),
+                              encoding="utf-8")
             paths += [result, self.write(self.root / f"{side}{self.runs}.jsonl", rows)]
         return [*paths, dataset]
 
@@ -285,6 +295,79 @@ class CompareQualityTests(unittest.TestCase):
             good = self.run_files(cases, [row(cases[0])], [row(cases[0])])
             self.assertEqual(COMPARE.main(["--run", *map(str, good), "--markdown",
                                            str(self.root / "missing/report.md")]), 2)
+
+    def test_changed_key_must_move_the_same_way_in_every_run(self):
+        first, second = [plain("a")], [plain("b")]
+        off, on = {"nll": "off"}, {"nll": "on"}
+
+        def run(cases, before, after):
+            rows = [row(cases[0])]
+            return self.run_files(cases, rows, rows, before, after)
+
+        forward = run(first, off, on)
+        for name, other in (("reversed", run(second, on, off)),
+                            ("another before", run(second, {"nll": "none"}, on))):
+            with self.subTest(name), self.assertRaisesRegex(COMPARE.InputError, "before and after"):
+                COMPARE.compare([forward, other], changed=["nll"])
+        with self.assertRaisesRegex(COMPARE.InputError, "did not change"):
+            COMPARE.compare([run(first, on, on), run(second, on, on)], changed=["nll"])
+        # A key that is not the change may differ between the runs.
+        kept = {"decode": "greedy"}
+        report = COMPARE.compare(
+            [forward, run(second, {**off, **kept}, {**on, **kept})], changed=["nll"])
+        self.assertEqual(len(report["runs"]), 2)
+
+    def test_pending_and_a_rule_are_both_reported(self):
+        cases = [plain("a"), plain("b")]
+        report = self.compare(cases, [row(cases[0]), row(cases[1])], [row(cases[0], "違")],
+                              repro_ids=["a"])
+        text = COMPARE.markdown(report)
+        self.assertIn("**判定は保留**", text)
+        self.assertIn("**自動では採らない**: 規則 1", text)
+
+    def test_unpaired_contrast_partner_leaves_the_group_unsettled(self):
+        cases = [plain("a", "てんき", "天気", "homophone"), plain("b", "てんき", "転記")]
+        rows = [row(c) for c in cases]
+        report = self.compare(cases, rows, [rows[0]])
+        line = next(l for l in COMPARE.markdown(report).split("\n") if "`homophone`" in l)
+        self.assertIn("0（未確定）", line)
+        self.assertIn("保留（対例の相手が対にできない 1 件）", line)
+        self.assertNotIn("規則に当たらない", line)
+
+    def test_typo_cer_and_false_positive_rate_must_match_the_result(self):
+        clean = [typo("c", "表", "typo_clean", raw_keys="c")]
+        run = self.run_files(clean, [row(clean[0])], [row(clean[0])])
+        self.write(run[3], [row(clean[0], corrected=True)])
+        with self.assertRaisesRegex(COMPARE.InputError, "do not match"):
+            COMPARE.compare([run])
+        cases = [plain("a", expected="表現")]
+        run = self.run_files(cases, [row(cases[0])], [row(cases[0], "違")])
+        self.write(run[3], [row(cases[0], "違", cer=0.5)])
+        with self.assertRaisesRegex(COMPARE.InputError, "do not match"):
+            COMPARE.compare([run])
+
+    def test_typo_rows_need_typo_corrected(self):
+        cases = [typo("c", "表", "typo_clean")]
+        broken = row(cases[0])
+        del broken["typo_corrected"]
+        with self.assertRaisesRegex(COMPARE.InputError, "does not match the dataset"):
+            self.compare(cases, [row(cases[0])], [broken])
+
+    def test_acceptable_surface_is_correct_and_skews_a_pair(self):
+        cases = [plain("a", "てんき", "天気", acceptable=["てんき"]),
+                 plain("b", "てんき", "転記", acceptable=["転き"])]
+        rows = [row(cases[0]), row(cases[1])]
+        accepted = row(cases[0], "てんき", rank=1, cer=1.0)
+        report = self.compare(cases, rows, [accepted, rows[1]])
+        self.assertEqual(self.group(report, "general")["both_correct"], 2)
+        skewed = self.compare(cases, rows, [row(cases[0], "転き"), rows[1]])
+        self.assertEqual([c["kinds"] for c in skewed["cases"]], [["対例の片寄り"]])
+
+    def test_read_error_names_the_path_once(self):
+        path = self.write(self.root / "twice.jsonl", [{"id": "a"}, {"id": "a"}])
+        with self.assertRaises(COMPARE.InputError) as caught:
+            COMPARE.read_jsonl(path)
+        self.assertEqual(str(caught.exception).count("twice.jsonl"), 1)
 
     def test_command_writes_markdown_and_json(self):
         cases = [plain("a")]

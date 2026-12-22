@@ -52,6 +52,8 @@ def read_jsonl(path):
             if row["id"] in rows:
                 raise InputError(f"{path}:{number}: duplicate id: {row['id']}")
             rows[row["id"]] = row
+    except InputError:
+        raise
     except (OSError, UnicodeError, ValueError) as error:
         raise InputError(f"{path}: {error}") from error
     return rows
@@ -78,6 +80,11 @@ def answer(case):
 
 def reading(case):
     return case["observed_reading" if is_typo(case) else "input"]
+
+
+def is_clean(case):
+    """A typo case without a typo_type, which azookey_bench leaves out of top1 and CER."""
+    return is_typo(case) and case.get("typo_type") is None
 
 
 def accepted(case):
@@ -163,23 +170,36 @@ def load_rows(path, cases):
         if (row.get("expected") != answer(cases[case_id]) or type(row.get("rank")) is not int
                 or not isinstance(row.get("top1"), str)
                 or not isinstance(row.get("candidates"), list)
-                or type(row.get("cer")) not in (int, float)):
+                or type(row.get("cer")) not in (int, float)
+                or is_typo(cases[case_id]) and type(row.get("typo_corrected")) is not bool):
             raise InputError(f"{path}: row does not match the dataset: {case_id}")
     return rows
 
 
 def check_summary(result, rows, cases, path):
     """Reject a per-case file that is not from the same evaluation as its --output file."""
-    summary = result.get("summary")
-    top1 = summary.get("top1_accuracy") if isinstance(summary, dict) else None
-    if type(top1) not in (int, float):
-        raise InputError(f"{path}: the result has no summary.top1_accuracy")
-    # The summary leaves typo_clean out. With missing rows it cannot be recomputed.
-    counted = [i for i, case in cases.items() if case["category"][0] != "typo_clean"]
-    if len(rows) == len(cases) and counted:
-        if not math.isclose(sum(rows[i]["rank"] == 1 for i in counted) / len(counted), top1,
-                            abs_tol=1e-9):
-            raise InputError(f"{path}: the per-case rows do not match the result")
+    # With missing rows the summary cannot be recomputed.
+    if len(rows) != len(cases):
+        return
+    summary = result.get("summary") if isinstance(result.get("summary"), dict) else {}
+    counted = [i for i, case in cases.items() if not is_clean(case)]
+    clean = [i for i, case in cases.items() if is_clean(case)]
+    expected = {}
+    if counted:
+        expected["top1_accuracy"] = sum(rows[i]["rank"] == 1 for i in counted) / len(counted)
+        length = sum(len(answer(cases[i])) for i in counted)
+        if length:
+            expected["cer"] = sum(
+                round(rows[i]["cer"] * len(answer(cases[i]))) for i in counted) / length
+    if clean:
+        expected["typo_false_positive_rate"] = (
+            sum(rows[i]["typo_corrected"] for i in clean) / len(clean))
+    for key, value in expected.items():
+        found = summary.get(key)
+        if type(found) not in (int, float):
+            raise InputError(f"{path}: the result has no summary.{key}")
+        if not math.isclose(value, found, abs_tol=1e-9):
+            raise InputError(f"{path}: the per-case rows do not match the result ({key})")
 
 
 def compare_run(before_path, before_rows, after_path, after_rows, dataset, changed, repro_ids):
@@ -208,7 +228,8 @@ def compare_run(before_path, before_rows, after_path, after_rows, dataset, chang
         old, new = old_rows.get(case_id), new_rows.get(case_id)
         record = {"id": case_id, "main": case["category"][0], "sub": subgroups(case),
                   "typo": is_typo(case), "length": len(answer(case)), "old": old, "new": new,
-                  "paired": old is not None and new is not None, "kinds": []}
+                  "paired": old is not None and new is not None, "kinds": [],
+                  "unsettled": False}
         if record["paired"]:
             # rank is 1 exactly when top1 is in the accepted set (spec section 8.1).
             record["before"], record["after"] = old["rank"] == 1, new["rank"] == 1
@@ -221,7 +242,12 @@ def compare_run(before_path, before_rows, after_path, after_rows, dataset, chang
 
     for ids in contrast_sets(cases):
         members = [records[i] for i in ids]
-        if not all(m["paired"] and m["before"] for m in members):
+        # Without the partner's rows the set cannot be told apart from a skew.
+        if not all(m["paired"] for m in members):
+            for member in members:
+                member["unsettled"] = member["paired"]
+            continue
+        if not all(m["before"] for m in members):
             continue
         for member in members:
             if not member["after"] and any(
@@ -265,7 +291,8 @@ def summarize(name, records):
     # A missing row can turn out to be an improvement, so only an accident is final.
     if net_loss >= 2 and not pending:
         rules.append(2)
-    group = {"group": name, "n": size, "pending": pending, **counts,
+    group = {"group": name, "n": size, "pending": pending,
+             "unsettled": sum(r["unsettled"] for r in records), **counts,
              "net": counts["improved"] - counts["regressed"], "accidents": accidents,
              "upper_bound": upper_bound(size), "rules": rules,
              "undecidable": size < MIN_GROUP_SIZE,
@@ -294,6 +321,15 @@ def compare(runs, changed=(), repro_ids=()):
             raise InputError(f"id appears in two datasets: {sorted(duplicated)[0]}")
         records.update(found)
         metadata.append(info)
+    # Otherwise a run with the sides swapped counts its regressions as improvements.
+    for key in changed:
+        old, new = metadata[0]["changed"][key]
+        if not all(QUALITY.compatible_value(info["changed"][key][0], old)
+                   and QUALITY.compatible_value(info["changed"][key][1], new)
+                   for info in metadata):
+            raise InputError(f"runs differ in the before and after of {key}")
+        if QUALITY.compatible_value(new, old):
+            raise InputError(f"the key named with --changed-key did not change: {key}")
     if len({(info["model"], info["keys"]["model_sha256"]) for info in metadata}) != 1:
         raise InputError("runs with different models belong to separate tables")
     for side in ("before_commit", "after_commit"):
@@ -348,7 +384,7 @@ def accident_cell(group):
     found = [f"{kind} {count}" for kind, count in group["accidents"].items() if count]
     if found:
         return "、".join(found)
-    if group["pending"]:
+    if group["pending"] or group["unsettled"]:
         return "0（未確定）"
     return f"0（上限 {group['upper_bound'] * 100:.2f}%）"
 
@@ -358,6 +394,8 @@ def verdict_cell(group):
     notes = []
     if group["pending"]:
         notes.append(f"保留（対にできない {group['pending']} 件）")
+    elif group["unsettled"]:
+        notes.append(f"保留（対例の相手が対にできない {group['unsettled']} 件）")
     elif not text:
         text = "規則に当たらない"
     if group["undecidable"]:
@@ -380,10 +418,10 @@ def markdown(report):
         lines += [f"**判定は保留**: 前か後の per-case に行が無いケースが "
                   f"{len(report['pending_ids'])} 件（"
                   + "、".join(f"`{i}`" for i in report["pending_ids"]) + "）", ""]
-    elif report["rules"]:
+    if report["rules"]:
         lines += ["**自動では採らない**: " +
                   "、".join(f"規則 {r}" for r in report["rules"]) + " に当たる", ""]
-    else:
+    elif not report["pending_ids"]:
         lines += ["規則 1・規則 2 に当たらない（軸 1）", ""]
     lines += ["| 構成 | 群 | 件数 | 前 top1 (%) | 後 top1 (%) | 差 (pp) | 両方正解 | 改善 | 悪化 "
               "| 両方不正解 | 純増 | 前 CER | 後 CER | 事故 | 判定 |",

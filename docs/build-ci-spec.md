@@ -239,12 +239,23 @@ clang-cl での内訳は傾向を示すものであり、MSVC での短縮幅の
 | 依存 | pin の所在 | pin の形式 |
 |---|---|---|
 | llama.cpp | `CMakeLists.txt` の `AZOOKEY_LLAMA_CPP_GIT_TAG` | フル SHA |
-| WIL | `CMakeLists.txt` の `AZOOKEY_WIL_GIT_TAG` | フル SHA |
+| WIL | `CMakeLists.txt` の `AZOOKEY_WIL_GIT_TAG`、`third_party/wil` の submodule | フル SHA |
 | GoogleTest | `CMakeLists.txt` の `FetchContent_Declare(googletest)` | リリースタグ |
 | ONNX Runtime | `cmake/OnnxRuntime.cmake` | 版と、zip・DLL・第三者表記の SHA256（x64 / ARM64） |
 | SQLite | third_party/sqlite/ の版の記録（`typo-correction-learning-spec.md` §12.8） | 版と取得元 zip の SHA256 |
-| prebuilt バイナリ / GGUF モデル | 各取得経路（§3.1 の 3） | SHA256 |
+| prebuilt バイナリ / GGUF モデル | 各取得経路（§3.1 の 3）。GGUF は、製品が `settings/default-model-catalog.json`、CI の実モデル試験が `.github/workflows/windows.yml` | SHA256（GGUF は上流のフル revision も） |
 | ModernBERT-Ja-70M（利用者が取得・変換） | `scripts/modernbert-ja-70m.manifest.json`、`scripts/modernbert_model.py`、`scripts/modernbert_model.py.lock` | 上流のフル revision、入出力のサイズと SHA256、変換条件、toolchain と依存の版 |
+| M56 の学習・変換の Python 依存 | `reranker/training/tiny_reranker.py` の inline metadata、`reranker/training/tiny_reranker.py.lock` | 版と lock の hash |
+| SudachiDict（同梱辞書の原典） | `dictbuild/build_bundled.py`、`dictbuild/sources/sudachi_lexicon.metadata.json`（`azdic-physical-layer-spec.md` §15.12） | 版と取得ファイルの SHA256 |
+| Vulkan SDK | `.github/workflows/windows.yml` と `.github/workflows/release.yml` の `VULKAN_SDK_VERSION` / `VULKAN_SDK_SHA256` | 版と installer の SHA256 |
+| WiX | `pkg/msi/azooKey.wixproj` と `pkg/msi-vulkan/azooKey.VulkanAddon.wixproj` の `Sdk` 属性 | 版 |
+| settings-app の NuGet | `settings-app/azookey_settings.vcxproj` の `PackageReference`、`settings-app/packages.lock.json` | 版と contentHash |
+| Pester / PSScriptAnalyzer | `.github/workflows/windows.yml`（Pester は `PESTER_VERSION`） | 版 |
+| check-jsonschema / pre-commit | `.github/workflows/windows.yml`。check-jsonschema は `.pre-commit-config.yaml` の導入手順のコメントにもある | 版 |
+| actionlint / yamlfmt / taplo | `.github/workflows/windows.yml` の `ACTIONLINT_VERSION` / `YAMLFMT_VERSION` / `TAPLO_VERSION` | 版 |
+| gitleaks | `.github/workflows/secret-scan.yml` | 版 |
+| BinSkim / OpenCppCoverage | `.github/workflows/windows.yml` の各導入 step | 版と SHA256 |
+| clang-format | `.github/workflows/windows.yml` の changed-lines gate が導入する package 名 | メジャー版 |
 
 ModernBERT-Ja-70M の更新は `modernbert-ja-scoring-spec.md` §6.4 の再現性と検証の手順に従う。
 上流の revision や利用条件が変わる場合は、`THIRD_PARTY_LICENSES` と `licensing-policy.md` の配布方針も確認する。
@@ -252,8 +263,8 @@ ModernBERT-Ja-70M の更新は `modernbert-ja-scoring-spec.md` §6.4 の再現�
 **GoogleTest も本手順の対象**である。テスト専用の依存でも、更新を思いつきで
 行えば CI が壊れた原因の切り分けが難しくなる。
 
-pin 値の正典は `CMakeLists.txt` と各取得経路（ONNX Runtime は `cmake/OnnxRuntime.cmake`、SQLite は
-third_party/sqlite/ の版の記録）であり、本 spec や README へ**転記しない**。転記すると二重管理になり、片側が必ず古くなる。
+pin 値の正典は上表の「pin の所在」が示すファイルであり、本 spec や README へ**転記しない**。
+転記すると二重管理になり、片側が必ず古くなる。
 
 #### 更新 cadence
 
@@ -328,7 +339,7 @@ revert 対象を一意に決められるようにするためで、複数依存�
 
 **1 つ以上の依存を更新する回は、pin SHA・上流日付・モデル互換性の記録先を
 その更新 PR の本文**とする。専用の台帳ファイルは作らない（pin 値そのものは
-`CMakeLists.txt` が正典であり、台帳は必ず実体から乖離するため）。PR 本文には
+上表の所在が正典であり、台帳は必ず実体から乖離するため）。PR 本文には
 最低限、次を記載する。
 
 * 更新前後の pin 値（フル SHA またはタグ）

@@ -18,7 +18,7 @@ import subprocess
 
 # vcomp140.dll is the OpenMP runtime ggml imports; it ships from a different
 # redist directory than the CRT, so the search covers every --runtime-dir.
-RUNTIME_FILES = {"msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll", "vcomp140.dll"}
+RUNTIME_FILES = {"msvcp140.dll", "msvcp140_1.dll", "vcruntime140.dll", "vcruntime140_1.dll", "vcomp140.dll"}
 BUILD_ONLY = {"Microsoft.Windows.SDK.BuildTools", "Microsoft.Windows.SDK.BuildTools.MSIX"}
 # A source committed to the repo records its version and hashes beside it.
 VENDORED_RECORD = "PROVENANCE.json"

@@ -165,6 +165,7 @@ jobs:
 
           $runtimeSources = [ordered]@{
             "msvcp140.dll" = $crtDir.FullName
+            "msvcp140_1.dll" = $crtDir.FullName
             "vcruntime140.dll" = $crtDir.FullName
             "vcruntime140_1.dll" = $crtDir.FullName
             "vcomp140.dll" = $openMpDir.FullName

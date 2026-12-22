@@ -77,6 +77,8 @@ class CandidateWindow {
   // True only while prediction rows are actually on screen; a frame that failed
   // to draw keeps the window hidden and this false (native-ui-spec §4.2).
   bool IsShowingPredictions() const { return mode_ == Mode::Prediction && IsVisible(); }
+  HWND handle() const { return hwnd_; }
+  UINT dpi() const { return dpi_; }
   int GetPredictionCount() const { return static_cast<int>(predictions_.size()); }
   // Window property for observers in other processes (compat-test): 1 while
   // candidate rows are on screen, 2 while predictions are, absent while hidden.

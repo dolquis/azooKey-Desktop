@@ -83,6 +83,11 @@ bench/data/
 ├── typo_eval.jsonl                        # 打ち間違え補正（typo / typo_clean）
 ├── conversion_quality_smoke.jsonl         # CTest 専用の小さな入力（§11.2 の件数に含めない）
 ├── model_comparison_supplement_eval.jsonl # モデル比較で kana_kanji_eval に足す入力（品質ゲート・baseline 外）
+├── conversion_coverage_eval.jsonl         # §16 の主群・副群・対例を見る通常変換（品質ゲート・baseline 外）
+├── conversion_coverage_holdout.jsonl      # 同じ形式の保留例（§16.3）
+├── typo_contrast_eval.jsonl               # §16 の打ち間違い系の対例（品質ゲート・baseline 外）
+├── typo_contrast_holdout.jsonl            # 同じ形式の保留例（§16.3）
+├── interaction_eval.jsonl                 # 操作試験の文（§16.5）
 ├── mixed_english_eval.jsonl               # M63 の日英混在の分割器（§4.4）
 └── mixed_english_holdout.jsonl            # M63 の保留セット（ゲート外）
 ```
@@ -1423,6 +1428,15 @@ top1 の不一致は軸 1 の指標として扱い、操作の数とは呼ばな
 比較の記録には、前と後の commit、§14.1 の互換キー、操作試験のデータの SHA-256（`eval_dataset_sha256` と同じ
 求め方。§14.1）、操作の方針の版、再現例の `id` を書き、次の 3 つの表と一覧を載せる。表は、モデルありと
 モデルなしを別にする。下の表の値は説明用の例で、実測ではない。
+
+軸 1 の表 1 と一覧は `scripts/compare-quality-results.py` が markdown と JSON で出す。データセットごとに
+`--run <前の --output> <前の --per-case> <後の --output> <後の --per-case> <評価データ>` を渡し、比べる変更に当たる
+互換キーは `--changed-key`、再現例は `--repro-id` で渡す。群は渡した全データセットで足し合わせ、対例の組は
+データセットごとに作る。モデルありとモデルなしは別の実行にする。評価データ、学習の状態、評価元、カテゴリの絞り込みの
+キーは `--changed-key` で指定できない。指定したキーの前と後の値は全データセットで同じでなければならず、
+前後で変わらないキーは指定できない。対にできないケースのある群は、事故（規則 1）だけを判定し、規則 2 と
+0 件の上限を出さない。対例の相手が対にできないケースを含む群も、事故を未確定とする。規則に当たっても終了コードは 0 で、
+入力が使えないときは 2 とする。
 
 判定の欄には、当たった規則（§16.6）をすべて書く。どれにも当たらなければ「規則に当たらない」と書く。件数が
 20 未満の群には「判定不能（20 件未満）」を添える。事故の欄は、0 件のときも規則 3 の上限を添える。

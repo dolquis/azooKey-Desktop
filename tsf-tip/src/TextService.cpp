@@ -46,6 +46,7 @@
 #include "azookey/tsf/BracketEditSession.h"
 #include "azookey/tsf/CaretRectResolver.h"
 #include "azookey/tsf/DisplayAttribute.h"
+#include "azookey/tsf/DpiScaling.h"
 #include "azookey/tsf/IpcReconnectBackoff.h"
 #include "azookey/tsf/LeftContextReader.h"
 #include "azookey/tsf/ReconversionFunction.h"
@@ -110,10 +111,10 @@ void RuntimeLog(azookey::logging::RuntimeLogLevel level, std::string_view event,
   azookey::tsf::TipRuntimeLog(TipRuntimeLogger(), level, event, fields, privacy);
 }
 
-// DEV-1637: key_path records need AZOOKEY_LOG_KEYS=1 on top of AZOOKEY_LOG=1.
-bool KeyPathLoggingRequested() noexcept {
+// Both optional TIP streams require an exact 1 in addition to AZOOKEY_LOG=1.
+bool LoggingRequested(const char* name) noexcept {
   char value[2] = {};
-  return GetEnvironmentVariableA("AZOOKEY_LOG_KEYS", value, sizeof(value)) == 1 && value[0] == '1';
+  return GetEnvironmentVariableA(name, value, sizeof(value)) == 1 && value[0] == '1';
 }
 
 // A character key or anything else; the key itself is never logged.
@@ -1279,6 +1280,190 @@ T* NewComBoundaryObject(Args&&... args) {
 
 namespace azookey::tsf {
 
+namespace {
+// Fold kana only. Width folding the rest would make unrelated ASCII and
+// fullwidth symbols compare equal. LCMapString composes halfwidth dakuten.
+std::wstring FoldKana(const std::wstring& text) {
+  std::wstring result;
+  auto kana = [](wchar_t ch) { return (ch >= L'ぁ' && ch <= L'ヿ') || (ch >= L'ｦ' && ch <= L'ﾟ'); };
+  for (size_t i = 0; i < text.size();) {
+    if (!kana(text[i])) {
+      result += text[i++];
+      continue;
+    }
+    const size_t start = i;
+    while (i < text.size() && kana(text[i])) ++i;
+    const auto count = static_cast<int>(i - start);
+    constexpr DWORD flags = LCMAP_FULLWIDTH | LCMAP_HIRAGANA;
+    const int size =
+        LCMapStringEx(L"ja-JP", flags, text.data() + start, count, nullptr, 0, nullptr, nullptr, 0);
+    if (size <= 0) return {};
+    const size_t offset = result.size();
+    result.resize(offset + size);
+    if (!LCMapStringEx(L"ja-JP", flags, text.data() + start, count, result.data() + offset, size,
+                       nullptr, nullptr, 0))
+      return {};
+  }
+  // Fold small ka/ke, vu and the iteration mark only if NLS left them
+  // in katakana (including a vu composed from halfwidth kana).
+  for (auto& ch : result) {
+    if (ch == L'ヵ' || ch == L'ヶ' || ch == L'ヴ' || ch == L'ヽ')
+      ch = static_cast<wchar_t>(ch - 0x60);
+  }
+  return result;
+}
+
+bool ExcludedTag(uint8_t tag) {
+  return tag == kEnglishCandidateTag || tag == static_cast<uint8_t>(core::CandidateTag::Kaomoji);
+}
+
+std::wstring PhoneticValue(const CommitReading& part) {
+  const auto& field = part.candidate;
+  if (field.reading.empty() || field.source == "emoji" || field.source == "symbol" ||
+      ExcludedTag(field.tag) ||
+      std::any_of(field.segments.begin(), field.segments.end(),
+                  [](const auto& segment) { return segment.tag == kEnglishCandidateTag; }))
+    return {};
+  const auto reading = FoldKana(Utf8ToWide(field.reading));
+  if (!std::any_of(reading.begin(), reading.end(), [](wchar_t ch) {
+        return (ch >= L'ぁ' && ch <= L'ゖ') || (ch >= L'ァ' && ch <= L'ヺ');
+      }))
+    return {};
+  if (field.source == "heuristic" && FoldKana(Utf8ToWide(field.surface)) != reading) return {};
+  // F8 substitutes fullwidth katakana when there is no halfwidth form.
+  // A phonetic property keeps those characters in their original script.
+  const std::string text = field.reading + part.suffix;
+  std::string result;
+  size_t begin = 0;
+  for (size_t offset = 0; offset < text.size();) {
+    const size_t start = offset;
+    char32_t ch = 0;
+    if (!core::DecodeNextUtf8(text, offset, ch)) return {};
+    if (ch != U'ゎ' && ch != U'ゐ' && ch != U'ゑ' && ch != U'ゕ' && ch != U'ゖ') continue;
+    result += core::BuildCommitForm(std::string_view(text).substr(begin, start - begin),
+                                    core::CommitForm::HalfwidthKatakana);
+    result.append(text, start, offset - start);
+    begin = offset;
+  }
+  result += core::BuildCommitForm(std::string_view(text).substr(begin),
+                                  core::CommitForm::HalfwidthKatakana);
+  return Utf8ToWide(result);
+}
+
+CommitReading PlainReading(const std::string& surface, const std::string& reading) {
+  CommitReading part;
+  part.candidate.surface = surface;
+  part.candidate.reading = reading;
+  return part;
+}
+
+std::vector<CommitReading> LiveReadings(const std::vector<ipc::LiveSegment>& segments,
+                                        const std::string& surface, const std::string& reading,
+                                        bool automatic = false) {
+  // The request asked for punctuation. Only the returned segments tell
+  // whether a mark was inserted and which part of the surface it occupies.
+  if (automatic) {
+    if (segments.empty()) return {};
+    std::string_view remaining = surface;
+    for (const auto& segment : segments) {
+      if (!remaining.starts_with(segment.surface)) return {};
+      remaining.remove_prefix(segment.surface.size());
+    }
+    if (!remaining.empty()) return {};
+  }
+  auto whole = PlainReading(surface, reading);
+  whole.candidate.segments = segments;
+  if (std::none_of(segments.begin(), segments.end(),
+                   [](const auto& segment) { return segment.auto_punctuation; })) {
+    return {std::move(whole)};
+  }
+  std::vector<CommitReading> parts;
+  for (const auto& segment : segments) {
+    if (segment.tag == kEnglishCandidateTag) return {};
+    auto part = PlainReading(segment.surface, segment.auto_punctuation ? "" : segment.reading);
+    if (!parts.empty() && !part.candidate.reading.empty() &&
+        !parts.back().candidate.reading.empty()) {
+      parts.back().candidate.surface += segment.surface;
+      parts.back().candidate.reading += segment.reading;
+    } else {
+      parts.push_back(std::move(part));
+    }
+  }
+  return parts;
+}
+}  // namespace
+
+std::vector<ReadingSpan> CommitReadingSpans(const std::vector<CommitReading>& parts, LONG length) {
+  std::vector<ReadingSpan> spans;
+  if (length <= 0 || parts.empty()) return spans;
+  LONG offset = 0;
+  bool aligned = true;
+  for (const auto& part : parts) {
+    const auto width = Utf8ToWide(part.candidate.surface + part.suffix).size();
+    if (!width || width > static_cast<size_t>(length - offset)) aligned = false;
+    auto value = PhoneticValue(part);
+    if (!value.empty()) spans.push_back({offset, static_cast<LONG>(width), std::move(value)});
+    if (aligned) offset += static_cast<LONG>(width);
+  }
+  if (aligned && offset == length) return spans;
+  if (spans.size() != parts.size()) return {};
+  std::wstring joined;
+  for (const auto& span : spans) joined += span.value;
+  return {{0, length, std::move(joined)}};
+}
+
+namespace {
+void ReadingWarning(const char* reason) noexcept {
+  try {
+    RuntimeLog(logging::RuntimeLogLevel::Warn, "commit_reading_failed",
+               {{"reason", SafeLogText(reason)}});
+  } catch (...) {
+  }
+}
+
+void ApplyReadingProperty(ITfContext* context, TfEditCookie cookie, ITfRange* range,
+                          const std::vector<CommitReading>* parts, LONG length) noexcept {
+  try {
+    const auto spans = parts ? CommitReadingSpans(*parts, length) : std::vector<ReadingSpan>{};
+    if (parts && spans.empty()) return;
+    Microsoft::WRL::ComPtr<ITfProperty> property;
+    if (FAILED(context->GetProperty(GUID_PROP_READING, property.GetAddressOf())) || !property)
+      return ReadingWarning("get_property");
+    if (!parts) {
+      if (FAILED(property->Clear(cookie, range))) ReadingWarning("clear");
+      return;
+    }
+    for (const auto& span : spans) {
+      Microsoft::WRL::ComPtr<ITfRange> slice;
+      LONG shifted = 0;
+      LONG beyond = 0;
+      if (FAILED(range->Clone(slice.GetAddressOf())) || !slice ||
+          FAILED(slice->Collapse(cookie, TF_ANCHOR_START)) ||
+          FAILED(slice->ShiftEnd(cookie, span.start + span.length, &shifted, nullptr)) ||
+          shifted != span.start + span.length ||
+          FAILED(slice->CompareEnd(cookie, range, TF_ANCHOR_END, &beyond)) || beyond > 0 ||
+          (span.start && (FAILED(slice->ShiftStart(cookie, span.start, &shifted, nullptr)) ||
+                          shifted != span.start))) {
+        ReadingWarning("range");
+        continue;
+      }
+      VARIANT value{};
+      value.vt = VT_BSTR;
+      value.bstrVal = SysAllocStringLen(span.value.data(), static_cast<UINT>(span.value.size()));
+      if (!value.bstrVal) {
+        ReadingWarning("allocate");
+        continue;
+      }
+      const HRESULT hr = property->SetValue(cookie, slice.Get(), &value);
+      SysFreeString(value.bstrVal);
+      if (FAILED(hr)) ReadingWarning("set_value");
+    }
+  } catch (...) {
+    ReadingWarning("exception");
+  }
+}
+}  // namespace
+
 #ifdef _DEBUG
 #define AZOOKEY_ASSERT_UI_THREAD() ui_thread_affinity_.BindOrAssertCurrentThread()
 #define AZOOKEY_BIND_IPC_THREAD() ipc_thread_affinity_.BindToCurrentThread()
@@ -1496,22 +1681,27 @@ TextService::EtwRegistration::EtwRegistration() noexcept { core::EtwLogger::Regi
 TextService::EtwRegistration::~EtwRegistration() noexcept { core::EtwLogger::Unregister(); }
 
 TextService::TextService() : ipc_client_id_(CreateIpcClientId()) {
-  key_path_logging_ = KeyPathLoggingRequested();
+  key_path_logging_ = LoggingRequested("AZOOKEY_LOG_KEYS");
   // DEV-2353: which process this TIP serves and whether its keys leave key_path
   // records. An app that hands a new launch to a process already running keeps
   // that process's environment, so its keys may log no key path at all.
   try {
     if (TipRuntimeLogger().enabled()) {
+      if (LoggingRequested("AZOOKEY_LOG_STATE")) state_log_ = std::make_unique<StateLog>();
       RuntimeLog(azookey::logging::RuntimeLogLevel::Info, "tip_created",
                  {{"process_id", static_cast<uint64_t>(GetCurrentProcessId())},
                   {"thread_id", static_cast<uint64_t>(GetCurrentThreadId())},
-                  {"key_path_logging", key_path_logging_}});
+                  {"key_path_logging", key_path_logging_},
+                  {"state_logging", state_log_ != nullptr}});
     }
   } catch (...) {
   }
   ipc_client_.SetRuntimeLogger(&TipRuntimeLogger());
   ipc_client_.SetTraceClientId(TraceGuid(ipc_client_id_));
   candidate_ui_.SetBeginObserver(&LogCandidateUiBegin, nullptr);
+  if (state_log_)
+    candidate_ui_.SetStateObserver(
+        [](void* owner) noexcept { static_cast<TextService*>(owner)->LogState(); }, this);
   const auto on_behavior = [this](CandidateListBehavior behavior, int idx) {
     return OnCandidateListBehavior(behavior, idx);
   };
@@ -1714,14 +1904,17 @@ STDMETHODIMP TextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, DWORD d
   // Detect UI-less mode (Windows 11 / Office). ITfThreadMgrEx may be absent on
   // older hosts; default to false and treat any failure as "not UI-less".
   ui_less_mode_ = false;
+  immersive_mode_ = false;
   {
     ITfThreadMgrEx* thread_mgr_ex = nullptr;
     if (SUCCEEDED(thread_mgr_->QueryInterface(IID_ITfThreadMgrEx,
                                               reinterpret_cast<void**>(&thread_mgr_ex))) &&
         thread_mgr_ex) {
       DWORD active_flags = 0;
-      if (SUCCEEDED(thread_mgr_ex->GetActiveFlags(&active_flags)))
+      if (SUCCEEDED(thread_mgr_ex->GetActiveFlags(&active_flags))) {
         ui_less_mode_ = (active_flags & TF_TMF_UIELEMENTENABLEDONLY) != 0;
+        immersive_mode_ = (active_flags & TF_TMF_IMMERSIVEMODE) != 0;
+      }
       thread_mgr_ex->Release();
     }
   }
@@ -2606,6 +2799,7 @@ void TextService::ShowInputModeLangBarMenu(POINT point, const RECT* area) {
 
 void TextService::RunInputModeMenuCommand(InputModeMenuCommand command,
                                           const InputModeMenuState& shown) {
+  StateAfter state_after{*this};
   AZOOKEY_ASSERT_UI_THREAD();
   switch (command) {
     case InputModeMenuCommand::Hiragana:
@@ -2685,6 +2879,7 @@ void TextService::ToggleSettingFromMenu(std::string_view key, bool value) {
 }
 
 STDMETHODIMP TextService::OnChange(REFGUID rguid) {
+  StateAfter state_after{*this};
   AZOOKEY_ASSERT_UI_THREAD();
   if (rguid != GUID_COMPARTMENT_KEYBOARD_OPENCLOSE) return S_OK;
   try {
@@ -2703,6 +2898,7 @@ STDMETHODIMP TextService::OnChange(REFGUID rguid) {
 HRESULT TextService::ToggleKeyboardOpen() { return SetKeyboardOpen(!keyboard_open_, "toggle_key"); }
 
 HRESULT TextService::SetKeyboardOpen(bool open, std::string_view source) {
+  StateAfter state_after{*this};
   AZOOKEY_ASSERT_UI_THREAD();
   if (!keyboard_open_compartment_ || client_id_ == TF_CLIENTID_NULL) return E_UNEXPECTED;
   // M67 (app-profile-spec §13.4): the field keeps the user's choice.
@@ -2934,6 +3130,7 @@ HRESULT TextService::HandleOpenCloseKey(OpenCloseKeyAction action, WPARAM key,
 }
 
 STDMETHODIMP TextService::OnSetFocus(BOOL foreground) try {
+  StateAfter state_after{*this};
   AZOOKEY_ASSERT_UI_THREAD();
   if (!foreground) {
     ResetTypoTracking();
@@ -2955,6 +3152,7 @@ STDMETHODIMP TextService::OnSetFocus(BOOL foreground) try {
 // generation, and nothing asks again until the thread has the focus back; the
 // next key there asks. The candidate window and the composition stay.
 STDMETHODIMP TextService::OnKillThreadFocus() try {
+  StateAfter state_after{*this};
   AZOOKEY_ASSERT_UI_THREAD();
   InvalidateCandidateExposure();
   if (!std::exchange(thread_focus_lost_, true))
@@ -3558,6 +3756,7 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM l
       if (skip) return;
       service.NoteKeyLeftToApp(context, key, *eaten);
       service.LogKeyPath("key", context, key, *eaten);
+      if (service.state_log_) service.LogState(context);
     }
   } key_path_record{*this, context, wParam, eaten, retyped};
   if (!retyped) {
@@ -3766,7 +3965,7 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM l
       ITfContext* retry_context = commit_context_ ? commit_context_ : active_context_;
       // Segment-editing-spec §4: an off key commits the text shown whole, the
       // remaining reading with the first segment.
-      if (commit_before_close_) partial_commit_.reset();
+      if (commit_before_close_) CommitPendingSegmentAsWhole();
       const HRESULT retry_hr = retry_context ? RequestCommitEditSession(retry_context) : E_FAIL;
       if (retry_hr == E_OUTOFMEMORY) return retry_hr;
       if (completed_partial_commit_) {
@@ -5006,6 +5205,7 @@ STDMETHODIMP TextService::OnUninitDocumentMgr(ITfDocumentMgr* pdim) try {
 STDMETHODIMP TextService::OnSetFocus(ITfDocumentMgr* pdimFocus, ITfDocumentMgr* pdimPrevFocus) try {
   AZOOKEY_ASSERT_UI_THREAD();
   const bool document_changed = !SameComIdentity(pdimFocus, pdimPrevFocus);
+  if (state_log_ && document_changed) state_log_->secure = false;
   // M67 (app-profile-spec §13.4): the previous field ends before the initial
   // open of the new document can act on it. Its mode returns after the input
   // left there is committed; an IME that is off now restores nothing.
@@ -5140,6 +5340,7 @@ STDMETHODIMP TextService::OnSetFocus(ITfDocumentMgr* pdimFocus, ITfDocumentMgr* 
       if (SUCCEEDED(pdimFocus->GetTop(&top)) && top) AdviseTextEditSink(top.Get());
       // Without a context yet, the first key reads the field (§13.4).
       EnterInputScopeField(top.Get(), "focus");
+      if (state_log_ && top) LogState(top.Get());
     }
   }
   return S_OK;
@@ -5151,6 +5352,7 @@ STDMETHODIMP TextService::OnSetFocus(ITfDocumentMgr* pdimFocus, ITfDocumentMgr* 
   return E_FAIL;
 }
 STDMETHODIMP TextService::OnPushContext(ITfContext* pic) try {
+  StateAfter state_after{*this};
   AZOOKEY_ASSERT_UI_THREAD();
 #ifdef AZOOKEY_TSF_TESTING
   if (testing::ConsumeComBoundaryAllocationFailureForTest()) throw std::bad_alloc();
@@ -5174,6 +5376,7 @@ STDMETHODIMP TextService::OnPushContext(ITfContext* pic) try {
   return E_FAIL;
 }
 STDMETHODIMP TextService::OnPopContext(ITfContext* pic) try {
+  StateAfter state_after{*this};
   AZOOKEY_ASSERT_UI_THREAD();
   LogKeyPathContext("pop", pic);
   InvalidateCandidateExposure();
@@ -5224,6 +5427,13 @@ STDMETHODIMP TextService::OnCompositionTerminated(TfEditCookie ecWrite,
   // DEV-1845: the mark of the last edit key belongs to this termination only.
   const bool edit_key_passed = std::exchange(app_edit_key_passed_, false);
   if (composition_ != pComposition) return S_OK;
+  Microsoft::WRL::ComPtr<ITfContext> state_context;
+  if (state_log_) state_context = active_context_;
+  StateAfter state_after{*this, state_context.Get(),
+                         state_context ? std::optional<TfEditCookie>(ecWrite) : std::nullopt};
+  // A late termination can release the previous document's last pending text.
+  // Resolve focus on exit; LogState borrows ecWrite only for this same context.
+  state_after.follow_focus = true;
   if (discarding_first_key_composition_) {
     // DEV-1928: the input leaves with the TIP for the focused document.
     composition_->Release();
@@ -6056,6 +6266,8 @@ HRESULT TextService::ReplayRetryWaitingKeys(ITfContext* context, WPARAM retry_ke
 
 HRESULT TextService::RequestCommitEditSession(ITfContext* context) {
   if (!context) return E_INVALIDARG;
+  // A delayed grant in a different scope cannot make a secure commit eligible.
+  if (immersive_mode_ || secure_input_.load(std::memory_order_relaxed)) commit_readings_.clear();
   std::erase(carried_from_contexts_, ComIdentity(context));
   if (active_context_ != context) {
     if (active_context_) active_context_->Release();
@@ -6580,6 +6792,7 @@ void TextService::ClearTextStateForLifecycle() {
   core_input_active_ = true;
   ClearBatchState();
   committing_ = false;
+  commit_readings_.clear();
   commit_surface_.clear();
   pending_commit_observation_.reset();
   ClearCommitContext();
@@ -6632,11 +6845,30 @@ bool TextService::CarriedOriginBelongsToDocumentMgr(ITfDocumentMgr* document_mgr
 // DEV-1743: the converted text a composition shows (the live conversion, the
 // highlighted candidate, the batch segments), or empty when it shows the
 // reading. Input no composition shows yet has nothing else to commit.
-std::string TextService::LifecycleShownSurface() const {
+std::string TextService::LifecycleShownSurface(bool* omit_reading) const {
   if (!composition_ || committing_ || !terminated_composition_surface_.empty()) return {};
-  std::string shown = CurrentDisplayedPreeditSurface();
+  std::string shown = CurrentDisplayedPreeditSurface(omit_reading);
   if (shown == CurrentPreeditSurface()) return {};
   return shown;
+}
+
+void TextService::CommitPendingSegmentAsWhole() {
+  if (partial_commit_ && !commit_readings_.empty())
+    commit_readings_.front().suffix = partial_commit_->remaining;
+  partial_commit_.reset();
+}
+
+void TextService::CaptureBatchReadings() {
+  commit_readings_.clear();
+  for (size_t i = 0; i < shown_batch_segments_.size(); ++i) {
+    const auto& segment = shown_batch_segments_[i];
+    const auto selection = i == batch_segment_cursor_ ? static_cast<size_t>(selected_candidate_idx_)
+                                                      : batch_segment_selections_[i];
+    if (selection < segment.candidates.size())
+      commit_readings_.push_back({segment.candidates[selection], {}});
+    else
+      commit_readings_.push_back(PlainReading(segment.reading, segment.reading));
+  }
 }
 
 bool TextService::RequestLifecycleCommitOrEndComposition(ITfContext* context,
@@ -6646,7 +6878,7 @@ bool TextService::RequestLifecycleCommitOrEndComposition(ITfContext* context,
   }
   // Segment-editing-spec §4: a waiting partial commit is committed whole, the
   // remaining reading as typed, like the text any lifecycle commit shows.
-  partial_commit_.reset();
+  CommitPendingSegmentAsWhole();
   std::string pending_surface;
   if (committing_) {
     pending_surface = commit_surface_;
@@ -6731,7 +6963,35 @@ void TextService::CleanupForLifecycleLoss(ITfContext* context, bool release_acti
   ResetTypoTracking();
   // Taken before the candidate state and the final punctuation hold are
   // cleared below; spec §4.3 commits what the composition shows.
-  const std::string shown_surface = LifecycleShownSurface();
+  bool omit_reading = false;
+  const std::string shown_surface = LifecycleShownSurface(&omit_reading);
+  if (!committing_) {
+    commit_readings_.clear();
+    if (composition_ && !bracket_composition_ && emoji_mode_ == EmojiMode::Inactive &&
+        !immersive_mode_ && !secure_input_.load(std::memory_order_relaxed)) {
+      const auto remaining = input_state_.RemainingReading();
+      if (ShowsBatchSegments()) {
+        CaptureBatchReadings();
+      } else if (!input_state_.awaiting_segment_candidates() && candidate_ui_.IsShowing() &&
+                 selected_candidate_idx_ >= 0 &&
+                 static_cast<size_t>(selected_candidate_idx_) < shown_candidates_.size() &&
+                 shown_candidates_[selected_candidate_idx_].field.surface + remaining ==
+                     shown_surface) {
+        commit_readings_ = {{shown_candidates_[selected_candidate_idx_].field, remaining}};
+      } else if (!input_state_.awaiting_segment_candidates() && !shown_surface.empty() &&
+                 shown_surface == live_display_surface_ &&
+                 live_display_reading_ == CurrentPreeditSurface()) {
+        commit_readings_ = LiveReadings(live_display_segments_, shown_surface,
+                                        live_display_reading_, live_display_auto_punctuation_);
+      } else if (input_state_.awaiting_segment_candidates() || shown_surface.empty() ||
+                 !omit_reading) {
+        auto pending = romaji_;
+        const auto reading = batch_raw_romaji_.empty() ? preedit_kana_ + pending.Flush()
+                                                       : BatchReadingForConversion();
+        commit_readings_.push_back(PlainReading(reading, reading));
+      }
+    }
+  }
   // A commit this loss finishes ends without a key, so the keys waiting for
   // its retry are dropped (DEV-1750), and so are the keys the candidate window
   // waited with (DEV-1813). A refused full-width space is dropped (spec §3.7).
@@ -7002,6 +7262,9 @@ HRESULT TextService::CommitSelected(ITfContext* context) {
     }
   }
 
+  commit_readings_.clear();
+  if (multi_segment && !secure && !immersive_mode_) CaptureBatchReadings();
+
   // Use the snapshot taken when Space opened the window so that a late
   // QueryCandidates response cannot silently alter what gets committed.
   TipCandidate chosen;
@@ -7055,6 +7318,13 @@ HRESULT TextService::CommitSelected(ITfContext* context) {
                                                    : chosen.field.surface;
   committing_ = true;
   SetCommitContext(context);
+  if (!multi_segment && !secure && !immersive_mode_) {
+    if (chosen.field.surface.empty()) {
+      commit_readings_.push_back(PlainReading(reading, reading));
+    } else {
+      commit_readings_.push_back({chosen.field, {}});
+    }
+  }
   if (multi_segment) {
     pending_commit_observation_ = std::move(batch_observation);
   } else if (!chosen.field.surface.empty() && !reading.empty() && !chosen.local &&
@@ -7204,6 +7474,14 @@ HRESULT TextService::CommitPreeditAsIs(ITfContext* context) {
   commit_surface_ = surface;
   committing_ = true;
   SetCommitContext(context);
+  commit_readings_.clear();
+  if (emoji_mode_ == EmojiMode::Inactive) {
+    if (live_display_reading_ == reading)
+      commit_readings_ =
+          LiveReadings(live_display_segments_, surface, reading, live_display_auto_punctuation_);
+    else
+      commit_readings_.push_back(PlainReading(surface, reading));
+  }
   pending_commit_observation_.reset();
   // Same deferred-clear pattern as CommitSelected: preserve preedit until the
   // synchronous commit edit session has actually completed.
@@ -7297,6 +7575,9 @@ HRESULT TextService::CommitReadingInForm(ITfContext* context, core::CommitForm f
   committing_ = true;
   SetCommitContext(context);
   pending_commit_observation_.reset();
+  commit_readings_.clear();
+  if (form != core::CommitForm::FullwidthRoman && form != core::CommitForm::HalfwidthRoman)
+    commit_readings_.push_back(PlainReading(surface, reading));
   // Only the katakana forms are learned: hiragana is the reading as is, and
   // roman text must not join the candidates of a kana reading.
   if (form == core::CommitForm::Katakana || form == core::CommitForm::HalfwidthKatakana) {
@@ -7357,12 +7638,15 @@ HRESULT TextService::ApplyPartialCommitResult(ITfContext* context, core::HandleR
     if (const auto* first = std::get_if<core::CommitFirstSegment>(&action))
       surface = first->surface;
   // §8: the first segment's observation, from the list its window showed.
+  commit_readings_.clear();
   pending_commit_observation_.reset();
   bool preedit_update_needed = false;
   bool commit_pending = false;
   for (const auto& action : result.actions)
     if (std::holds_alternative<core::ObserveCommit>(action))
       (void)ApplyClientAction(context, action, preedit_update_needed, commit_pending);
+  if (commit_readings_.empty())
+    commit_readings_.push_back(PlainReading(surface, input_state_.FirstSegmentReading()));
   auto observation = std::exchange(pending_commit_observation_, std::nullopt);
   // The window closes with the commit; the remaining reading's query waits for it.
   std::erase_if(result.actions, [](const core::ClientAction& action) {
@@ -7380,6 +7664,9 @@ HRESULT TextService::CommitFirstSegmentInForm(ITfContext* context, core::CommitF
   // so the roman forms spell the first segment in Hepburn.
   const std::string surface = core::BuildCommitForm(reading, form);
   std::optional<PendingCommitObservation> observation;
+  commit_readings_.clear();
+  if (form != core::CommitForm::FullwidthRoman && form != core::CommitForm::HalfwidthRoman)
+    commit_readings_.push_back(PlainReading(surface, reading));
   // Only the katakana forms are learned (§3.6), for the first segment.
   if (form == core::CommitForm::Katakana || form == core::CommitForm::HalfwidthKatakana) {
     const auto privacy = ResolvePrivacy(context, false);
@@ -9076,6 +9363,7 @@ STDMETHODIMP TextService::OnEndEdit(ITfContext* context, TfEditCookie cookie,
                                     ITfEditRecord* record) try {
   AZOOKEY_ASSERT_UI_THREAD();
   if (!context || !record || !SameComIdentity(context, text_edit_context_)) return S_OK;
+  StateAfter state_after{*this, context, cookie};
   const bool composition_unchanged = CheckLiveCompositionText(context, cookie);
   const bool after_tip_session = std::exchange(tip_edit_session_ran_, false);
   BOOL changed = FALSE;
@@ -9819,6 +10107,7 @@ TextService::PrivacyDecision TextService::EvaluatePrivacy(ITfContext* context, b
   // Development body logging requires a scope that was actually read.
   decision.detailed_logging_allowed &= !decision.secure && app.resolved && gate.ai_allowed &&
                                        gate.scope.status == InputScopeProbeStatus::Read;
+  decision.auto_secure_input = ai_settings.auto_secure_input;
   decision.scope_status = gate.scope.status;
   decision.field = gate.scope.field;
   if (gate_out) *gate_out = std::move(gate);
@@ -10524,6 +10813,7 @@ HRESULT TextService::ApplyClientAction(ITfContext* context, const core::ClientAc
   } else if (std::holds_alternative<core::ForgetLastCommit>(action)) {
     ForgetLastCommit(context);
   } else if (std::holds_alternative<core::CommitMarkedText>(action)) {
+    commit_readings_.clear();
     pending_commit_observation_.reset();
     commit_pending = true;
   } else if (const auto* observe = std::get_if<core::ObserveCommit>(&action)) {
@@ -10533,6 +10823,7 @@ HRESULT TextService::ApplyClientAction(ITfContext* context, const core::ClientAc
         selected_candidate_idx_ >= 0 ? static_cast<size_t>(selected_candidate_idx_) : 0);
     if (commit_index < shown_candidates_.size()) {
       const auto& chosen = shown_candidates_[commit_index];
+      if (chosen.field.surface == observe->surface) commit_readings_ = {{chosen.field, {}}};
       if (chosen.field.surface == observe->surface && !chosen.local &&
           chosen.field.source != "symbol" && chosen.field.source != "emoji" &&
           chosen.field.source != "llm" && chosen.field.source != "privacy-fallback" &&
@@ -10700,6 +10991,7 @@ HRESULT TextService::ApplyInputStateResult(ITfContext* context, core::HandleResu
       }
     }
     if (SUCCEEDED(hr) && commit_pending) {
+      bool omit_carried_reading = false;
       const bool was_composing = previous_state.kind() == core::InputStateKind::Composing ||
                                  previous_state.kind() == core::InputStateKind::Previewing;
       if (was_composing && live_display_reading_ == core_marked_surface_ &&
@@ -10718,7 +11010,8 @@ HRESULT TextService::ApplyInputStateResult(ITfContext* context, core::HandleResu
         // conversion the Host returned, so a carried one is not observed.
         // The shown text comes from the reading as displayed; the flush of
         // pending romaji replaces only the end the preedit showed as typed.
-        auto shown = LiveShownSurface(previous_marked, /*require_setting=*/false);
+        bool excluded = false;
+        auto shown = LiveShownSurface(previous_marked, /*require_setting=*/false, &excluded);
         if (shown &&
             (local_settings_.LiveConversionSnapshot() || *shown == composition_range_surface_)) {
           const bool answered =
@@ -10734,6 +11027,7 @@ HRESULT TextService::ApplyInputStateResult(ITfContext* context, core::HandleResu
             shown->resize(shown->size() - typed_end.size());
             *shown += core_marked_surface_.substr(same);
           }
+          omit_carried_reading = excluded && *shown != core_marked_surface_;
           core_marked_surface_ = *std::move(shown);
           if (answered) AdoptLiveCommitObservation(context);
         }
@@ -10771,6 +11065,19 @@ HRESULT TextService::ApplyInputStateResult(ITfContext* context, core::HandleResu
       SetCommitContext(context);
       auto final_romaji = previous_state.pending_romaji();
       const std::string recent_reading = previous_state.confirmed_kana() + final_romaji.Flush();
+      if (commit_readings_.empty() && was_composing) {
+        // Flushing pending romaji can commit the reading itself instead of
+        // the displayed live answer. Its segments no longer describe the text.
+        if (commit_surface_ == recent_reading) {
+          commit_readings_.push_back(PlainReading(commit_surface_, recent_reading));
+        } else if (!omit_carried_reading) {
+          commit_readings_ = LiveReadings(live_display_segments_, commit_surface_, recent_reading,
+                                          live_display_auto_punctuation_);
+        }
+      } else if (!commit_readings_.empty() && typed_mark) {
+        commit_readings_.back().suffix =
+            (was_resizing ? previous_state.RemainingReading() : std::string{}) + *typed_mark;
+      }
       const std::string committed_surface = commit_surface_;
       const std::string raw_romaji = english_raw_romaji_;
       // commit-undo-spec §4.1: a commit that goes on into more marked text (a
@@ -10874,6 +11181,151 @@ std::string TextService::CurrentPreeditSurface() const {
   return preedit_kana_ + romaji_.PreviewPending();
 }
 
+bool TextService::StateLog::Admit(std::string payload, Clock::time_point now) {
+  secure = false;
+  if (payload == previous) return false;
+  ++seq;
+  while (!writes.empty() && now - writes.front() >= std::chrono::seconds(1)) writes.pop_front();
+  if (writes.size() >= 20) {
+    ++dropped;
+    return false;
+  }
+  writes.push_back(now);
+  previous = std::move(payload);
+  return true;
+}
+
+void TextService::LogState(ITfContext* context, std::optional<TfEditCookie> cookie,
+                           std::optional<StateLog::Clock::time_point> now) noexcept try {
+  if (!state_log_ || state_log_->busy) return;
+  auto& log = *state_log_;
+  log.busy = true;
+  struct Reset {
+    bool& busy;
+    ~Reset() { busy = false; }
+  } reset{log.busy};
+
+  Microsoft::WRL::ComPtr<ITfContext> focused;
+  if (thread_mgr_) {
+    Microsoft::WRL::ComPtr<ITfDocumentMgr> document;
+    if (FAILED(thread_mgr_->GetFocus(&document)) || !document ||
+        FAILED(document->GetTop(&focused)) || !focused ||
+        (context && !SameComIdentity(context, focused.Get())))
+      return;
+    context = focused.Get();
+  } else if (!context) {
+    context = text_edit_context_ ? text_edit_context_ : active_context_;
+  }
+  if (!context) return;
+  if (!cookie && log.edit && SameComIdentity(context, log.edit->context)) cookie = log.edit->cookie;
+  // ResolvePrivacy's decision without changing learning, UI or IPC state.
+  const auto decision = EvaluatePrivacy(context, false, cookie, nullptr);
+  constexpr auto level = logging::RuntimeLogLevel::Info;
+  if (decision.secure) {
+    if (log.secure) return;
+    log.secure = true;
+    log.previous.clear();
+    RuntimeLog(level, "tip_state", {{"secure", true}, {"seq", ++log.seq}}, {true, false});
+    return;
+  }
+  // Only automatic secure detection needs a successful probe to rule out IS_PASSWORD.
+  if (decision.auto_secure_input &&
+      (decision.scope_status == InputScopeProbeStatus::SessionFailed ||
+       decision.scope_status == InputScopeProbeStatus::ReadFailed))
+    return;
+  // Never attribute an old document's pending text to a newly focused field.
+  if (active_context_ && !SameComIdentity(active_context_, context) &&
+      (composition_ || candidate_ui_.IsShowing() || candidate_ui_.IsShowingPredictions() ||
+       !CurrentPreeditSurface().empty()))
+    return;
+
+  const core::PrivacyPolicy policy{false, decision.detailed_logging_allowed};
+  const bool candidates = candidate_ui_.IsShowing();
+  const bool predictions = candidate_ui_.IsShowingPredictions();
+  const auto& window = candidate_ui_.window();
+  const auto& items = candidate_ui_.items();
+  const size_t count = candidates ? items.size() : 0;
+  const auto selected = static_cast<size_t>(std::max(0, candidate_ui_.GetSelected()));
+  const auto page = core::CandidatePageAt(selected, count, candidate_ui_.PageSplit());
+  const auto preedit = CurrentDisplayedPreeditSurface();
+  const auto reading = core_input_active_ && input_state_.kind() != core::InputStateKind::Idle
+                           ? input_state_.Reading()
+                           : CurrentPreeditSurface();
+  const bool batch = ShowsBatchSegments();
+  const size_t segments = batch                              ? shown_batch_segments_.size()
+                          : ResizingSegment()                ? 2
+                          : live_display_reading_ == reading ? live_display_segments_.size()
+                                                             : 0;
+  const auto length = [](const std::string& value) {
+    return static_cast<uint64_t>(std::count_if(value.begin(), value.end(),
+                                               [](unsigned char c) { return (c & 0xc0) != 0x80; }));
+  };
+
+  // RuntimeLogger omits empty keys. Pack the variable page into its fixed
+  // initializer-list interface: at most 21 metadata/body fields plus two per row.
+  using Field = logging::RuntimeLogField;
+  std::array<Field, 21 + 2 * core::kCandidatePageSize> fields{};
+  size_t n = 0;
+  const auto mode = !keyboard_open_ ? "off" : alnum_mode_ ? "alnum" : "hiragana";
+  fields[n++] = {"input_mode", SafeLogText(mode)};
+  fields[n++] = {"composing", composition_ != nullptr};
+  fields[n++] = {"preedit_code_points", length(preedit)};
+  fields[n++] = {"reading_code_points", length(reading)};
+  fields[n++] = {"preedit_text", SafeLogText(preedit)};
+  fields[n++] = {"reading", SafeLogText(reading)};
+  if (segments) {
+    fields[n++] = {"segment_count", static_cast<uint64_t>(segments)};
+    fields[n++] = {"focused_segment", static_cast<uint64_t>(batch ? batch_segment_cursor_ : 0)};
+  }
+  fields[n++] = {"ui", SafeLogText(candidates ? "candidate" : predictions ? "prediction" : "none")};
+  fields[n++] = {"candidate_count", static_cast<uint64_t>(count)};
+  fields[n++] = {"prediction_count",
+                 static_cast<uint64_t>(predictions ? window.GetPredictionCount() : 0)};
+  if (count) {
+    fields[n++] = {"selected_index", static_cast<uint64_t>(selected)};
+    fields[n++] = {"page_index", static_cast<uint64_t>(page.page)};
+    fields[n++] = {"page_size", static_cast<uint64_t>(page.end - page.begin)};
+    for (size_t i = page.begin; i < page.end && i - page.begin < core::kCandidatePageSize; ++i) {
+      auto text = WideToUtf8(items[i].surface);
+      const auto suffix = std::to_string(i - page.begin);
+      fields[n++] = {"candidate_code_points_" + suffix, length(text)};
+      fields[n++] = {"candidate_text_" + suffix, SafeLogText(std::move(text))};
+    }
+  }
+  const bool draws = candidate_ui_.TipDraws();
+  fields[n++] = {"ui_less", ui_less_mode_};
+  fields[n++] = {"tip_draws", draws};
+  RECT rect{};
+  const auto read_rect = [&] {
+    const ScopedPerMonitorDpiAwareness dpi_context;
+    return GetWindowRect(window.handle(), &rect);
+  };
+  if (draws && window.IsVisible() && read_rect()) {
+    fields[n++] = {"window_left", static_cast<int64_t>(rect.left)};
+    fields[n++] = {"window_top", static_cast<int64_t>(rect.top)};
+    fields[n++] = {"window_right", static_cast<int64_t>(rect.right)};
+    fields[n++] = {"window_bottom", static_cast<int64_t>(rect.bottom)};
+    fields[n++] = {"dpi", static_cast<uint64_t>(window.dpi())};
+  }
+  [&]<size_t... I>(std::index_sequence<I...>) {
+    // Compare exactly what the logger discloses, excluding its leading ts
+    // and the three per-write fields. Never cache disallowed body text.
+    auto payload = TipRuntimeLogger().FormatRecord(level, "tip_state", {fields[I]...}, policy);
+    const auto start = payload.find(',');
+    if (start == std::string::npos) return;
+    payload.erase(0, start);
+    if (!log.Admit(std::move(payload), now.value_or(StateLog::Clock::now()))) return;
+    Field trace{};
+    const std::string_view id = active_key_trace_id_.empty() ? log.ui_trace : active_key_trace_id_;
+    if (!id.empty()) trace = {"trace_id", SafeLogText(std::string(id))};
+    RuntimeLog(level, "tip_state",
+               {{"seq", log.seq}, {"dropped", log.dropped}, trace, fields[I]...}, policy);
+    log.dropped = 0;
+  }(std::make_index_sequence<std::tuple_size_v<decltype(fields)>>{});
+} catch (...) {
+  // Best-effort diagnostics must never change the result of a TSF call.
+}
+
 bool TextService::ShowsBatchSegments() const {
   if (core_input_active_ && (input_state_.kind() != core::InputStateKind::Idle || committing_ ||
                              !core_marked_surface_.empty() || core_action_in_progress_))
@@ -10922,7 +11374,7 @@ std::vector<DisplayedSegment> TextService::DisplayedBatchSegments() const {
   return segments;
 }
 
-std::string TextService::CurrentDisplayedPreeditSurface() const {
+std::string TextService::CurrentDisplayedPreeditSurface(bool* omit_reading) const {
   if (core_input_active_ && (input_state_.kind() != core::InputStateKind::Idle || committing_ ||
                              !core_marked_surface_.empty() || core_action_in_progress_)) {
     // DEV-1806: the marked text is still the reading, so the live answer for
@@ -10932,7 +11384,8 @@ std::string TextService::CurrentDisplayedPreeditSurface() const {
         (input_state_.kind() == core::InputStateKind::Composing ||
          input_state_.kind() == core::InputStateKind::Previewing) &&
         core_marked_surface_ == input_state_.Reading()) {
-      if (auto shown = LiveShownSurface(core_marked_surface_)) return *std::move(shown);
+      if (auto shown = LiveShownSurface(core_marked_surface_, true, omit_reading))
+        return *std::move(shown);
     }
     return core_marked_surface_;
   }
@@ -10960,7 +11413,8 @@ std::string TextService::CurrentDisplayedPreeditSurface() const {
 // latest on a tie) gives it, and the rest of the reading follows as typed, so
 // the next answer only redraws the characters it changes.
 std::optional<std::string> TextService::LiveShownSurface(const std::string& reading,
-                                                         bool require_setting) const {
+                                                         bool require_setting,
+                                                         bool* omit_reading) const {
   if (reading.empty() || (require_setting && !local_settings_.LiveConversionSnapshot()) ||
       secure_input_.load(std::memory_order_relaxed))
     return std::nullopt;
@@ -10976,6 +11430,7 @@ std::optional<std::string> TextService::LiveShownSurface(const std::string& read
       continue;
     best = std::move(carried);
     best_exact = exact;
+    if (omit_reading) *omit_reading = carry.omit_reading;
   }
   if (best.reading_bytes == 0) return std::nullopt;
   return best.surface + reading.substr(best.reading_bytes);
@@ -10984,6 +11439,7 @@ std::optional<std::string> TextService::LiveShownSurface(const std::string& read
 void TextService::OnCandidatesReady(void* context) {
   if (!context) return;
   auto* service = static_cast<TextService*>(context);
+  StateAfter state_after{*service};
   std::optional<CandidateHealthState> health_state;
   std::string host_generation_id;
   {
@@ -11079,7 +11535,18 @@ void TextService::OnCandidatesReady(void* context) {
                             : std::chrono::steady_clock::time_point{};
   // A held punctuation mark (spec §3.5.1) commits before the answer refreshes anything else.
   service->ResolvePunctuationConversionHoldIfReady();
-  const bool ui_applied = service->ShowCandidateWindowFromCache();
+  bool ui_applied;
+  {
+    struct RestoreTrace {
+      StateLog* log;
+      std::string_view previous;
+      ~RestoreTrace() {
+        if (log) log->ui_trace = previous;
+      }
+    } restore{service->state_log_.get(), {}};
+    if (restore.log) restore.previous = std::exchange(restore.log->ui_trace, trace_id);
+    ui_applied = service->ShowCandidateWindowFromCache();
+  }
   // DEV-1813: the keys typed while the window waited run in it now.
   service->ReplayWindowWaitingKeysIfReady();
   if (ui_applied && ui_start != std::chrono::steady_clock::time_point{}) {
@@ -11117,6 +11584,7 @@ void TextService::LogPredictionOnce(PredictionLogReason reason) noexcept {
 }
 
 void TextService::ShowPredictionWindow() {
+  StateAfter state_after{*this};
   std::vector<std::wstring> labels;
   for (const auto& candidate : shown_predictions_) labels.push_back(Utf8ToWide(candidate.surface));
   if (labels.empty()) {
@@ -11459,6 +11927,7 @@ void TextService::ResolveFinalPunctuationHold(std::string_view route) {
   AZOOKEY_ASSERT_UI_THREAD();
   if (!final_punctuation_hold_) return;
   auto hold = std::move(*final_punctuation_hold_);
+  StateAfter state_after{*this, hold.context.get()};
   final_punctuation_hold_.reset();
   punctuation_timer_.Cancel(DelayedActionTimer::kFinal);
   if (hold.replay) {
@@ -11627,11 +12096,13 @@ void TextService::ObservePunctuationConversion(ITfContext* context,
   if (punctuation_live_segments_) {
     const auto segments = std::move(*punctuation_live_segments_);
     punctuation_live_segments_.reset();
+    commit_readings_ = LiveReadings(segments, observe.surface, observe.reading);
     AdoptLiveSegmentsObservation(context, segments, observe.surface);
     return;
   }
   if (core_cached_metadata_.empty()) return;
   const auto& chosen = core_cached_metadata_.front();
+  if (chosen.field.surface == observe.surface) commit_readings_ = {{chosen.field, {}}};
   if (chosen.field.surface != observe.surface || chosen.field.reading != observe.reading ||
       chosen.local || chosen.field.source == "symbol" || chosen.field.source == "emoji" ||
       chosen.field.source == "llm" || chosen.field.source == "privacy-fallback" ||
@@ -11689,7 +12160,14 @@ std::optional<uint64_t> TextService::ApplyLiveConversionResultImpl() {
     std::erase_if(carries,
                   [&](const LiveCarry& carry) { return carry.reading == result->reading; });
     if (!pieces.empty()) {
-      carries.push_back({result->reading, std::move(pieces)});
+      // English segments can have raw readings that do not align to the
+      // typed kana. Keep the exclusion even when BuildLivePieces falls back
+      // to a single unsegmented piece.
+      const bool omit_reading =
+          std::any_of(result->segments.begin(), result->segments.end(), [](const auto& segment) {
+            return segment.tag == kEnglishCandidateTag || segment.auto_punctuation;
+          });
+      carries.push_back({result->reading, std::move(pieces), omit_reading});
       if (carries.size() > kMaxLiveCarries) carries.erase(carries.begin());
     }
   }
@@ -12283,6 +12761,7 @@ HRESULT TextService::StartSelectionReconversion(ITfContext* context,
 }
 
 void TextService::OnCandidateClicked(int idx) {
+  StateAfter state_after{*this};
   if (reconversion_list_) {
     if (idx < 0) return;
     // The window highlights the clicked row by itself; the TIP's selection,
@@ -12328,6 +12807,7 @@ void TextService::OnCandidateClicked(int idx) {
 }
 
 HRESULT TextService::OnCandidateListBehavior(CandidateListBehavior behavior, int idx) {
+  StateAfter state_after{*this};
   try {
     if (reconversion_list_) {
       // The list's keys: ↑↓ move the highlight, Enter replaces the range with
@@ -12806,6 +13286,7 @@ POINT TextService::CandidateAnchorPoint() {
 }
 
 bool TextService::ShowCandidateWindowFromCache() {
+  StateAfter state_after{*this};
   // Segment-editing-spec §5.2: the window shown waits for the first segment's list.
   if (AwaitingSegmentCandidates()) return ApplySegmentCandidatesFromCache();
   if (core_input_active_ && input_state_.kind() != core::InputStateKind::Idle &&
@@ -13424,6 +13905,7 @@ STDMETHODIMP_(ULONG) EditSession::Release() {
 }
 
 STDMETHODIMP EditSession::DoEditSession(TfEditCookie ec) {
+  TextService::StateAfter state_after{*service_, context_, ec};
   try {
 #ifdef AZOOKEY_TSF_TESTING
     if (testing::ConsumeComBoundaryAllocationFailureForTest()) {
@@ -13456,7 +13938,7 @@ STDMETHODIMP EditSession::DoEditSession(TfEditCookie ec) {
       }
       ITfEditSession* commit = NewComBoundaryObject<EditSession>(service_, context_);
       if (!commit) return E_OUTOFMEMORY;
-      if (!close_source.empty()) service_->partial_commit_.reset();
+      if (!close_source.empty()) service_->CommitPendingSegmentAsWhole();
       const HRESULT commit_hr = commit->DoEditSession(ec);
       commit->Release();
       if (FAILED(commit_hr) || service_->committing_) return commit_hr;
@@ -13579,13 +14061,26 @@ STDMETHODIMP EditSession::DoEditSession(TfEditCookie ec) {
       service_->external_edit_end_pending_ = false;
     }
 
+    const auto set_reading = [&](ITfRange* range, size_t length) noexcept {
+      if (!range || service_->immersive_mode_ || service_->commit_readings_.empty() ||
+          service_->secure_input_.load(std::memory_order_relaxed))
+        return;
+      try {
+        if (!service_->EvaluatePrivacy(context_, false, ec).secure)
+          ApplyReadingProperty(context_, ec, range, &service_->commit_readings_,
+                               static_cast<LONG>(length));
+      } catch (...) {
+        ReadingWarning("privacy");
+      }
+    };
+
     // M66 (segment-editing-spec §6.2): a partial commit. The first segment
     // leaves the composition as committed text and the remaining reading stays
     // in it. Without a composition of the TIP's to shift (the host ended it),
     // the commit below writes the surface and the remaining reading whole.
     if (service_->committing_ && service_->partial_commit_) {
       if (!service_->terminated_composition_surface_.empty() || !service_->composition_) {
-        service_->partial_commit_.reset();
+        service_->CommitPendingSegmentAsWhole();
       } else {
         const std::wstring surface = Utf8ToWide(service_->partial_commit_->surface);
         const std::wstring remaining = Utf8ToWide(service_->partial_commit_->remaining);
@@ -13616,6 +14111,7 @@ STDMETHODIMP EditSession::DoEditSession(TfEditCookie ec) {
         if (SUCCEEDED(hr) && shifted != static_cast<LONG>(surface.size())) hr = E_FAIL;
         if (SUCCEEDED(hr)) {
           clear_display_attributes(head.Get());
+          set_reading(head.Get(), surface.size());
           hr = head->Collapse(ec, TF_ANCHOR_END);
         }
         if (SUCCEEDED(hr)) hr = comp->ShiftStart(ec, head.Get());
@@ -13633,6 +14129,7 @@ STDMETHODIMP EditSession::DoEditSession(TfEditCookie ec) {
           }
           service_->composition_range_surface_ = service_->partial_commit_->surface;
           clear_display_attributes(whole.Get());
+          set_reading(whole.Get(), surface.size());
           // Detached first, so a termination callback leaves the remaining
           // reading alone. The mouse sink goes only with the composition.
           service_->composition_ = nullptr;
@@ -13663,6 +14160,7 @@ STDMETHODIMP EditSession::DoEditSession(TfEditCookie ec) {
         service_->composition_range_readback_.reset();
         service_->committing_ = false;
         service_->commit_surface_.clear();
+        service_->commit_readings_.clear();
         service_->completed_partial_commit_ = std::move(service_->partial_commit_);
         service_->partial_commit_.reset();
         // What a commit does once its text is in the document: the first
@@ -13839,6 +14337,7 @@ STDMETHODIMP EditSession::DoEditSession(TfEditCookie ec) {
         }
         // Without a surface the composition still leaves the shown preedit.
         clear_composition_display_attributes(service_->composition_);
+        set_reading(committed_range, surface.size());
         // EndComposition finalizes the text in the document.
         ITfComposition* comp = service_->composition_;
         comp->AddRef();
@@ -13888,6 +14387,7 @@ STDMETHODIMP EditSession::DoEditSession(TfEditCookie ec) {
           return text_hr;
         }
       }
+      service_->commit_readings_.clear();
       service_->CompleteTypoCommit(std::move(pending_typo_commit), committed_surface_in_document);
       // This commit is now the most recent one (legacy-parity-spec §7.2); only
       // a learning observation posted below makes it forgettable.
@@ -14354,8 +14854,6 @@ HRESULT TextService::UndoLastCommit(ITfContext* context, uint32_t modifiers, BOO
         HRESULT hr = FindCommitBeforeCaret(context, ec, target.caret.Get(), target.surface, caret,
                                            committed);
         if (hr != S_OK) return hr;
-        // M72 (DEV-2133) clears GUID_PROP_READING over `committed` here, before
-        // the composition takes it (tsf-deep-integration-spec §5.8.4).
         // Step 2: the composition over the committed surface.
         stage = Stage::NotStarted;
         Microsoft::WRL::ComPtr<ITfContextComposition> composer;
@@ -14375,6 +14873,14 @@ HRESULT TextService::UndoLastCommit(ITfContext* context, uint32_t modifiers, BOO
         prediction_logged_reasons_.store(0, std::memory_order_relaxed);
         // Steps 3-4: the reading, its input attribute and the caret at its
         // end, written as every preedit update writes them.
+        if (!immersive_mode_ && !secure_input_.load(std::memory_order_relaxed)) {
+          try {
+            if (!EvaluatePrivacy(context, false, ec).secure)
+              ApplyReadingProperty(context, ec, committed.Get(), nullptr, 0);
+          } catch (...) {
+            ReadingWarning("privacy");
+          }
+        }
         stage = Stage::NotWritten;
         ITfEditSession* write = NewComBoundaryObject<EditSession>(this, context);
         hr = write ? write->DoEditSession(ec) : E_OUTOFMEMORY;

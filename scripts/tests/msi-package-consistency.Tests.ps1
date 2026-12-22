@@ -101,6 +101,7 @@ Describe "WiX MSI package consistency" {
 
   It "deploys the required MSVC runtime beside the TIP and host" {
     $script:package | Should -Match 'Source="\$\(VCRuntimeDir\)\\msvcp140\.dll"'
+    $script:package | Should -Match 'Source="\$\(VCRuntimeDir\)\\msvcp140_1\.dll"'
     $script:package | Should -Match 'Source="\$\(VCRuntimeDir\)\\vcruntime140\.dll"'
     $script:package | Should -Match 'Source="\$\(VCRuntimeDir\)\\vcruntime140_1\.dll"'
     $script:releaseWorkflow | Should -Match 'Resolve app-local MSVC runtime'

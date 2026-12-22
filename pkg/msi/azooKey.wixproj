@@ -79,6 +79,7 @@
     <Error Condition="!Exists('$(SettingsPayloadDir)')" Text="Settings payload directory not found: $(SettingsPayloadDir)" />
     <Error Condition="!Exists('$(SettingsExePath)')" Text="Settings executable not found: $(SettingsExePath)" />
     <Error Condition="!Exists('$(VCRuntimeDir)\msvcp140.dll')" Text="MSVC runtime not found: $(VCRuntimeDir)\msvcp140.dll. Set VCRuntimeDir to the x64 Microsoft.VC*.CRT directory." />
+    <Error Condition="!Exists('$(VCRuntimeDir)\msvcp140_1.dll')" Text="MSVC runtime not found: $(VCRuntimeDir)\msvcp140_1.dll. Set VCRuntimeDir to the x64 Microsoft.VC*.CRT directory." />
     <Error Condition="!Exists('$(VCRuntimeDir)\vcruntime140.dll')" Text="MSVC runtime not found: $(VCRuntimeDir)\vcruntime140.dll. Set VCRuntimeDir to the x64 Microsoft.VC*.CRT directory." />
     <Error Condition="!Exists('$(VCRuntimeDir)\vcruntime140_1.dll')" Text="MSVC runtime not found: $(VCRuntimeDir)\vcruntime140_1.dll. Set VCRuntimeDir to the x64 Microsoft.VC*.CRT directory." />
     <Error Condition="!Exists('$(VCOpenMPDir)\vcomp140.dll')" Text="MSVC runtime not found: $(VCOpenMPDir)\vcomp140.dll. Set VCOpenMPDir to the x64 Microsoft.VC*.OpenMP directory." />

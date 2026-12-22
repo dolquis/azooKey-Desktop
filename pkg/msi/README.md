@@ -49,9 +49,10 @@ dotnet build .\pkg\msi\azooKey.wixproj `
 変更すれば足ります。
 `VCRuntimeDir` には、使用した MSVC toolset の x64 `Microsoft.VC*.CRT`
 ディレクトリを、`VCOpenMPDir` には同じ redist の x64 `Microsoft.VC*.OpenMP`
-ディレクトリを指定します。MSI は `msvcp140.dll`、`vcruntime140.dll`、
-`vcruntime140_1.dll`、`vcomp140.dll` を TIP と Inference Host と同じディレクトリへ
-配置します。`vcomp140.dll` は llama.cpp を組み込んだ Inference Host が ggml の
+ディレクトリを指定します。MSI は `msvcp140.dll`、`msvcp140_1.dll`、
+`vcruntime140.dll`、`vcruntime140_1.dll`、`vcomp140.dll` を TIP と Inference Host と
+同じディレクトリへ配置します。`msvcp140_1.dll` は `onnxruntime.dll` が import します。
+`vcomp140.dll` は llama.cpp を組み込んだ Inference Host が ggml の
 OpenMP 経路で暗黙インポートするため、欠けるとクリーン環境で Host が
 `0xC0000135` で即時終了します。同梱漏れは
 `scripts/check-app-local-runtime.ps1` が、配布する PE の import と

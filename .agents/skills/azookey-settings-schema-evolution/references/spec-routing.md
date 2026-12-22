@@ -31,7 +31,7 @@ check-jsonschema --schemafile settings/mvp-settings.schema.json settings/default
 check-jsonschema --schemafile settings/model-catalog.schema.json settings/default-model-catalog.json
 ```
 
-CI と再現条件を合わせる場合は `check-jsonschema==0.38.2` を使う。
+CI と再現条件を合わせる場合は `check-jsonschema==0.40.0` を使う。
 
 - runtime settings: `host_settings_store_tests`
 - model catalog: `host_model_catalog_tests`

@@ -174,7 +174,7 @@ jobs:
           python-version: "3.x"
 
       - name: Install check-jsonschema
-        run: python -m pip install check-jsonschema==0.38.2
+        run: python -m pip install check-jsonschema==0.40.0
 
       - name: Validate settings schemas
         run: check-jsonschema --check-metaschema settings/mvp-settings.schema.json settings/model-catalog.schema.json
@@ -192,7 +192,7 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 15
     env:
-      PESTER_VERSION: '6.2.0'
+      PESTER_VERSION: '6.3.0'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -259,7 +259,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python -m pip install pre-commit==4.6.2
+          python -m pip install pre-commit==4.7.0
           bin_dir="$RUNNER_TEMP/azookey-quality/bin"
           "$bin_dir/actionlint" --version
           "$bin_dir/yamlfmt" --version
@@ -416,7 +416,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/binskim-cache
-          key: binskim-4.4.9.11-win-x64-69678989cbc273b5
+          key: binskim-4.4.9.14-win-x64-ea2f48ed02e6d7ff
 
       # Advisory binary inspection (DEV-877). BinSkim has no rule for the PE
       # DependentLoadFlags field, so dumpbin verifies that DEV-876 invariant.
@@ -427,12 +427,12 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $version = '4.4.9.11'
-          $expectedHash = '69678989CBC273B5B50FCF98FB0FD978E1E35A3F844ACB24254B31F0CE90C447'
+          $version = '4.4.9.14'
+          $expectedHash = 'EA2F48ED02E6D7FF569614D0895B80C2669FBC261C8B386639DE551AF049BCF4'
           $cacheRoot = Join-Path $env:RUNNER_TEMP 'binskim-cache'
           $package = Join-Path $cacheRoot "Microsoft.CodeAnalysis.BinSkim.$version.nupkg"
           $toolRoot = Join-Path $env:RUNNER_TEMP "binskim-$version"
-          $binskim = Join-Path $toolRoot 'tools/net9.0/win-x64/BinSkim.exe'
+          $binskim = Join-Path $toolRoot 'tools/win-x64/BinSkim.exe'
           $outputRoot = Join-Path $PWD 'binary-hardening'
           $sarifPath = Join-Path $outputRoot 'binskim.sarif'
           $reportPath = Join-Path $outputRoot 'summary.md'

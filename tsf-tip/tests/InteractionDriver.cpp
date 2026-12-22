@@ -245,6 +245,12 @@ struct InteractionHost::Impl {
     query.learning_allowed = request.learning_allowed;
     query.elapsed_ms = elapsed_ms;
     query.answered = response.has_value();
+    // A cut-off can leave the error of an earlier query, so it goes first.
+    if (query.answered && !options.model.empty()) {
+      const auto stats = engine->last_zenzai_decode_stats();
+      query.model_deadline = stats && stats->deadline_exceeded;
+      query.model_error = !query.model_deadline && engine->effective_last_error().has_value();
+    }
     if (response) {
       const auto payload = response->type == ipc::MessageType::QueryCandidates
                                ? ipc::ParseQueryCandidatesResponse(response->payload_json)
@@ -349,7 +355,12 @@ json::Object InteractionHost::EngineKeys() const {
       {"backend", "cpu"},
       {"lattice", config.lattice.enabled ? "on" : "off"},
       {"lattice_with_model",
-       config.lattice.with_model ? "k=" + std::to_string(config.lattice.with_model_paths) : "off"},
+       config.lattice.with_model
+           ? "k=" + std::to_string(config.lattice.with_model_paths) + ";band=" +
+                 (config.lattice.with_model_band == host::LatticeModelBand::BelowModelLowest
+                      ? "lowest"
+                      : "best")
+           : "off"},
       {"nll", config.nll.enabled ? "on" : "off"},
       {"thread_count", threads},
       {"typo_correction_mode", config.typo_correction_mode},
@@ -485,7 +496,7 @@ class TipSession final : public ConversionSession {
  private:
   // Each key asks the Host for its reading. The TIP can take an answer that
   // arrives while it handles Space for the window's, and the shorter per-key
-  // list would open, so Space waits until the TIP holds the last answer.
+  // list would open (DEV-2628), so Space waits until the TIP holds the last answer.
   void AwaitTypedReading() {
     const std::string reading = Reading();
     if (!document_->text.ends_with(ToWide(reading)))
@@ -596,9 +607,11 @@ InteractionResult RunInteractionCase(InteractionHost& host, const InteractionCas
         TipSession& session;
         ~Collect() {
           result.queries = host.queries();
-          result.late_answers = static_cast<size_t>(std::count_if(
-              result.queries.begin(), result.queries.end(),
-              [](const auto& query) { return query.elapsed_ms > kProductWindowDeadlineMs; }));
+          for (const auto& query : result.queries) {
+            if (query.elapsed_ms > kProductWindowDeadlineMs) ++result.late_answers;
+            if (query.model_deadline) ++result.model_deadline_answers;
+            if (query.model_error) ++result.model_error_answers;
+          }
           result.preedit_ms = session.preedit_ms();
           result.keys_without_write = session.keys_without_write();
         }
@@ -727,12 +740,16 @@ json::Object GroupJson(const std::vector<const InteractionResult*>& results) {
   size_t unedited = 0;
   size_t failed = 0;
   size_t late = 0;
+  size_t model_deadline = 0;
+  size_t model_error = 0;
   size_t unwritten = 0;
   InteractionTextLoss loss;
   std::map<std::string, size_t> unreachable;
   size_t unreachable_total = 0;
   for (const auto* result : results) {
     late += result->late_answers;
+    model_deadline += result->model_deadline_answers;
+    model_error += result->model_error_answers;
     if (result->failed()) {
       ++failed;
       continue;
@@ -776,6 +793,8 @@ json::Object GroupJson(const std::vector<const InteractionResult*>& results) {
       {"missing", Count(loss.missing)},
       {"duplicated", Count(loss.duplicated)},
       {"late_answers", Count(late)},
+      {"model_deadline_answers", Count(model_deadline)},
+      {"model_error_answers", Count(model_error)},
   };
 }
 
@@ -793,6 +812,8 @@ json::Object CaseJson(const InteractionResult& result) {
       {"expected", expected},
       {"reading", reading},
       {"late_answers", Count(result.late_answers)},
+      {"model_deadline_answers", Count(result.model_deadline_answers)},
+      {"model_error_answers", Count(result.model_error_answers)},
       {"status", result.failed()                                              ? "failed"
                  : result.outcome.unreachable == InteractionUnreachable::None ? "committed"
                                                                               : "unreachable"}};

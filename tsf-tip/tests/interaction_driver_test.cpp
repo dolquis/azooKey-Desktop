@@ -140,12 +140,16 @@ TEST(InteractionDriverTest, KeepsUnreachableSentencesOutOfTheSums) {
   unreachable.outcome.counts = {30, 0, 0, 0, 0};
   unreachable.outcome.unreachable = InteractionUnreachable::KeyLimit;
   unreachable.late_answers = 1;
+  unreachable.model_deadline_answers = 2;
+  unreachable.model_error_answers = 3;
   const azookey::ipc::json::Value report(BuildInteractionReport({committed, unreachable}, {}, {}));
   const auto* summary = report.Find("summary");
   ASSERT_TRUE(summary);
   EXPECT_EQ(summary->GetInt("unreachable"), 1);
   EXPECT_EQ(summary->GetNumber("corrections_median"), 4.0);
   EXPECT_EQ(summary->GetInt("late_answers"), 1);
+  EXPECT_EQ(summary->GetInt("model_deadline_answers"), 2);
+  EXPECT_EQ(summary->GetInt("model_error_answers"), 3);
   const auto* corrections = summary->Find("corrections");
   ASSERT_TRUE(corrections);
   EXPECT_EQ(corrections->GetInt("total"), 4);

@@ -26,8 +26,9 @@ namespace azookey::tsf::test {
 inline constexpr double kProductWindowDeadlineMs = 750.0;
 
 // The deadlines the run gives the TIP, in milliseconds; 0 waits for every
-// answer, so a slow machine does not change which candidates a sentence sees.
-// The report records them.
+// answer, so without a model a slow machine does not change which candidates a
+// sentence sees. The engine's own budget for a model conversion stays, and
+// InteractionQuery::model_deadline counts it. The report records the deadlines.
 struct InteractionDeadlines {
   uint32_t window_ms{0};
   uint32_t per_key_ms{0};
@@ -54,6 +55,10 @@ struct InteractionQuery {
   std::string error;
   size_t candidates{0};
   double elapsed_ms{0.0};
+  // The last model conversion of the query was cut at the engine's budget, or
+  // failed. The Host still answers ok, with the beam so far or its fallback.
+  bool model_deadline{false};
+  bool model_error{false};
 };
 
 // The Host engine with its stores in a temporary directory, and the pipe
@@ -102,6 +107,8 @@ struct InteractionResult {
   size_t keys_without_write{0};
   InteractionTextLoss loss;
   size_t late_answers{0};
+  size_t model_deadline_answers{0};
+  size_t model_error_answers{0};
   std::vector<InteractionQuery> queries;
 
   bool failed() const { return !failure_kind.empty(); }

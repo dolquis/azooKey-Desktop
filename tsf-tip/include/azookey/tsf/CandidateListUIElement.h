@@ -62,6 +62,10 @@ class CandidateListUIElement final : public ITfCandidateListUIElementBehavior {
   void Update(std::vector<std::wstring> items, int selected_idx, DWORD updated_flags);
   void UpdateSelection(int selected_idx, DWORD updated_flags);
   void SetShown(bool shown);
+  void SetStateObserver(void (*observer)(void*) noexcept, void* context) {
+    state_observer_ = observer;
+    state_context_ = context;
+  }
   void SetShowCallback(std::function<void(bool)> callback);
   // A null handler detaches the element: an app may keep it after the list ends.
   void SetBehaviorHandler(CandidateListBehaviorHandler handler, void* context);
@@ -71,6 +75,8 @@ class CandidateListUIElement final : public ITfCandidateListUIElementBehavior {
   const std::vector<uint32_t>& AppPageSplit() const;
 
  private:
+  void (*state_observer_)(void*) noexcept = nullptr;
+  void* state_context_ = nullptr;
   static int ClampSelection(int selected_idx, size_t count);
   // The page holding the selection under AppPageSplit.
   size_t CurrentPage() const;

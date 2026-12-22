@@ -229,6 +229,7 @@ HRESULT CandidateUiCoordinator::BeginUI(ITfThreadMgr* thread_mgr, RECT anchor,
       return E_OUTOFMEMORY;
     }
     ui_element_.attach(element);
+    ui_element_->SetStateObserver(state_observer_, state_context_);
     ui_element_->SetShowCallback([this](bool show) { OnElementShow(show); });
     ui_element_->SetBehaviorHandler(&CandidateUiCoordinator::OnElementBehavior, this);
 
@@ -498,6 +499,7 @@ HRESULT CandidateUiCoordinator::OnElementBehavior(CandidateListBehavior behavior
 
 void CandidateUiCoordinator::ReleaseUiElement() {
   if (ui_element_) {
+    ui_element_->SetStateObserver(nullptr, nullptr);
     ui_element_->SetShowCallback({});
     ui_element_->SetBehaviorHandler(nullptr, nullptr);
     ui_element_.reset();

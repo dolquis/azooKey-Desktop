@@ -46,6 +46,7 @@
 #include "azookey/tsf/BracketEditSession.h"
 #include "azookey/tsf/CaretRectResolver.h"
 #include "azookey/tsf/DisplayAttribute.h"
+#include "azookey/tsf/DpiScaling.h"
 #include "azookey/tsf/IpcReconnectBackoff.h"
 #include "azookey/tsf/LeftContextReader.h"
 #include "azookey/tsf/ReconversionFunction.h"
@@ -110,10 +111,10 @@ void RuntimeLog(azookey::logging::RuntimeLogLevel level, std::string_view event,
   azookey::tsf::TipRuntimeLog(TipRuntimeLogger(), level, event, fields, privacy);
 }
 
-// DEV-1637: key_path records need AZOOKEY_LOG_KEYS=1 on top of AZOOKEY_LOG=1.
-bool KeyPathLoggingRequested() noexcept {
+// Both optional TIP streams require an exact 1 in addition to AZOOKEY_LOG=1.
+bool LoggingRequested(const char* name) noexcept {
   char value[2] = {};
-  return GetEnvironmentVariableA("AZOOKEY_LOG_KEYS", value, sizeof(value)) == 1 && value[0] == '1';
+  return GetEnvironmentVariableA(name, value, sizeof(value)) == 1 && value[0] == '1';
 }
 
 // A character key or anything else; the key itself is never logged.
@@ -1496,22 +1497,27 @@ TextService::EtwRegistration::EtwRegistration() noexcept { core::EtwLogger::Regi
 TextService::EtwRegistration::~EtwRegistration() noexcept { core::EtwLogger::Unregister(); }
 
 TextService::TextService() : ipc_client_id_(CreateIpcClientId()) {
-  key_path_logging_ = KeyPathLoggingRequested();
+  key_path_logging_ = LoggingRequested("AZOOKEY_LOG_KEYS");
   // DEV-2353: which process this TIP serves and whether its keys leave key_path
   // records. An app that hands a new launch to a process already running keeps
   // that process's environment, so its keys may log no key path at all.
   try {
     if (TipRuntimeLogger().enabled()) {
+      if (LoggingRequested("AZOOKEY_LOG_STATE")) state_log_ = std::make_unique<StateLog>();
       RuntimeLog(azookey::logging::RuntimeLogLevel::Info, "tip_created",
                  {{"process_id", static_cast<uint64_t>(GetCurrentProcessId())},
                   {"thread_id", static_cast<uint64_t>(GetCurrentThreadId())},
-                  {"key_path_logging", key_path_logging_}});
+                  {"key_path_logging", key_path_logging_},
+                  {"state_logging", state_log_ != nullptr}});
     }
   } catch (...) {
   }
   ipc_client_.SetRuntimeLogger(&TipRuntimeLogger());
   ipc_client_.SetTraceClientId(TraceGuid(ipc_client_id_));
   candidate_ui_.SetBeginObserver(&LogCandidateUiBegin, nullptr);
+  if (state_log_)
+    candidate_ui_.SetStateObserver(
+        [](void* owner) noexcept { static_cast<TextService*>(owner)->LogState(); }, this);
   const auto on_behavior = [this](CandidateListBehavior behavior, int idx) {
     return OnCandidateListBehavior(behavior, idx);
   };
@@ -2606,6 +2612,7 @@ void TextService::ShowInputModeLangBarMenu(POINT point, const RECT* area) {
 
 void TextService::RunInputModeMenuCommand(InputModeMenuCommand command,
                                           const InputModeMenuState& shown) {
+  StateAfter state_after{*this};
   AZOOKEY_ASSERT_UI_THREAD();
   switch (command) {
     case InputModeMenuCommand::Hiragana:
@@ -2685,6 +2692,7 @@ void TextService::ToggleSettingFromMenu(std::string_view key, bool value) {
 }
 
 STDMETHODIMP TextService::OnChange(REFGUID rguid) {
+  StateAfter state_after{*this};
   AZOOKEY_ASSERT_UI_THREAD();
   if (rguid != GUID_COMPARTMENT_KEYBOARD_OPENCLOSE) return S_OK;
   try {
@@ -2703,6 +2711,7 @@ STDMETHODIMP TextService::OnChange(REFGUID rguid) {
 HRESULT TextService::ToggleKeyboardOpen() { return SetKeyboardOpen(!keyboard_open_, "toggle_key"); }
 
 HRESULT TextService::SetKeyboardOpen(bool open, std::string_view source) {
+  StateAfter state_after{*this};
   AZOOKEY_ASSERT_UI_THREAD();
   if (!keyboard_open_compartment_ || client_id_ == TF_CLIENTID_NULL) return E_UNEXPECTED;
   // M67 (app-profile-spec §13.4): the field keeps the user's choice.
@@ -2934,6 +2943,7 @@ HRESULT TextService::HandleOpenCloseKey(OpenCloseKeyAction action, WPARAM key,
 }
 
 STDMETHODIMP TextService::OnSetFocus(BOOL foreground) try {
+  StateAfter state_after{*this};
   AZOOKEY_ASSERT_UI_THREAD();
   if (!foreground) {
     ResetTypoTracking();
@@ -2955,6 +2965,7 @@ STDMETHODIMP TextService::OnSetFocus(BOOL foreground) try {
 // generation, and nothing asks again until the thread has the focus back; the
 // next key there asks. The candidate window and the composition stay.
 STDMETHODIMP TextService::OnKillThreadFocus() try {
+  StateAfter state_after{*this};
   AZOOKEY_ASSERT_UI_THREAD();
   InvalidateCandidateExposure();
   if (!std::exchange(thread_focus_lost_, true))
@@ -3558,6 +3569,7 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM l
       if (skip) return;
       service.NoteKeyLeftToApp(context, key, *eaten);
       service.LogKeyPath("key", context, key, *eaten);
+      if (service.state_log_) service.LogState(context);
     }
   } key_path_record{*this, context, wParam, eaten, retyped};
   if (!retyped) {
@@ -5006,6 +5018,7 @@ STDMETHODIMP TextService::OnUninitDocumentMgr(ITfDocumentMgr* pdim) try {
 STDMETHODIMP TextService::OnSetFocus(ITfDocumentMgr* pdimFocus, ITfDocumentMgr* pdimPrevFocus) try {
   AZOOKEY_ASSERT_UI_THREAD();
   const bool document_changed = !SameComIdentity(pdimFocus, pdimPrevFocus);
+  if (state_log_ && document_changed) state_log_->secure = false;
   // M67 (app-profile-spec §13.4): the previous field ends before the initial
   // open of the new document can act on it. Its mode returns after the input
   // left there is committed; an IME that is off now restores nothing.
@@ -5140,6 +5153,7 @@ STDMETHODIMP TextService::OnSetFocus(ITfDocumentMgr* pdimFocus, ITfDocumentMgr* 
       if (SUCCEEDED(pdimFocus->GetTop(&top)) && top) AdviseTextEditSink(top.Get());
       // Without a context yet, the first key reads the field (§13.4).
       EnterInputScopeField(top.Get(), "focus");
+      if (state_log_ && top) LogState(top.Get());
     }
   }
   return S_OK;
@@ -5151,6 +5165,7 @@ STDMETHODIMP TextService::OnSetFocus(ITfDocumentMgr* pdimFocus, ITfDocumentMgr* 
   return E_FAIL;
 }
 STDMETHODIMP TextService::OnPushContext(ITfContext* pic) try {
+  StateAfter state_after{*this};
   AZOOKEY_ASSERT_UI_THREAD();
 #ifdef AZOOKEY_TSF_TESTING
   if (testing::ConsumeComBoundaryAllocationFailureForTest()) throw std::bad_alloc();
@@ -5174,6 +5189,7 @@ STDMETHODIMP TextService::OnPushContext(ITfContext* pic) try {
   return E_FAIL;
 }
 STDMETHODIMP TextService::OnPopContext(ITfContext* pic) try {
+  StateAfter state_after{*this};
   AZOOKEY_ASSERT_UI_THREAD();
   LogKeyPathContext("pop", pic);
   InvalidateCandidateExposure();
@@ -5224,6 +5240,13 @@ STDMETHODIMP TextService::OnCompositionTerminated(TfEditCookie ecWrite,
   // DEV-1845: the mark of the last edit key belongs to this termination only.
   const bool edit_key_passed = std::exchange(app_edit_key_passed_, false);
   if (composition_ != pComposition) return S_OK;
+  Microsoft::WRL::ComPtr<ITfContext> state_context;
+  if (state_log_) state_context = active_context_;
+  StateAfter state_after{*this, state_context.Get(),
+                         state_context ? std::optional<TfEditCookie>(ecWrite) : std::nullopt};
+  // A late termination can release the previous document's last pending text.
+  // Resolve focus on exit; LogState borrows ecWrite only for this same context.
+  state_after.follow_focus = true;
   if (discarding_first_key_composition_) {
     // DEV-1928: the input leaves with the TIP for the focused document.
     composition_->Release();
@@ -9076,6 +9099,7 @@ STDMETHODIMP TextService::OnEndEdit(ITfContext* context, TfEditCookie cookie,
                                     ITfEditRecord* record) try {
   AZOOKEY_ASSERT_UI_THREAD();
   if (!context || !record || !SameComIdentity(context, text_edit_context_)) return S_OK;
+  StateAfter state_after{*this, context, cookie};
   const bool composition_unchanged = CheckLiveCompositionText(context, cookie);
   const bool after_tip_session = std::exchange(tip_edit_session_ran_, false);
   BOOL changed = FALSE;
@@ -9819,6 +9843,7 @@ TextService::PrivacyDecision TextService::EvaluatePrivacy(ITfContext* context, b
   // Development body logging requires a scope that was actually read.
   decision.detailed_logging_allowed &= !decision.secure && app.resolved && gate.ai_allowed &&
                                        gate.scope.status == InputScopeProbeStatus::Read;
+  decision.auto_secure_input = ai_settings.auto_secure_input;
   decision.scope_status = gate.scope.status;
   decision.field = gate.scope.field;
   if (gate_out) *gate_out = std::move(gate);
@@ -10874,6 +10899,151 @@ std::string TextService::CurrentPreeditSurface() const {
   return preedit_kana_ + romaji_.PreviewPending();
 }
 
+bool TextService::StateLog::Admit(std::string payload, Clock::time_point now) {
+  secure = false;
+  if (payload == previous) return false;
+  ++seq;
+  while (!writes.empty() && now - writes.front() >= std::chrono::seconds(1)) writes.pop_front();
+  if (writes.size() >= 20) {
+    ++dropped;
+    return false;
+  }
+  writes.push_back(now);
+  previous = std::move(payload);
+  return true;
+}
+
+void TextService::LogState(ITfContext* context, std::optional<TfEditCookie> cookie,
+                           std::optional<StateLog::Clock::time_point> now) noexcept try {
+  if (!state_log_ || state_log_->busy) return;
+  auto& log = *state_log_;
+  log.busy = true;
+  struct Reset {
+    bool& busy;
+    ~Reset() { busy = false; }
+  } reset{log.busy};
+
+  Microsoft::WRL::ComPtr<ITfContext> focused;
+  if (thread_mgr_) {
+    Microsoft::WRL::ComPtr<ITfDocumentMgr> document;
+    if (FAILED(thread_mgr_->GetFocus(&document)) || !document ||
+        FAILED(document->GetTop(&focused)) || !focused ||
+        (context && !SameComIdentity(context, focused.Get())))
+      return;
+    context = focused.Get();
+  } else if (!context) {
+    context = text_edit_context_ ? text_edit_context_ : active_context_;
+  }
+  if (!context) return;
+  if (!cookie && log.edit && SameComIdentity(context, log.edit->context)) cookie = log.edit->cookie;
+  // ResolvePrivacy's decision without changing learning, UI or IPC state.
+  const auto decision = EvaluatePrivacy(context, false, cookie, nullptr);
+  constexpr auto level = logging::RuntimeLogLevel::Info;
+  if (decision.secure) {
+    if (log.secure) return;
+    log.secure = true;
+    log.previous.clear();
+    RuntimeLog(level, "tip_state", {{"secure", true}, {"seq", ++log.seq}}, {true, false});
+    return;
+  }
+  // Only automatic secure detection needs a successful probe to rule out IS_PASSWORD.
+  if (decision.auto_secure_input &&
+      (decision.scope_status == InputScopeProbeStatus::SessionFailed ||
+       decision.scope_status == InputScopeProbeStatus::ReadFailed))
+    return;
+  // Never attribute an old document's pending text to a newly focused field.
+  if (active_context_ && !SameComIdentity(active_context_, context) &&
+      (composition_ || candidate_ui_.IsShowing() || candidate_ui_.IsShowingPredictions() ||
+       !CurrentPreeditSurface().empty()))
+    return;
+
+  const core::PrivacyPolicy policy{false, decision.detailed_logging_allowed};
+  const bool candidates = candidate_ui_.IsShowing();
+  const bool predictions = candidate_ui_.IsShowingPredictions();
+  const auto& window = candidate_ui_.window();
+  const auto& items = candidate_ui_.items();
+  const size_t count = candidates ? items.size() : 0;
+  const auto selected = static_cast<size_t>(std::max(0, candidate_ui_.GetSelected()));
+  const auto page = core::CandidatePageAt(selected, count, candidate_ui_.PageSplit());
+  const auto preedit = CurrentDisplayedPreeditSurface();
+  const auto reading = core_input_active_ && input_state_.kind() != core::InputStateKind::Idle
+                           ? input_state_.Reading()
+                           : CurrentPreeditSurface();
+  const bool batch = ShowsBatchSegments();
+  const size_t segments = batch                              ? shown_batch_segments_.size()
+                          : ResizingSegment()                ? 2
+                          : live_display_reading_ == reading ? live_display_segments_.size()
+                                                             : 0;
+  const auto length = [](const std::string& value) {
+    return static_cast<uint64_t>(std::count_if(value.begin(), value.end(),
+                                               [](unsigned char c) { return (c & 0xc0) != 0x80; }));
+  };
+
+  // RuntimeLogger omits empty keys. Pack the variable page into its fixed
+  // initializer-list interface: at most 21 metadata/body fields plus two per row.
+  using Field = logging::RuntimeLogField;
+  std::array<Field, 21 + 2 * core::kCandidatePageSize> fields{};
+  size_t n = 0;
+  const auto mode = !keyboard_open_ ? "off" : alnum_mode_ ? "alnum" : "hiragana";
+  fields[n++] = {"input_mode", SafeLogText(mode)};
+  fields[n++] = {"composing", composition_ != nullptr};
+  fields[n++] = {"preedit_code_points", length(preedit)};
+  fields[n++] = {"reading_code_points", length(reading)};
+  fields[n++] = {"preedit_text", SafeLogText(preedit)};
+  fields[n++] = {"reading", SafeLogText(reading)};
+  if (segments) {
+    fields[n++] = {"segment_count", static_cast<uint64_t>(segments)};
+    fields[n++] = {"focused_segment", static_cast<uint64_t>(batch ? batch_segment_cursor_ : 0)};
+  }
+  fields[n++] = {"ui", SafeLogText(candidates ? "candidate" : predictions ? "prediction" : "none")};
+  fields[n++] = {"candidate_count", static_cast<uint64_t>(count)};
+  fields[n++] = {"prediction_count",
+                 static_cast<uint64_t>(predictions ? window.GetPredictionCount() : 0)};
+  if (count) {
+    fields[n++] = {"selected_index", static_cast<uint64_t>(selected)};
+    fields[n++] = {"page_index", static_cast<uint64_t>(page.page)};
+    fields[n++] = {"page_size", static_cast<uint64_t>(page.end - page.begin)};
+    for (size_t i = page.begin; i < page.end && i - page.begin < core::kCandidatePageSize; ++i) {
+      auto text = WideToUtf8(items[i].surface);
+      const auto suffix = std::to_string(i - page.begin);
+      fields[n++] = {"candidate_code_points_" + suffix, length(text)};
+      fields[n++] = {"candidate_text_" + suffix, SafeLogText(std::move(text))};
+    }
+  }
+  const bool draws = candidate_ui_.TipDraws();
+  fields[n++] = {"ui_less", ui_less_mode_};
+  fields[n++] = {"tip_draws", draws};
+  RECT rect{};
+  const auto read_rect = [&] {
+    const ScopedPerMonitorDpiAwareness dpi_context;
+    return GetWindowRect(window.handle(), &rect);
+  };
+  if (draws && window.IsVisible() && read_rect()) {
+    fields[n++] = {"window_left", static_cast<int64_t>(rect.left)};
+    fields[n++] = {"window_top", static_cast<int64_t>(rect.top)};
+    fields[n++] = {"window_right", static_cast<int64_t>(rect.right)};
+    fields[n++] = {"window_bottom", static_cast<int64_t>(rect.bottom)};
+    fields[n++] = {"dpi", static_cast<uint64_t>(window.dpi())};
+  }
+  [&]<size_t... I>(std::index_sequence<I...>) {
+    // Compare exactly what the logger discloses, excluding its leading ts
+    // and the three per-write fields. Never cache disallowed body text.
+    auto payload = TipRuntimeLogger().FormatRecord(level, "tip_state", {fields[I]...}, policy);
+    const auto start = payload.find(',');
+    if (start == std::string::npos) return;
+    payload.erase(0, start);
+    if (!log.Admit(std::move(payload), now.value_or(StateLog::Clock::now()))) return;
+    Field trace{};
+    const std::string_view id = active_key_trace_id_.empty() ? log.ui_trace : active_key_trace_id_;
+    if (!id.empty()) trace = {"trace_id", SafeLogText(std::string(id))};
+    RuntimeLog(level, "tip_state",
+               {{"seq", log.seq}, {"dropped", log.dropped}, trace, fields[I]...}, policy);
+    log.dropped = 0;
+  }(std::make_index_sequence<std::tuple_size_v<decltype(fields)>>{});
+} catch (...) {
+  // Best-effort diagnostics must never change the result of a TSF call.
+}
+
 bool TextService::ShowsBatchSegments() const {
   if (core_input_active_ && (input_state_.kind() != core::InputStateKind::Idle || committing_ ||
                              !core_marked_surface_.empty() || core_action_in_progress_))
@@ -10984,6 +11154,7 @@ std::optional<std::string> TextService::LiveShownSurface(const std::string& read
 void TextService::OnCandidatesReady(void* context) {
   if (!context) return;
   auto* service = static_cast<TextService*>(context);
+  StateAfter state_after{*service};
   std::optional<CandidateHealthState> health_state;
   std::string host_generation_id;
   {
@@ -11079,7 +11250,18 @@ void TextService::OnCandidatesReady(void* context) {
                             : std::chrono::steady_clock::time_point{};
   // A held punctuation mark (spec §3.5.1) commits before the answer refreshes anything else.
   service->ResolvePunctuationConversionHoldIfReady();
-  const bool ui_applied = service->ShowCandidateWindowFromCache();
+  bool ui_applied;
+  {
+    struct RestoreTrace {
+      StateLog* log;
+      std::string_view previous;
+      ~RestoreTrace() {
+        if (log) log->ui_trace = previous;
+      }
+    } restore{service->state_log_.get(), {}};
+    if (restore.log) restore.previous = std::exchange(restore.log->ui_trace, trace_id);
+    ui_applied = service->ShowCandidateWindowFromCache();
+  }
   // DEV-1813: the keys typed while the window waited run in it now.
   service->ReplayWindowWaitingKeysIfReady();
   if (ui_applied && ui_start != std::chrono::steady_clock::time_point{}) {
@@ -11117,6 +11299,7 @@ void TextService::LogPredictionOnce(PredictionLogReason reason) noexcept {
 }
 
 void TextService::ShowPredictionWindow() {
+  StateAfter state_after{*this};
   std::vector<std::wstring> labels;
   for (const auto& candidate : shown_predictions_) labels.push_back(Utf8ToWide(candidate.surface));
   if (labels.empty()) {
@@ -11459,6 +11642,7 @@ void TextService::ResolveFinalPunctuationHold(std::string_view route) {
   AZOOKEY_ASSERT_UI_THREAD();
   if (!final_punctuation_hold_) return;
   auto hold = std::move(*final_punctuation_hold_);
+  StateAfter state_after{*this, hold.context.get()};
   final_punctuation_hold_.reset();
   punctuation_timer_.Cancel(DelayedActionTimer::kFinal);
   if (hold.replay) {
@@ -12283,6 +12467,7 @@ HRESULT TextService::StartSelectionReconversion(ITfContext* context,
 }
 
 void TextService::OnCandidateClicked(int idx) {
+  StateAfter state_after{*this};
   if (reconversion_list_) {
     if (idx < 0) return;
     // The window highlights the clicked row by itself; the TIP's selection,
@@ -12328,6 +12513,7 @@ void TextService::OnCandidateClicked(int idx) {
 }
 
 HRESULT TextService::OnCandidateListBehavior(CandidateListBehavior behavior, int idx) {
+  StateAfter state_after{*this};
   try {
     if (reconversion_list_) {
       // The list's keys: ↑↓ move the highlight, Enter replaces the range with
@@ -12806,6 +12992,7 @@ POINT TextService::CandidateAnchorPoint() {
 }
 
 bool TextService::ShowCandidateWindowFromCache() {
+  StateAfter state_after{*this};
   // Segment-editing-spec §5.2: the window shown waits for the first segment's list.
   if (AwaitingSegmentCandidates()) return ApplySegmentCandidatesFromCache();
   if (core_input_active_ && input_state_.kind() != core::InputStateKind::Idle &&
@@ -13424,6 +13611,7 @@ STDMETHODIMP_(ULONG) EditSession::Release() {
 }
 
 STDMETHODIMP EditSession::DoEditSession(TfEditCookie ec) {
+  TextService::StateAfter state_after{*service_, context_, ec};
   try {
 #ifdef AZOOKEY_TSF_TESTING
     if (testing::ConsumeComBoundaryAllocationFailureForTest()) {

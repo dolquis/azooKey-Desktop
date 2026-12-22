@@ -164,7 +164,7 @@ compat-test/
 ```
 
 各 `targets/*.json` は AppId / window class / 自動化レベル
-（`full` / `best-effort` / `recorder`）を定義する（§13.2）。
+（`full` / `best-effort` / `manual`）を定義する（§13.2）。
 
 ## 出力
 
@@ -224,6 +224,9 @@ runner 実装前でも実機で確認できる手動チェックリストを同�
   M50 のハーネス実装後は追加ケースとして取り込む。
 - [`m5_uiless_pbshow_checklist.md`](m5_uiless_pbshow_checklist.md) —
   M5 の候補 UI の両立方式（`BeginUIElement` の `pbShow` による描画責務の切替）のアプリ別確認。
+
+Office（Word / Excel / Outlook）は runner の対象にせず、
+[`docs/handoff/office-compat-checklist.md`](../docs/handoff/office-compat-checklist.md) で確かめる。
 
 ## 観測性との整合
 

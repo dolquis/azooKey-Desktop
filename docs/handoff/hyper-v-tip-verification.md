@@ -298,7 +298,7 @@ powershell -ExecutionPolicy Bypass -File .\verify-bootstrap.ps1 `
   分ける順序（Host を停止しないケースの先行実行、打鍵確認、C-013、C-010）と `-Run` のコマンド例、
   表示スケールを変える順序は [`human-gate-batch-runbook.md`](./human-gate-batch-runbook.md)「レーン 2」が正典である。
 
-  C-013 の実行では対話タスクが TIP の info ログを有効にする。それより前から Edge や VS Code の
+  C-013 の実行では対話タスクが TIP の info ログを有効にする。それより前から Edge、Chrome、VS Code の
   プロセスが常駐していると、対話タスクで設定した TIP ログ環境変数は既存プロセスに届かない。
   C-013 の結果が `tip-info-log-not-confirmed-for-target` の failing-skip なら、未保存の作業を
   確認して対象アプリの全プロセスを人手で終了し、C-013 を再実行する。

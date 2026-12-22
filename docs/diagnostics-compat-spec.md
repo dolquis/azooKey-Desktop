@@ -623,7 +623,8 @@ Office（Word / Excel / Outlook）は UI Automation の TSF テキストパタ�
 [`handoff/office-compat-checklist.md`](handoff/office-compat-checklist.md) である。
 各行は「対象」列のアプリでのみ確認し、対象外アプリでは
 N/A（`N/A` と記録し pass/fail 判定に含めない）とする。pass /
-fail は Human Gate の課題（DEV-2606）のコメントに記録する。runner の `report.md` には載せない。
+fail は Human Gate の課題（DEV-2606）のコメントに記録し、runner の `report.md` には載せない。
+O-01〜O-09 は目視とスクリーンショットで判定し、画像を同じコメントに添える。
 
 ### 13.3.2 アプリ別 workaround / 既知の差異
 

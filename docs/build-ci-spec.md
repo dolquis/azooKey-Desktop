@@ -714,7 +714,7 @@ ASan を有効にした DLL は ASan runtime の解決を要求するが、ロ�
 
 これを CI や `compat-test` の定常実行へ組み込むことはしない。同 playbook は一般利用
 中のアプリや第三者プロセスへ verifier、page heap、debugger を設定しないと定めており、
-`compat-test` が駆動するのは Notepad / Edge / VS Code だからである。実施は使い捨て
+`compat-test` が駆動するのは Notepad / Edge / Chrome / VS Code だからである。実施は使い捨て
 VM 上の人間ゲートセッションに限り、対象アプリと解除手順は
 `docs/handoff/human-gate-batch-runbook.md` に置く。
 

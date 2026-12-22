@@ -526,9 +526,15 @@ TEST(TargetConfigFilesTest, BrowsersAndVsCodeDeclareDocumentedWorkarounds) {
         ReadFile(std::filesystem::path(AZOOKEY_COMPAT_TARGETS_DIR) / (std::string(id) + ".json")));
   };
 
-  for (const char* browser : {"edge", "chrome"}) {
-    SCOPED_TRACE(browser);
-    const auto parsed = load(browser);
+  struct ExpectedBrowser {
+    const char* id;
+    const char* executable;
+    const char* private_window_argument;
+  };
+  for (const auto& browser : {ExpectedBrowser{"edge", "msedge.exe", "--inprivate"},
+                              ExpectedBrowser{"chrome", "chrome.exe", "--incognito"}}) {
+    SCOPED_TRACE(browser.id);
+    const auto parsed = load(browser.id);
     ASSERT_TRUE(parsed);
     const auto* workarounds = parsed->FindObject("workarounds");
     ASSERT_NE(workarounds, nullptr);
@@ -538,13 +544,19 @@ TEST(TargetConfigFilesTest, BrowsersAndVsCodeDeclareDocumentedWorkarounds) {
     EXPECT_EQ(workaround_value.GetString("read_source"), "value");
     EXPECT_EQ(workaround_value.GetBool("clear_with_keyboard"), true);
     const auto config = LoadTargetConfig(std::filesystem::path(AZOOKEY_COMPAT_TARGETS_DIR) /
-                                         (std::string(browser) + ".json"));
+                                         (std::string(browser.id) + ".json"));
     ASSERT_TRUE(config);
     EXPECT_EQ(config->read_source_policy, ReadSourcePolicy::ValueOnly);
     EXPECT_TRUE(config->clear_with_keyboard);
     const auto* launch = parsed->FindObject("launch");
     ASSERT_NE(launch, nullptr);
     const azookey::ipc::json::Value launch_value(*launch);
+    EXPECT_EQ(launch_value.GetString("executable"), browser.executable);
+    const auto* args = launch_value.GetArray("args");
+    ASSERT_NE(args, nullptr);
+    EXPECT_TRUE(std::any_of(args->begin(), args->end(), [&](const auto& arg) {
+      return arg.IsString() && arg.AsString() == browser.private_window_argument;
+    }));
     const auto* document = launch_value.FindObject("temporary_document");
     ASSERT_NE(document, nullptr);
     EXPECT_EQ(azookey::ipc::json::Value(*document).GetBool("save_before_close"), false);

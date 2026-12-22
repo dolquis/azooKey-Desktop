@@ -562,16 +562,17 @@ Unicode / 絵文字 / Undo / Redo が壊れないことを半自動で検証し�
 WordPad は Windows 11 バージョン 24H2 と Windows Server 2025 以降の Windows には含まれない。
 確認できるのは、それより前のバージョンに限る。
 
-M50 の自動ゲートは次の target 定義を使う。
+自動化する target の定義は次のとおりとする。M50 完了ゲートの必須対象は §13.3 が定める。
 runner は target ごとに新規ウィンドウと一時文書を作り、既存の文書やタブを操作しない。
 
 | target | AppId | トップレベル window class | 優先する UI Automation control |
 |---|---|---|---|
 | Notepad | `Microsoft.WindowsNotepad_8wekyb3d8bbwe!App` | `Notepad` | Document |
 | Edge | `MSEdge` | `Chrome_WidgetWin_1` | Edit + Name `azooKey compatibility editor` |
+| Chrome | `Chrome` | `Chrome_WidgetWin_1` | Edit + Name `azooKey compatibility editor` |
 | VS Code | `Microsoft.VisualStudioCode` | `Chrome_WidgetWin_1` | Document |
 
-Edge は ControlType だけで Edit を探索するとアドレスバーへ一致し得るため、テスト HTML の
+Edge と Chrome は ControlType だけで Edit を探索するとアドレスバーへ一致し得るため、テスト HTML の
 `aria-label` が公開する UIA Name との AND 条件で textarea を特定する。
 
 ### 13.3 テストケース
@@ -621,8 +622,8 @@ Office（Word / Excel / Outlook）は UI Automation の TSF テキストパタ�
 チェック項目（O-01〜O-10）と操作の正典は
 [`handoff/office-compat-checklist.md`](handoff/office-compat-checklist.md) である。
 各行は「対象」列のアプリでのみ確認し、対象外アプリでは
-N/A（`report.md` に `N/A` と記録し pass/fail 判定に含めない）とする。pass /
-fail を手動記録して `report.md` の Office セクション（§13.5）へ転記する。
+N/A（`N/A` と記録し pass/fail 判定に含めない）とする。pass /
+fail は Human Gate の課題（DEV-2606）のコメントに記録する。runner の `report.md` には載せない。
 
 ### 13.3.2 アプリ別 workaround / 既知の差異
 
@@ -727,10 +728,10 @@ handle に限る。
 回帰テストは「起動 process の新規ウィンドウ」「既存 process が生成した新規ウィンドウ」
 「既存ウィンドウ内の新規 tab」「ウィンドウ未生成」を区別する。
 
-Edge と VS Code は `Chrome_WidgetWin_1` の新規ウィンドウだけを操作する。
-Edge は外部通信を行わない一時 HTML の textarea、VS Code は拡張機能を無効にした
+Edge、Chrome、VS Code は `Chrome_WidgetWin_1` の新規ウィンドウだけを操作する。
+Edge と Chrome は外部通信を行わない一時 HTML の textarea、VS Code は拡張機能を無効にした
 一時テキストファイルを使う。
-3 target とも C-013、C-010 の順に最後に実行し、Host の停止を後続ケースへ波及させない。
+どの target も C-013、C-010 の順に最後に実行し、Host の停止を後続ケースへ波及させない。
 
 ### 13.5 出力
 
@@ -791,7 +792,7 @@ jobs:
 ```
 
 ジョブは Release の `compat_test` を一度だけビルドし、Notepad、VS Code、Edge の
-3 target を順に実行する。
+3 target を順に実行する。Chrome の target は含めない。
 各 target の非 0 終了を記録しても残りの target を続行し、`compat-report-*/`、
 `compat-run-*.log`、`compat-summary.json` を
 `compat-report-<run-id>-<run-attempt>` artifact としてアップロードする。

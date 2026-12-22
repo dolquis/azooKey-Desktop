@@ -459,7 +459,7 @@ TEST_F(CaseSelectionPlanTest, RejectsUnknownCasesAndEmptySelection) {
   EXPECT_FALSE(Plan(std::nullopt, target_cases, &error));
 }
 
-TEST(TargetConfigFilesTest, M50GateTargetsDeclareFullAutomationContract) {
+TEST(TargetConfigFilesTest, FullTargetsDeclareAutomationContract) {
   struct ExpectedTarget {
     const char* id;
     const char* app_id;
@@ -473,6 +473,8 @@ TEST(TargetConfigFilesTest, M50GateTargetsDeclareFullAutomationContract) {
       ExpectedTarget{"vscode", "Microsoft.VisualStudioCode", "Chrome_WidgetWin_1", "document",
                      nullptr},
       ExpectedTarget{"edge", "MSEdge", "Chrome_WidgetWin_1", "edit",
+                     "azooKey compatibility editor"},
+      ExpectedTarget{"chrome", "Chrome", "Chrome_WidgetWin_1", "edit",
                      "azooKey compatibility editor"},
   };
   const std::set<std::string> expected_cases{
@@ -518,26 +520,35 @@ TEST(TargetConfigFilesTest, M50GateTargetsDeclareFullAutomationContract) {
   }
 }
 
-TEST(TargetConfigFilesTest, EdgeAndVsCodeDeclareDocumentedWorkarounds) {
+TEST(TargetConfigFilesTest, BrowsersAndVsCodeDeclareDocumentedWorkarounds) {
   const auto load = [](std::string_view id) {
     return azookey::ipc::json::Parse(
         ReadFile(std::filesystem::path(AZOOKEY_COMPAT_TARGETS_DIR) / (std::string(id) + ".json")));
   };
 
-  const auto edge = load("edge");
-  ASSERT_TRUE(edge);
-  const auto* edge_workarounds = edge->FindObject("workarounds");
-  ASSERT_NE(edge_workarounds, nullptr);
-  const azookey::ipc::json::Value edge_value(*edge_workarounds);
-  EXPECT_EQ(edge_value.GetBool("prefer_get_text_ext"), true);
-  EXPECT_EQ(edge_value.GetString("display_attribute_fallback"), "ime-default-rendering");
-  EXPECT_EQ(edge_value.GetString("read_source"), "value");
-  EXPECT_EQ(edge_value.GetBool("clear_with_keyboard"), true);
-  const auto edge_config =
-      LoadTargetConfig(std::filesystem::path(AZOOKEY_COMPAT_TARGETS_DIR) / "edge.json");
-  ASSERT_TRUE(edge_config);
-  EXPECT_EQ(edge_config->read_source_policy, ReadSourcePolicy::ValueOnly);
-  EXPECT_TRUE(edge_config->clear_with_keyboard);
+  for (const char* browser : {"edge", "chrome"}) {
+    SCOPED_TRACE(browser);
+    const auto parsed = load(browser);
+    ASSERT_TRUE(parsed);
+    const auto* workarounds = parsed->FindObject("workarounds");
+    ASSERT_NE(workarounds, nullptr);
+    const azookey::ipc::json::Value workaround_value(*workarounds);
+    EXPECT_EQ(workaround_value.GetBool("prefer_get_text_ext"), true);
+    EXPECT_EQ(workaround_value.GetString("display_attribute_fallback"), "ime-default-rendering");
+    EXPECT_EQ(workaround_value.GetString("read_source"), "value");
+    EXPECT_EQ(workaround_value.GetBool("clear_with_keyboard"), true);
+    const auto config = LoadTargetConfig(std::filesystem::path(AZOOKEY_COMPAT_TARGETS_DIR) /
+                                         (std::string(browser) + ".json"));
+    ASSERT_TRUE(config);
+    EXPECT_EQ(config->read_source_policy, ReadSourcePolicy::ValueOnly);
+    EXPECT_TRUE(config->clear_with_keyboard);
+    const auto* launch = parsed->FindObject("launch");
+    ASSERT_NE(launch, nullptr);
+    const azookey::ipc::json::Value launch_value(*launch);
+    const auto* document = launch_value.FindObject("temporary_document");
+    ASSERT_NE(document, nullptr);
+    EXPECT_EQ(azookey::ipc::json::Value(*document).GetBool("save_before_close"), false);
+  }
   for (const char* other : {"notepad", "vscode"}) {
     const auto other_config = LoadTargetConfig(std::filesystem::path(AZOOKEY_COMPAT_TARGETS_DIR) /
                                                (std::string(other) + ".json"));
@@ -545,12 +556,6 @@ TEST(TargetConfigFilesTest, EdgeAndVsCodeDeclareDocumentedWorkarounds) {
     EXPECT_EQ(other_config->read_source_policy, ReadSourcePolicy::Auto) << other;
     EXPECT_FALSE(other_config->clear_with_keyboard) << other;
   }
-  const auto* edge_launch = edge->FindObject("launch");
-  ASSERT_NE(edge_launch, nullptr);
-  const azookey::ipc::json::Value edge_launch_value(*edge_launch);
-  const auto* edge_document = edge_launch_value.FindObject("temporary_document");
-  ASSERT_NE(edge_document, nullptr);
-  EXPECT_EQ(azookey::ipc::json::Value(*edge_document).GetBool("save_before_close"), false);
 
   const auto vscode = load("vscode");
   ASSERT_TRUE(vscode);

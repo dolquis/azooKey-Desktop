@@ -67,7 +67,7 @@ preedit が出ない状態で得た観測は候補ウィンドウの位置を示
 
 | 層 | 内容 | 実行者 |
 |---|---|---|
-| **層 1: 自動先行検証** | Release ビルド → `make-vm-verify-package.ps1` → 検証用 checkpoint 取得 → zip 転送 → `verify-bootstrap.ps1 -Json` → `compat_test.exe`（3 target）→ `report.json` とログの回収 → 判定サマリ作成 | エージェント補助可（「エージェントへの委任」） |
+| **層 1: 自動先行検証** | Release ビルド → `make-vm-verify-package.ps1` → 検証用 checkpoint 取得 → zip 転送 → `verify-bootstrap.ps1 -Json` → `compat_test.exe`（4 target）→ `report.json` とログの回収 → 判定サマリ作成 | エージェント補助可（「エージェントへの委任」） |
 | **層 2: 半自動打鍵確認** | 基本セッションでチェックリスト A1〜A8 と B 系を打鍵。ログとスクリーンショットの整理、チェックリスト下書きはエージェントが補助 | 人間 + エージェント |
 | **層 3: 人間ゲート** | 候補ウィンドウの見え方、DPI、切替の体感などの視覚判断。チェックリスト確定、Linear への検証メモ、`gate:human-required` の Done 判定。最後に checkpoint 復元 | 人間 |
 

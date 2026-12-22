@@ -163,6 +163,19 @@ def build_exclusions(directory: Path) -> Exclusions:
                 context = ""
                 readings = [field(row, "observed_reading"), field(row, "corrected_reading")]
                 surfaces = [field(row, "selected_surface")]
+            elif "segments" in row:
+                segments = row["segments"]
+                if (not isinstance(segments, list) or not segments
+                    or any(not isinstance(segment, dict) for segment in segments)):
+                    raise TrainingError("invalid interaction segments")
+                context = field(row, "left_context", allow_empty=True)
+                converted, typed = "", ""
+                # Each segment is converted after the ones before it; the whole sentence is excluded too.
+                for segment in segments:
+                    reading, surface = field(segment, "reading"), field(segment, "surface")
+                    keys.update(exclusion_keys(context + converted, (reading,), (surface,)))
+                    converted, typed = converted + surface, typed + reading
+                readings, surfaces = [typed], [converted]
             elif row.get("format") == "azookey-typo-learned-snapshot":
                 continue  # Header line of the learned typo snapshot, not a case.
             else:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from importlib.metadata import version
 import json
 import math
@@ -280,10 +281,12 @@ def train(dataset: Path, output: Path) -> None:
             raise TrainingError(f"{variant} ONNX predictions differ from the trained model")
         model_hashes[path.name] = sha256_file(path)
         model_opsets[path.name] = _opsets(model)
+    # Git may check the lock file out with CRLF. Hash the committed LF form on every platform.
+    lock = Path(__file__).with_name("tiny_reranker.py.lock").read_bytes().replace(b"\r\n", b"\n")
     receipt = {
         "schema": 1, "dataset_sha256": dataset_hash,
         "synthesis_sha256": sha256_file(dataset / "synthesis.json"),
-        "lock_sha256": sha256_file(Path(__file__).with_name("tiny_reranker.py.lock")),
+        "lock_sha256": hashlib.sha256(lock).hexdigest(),
         "models": model_hashes, "opsets": model_opsets, "ir": IR_VERSION, "seed": SEED,
         "train_rows": len(raw), "holdout_rows": len(holdout),
         "normalization": {"mean": mean.tolist(), "scale": scale.tolist()},

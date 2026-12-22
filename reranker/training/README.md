@@ -21,6 +21,7 @@ Python と C++ のテストは [共通の期待値](../tests/features_v1_golden.
 `synthesize` は `bench/data/` の評価 JSONL を照合用の SHA256 に変換する。
 読みと期待表層・許容表層、左文脈と読み、または混在入力の評価で明示された読みが重なる変換機会を除外する。
 誤打学習の snapshot は、`observed_reading`・`corrected_reading` と `selected_surface` を照合キーにする。
+操作試験の文は、文節ごと（左文脈はそれまでの文節の表層まで）と文全体を照合キーにする。
 除外件数は `synthesis.json` の `counts.m52_overlaps` に記録し、最終データに重複が残れば作成を止める。
 評価セットの内容は指紋と照合キーだけを保存する。
 ラベルには表示順の先頭 9 件から正例 1 件、負例を最大 8 件使う。§6.2 のキーで多数決し、同数は除外する。

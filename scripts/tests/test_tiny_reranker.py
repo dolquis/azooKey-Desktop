@@ -31,7 +31,7 @@ from training_corpus import (
     phrase_runs, pin_works, select_works,
 )
 from training_data import (
-    FEATURES, build_exclusions, extract_features_v1, feature_vector, fixture_rows,
+    FEATURES, build_exclusions, exclusion_keys, extract_features_v1, feature_vector, fixture_rows,
     read_jsonl, synthesize, write_jsonl,
 )
 
@@ -283,6 +283,19 @@ class SynthesisTests(TemporaryCase):
         manifest = build_exclusions(ROOT / "bench" / "data")
         self.assertGreater(len(manifest["keys"]), 0)
         self.assertIn("conversion_quality_smoke.jsonl", manifest["datasets"])
+
+    def test_interaction_sentences_are_excluded_by_segment_and_whole(self) -> None:
+        write_jsonl(self.m52 / "interaction_eval.jsonl", [{
+            "left_context": "前の文", "segments": [
+                {"reading": "あしたは", "surface": "明日は"}, {"reading": "あめです", "surface": "雨です"},
+            ],
+        }])
+        keys = set(build_exclusions(self.m52)["keys"])
+        for context, reading, surface in (
+            ("前の文", "あしたは", "明日は"), ("前の文明日は", "あめです", "雨です"),
+            ("前の文", "あしたはあめです", "明日は雨です"),
+        ):
+            self.assertLessEqual(exclusion_keys(context, (reading,), (surface,)), keys, reading)
 
     def test_typo_learned_snapshot_is_excluded_too(self) -> None:
         write_jsonl(self.m52 / "typo_learned_snapshot.jsonl", [

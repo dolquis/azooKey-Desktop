@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from importlib.metadata import version
 import json
 import math
@@ -83,12 +84,16 @@ def _graph(
 
 def _v0(
     x: Array, y: Array, weights: Array, probe: Array, mean: Array, scale: Array, dataset_hash: str,
+    importance: dict[str, dict[str, float]],
 ) -> tuple[onnx.ModelProto, Array]:
     estimator = LGBMClassifier(
         objective="binary", n_estimators=32, min_child_samples=4, n_jobs=1, random_state=SEED,
         deterministic=True, force_col_wise=True, verbosity=-1,
     )
     estimator.fit(x, y.astype(np.int32), sample_weight=weights)
+    for kind in ("gain", "split"):
+        values = estimator.booster_.feature_importance(importance_type=kind)
+        importance[kind] = {name: float(value) for name, value in zip(FEATURES, values)}
     converted = onnxmltools.convert_lightgbm(
         estimator, name="tiny_lightgbm", initial_types=[("normalized", FloatTensorType([None, WIDTH]))],
         target_opset=LIGHTGBM_TARGET_OPSET, zipmap=False,
@@ -114,8 +119,21 @@ def _v0(
     return model, expected
 
 
+def _fold_constant_columns(network: nn.Sequential, x: Array, constant: NDArray[np.bool_]) -> None:
+    """Ignore the inputs that never varied in training, without changing the trained scores.
+
+    Such a column has untrained weights, or weights that only act as a bias. Move its
+    contribution into the bias, so that a value seen only at inference cannot change the ranking.
+    """
+    first = cast(nn.Linear, network[0])
+    for column in np.flatnonzero(constant).tolist():
+        first.bias.add_(first.weight[:, column] * float(x[0, column]))
+        first.weight[:, column].zero_()
+
+
 def _v1(
     x: Array, y: Array, weights: Array, probe: Array, mean: Array, scale: Array, dataset_hash: str,
+    constant: NDArray[np.bool_],
 ) -> tuple[onnx.ModelProto, Array]:
     torch.manual_seed(SEED)
     network = nn.Sequential(nn.Linear(WIDTH, 64), nn.GELU(), nn.Linear(64, 64), nn.GELU(), nn.Linear(64, 1))
@@ -129,6 +147,7 @@ def _v1(
         optimizer.step()
     network.eval()
     with torch.no_grad():
+        _fold_constant_columns(network, x, constant)
         expected = torch.sigmoid(network(torch.from_numpy(probe))).numpy()
 
     # This fixed architecture maps directly to standard ONNX ops. Serializing the
@@ -201,7 +220,7 @@ def _matrix(rows: list[tuple[tuple[float, ...], int, float]]) -> tuple[Array, Ar
 
 
 def _training_inputs(directory: Path) -> tuple[
-    tuple[Array, Array, Array], tuple[Array, Array, Array], str,
+    tuple[Array, Array, Array], tuple[Array, Array, Array], str, dict[str, object],
 ]:
     dataset = directory / "labels.jsonl"
     source_receipt = json.loads((directory / "synthesis.json").read_bytes())
@@ -219,24 +238,45 @@ def _training_inputs(directory: Path) -> tuple[
             or not math.isfinite(weight) or not 0 < weight <= 1):
             raise TrainingError("invalid labeled example")
         splits[split].append((feature_vector(row.get("features")), label, float(weight)))
-    return _matrix(splits["train"]), _matrix(splits["holdout"]), dataset_hash
+    return _matrix(splits["train"]), _matrix(splits["holdout"]), dataset_hash, source_receipt
 
 
-def train(dataset: Path, output: Path) -> None:
-    (raw, labels, weights), (holdout, _, _), dataset_hash = _training_inputs(dataset)
+def _normalization(raw: Array) -> tuple[Array, Array, NDArray[np.bool_]]:
+    """Standardization of the scalar columns, and the columns that are constant in training."""
+    constant = np.asarray(raw.min(axis=0) == raw.max(axis=0))
     mean, scale = np.zeros(WIDTH, dtype=np.float32), np.ones(WIDTH, dtype=np.float32)
     mean[:6] = raw[:, :6].mean(axis=0, dtype=np.float64)
     deviation = raw[:, :6].std(axis=0, dtype=np.float64)
-    scale[:6] = np.where(deviation > 0.0, deviation, 1.0)
+    mean[:6] = np.where(constant[:6], 0.0, mean[:6])
+    scale[:6] = np.where(constant[:6], 1.0, deviation)
     if not np.isfinite(scale).all() or not (scale > 0).all():
         raise TrainingError("invalid normalization statistics")
+    return mean, scale, constant
+
+
+def fit_v1(raw: Array, labels: Array, weights: Array, probe: Array, dataset_hash: str) -> bytes:
+    """Train the v1 model on raw training features and return it serialized."""
+    mean, scale, constant = _normalization(raw)
+    model, _ = _v1(
+        (raw - mean) / scale, labels, weights, (probe - mean) / scale, mean, scale, dataset_hash, constant,
+    )
+    return cast(bytes, model.SerializeToString(deterministic=True))
+
+
+def train(dataset: Path, output: Path) -> None:
+    (raw, labels, weights), (holdout, _, _), dataset_hash, synthesis = _training_inputs(dataset)
+    mean, scale, constant = _normalization(raw)
     normalized = (raw - mean) / scale
     probe = (holdout - mean) / scale
 
     model_hashes = {}
     model_opsets = {}
-    for variant, fit in (("v0", _v0), ("v1", _v1)):
-        model, expected = fit(normalized, labels, weights, probe, mean, scale, dataset_hash)
+    importance: dict[str, dict[str, float]] = {}
+    for variant in ("v0", "v1"):
+        if variant == "v0":
+            model, expected = _v0(normalized, labels, weights, probe, mean, scale, dataset_hash, importance)
+        else:
+            model, expected = _v1(normalized, labels, weights, probe, mean, scale, dataset_hash, constant)
         path = output / MODEL_NAMES[variant]
         path.write_bytes(model.SerializeToString(deterministic=True))
         session = _session(path, variant, dataset_hash)
@@ -247,13 +287,19 @@ def train(dataset: Path, output: Path) -> None:
             raise TrainingError(f"{variant} ONNX predictions differ from the trained model")
         model_hashes[path.name] = sha256_file(path)
         model_opsets[path.name] = _opsets(model)
+    # Git may check the lock file out with CRLF. Hash the committed LF form on every platform.
+    lock = Path(__file__).with_name("tiny_reranker.py.lock").read_bytes().replace(b"\r\n", b"\n")
     receipt = {
         "schema": 1, "dataset_sha256": dataset_hash,
         "synthesis_sha256": sha256_file(dataset / "synthesis.json"),
-        "lock_sha256": sha256_file(Path(__file__).with_name("tiny_reranker.py.lock")),
+        "lock_sha256": hashlib.sha256(lock).hexdigest(),
         "models": model_hashes, "opsets": model_opsets, "ir": IR_VERSION, "seed": SEED,
         "train_rows": len(raw), "holdout_rows": len(holdout),
         "normalization": {"mean": mean.tolist(), "scale": scale.tolist()},
+        "zeroed_inputs": {
+            name: float(raw[0, column]) for column, name in enumerate(FEATURES) if constant[column]
+        },
+        "v0_importance": importance, "synthesis": synthesis,
         "python": platform.python_version(), "platform": platform.platform(),
         "packages": {name: version(name) for name in (
             "lightgbm", "numpy", "onnx", "onnxmltools", "onnxruntime", "scikit-learn", "torch",
@@ -263,7 +309,11 @@ def train(dataset: Path, output: Path) -> None:
 
 
 def verify(directory: Path) -> dict[str, str]:
-    receipt = json.loads((directory / "receipt.json").read_bytes())
+    """Check the models beside a receipt. The v0 comparison model may be absent."""
+    receipt_path = directory / "receipt.json"
+    if not receipt_path.is_file():
+        receipt_path = directory / "tiny_reranker.receipt.json"
+    receipt = json.loads(receipt_path.read_bytes())
     expected_files = set(MODEL_NAMES.values())
     if receipt.get("schema") != 1 or set(receipt.get("models", ())) != expected_files:
         raise TrainingError("invalid model receipt")
@@ -272,6 +322,8 @@ def verify(directory: Path) -> dict[str, str]:
     hashes: dict[str, str] = {}
     for variant, name in MODEL_NAMES.items():
         path = directory / name
+        if variant == "v0" and not path.exists():
+            continue
         hashes[name] = sha256_file(path)
         if receipt["models"][name] != hashes[name]:
             raise TrainingError(f"model SHA256 mismatch: {name}")

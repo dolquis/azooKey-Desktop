@@ -442,6 +442,12 @@ azookey_bench.exe --eval bench/data/kana_kanji_eval.jsonl \
 | `--typo-min-count <N>` / `--typo-min-confidence-ranking <X>` / `--typo-min-confidence-top <X>` | 計測のために `docs/typo-correction-learning-spec.md` §12.11 の閾値を上書きする。`0 < ranking < top <= 1` を求める。`config.typo_guards` に記録（§14.1 互換キー） |
 | `--typo-hyp-nll off\|typed\|hypothesis` | 打ち間違えの仮説の語を Zenzai の NLL で並べ替える（`docs/neural-reranker-nll-spec.md` §B13）。`typed` は打った読みのプロンプト、`hypothesis` は仮説ごとの読みのプロンプトで採点する。CLI の既定は `off` で、`typo_score` の順のまま置く。並べ替えには `--eval`、`--model`、`--typo-mode rank` か `aggressive` が要る。この構成で手動計測する場合は製品の Host の `QueryCandidates` に合わせて `--typo-hyp-nll typed` を指定し、N と予算は既定の 3 と 30 ms を使う。`config.typo_hyp_nll` は `typed;n=3;budget=30` となり、`off` の結果とは baseline 比較しない（§14.1）。結果に診断（下記）を足す |
 | `--typo-hyp-nll-top-n <N>` / `--typo-hyp-nll-budget-ms <MS>` | 並べ替える語の数（1〜16、既定 3）と予算（5〜60 ms、既定 30）。`--typo-hyp-nll` が要る |
+| `--tiny-reranker on\|off` | Host の Tiny Reranker を ON か OFF にして評価する（M56 の計測、DEV-2155）。指定すると、エンジンの `tiny_rerank` ログを一時ディレクトリに取り、計測の前に warm-up の要求を 200 ms 間隔で送る。warm-up と計測の後に、要求数、並べ替えた件数、ログの無い件数（候補が無いなどで飛ばした要求と、ログを書けなかった要求）、並べ替えなかった理由ごとの件数、最初の 10 件の結果を 1 行ずつ標準出力に出す。warm-up は時間にも件数にも入らない。`config.tiny_reranker` と `config.tiny_reranker_model_sha256` に記録し（§14.1 互換キー）、結果に件数の節を足す（§8）。省略時は Tiny Reranker もログも使わず、出力は変わらない。`--eval` が要り、`--trace` と `--first-clause-probe` とは併用できない |
+| `--tiny-reranker-model <onnx>` | Tiny Reranker のモデルのファイル。`on` で必須で、`on` の外では指定できない。ONNX Runtime を含むビルド（Windows の `AZOOKEY_FETCH_ONNXRUNTIME=ON`）が要り、モデルを読めなければ exit 2 で止める |
+| `--tiny-reranker-warmup <N>` | warm-up の要求数（既定 3）。`on` で 1 以上のときは、すべての warm-up が `tiny_rerank` のログを残し、最後の warm-up が並べ替えられなければ exit 2 で止める。timeout と失敗の上限は製品の既定（15 ms、3 回）のままで、失敗が 3 回続くと実行の終わりまで並べ替えが止まる。warm-up の後で止まっても終了コードは 0 なので、`on` の結果は `tiny_reranker` の `applied`、`not_applied`、`unlogged` を確かめてから使う |
+
+M56 の受け入れ条件（roadmap の M56 節）の合否は Zenzai の実モデルありの構成で決め、top-1 の「+3%」は、同じ build の `--tiny-reranker off` との差が絶対値で +3.0 ポイント以上であることと読む。
+Tiny Reranker の ON / OFF を比べた計測は [decisions/2026-12-23-tiny-reranker-m52.md](decisions/2026-12-23-tiny-reranker-m52.md) に記録する。
 
 **typo 評価のモード指定（マイルストーン別運用）**: §6.2 の typo 補正指標は
 補正が有効なモードでのみ意味を持つ。ただし**補正有効モード `suggest` /
@@ -591,6 +597,10 @@ per-case には、`typo_hyp_nll` として、`reason`、`latency_ms`、対象に
 - `latency_p95_ms` と `latency_p99_ms` は、ケースごとの latency（§8.1）を昇順に並べた n 件の
   `floor(q × (n − 1))` 番目（0 始まり）の値である。
 - `by_subset.katakana`（§6.1）は `by_category` と同じ指標と件数 `n` を持つ。`diff_vs_baseline` の対象にしない。
+- §7 の `--tiny-reranker` を指定した実行だけ、`config` に `tiny_reranker` と `tiny_reranker_model_sha256`（§14.1）を、
+  最上位に `tiny_reranker` を足す。`tiny_reranker` は計測した要求の件数で、`requests`、`applied`（並べ替えた件数）、
+  `not_applied`（並べ替えなかった理由ごとの件数）、`unlogged`（ログの無い件数）と、件数に含めない `warmup` の要求数を持つ。
+  指定しない実行は、どれも出さない。
 - `diff_vs_baseline` の符号は「値の増分」。精度系（`top1_accuracy` /
   `exact_match_rate` など）は **正が改善**、誤り系（`cer` / `nfkc_cer` /
   `typo_false_positive_rate` など）は**負が改善**。回帰ゲート（§14.3）はこの向きを
@@ -698,6 +708,7 @@ M53〜M57 完了時点で達成する目標:
 | inference-host crash | 0 件 |
 
 各 M の受け入れ条件は本表を参照する。
+M56 の `top1_accuracy` の「+3%」の定義は §7 にある。
 
 ## 10. CI 連携
 
@@ -939,6 +950,11 @@ baseline 採取・比較時に以下の**決定的入力（互換キー）**を�
   並べ替えは候補の順と所要時間を変えるので互換キーに入れる。モデルありの手動 typo 計測は `typed;n=3;budget=30`
   を使う（§10）。このキーを持たない結果は `off` として扱う。`off` と `typed;n=3;budget=30` は非互換のため、
   `diff_vs_baseline` を出さない）
+- `tiny_reranker`（`on` / `off`。§7 の `--tiny-reranker` の値。Tiny Reranker は候補の順を変えるので互換キーに入れる。
+  このキーを持たない結果は、製品の既定と同じ `off` として扱う。値は指定した設定で、各要求で実際に並べ替えたかは
+  §8 の `tiny_reranker` の件数で見る）
+- `tiny_reranker_model_sha256`（`on` で読んだモデルのファイルの SHA-256。`off` は `none`。このキーを持たない結果は
+  `none` として扱う）
 - `dictionary_bundle_sha256`（`--dict-dir` で読んだ同梱辞書の内容ハッシュ。読まないときは `none`。
   `.azdic` のファイル名をバイト昇順に並べ、`ファイル名(UTF-8) + 0x00 + ファイル生バイト列` を連結した全体の
   SHA-256 とする。lattice_core の補正項（`docs/lattice-conversion-spec.md` §5.2）も含むので、校正し直すと
@@ -995,7 +1011,7 @@ baseline 採取・比較時に以下の**決定的入力（互換キー）**を�
 - baseline は §14.1 の**互換キー**（`model_sha256` / `backend` / `decode` /
   `beam_width` / `n_best` / `max_new_tokens` / `prompt_template_version` /
   `thread_count` / `batch_size` / `typo_correction_mode` / `learning_state` / `typo_learning` / `typo_guards` /
-  `typo_hyp_nll` / `dictionary_bundle_sha256` / `lattice` / `lattice_with_model` / `nll` / `nll_breaker` / `first_clause_probe` / `eval_source` / `profile_sha256` /
+  `typo_hyp_nll` / `tiny_reranker` / `tiny_reranker_model_sha256` / `dictionary_bundle_sha256` / `lattice` / `lattice_with_model` / `nll` / `nll_breaker` / `first_clause_probe` / `eval_source` / `profile_sha256` /
   `category_filter` / `eval_dataset_sha256` / `version`）の組ごとに固定する。
   **diff_vs_baseline は互換キーが一致するときのみ有効**で、`build_id` 差
   （=通常の commit 差）では無効化しない。よって `main` の直前の成功 run の結果（§10）に

@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -184,6 +185,38 @@ TEST(ConversionQualityTest, LatencyPercentilesTakeTheFlooredRank) {
   EXPECT_DOUBLE_EQ(LatencyPercentile({}, 0.99), 0.0);
 }
 
+TEST(ConversionQualityTest, TinyRerankTallyCountsOutcomesAndUnloggedRequests) {
+  std::istringstream log(
+      "{\"event\":\"tiny_rerank\",\"tiny_used\":false,\"reason\":\"timeout\"}\n"
+      "{\"event\":\"nll_rerank\",\"reason\":\"deadline\"}\n"
+      "not json\n"
+      "{\"event\":\"tiny_rerank\",\"tiny_used\":true}\n"
+      "{\"event\":\"tiny_rerank\",\"tiny_used\":false,\"reason\":\"circuit_open\"}\n"
+      "{\"event\":\"tiny_rerank\",\"tiny_used\":false,\"reason\":\"timeout\"}\n");
+  const auto tally = TallyTinyRerankLog(log);
+  EXPECT_EQ(tally.applied, 1u);
+  EXPECT_EQ(tally.Lines(), 4u);
+  EXPECT_EQ(tally.last, "timeout");
+  EXPECT_EQ(FormatTinyRerankTally(tally, 6),
+            "requests=6 applied=1 unlogged=2 reasons=circuit_open:1,timeout:2 "
+            "first=timeout,applied,circuit_open,timeout");
+}
+
+TEST(ConversionQualityTest, TinyRerankTallyKeepsOnlyTheFirstOutcomes) {
+  std::string lines;
+  for (size_t i = 0; i < kTinyRerankFirstOutcomes + 2; ++i) {
+    lines += "{\"event\":\"tiny_rerank\",\"tiny_used\":true}\n";
+  }
+  std::istringstream log(lines);
+  const auto tally = TallyTinyRerankLog(log);
+  EXPECT_EQ(tally.applied, kTinyRerankFirstOutcomes + 2);
+  EXPECT_EQ(tally.first.size(), kTinyRerankFirstOutcomes);
+
+  std::istringstream empty;
+  EXPECT_EQ(FormatTinyRerankTally(TallyTinyRerankLog(empty), 0),
+            "requests=0 applied=0 unlogged=0 reasons=none first=none");
+}
+
 TEST(ConversionQualityTest, KatakanaMeansAKatakanaLetter) {
   EXPECT_TRUE(ContainsKatakana("コーヒーを飲む"));
   EXPECT_TRUE(ContainsKatakana("ヴ"));
@@ -295,6 +328,71 @@ TEST(ConversionQualityTest, BaselineWithoutNllCountsAsNllOff) {
   options.nll = "on";
   EXPECT_FALSE(RunConversionQualityEvaluation(options, query, &error));
   EXPECT_EQ(error, "baseline is incompatible: nll");
+#endif
+}
+
+TEST(ConversionQualityTest, ResultWithoutTinyRerankerIsUnchangedAndComparesAsOff) {
+#if !defined(_WIN32)
+  GTEST_SKIP() << "SHA-256 uses Windows CNG and NFKC uses the Windows Normaliz API";
+#else
+  ScopedDirectory directory("azookey-conversion-quality-tiny");
+  const auto data = directory.path() / "bench" / "data" / "eval.jsonl";
+  WriteBytes(data,
+             "{\"id\":\"a\",\"input\":\"かな\",\"expected\":\"仮名\",\"category\":[\"general\"],"
+             "\"provenance\":\"authored\"}\n");
+  ConversionQualityOptions options;
+  options.eval_path = data;
+  options.output_path = directory.path() / "result.json";
+  options.iterations = 1;
+  const auto query = [](const std::string& input, const std::string&, const std::string&) {
+    core::Candidate candidate;
+    candidate.surface = "仮名";
+    candidate.reading = input;
+    return std::vector<core::Candidate>{candidate};
+  };
+  std::string error;
+  ASSERT_TRUE(RunConversionQualityEvaluation(options, query, &error)) << error;
+  const std::string before = ReadText(options.output_path);
+  EXPECT_EQ(before.find("tiny_reranker"), std::string::npos);
+  const auto baseline = directory.path() / "baseline.json";
+  WriteBytes(baseline, before);
+  options.baseline_path = baseline;
+
+  auto& run = options.tiny_reranker.emplace();
+  run.warmup = 3;
+  run.counts = [] {
+    TinyRerankTally tally;
+    tally.not_applied["disabled"] = 1;
+    return std::make_pair(tally, uint64_t{2});
+  };
+  ASSERT_TRUE(RunConversionQualityEvaluation(options, query, &error)) << error;
+  const auto report = ipc::json::Parse(ReadText(options.output_path));
+  ASSERT_TRUE(report && report->IsObject());
+  EXPECT_EQ(report->FindObject("config")->at("tiny_reranker").AsString(), "off");
+  EXPECT_EQ(report->FindObject("config")->at("tiny_reranker_model_sha256").AsString(), "none");
+  const auto* node = report->FindObject("tiny_reranker");
+  ASSERT_NE(node, nullptr);
+  EXPECT_DOUBLE_EQ(node->at("requests").AsNumber(), 2.0);
+  EXPECT_DOUBLE_EQ(node->at("applied").AsNumber(), 0.0);
+  EXPECT_DOUBLE_EQ(node->at("unlogged").AsNumber(), 1.0);
+  EXPECT_DOUBLE_EQ(node->at("warmup").AsNumber(), 3.0);
+  EXPECT_DOUBLE_EQ(node->at("not_applied").AsObject().at("disabled").AsNumber(), 1.0);
+
+  const auto model = directory.path() / "model.onnx";
+  WriteBytes(model, "synthetic");
+  options.tiny_reranker->enabled = true;
+  options.tiny_reranker->model_path = model;
+  EXPECT_FALSE(RunConversionQualityEvaluation(options, query, &error));
+  // The error names only the first key that differs.
+  EXPECT_EQ(error, "baseline is incompatible: tiny_reranker");
+
+  options.baseline_path.clear();
+  ASSERT_TRUE(RunConversionQualityEvaluation(options, query, &error)) << error;
+  WriteBytes(baseline, ReadText(options.output_path));
+  options.baseline_path = baseline;
+  WriteBytes(model, "another synthetic model");
+  EXPECT_FALSE(RunConversionQualityEvaluation(options, query, &error));
+  EXPECT_EQ(error, "baseline is incompatible: tiny_reranker_model_sha256");
 #endif
 }
 

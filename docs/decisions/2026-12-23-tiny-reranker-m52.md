@@ -1,6 +1,6 @@
 # Tiny Reranker の ON / OFF を M52 ベンチで測った記録
 
-- 種別: 測定記録
+- 種別: 測定記録・決定記録
 - 日付: 2026-12-23
 - 関連 Issue: DEV-2155、DEV-2154、DEV-2153
 - 結論の正典: [`conversion-quality-benchmark-spec.md`](../conversion-quality-benchmark-spec.md) §7
@@ -54,7 +54,7 @@ azookey_bench.exe --eval bench/data/kana_kanji_eval.jsonl --backend cpu `
 
 構成 B は `--model` と `--nll` を省く（NLL の既定は off）。
 
-ON の run は、モデルの読み込みの完了を待ち、計時の前に 3 件の warm-up を 200 ms 間隔で送る。warm-up は時間にも件数にも入らない。
+`--tiny-reranker` を指定した run は、計時の前に 3 件の warm-up を 200 ms 間隔で送る（ON の run は、その前にモデルの読み込みの完了を待つ）。warm-up は時間にも件数にも入らない。引数を省略した OFF は warm-up を送らない。
 
 次の有効条件は、結果を見る前に決めた。
 
@@ -132,5 +132,6 @@ CPU 使用率は run の前後で 0〜56% だった。
 
 - 評価データは 236 件で、1 件は 0.42 ポイントにあたる。+3.0 ポイントは純増 8 件である。
 - 学習ストアは空なので、利用者の学習に由来する特徴の効き目は測っていない。
+- top-1、順位、並びは、各ケースの最後の繰返しの候補から取る。最後の回が timeout だと、ON の値に並べ替えていないケースが混ざりうる（構成 A の timeout は ON 1 が 1 件、ON 2 が 2 件）。
 - `azookey_bench` は要求の deadline を渡さない。並べ替えた割合は、実際の Host で掛かる割合の上限と読む。
 - 1 台のマシンの CPU だけで測った。

@@ -446,7 +446,7 @@ azookey_bench.exe --eval bench/data/kana_kanji_eval.jsonl \
 | `--tiny-reranker-model <onnx>` | Tiny Reranker のモデルのファイル。`on` で必須で、`on` の外では指定できない。ONNX Runtime を含むビルド（Windows の `AZOOKEY_FETCH_ONNXRUNTIME=ON`）が要り、モデルを読めなければ exit 2 で止める |
 | `--tiny-reranker-warmup <N>` | warm-up の要求数（既定 3）。`on` で 1 以上のときは、すべての warm-up が `tiny_rerank` のログを残し、最後の warm-up が並べ替えられなければ exit 2 で止める。timeout と失敗の上限は製品の既定（15 ms、3 回）のままで、失敗が 3 回続くと実行の終わりまで並べ替えが止まる。warm-up の後で止まっても終了コードは 0 なので、`on` の結果は `tiny_reranker` の `applied`、`not_applied`、`unlogged` を確かめてから使う |
 
-M56 の受け入れ条件（roadmap の M56 節）の合否は Zenzai の実モデルありの構成で決め、「+3%」は top-1 の絶対値で +3.0 ポイントと読む。
+M56 の受け入れ条件（roadmap の M56 節）の合否は Zenzai の実モデルありの構成で決め、top-1 の「+3%」は、同じ build の `--tiny-reranker off` との差が絶対値で +3.0 ポイント以上であることと読む。
 Tiny Reranker の ON / OFF を比べた計測は [decisions/2026-12-23-tiny-reranker-m52.md](decisions/2026-12-23-tiny-reranker-m52.md) に記録する。
 
 **typo 評価のモード指定（マイルストーン別運用）**: §6.2 の typo 補正指標は
@@ -708,6 +708,7 @@ M53〜M57 完了時点で達成する目標:
 | inference-host crash | 0 件 |
 
 各 M の受け入れ条件は本表を参照する。
+M56 の `top1_accuracy` の「+3%」の定義は §7 にある。
 
 ## 10. CI 連携
 

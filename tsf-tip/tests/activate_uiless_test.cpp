@@ -5,6 +5,7 @@
 #include <ctfutb.h>
 #include <gtest/gtest.h>
 #include <msctf.h>
+#include <wrl/client.h>
 
 #include <string_view>
 
@@ -229,10 +230,10 @@ class MockLangBarItemMgr final : public ITfLangBarItemMgr {
 // ITfThreadMgrEx (for GetActiveFlags), ITfKeystrokeMgr and ITfSource (so the
 // sink advise succeeds and ActivateEx returns S_OK). GetActiveFlags returns a
 // caller-configured value so each test can simulate UI-less / non-UI-less.
-class MockThreadMgrEx final : public ITfThreadMgrEx,
-                              public ITfKeystrokeMgr,
-                              public ITfCompartmentMgr,
-                              public ITfSource {
+class MockThreadMgrEx : public ITfThreadMgrEx,
+                        public ITfKeystrokeMgr,
+                        public ITfCompartmentMgr,
+                        public ITfSource {
  public:
   explicit MockThreadMgrEx(DWORD active_flags, bool keyboard_open = true)
       : active_flags_(active_flags), keyboard_compartment(keyboard_open) {}
@@ -1161,7 +1162,7 @@ TEST(TsfTipActivateUiLessTest, RefusedProofreadPreservedKeyIsNotUnpreserved) {
 }
 
 // A context the closed-keyboard decision never reads.
-class UnusedContext final : public ITfContext {
+class UnusedContext : public ITfContext {
  public:
   STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
     if (!ppv) return E_POINTER;
@@ -1202,6 +1203,42 @@ class UnusedContext final : public ITfContext {
 
   int uses{0};
 };
+
+// This commit is held at RequestEditSession so its pending reading can be
+// checked after a real ActivateEx. The document harness checks SetValue/Clear.
+template <typename Fake>
+class OwnedActivationFake final : public Fake {
+ public:
+  using Fake::Fake;
+  STDMETHODIMP_(ULONG) AddRef() override { return ++references_; }
+  STDMETHODIMP_(ULONG) Release() override {
+    const ULONG left = --references_;
+    if (!left) delete this;
+    return left;
+  }
+
+ private:
+  ULONG references_{1};
+};
+
+TEST(TsfTipActivateUiLessTest, ImmersiveActiveFlagSuppressesPendingReading) {
+  for (bool immersive : {false, true}) {
+    Microsoft::WRL::ComPtr<OwnedActivationFake<MockThreadMgrEx>> manager;
+    manager.Attach(new OwnedActivationFake<MockThreadMgrEx>(
+        immersive ? TF_TMF_IMMERSIVEMODE : TF_TMF_UIELEMENTENABLEDONLY));
+    Microsoft::WRL::ComPtr<OwnedActivationFake<UnusedContext>> context;
+    context.Attach(new OwnedActivationFake<UnusedContext>());
+    azookey::tsf::TextService service;
+    ASSERT_EQ(service.ActivateEx(manager.Get(), manager.Get()->client_id,
+                                 immersive ? 0 : TF_TMF_IMMERSIVEMODE),
+              S_OK);
+    ASSERT_EQ(service.immersive_mode_, immersive);
+    service.commit_readings_.emplace_back().candidate.reading = "かな";
+    EXPECT_EQ(service.request_commit_edit_session_for_test(context.Get()), E_NOTIMPL);
+    EXPECT_EQ(service.commit_readings_.empty(), immersive);
+    EXPECT_EQ(service.Deactivate(), S_OK);
+  }
+}
 
 // With the IME closed the key belongs to the application.
 TEST(TsfTipActivateUiLessTest, ClosedKeyboardLeavesCtrlShiftSpaceToTheApplication) {

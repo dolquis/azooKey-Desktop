@@ -196,6 +196,21 @@ struct CandidateExposureOrigin {
   uint64_t generation{};
 };
 
+// Snapshot independent of learning permission. The suffix (typed punctuation
+// or the unconverted remainder) joins the reading only after classification.
+struct CommitReading {
+  ipc::CandidateField candidate;
+  std::string suffix;
+};
+
+struct ReadingSpan {
+  LONG start;
+  LONG length;
+  std::wstring value;
+};
+
+std::vector<ReadingSpan> CommitReadingSpans(const std::vector<CommitReading>& parts, LONG length);
+
 struct TipCandidate {
   ipc::CandidateField field;
   std::string description;
@@ -344,6 +359,8 @@ class TextService final : public ITfTextInputProcessorEx,
   std::uint64_t etw_composition_length_{0};
   bool committing_{false};
   std::string commit_surface_;
+  std::vector<CommitReading> commit_readings_;
+  bool immersive_mode_{false};
   POINT caret_pt_{0, 0};
   bool caret_pt_valid_{false};
   RECT caret_rect_{0, 0, 0, 0};
@@ -1811,6 +1828,7 @@ class TextService final : public ITfTextInputProcessorEx,
   struct LiveCarry {
     std::string reading;
     std::vector<LivePiece> pieces;
+    bool omit_reading{false};
   };
   static constexpr size_t kMaxLiveCarries = 8;
   std::vector<LiveCarry> live_carries_;
@@ -2065,12 +2083,15 @@ class TextService final : public ITfTextInputProcessorEx,
   std::vector<core::Candidate> DynamicCandidates(const std::string& reading) const;
   POINT CandidateAnchorPoint();
   std::string CurrentPreeditSurface() const;
-  std::string CurrentDisplayedPreeditSurface() const;
+  std::string CurrentDisplayedPreeditSurface(bool* omit_reading = nullptr) const;
   std::optional<std::string> LiveShownSurface(const std::string& reading,
-                                              bool require_setting = true) const;
+                                              bool require_setting = true,
+                                              bool* omit_reading = nullptr) const;
   // Batch segments as the preedit shows them, in order; empty when the preedit
   // is not a batch conversion with the candidate window open.
   std::vector<DisplayedSegment> DisplayedBatchSegments() const;
+  void CommitPendingSegmentAsWhole();
+  void CaptureBatchReadings();
   bool ShowsBatchSegments() const;
   // The preedit is the candidate selected in core's Selecting, which covers the
   // whole composition (tsf-deep-integration-spec §5.5).
@@ -2166,7 +2187,7 @@ class TextService final : public ITfTextInputProcessorEx,
   HRESULT FinishDeferredCommit(ITfContext* context);
   bool RequestLifecycleCommitOrEndComposition(ITfContext* context,
                                               const std::string& shown_surface);
-  std::string LifecycleShownSurface() const;
+  std::string LifecycleShownSurface(bool* omit_reading = nullptr) const;
   void HoldRetryWaitingKey(ITfContext* context, WPARAM key, LPARAM key_data);
   // DEV-1813 (legacy-parity-spec §1.2): what a key does while the candidate
   // window waits for its answer after Space.

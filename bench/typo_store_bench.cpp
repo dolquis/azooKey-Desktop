@@ -9,6 +9,8 @@
 // one that finds them, then the parts: reading the patterns and building their index, reading
 // the pairs and building their history, and saving the store (which holds the same lock).
 // Runs on Windows only: the stores are saved with DPAPI.
+// The first line gives the dictionary layers loaded out of those looked for; the times depend on
+// them. --iterations takes a multiple of 8, the number of readings: see MeasureQueries.
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
@@ -157,9 +159,9 @@ double TimeQuery(host::InferenceEngine& engine, const Query& query, bool hypothe
   return Ms(start, end);
 }
 
-// Each reading is queried equally often in both states when iterations is a multiple of
-// kQueryCount, and never right after itself. The reading before it differs between the states,
-// which the model's prompt reuse can show; the small store's difference bounds that.
+// Each reading is queried equally often in both states, because main() accepts only a multiple of
+// kQueryCount for iterations, and never right after itself. The reading before it differs between
+// the states, which the model's prompt reuse can show; the small store's difference bounds that.
 void MeasureQueries(host::InferenceEngine& engine, learning::TypoLearningStore& store,
                     const StoreShape& shape, size_t iterations, bool hypothesis_nll) {
   std::vector<double> dropped, cached;
@@ -232,11 +234,11 @@ int main(int argc, char** argv) {
         throw std::invalid_argument("unknown option: " + args[i]);
     }
     const learning::TypoLearningLimits limits;
-    if (dict_dir.empty() || iterations < 1 || rows < 1000 ||
+    if (dict_dir.empty() || iterations < 1 || iterations % kQueryCount != 0 || rows < 1000 ||
         rows > (std::min)(limits.max_rows, limits.max_patterns))
       throw std::invalid_argument(
-          "usage: azookey_typo_store_bench --dict-dir DIR [--model PATH] [--iterations N]"
-          " [--rows 1000..10000]");
+          "usage: azookey_typo_store_bench --dict-dir DIR [--model PATH]"
+          " [--iterations N (a multiple of 8)] [--rows 1000..10000]");
 
     // Declared first, so the engine and the stores are gone before the files are.
     TemporaryDirectory directory;
@@ -247,12 +249,13 @@ int main(int argc, char** argv) {
     config.learning_flush_interval_sec = 3600;
     host::InferenceEngine engine(std::make_unique<azookey::core::SimpleConverter>(), nullptr,
                                  config);
-    bool any_layer = false;
-    for (const auto& layer : engine.LoadBundledDictionaryLayers(dict_dir)) {
-      any_layer = any_layer || layer.loaded;
+    const auto layers = engine.LoadBundledDictionaryLayers(dict_dir);
+    size_t loaded_layers = 0;
+    for (const auto& layer : layers) {
+      if (layer.loaded) ++loaded_layers;
       if (!layer.loaded) std::cerr << "dictionary layer not loaded: " << layer.error << '\n';
     }
-    if (!any_layer) throw std::runtime_error("--dict-dir holds no dictionary layer");
+    if (loaded_layers == 0) throw std::runtime_error("--dict-dir holds no dictionary layer");
     if (!model.empty()) {
       host::ModelLoadOptions options;
       options.path = model.string();
@@ -261,7 +264,8 @@ int main(int argc, char** argv) {
     }
 
     std::cout << "build=" << AZOOKEY_BENCH_CONFIG << " model=" << (model.empty() ? "no" : "yes")
-              << " iterations=" << iterations << '\n';
+              << " iterations=" << iterations << " dictionary_layers=" << loaded_layers << '/'
+              << layers.size() << '\n';
     // The size of the DEV-2406 measurement, then the limits with hardly any and with many
     // repeated reading pairs.
     const StoreShape shapes[] = {{"small", 312, 39, 39},

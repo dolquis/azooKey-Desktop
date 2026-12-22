@@ -241,6 +241,10 @@ clang-cl での内訳は傾向を示すものであり、MSVC での短縮幅の
 | GoogleTest | `CMakeLists.txt` の `FetchContent_Declare(googletest)` | リリースタグ |
 | SQLite | third_party/sqlite/ の版の記録（`typo-correction-learning-spec.md` §12.8） | 版と取得元 zip の SHA256 |
 | prebuilt バイナリ / GGUF モデル | 各取得経路（§3.1 の 3） | SHA256 |
+| ModernBERT-Ja-70M（利用者が取得・変換） | `scripts/modernbert-ja-70m.manifest.json`、`scripts/modernbert_model.py`、`scripts/modernbert_model.py.lock` | 上流のフル revision、入出力のサイズと SHA256、変換条件、toolchain と依存の版 |
+
+ModernBERT-Ja-70M の更新は `modernbert-ja-scoring-spec.md` §6.4 の再現性と検証の手順に従う。
+上流の revision や利用条件が変わる場合は、`THIRD_PARTY_LICENSES` と `licensing-policy.md` の配布方針も確認する。
 
 **GoogleTest も本手順の対象**である。テスト専用の依存でも、更新を思いつきで
 行えば CI が壊れた原因の切り分けが難しくなる。
@@ -262,7 +266,7 @@ pin 値の正典は `CMakeLists.txt` と各取得経路（SQLite は third_party
 
 #### 比較項目
 
-推論に関わる依存（llama.cpp / GGUF モデル / ONNX Runtime）は、ビルドが通ることだけでは判断
+推論に関わる依存（llama.cpp / GGUF モデル / ONNX Runtime / ModernBERT-Ja-70M）は、ビルドが通ることだけでは判断
 しない。更新前後で次を比較する。
 
 | 項目 | 測り方 | 判断 |
@@ -273,6 +277,7 @@ pin 値の正典は `CMakeLists.txt` と各取得経路（SQLite は third_party
 | メモリ | 同 bench のピーク常駐 | 明確な増加があれば理由を特定する |
 | ライセンス | 上流 LICENSE と `THIRD_PARTY_LICENSES` の差分 | 変化があれば `docs/licensing-policy.md` を同時に更新する |
 | ONNX Runtime の opset と latency | 固定した opset の M56 / M57 のモデルを新しい版で読めるか、M52 ベンチの reranker の latency（`neural-reranker-spec.md` §7.3） | 読めない、または latency が既存のしきい値を超えるなら更新を保留する |
+| ModernBERT-Ja-70M の品質と latency | `modernbert-ja-scoring-spec.md` §6.3 の計測と M52 ベンチで、更新前後の homophone top1 と latency を比較する | §6.3 の品質と latency の合格条件を満たさない場合は更新を保留する |
 | ONNX Runtime のテレメトリ | 配布版に同梱される `Privacy.md` の差分、x64 / ARM64 の DLL の ETW provider・関連文字列・import・Microsoft telemetry group の GUID を比較する。実機の ETW で `DisableTelemetryEvents` の効果を `neural-reranker-spec.md` §7.3 の受入条件に従って確認する | テレメトリの方式が変わる場合、または無効化の効果を確認できない場合は更新を保留する |
 
 GoogleTest と WIL は推論品質に影響しないため、比較は「CTest 全件が緑」と

@@ -13,6 +13,7 @@ azooKey-Desktop（Windows 版）へ第三者由来のデータ・コードを同
 
 - 対象: 保守対象の Windows 実装ツリー（`core/` `ipc/` `tsf-tip/` `inference-host/`
   `learning/` `settings/` `bench/` `scripts/` など）が**再配布**する資産。
+- 対象: 利用者が上流から取得して手元で変換するモデル（下記「取得して手元で変換するモデル」）。
 - 対象外: `legacy/`（未保守の macOS 実装・参照資産）。
 - 対象外: リポジトリ同梱のエージェントツール（`.claude/skills/` `.agents/skills/`）。
   このうち**第三者（外部）由来は `.claude/skills/doc-coauthoring` のみ**で、同ディレクトリ
@@ -27,6 +28,16 @@ azooKey-Desktop（Windows 版）へ第三者由来のデータ・コードを同
   [`sideload-packaging-spec.md`](sideload-packaging-spec.md) が扱う。
 - ビルド時のみの依存のうち、ライセンスとは別に利用条件への同意を要するものは
   「ビルドツールの利用条件」で扱う。
+
+### 取得して手元で変換するモデル
+
+利用者が上流から取得し、自分の端末で変換するモデルは、再配布する資産と区別する。
+上流の出典、固定 revision、ライセンス、著作権表記、派生元と変換手順への参照を `THIRD_PARTY_LICENSES` に記録する。
+
+`sbintuitions/modernbert-ja-70m` については、上流の MIT（Copyright (c) 2025 SB Intuitions）と、
+tokenizer と語彙が `sbintuitions/sarashina2-13b` に由来することを記す。
+重み、tokenizer、変換・量子化したモデルは同梱・配布・再ホストしない。配布を検討する場合は、
+新たな Human Gate で学習データの来歴、tokenizer の利用条件、配布時の帰属を確認し、配布の可否を判断する。
 
 ## 三層 attribution モデル
 
@@ -99,6 +110,7 @@ azooKey-Desktop（Windows 版）へ第三者由来のデータ・コードを同
 | -- | -- |
 | 集約 attribution の実体 | ルート `THIRD_PARTY_LICENSES` |
 | attribution 運用規約（本書） | `docs/licensing-policy.md` |
+| 取得して手元で変換するモデルの扱い | `docs/licensing-policy.md`「取得して手元で変換するモデル」 |
 | ビルドツールの利用条件と同意の記録場所 | `docs/licensing-policy.md`「ビルドツールの利用条件」 |
 | 評価データ（`bench/data/`）のライセンス宣言 | `docs/conversion-quality-benchmark-spec.md` §13 / §14（CC0 / PD / authored 限定） |
 | 配布物への同梱・再配布 attribution | `docs/sideload-packaging-spec.md`（Phase 7） |

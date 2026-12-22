@@ -85,6 +85,8 @@ ModernBERT を**呼ばず**に M56 の `final_score`（`modernbert_score` 抜き
 | 7 | `ambiguity_score >= threshold`（`always` 時は無条件通過） | `low_ambiguity` | §4.1。`always` は 7 をスキップ |
 | 8 | `timeout_budget_remaining >= 30ms` | `no_time_budget` | §5.4 の予算管理 |
 
+順 4 のモデル配置条件は §6、パスの解釈は §7 に従う。
+
 `reason` は構造化ログ（`modernbert_used=false, reason=<上記>`）と M52 ベンチ
 集計に用いる。`always` は曖昧性ゲート（順 7）のみスキップし、その他の
 安全ゲート（secure / circuit breaker / RSS / 実行 EP / timeout）は必ず適用する。
@@ -231,14 +233,22 @@ timeout に当たりやすくなるため既定 5 を上限の目安とする。
 | モデル | `modernbert-ja-70m`（70M params） |
 | 形式 | ONNX FP16 / INT8 量子化（§6.4） |
 | サイズ | 約 141 MB（FP16） / 約 134 MB（INT8） |
-| 配置 | ディレクトリ `%LOCALAPPDATA%\azooKey\models\modernbert-ja-70m\` に `model-fp16.onnx`、`model-int8.onnx`、`tokenizer.model` を置く |
+| 既定の配置先 | `%LOCALAPPDATA%\azooKey\models\modernbert-ja-70m\` |
+| 配置するファイル | `model-fp16.onnx`、`model-int8.onnx`、`tokenizer.model` |
 | 実行 EP | §6.3 で許可した ONNX Runtime の EP |
 
-モデルは MSI に同梱せず、既定のディレクトリへダウンロードして配置する（`docs/neural-reranker-spec.md` §7.3）。
-量子化（FP16 / INT8）ごとに別の artifact とする。CPU EP で INT8 の artifact が無ければロードせず、`not_loaded` で fallback する（§4.0 順 4）。
-製品が変換済みのモデルを取得する経路（配布元の URL、通信先）と catalog の artifact の定義は、DEV-2208 で決める。
-上流の重みを取得して手元で変換する手順は §6.4 が持ち、ベンチと実機の計測はその出力を使う。M45（モデル管理 UI）は前提ではなく、
-完了後の follow-up として GUI 経由のインストール / 切替を統合する位置づけ。
+M57 では利用者が §6.4 の手順で上流の固定 revision から重みと tokenizer を取得し、手元で変換・検証した
+上表の 3 ファイルを §7 の設定に従って配置する。ベンチと実機の計測にも §6.4 の出力を使う。
+モデルは MSI に同梱せず、配布方針は [ライセンス規約](licensing-policy.md) に従う。
+変換済みモデルの配布 URL は設けない。M57 では model catalog に掲載せず、catalog の artifact も定義しない。
+
+ロードのたびに、§6.1 と §6.3 で選んだ量子化の `.onnx` と `tokenizer.model` だけを必要とする。
+どちらかが欠けているか `tokenizer.model` を読み込めなければ、量子化を切り替えずに `not_loaded` とする（§4.0 順 4）。
+両方が存在しても GPU / NPU の EP で session を作れない場合は §6.3 に従う。
+CPU EP で作り直す際に `model-int8.onnx` がないか読み込めない場合も `not_loaded` とする。
+
+M45（モデル管理 UI）は M57 の前提としない。GUI 経由のインストール / 切替の統合は M45 の follow-up とし、
+製品から取得・変換を行うかどうかはその際に別途判断する。
 
 ### 6.1 RSS 許容上限（ロードゲート）
 
@@ -315,8 +325,9 @@ loop:
 
 ### 6.2 RSS 実測による上限の確定（検証ゲート）
 
-§6.1 の増分値は設計上の**推定**であり、配布判断前に量子化別 RSS を**実測**して
-固定する。実測は実機（Windows / 対象 EP）とモデル配置が必要なため、本 spec の
+§6.1 の増分値は設計上の**推定**であり、実行 EP ごとに量子化別 RSS を**実測**して固定する。
+CPU EP では §6.3 の許可集合に入れる前に INT8 の RSS 増分を実測する。
+実測は実機（Windows / 対象 EP）とモデル配置が必要なため、本 spec の
 設計確定とは別タスク（実機検証）で行う。
 
 実測手順（M52 ベンチ基盤を流用）:
@@ -393,7 +404,10 @@ CPU EP を許すかは、推定ではなく実測で決める。本 spec は CPU
 revision、ファイルのサイズと SHA256、量子化の条件、toolchain、出力のサイズと SHA256）の正典は
 `scripts/modernbert-ja-70m.manifest.json` で、本書は revision と SHA256 を写さない。依存の版は同スクリプトと
 `scripts/modernbert_model.py.lock` が固定する。重みと変換したモデルは repo にも MSI にも置かない。
-帰属は `THIRD_PARTY_LICENSES` が持つ。
+上流の MIT 表記、固定 revision、tokenizer と語彙の由来は `THIRD_PARTY_LICENSES` に記録する。
+
+M57 では利用者がこのスクリプトを明示的に実行する。Host、TIP、設定アプリはこのモデルの取得・変換を行わず、
+スクリプトも起動しない。入力文字列、変換候補、学習履歴、周辺文脈を取得処理に渡さない。
 
 **手順**（Windows x64、uv。リポジトリのルートで実行する）
 
@@ -403,9 +417,8 @@ uv run --no-config --locked --script scripts/modernbert_model.py convert --input
 uv run --no-config --locked --script scripts/modernbert_model.py verify --input-dir build/modernbert/input --model-dir build/modernbert/model
 ```
 
-`fetch` と `convert` の出力先は、新しいか空のディレクトリにする。§6 の配置先へ運ぶのは `model-int8.onnx`、
-`model-fp16.onnx`、`tokenizer.model` の 3 つで、`model-fp32.onnx` は運ばない。`convert` の出力先を配置先の
-ディレクトリに直接向けない。
+`fetch` と `convert` の出力先は、新しいか空のディレクトリにする。`convert` の出力先を配置先の
+ディレクトリに直接向けない。`verify` に合格したら §6 の 3 ファイルだけを配置する。`model-fp32.onnx` は検証に使う。
 
 | サブコマンド | 内容 | 終了コード |
 |---|---|---|
@@ -498,8 +511,10 @@ M56 で予約した `reranker.modernbert*` を本 M57 で使う。本節は `rer
   - `always`: 曖昧性ゲート（§4.0 順 7）のみスキップ。secure / circuit breaker /
     RSS / 実行 EP / timeout の安全ゲートは適用され、上限超過時はロードしない
   - `off`: 無効
-- `modernbertModelPath`: モデルのファイルではなく、§6 の配置と同じファイルを持つディレクトリを指す。
-  読むファイルは、ロードする量子化（§6.1）の `.onnx` と `tokenizer.model` である。
+- `modernbertModelPath`: モデルディレクトリを指定する文字列。空文字列（既定）では §6 の既定配置先を使う。
+  非空の場合はローカルのディレクトリを絶対パスで指定する。指定先だけを使い、既定配置先を探し直さない。
+  `docs/learning-data-management-spec.md` §5「パス」のうち、ディレクトリの場所の判定（パスの形式とリンクをたどった行き先）だけを適用する。
+  この条件に合わない場合はロードせず、`not_loaded` とする（§4.0 順 4）。
 - `modernbertQuantization`: **初期ロード対象**（`fp16` 既定）。RSS 上限超過時は
   §6.1 の降格ラダー（fp16→int8→ロードせず）で実効値が変わりうる。CPU EP では値によらず
   INT8 をロードする（§6.3）。

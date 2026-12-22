@@ -140,8 +140,10 @@ struct InteractionHost::Impl {
     if (const auto loaded = settings_store.Load();
         loaded.status != host::SettingsLoadStatus::Loaded)
       throw std::runtime_error("the run's settings were not loaded: " + loaded.error.value_or(""));
-    if (!learning_store.Load() || !english_store.Load() || !user_dictionary.Load() ||
-        !auto_word_store.Load())
+    // These two return false for a missing file, which is what a new directory has.
+    (void)learning_store.Load();
+    (void)english_store.Load();
+    if (!user_dictionary.Load() || !auto_word_store.Load())
       throw std::runtime_error("cannot start from empty learning stores");
     const auto now = static_cast<uint64_t>(
         std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()));
@@ -393,6 +395,7 @@ class TipSession final : public ConversionSession {
     first_step_ = false;
     switch (key) {
       case InteractionKey::Space:
+        AwaitTypedReading();
         return SendKey(VK_SPACE, false, false);
       case InteractionKey::Down:
         return SendKey(VK_DOWN, false, false);
@@ -480,6 +483,20 @@ class TipSession final : public ConversionSession {
   size_t keys_without_write() const { return keys_without_write_; }
 
  private:
+  // Each key asks the Host for its reading. The TIP can take an answer that
+  // arrives while it handles Space for the window's, and the shorter per-key
+  // list would open, so Space waits until the TIP holds the last answer.
+  void AwaitTypedReading() {
+    const std::string reading = Reading();
+    if (!document_->text.ends_with(ToWide(reading)))
+      throw InteractionFailure("preedit_not_written", "\"" + reading + "\" is not in the text");
+    WaitFor("typed_answer_timeout", [&] {
+      const auto cached = service_.cached_candidates_for_test();
+      return std::any_of(cached.begin(), cached.end(),
+                         [&](const auto& candidate) { return candidate.reading == reading; });
+    });
+  }
+
   static WPARAM VirtualKey(char key) {
     if (key >= 'a' && key <= 'z') return static_cast<WPARAM>(key - 'a' + 'A');
     if (key >= '0' && key <= '9') return static_cast<WPARAM>(key);

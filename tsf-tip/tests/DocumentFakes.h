@@ -555,6 +555,10 @@ class DocumentRange final : public FakeRange {
     document->last_write_text.assign(text, static_cast<size_t>(length));
     document->text.replace(static_cast<size_t>(start), static_cast<size_t>(end - start), text,
                            static_cast<size_t>(length));
+    // The caret cannot stay past the end of a text that got shorter.
+    const LONG text_end = static_cast<LONG>(document->text.size());
+    document->start = std::min(document->start, text_end);
+    document->end = std::min(document->end, text_end);
     if (document->write_time) document->write_time = std::chrono::steady_clock::now();
     DocumentRange* composition = document->composition_range;
     if (document->composition_follows_writes && composition && composition != this && start < end &&

@@ -83,6 +83,11 @@ bench/data/
 ├── typo_eval.jsonl                        # 打ち間違え補正（typo / typo_clean）
 ├── conversion_quality_smoke.jsonl         # CTest 専用の小さな入力（§11.2 の件数に含めない）
 ├── model_comparison_supplement_eval.jsonl # モデル比較で kana_kanji_eval に足す入力（品質ゲート・baseline 外）
+├── conversion_coverage_eval.jsonl         # §16 の主群・副群・対例を見る通常変換（品質ゲート・baseline 外）
+├── conversion_coverage_holdout.jsonl      # 同じ形式の保留例（§16.3）
+├── typo_contrast_eval.jsonl               # §16 の打ち間違い系の対例（品質ゲート・baseline 外）
+├── typo_contrast_holdout.jsonl            # 同じ形式の保留例（§16.3）
+├── interaction_eval.jsonl                 # 操作試験の文（§16.5）
 ├── mixed_english_eval.jsonl               # M63 の日英混在の分割器（§4.4）
 └── mixed_english_holdout.jsonl            # M63 の保留セット（ゲート外）
 ```

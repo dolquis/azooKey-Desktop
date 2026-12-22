@@ -39,6 +39,13 @@
 ./build/windows-debug/bench/azookey_mixed_english_eval.exe --data bench/data/mixed_english_eval.jsonl --dictionary data/english-words.tsv
 ```
 
+`conversion_coverage_eval.jsonl`（通常変換）と `typo_contrast_eval.jsonl`（打ち間違い系）は、
+[評価仕様 §16.3](../../docs/conversion-quality-benchmark-spec.md#163-入力群と対例) の主群・副群・対例を
+見るためのケースです。名前の `_eval` を `_holdout` に替えた 2 ファイルは保留例で、値を選ぶのには使いません。
+`interaction_eval.jsonl` は[同 §16.5](../../docs/conversion-quality-benchmark-spec.md#165-軸-2-確定までの修正操作) の
+操作試験の文で、`azookey_bench --eval` の入力ではありません。5 ファイルはどれも本リポジトリで書き起こした
+`authored` のケースで、品質ゲートと baseline の入力には含めません。
+
 ## 評価の実行
 
 リポジトリのルートから、ビルド済みの `azookey_bench` を使います。

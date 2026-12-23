@@ -497,15 +497,17 @@ class ConnectionTests(unittest.TestCase):
             word("ほん", 300, self.NOUN), word("ほんと", 300, self.NOUN), word("も", 300, particle),
             word("なか", 310, self.NOUN), word("な", 310, particle),
             word("み", 400, suffix), word("みた", 400, suffix), word("た", 400, particle),
+            # Different left and right ids: the noun is picked by its right id, the suffix by its left.
+            ("ねこ", "ねこ", 500, 600, 5000, self.NOUN, "ねこ"),
+            ("き", "き", 700, 800, 5000, suffix, "き"),
         ]
         image = self.build_lattice(rows)
         self.assertEqual(image, self.build_lattice(rows))
         dictbuild.verify(image)
         cmat = sections_of(image)[b"CMAT"]
-        ids = sorted({0, *(row[2] for row in rows)})
-        nouns, suffixes = {100, 110, 300}, {200, 400}
-        for right in ids:
-            for left in ids:
+        nouns, suffixes = {100, 110, 300, 600}, {200, 400, 700}
+        for right in sorted({0, *(row[3] for row in rows)}):
+            for left in sorted({0, *(row[2] for row in rows)}):
                 expected = (right * 7 + left * 3) % 200 - 100  # The cost build_lattice writes to matrix.def.
                 if right in nouns and left in suffixes:
                     expected += dictbuild.NOUN_SUFFIX_CONNECTION_COST

@@ -531,7 +531,8 @@ added = min(2100, round(700 * ln((top + 10) / (count + 10))))
 **出現回数の表**。`dictbuild/sources/ndl_magazine_frequency.tsv` は、国立国会図書館の NDL Ngram Data（雑誌資料の
 1〜5gram）から、対象の表層と同じ文字列のキーの 1970 年以降の出現回数を表層ごとに持つ。表層は、配布元が n-gram を
 作るときの前処理（踊り字の展開、NFKC と case folding、`ngram_analyzer.json` の文字の置き換え）を通してから引く。
-データに無い表層の回数は 0 とする。表を作るのは `dictbuild/extract_ndl_frequency.py` で、上流の 2 ファイル
+データに無い表層の回数は 0 とする。前処理で同じ文字列になる表記（旧字体と新字体など）は、
+配布元がまとめて数えているので、同じ回数を持つ。表を作るのは `dictbuild/extract_ndl_frequency.py` で、上流の 2 ファイル
 （約 41 GB の n-gram と `ngram_analyzer.json`）はリポジトリに置かず、URL と SHA256 を
 `dictbuild/sources/ndl_magazine_frequency.metadata.json` に固定する。ライセンスは `docs/licensing-policy.md` と
 `THIRD_PARTY_LICENSES` に従う。

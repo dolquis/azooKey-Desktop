@@ -484,6 +484,10 @@ SPDX 識別子だけでは `ThirdPartyNotices.txt` を作れない。共通ラ�
 置き、`META` は `notice_ids` でそれを参照する。カタログ本文はリポジトリで版管理され、
 アーティファクトのビルドとは独立に差分がレビューできる。
 
+語の行を持ち込まず、`CONN` の語コストの補正にだけ使う資料（`docs/lattice-conversion-spec.md` §8.6 の出現回数）は、
+`META` の上流の一覧に載せない。入力の名前と SHA-256 を `META.inputs` に残し、出典と利用条件は `build_bundled.py` が
+`ThirdPartyNotices.txt` の層の説明に書く。
+
 生成の失敗条件を次のとおり定める。`ThirdPartyNotices.txt` の生成は、`META` に
 `source_id` / `spdx` / `upstream_url` / `upstream_revision` / `copyright` のいずれかを欠く
 上流がある場合、`notice_ids` が参照する ID が catalog に存在しない場合、いずれもエラーで
@@ -613,7 +617,8 @@ SHA256 は同スクリプトに固定し、ハッシュが一致しない取得�
 取得済みアーカイブの置き場で、`--offline` はキャッシュだけを使う。生成した `.azdic` も
 上流アーカイブもリポジトリには置かない。上流の版を上げるときは版と SHA256 を同時に更新し、
 `dictbuild/sources/sudachi_lexicon.metadata.json` の `upstream_revision`、`THIRD_PARTY_LICENSES` の
-SudachiDict 節、`dictbuild/notices/sudachidict-legal.txt`（上流 `LEGAL` の逐語）を合わせる。
+SudachiDict 節、`dictbuild/notices/sudachidict-legal.txt`（上流 `LEGAL` の逐語）を合わせる。名詞の出現回数の表
+`dictbuild/sources/ndl_magazine_frequency.tsv` も作り直す（`docs/lattice-conversion-spec.md` §8.6）。
 
 **抽出規則**（`dictbuild/extract_sudachi.py`）。raw lexicon の 1 行を次のとおり中間 TSV へ写す。
 
@@ -716,7 +721,7 @@ revision は `authored-v1`、ライセンスは Apache-2.0、category は `techn
 `software` も付与）とし、由来は隣接する metadata JSON に記録する。外部辞書は転記しない。
 帰属は層の固定順で `ThirdPartyNotices.txt` へ集約する。
 生成完了時に `bundle-provenance.json` を書き、生成器とその依存コード、両層のmetadata、
-技術用語seed、参照するnoticeのリポジトリ相対パスとSHA-256を固定順で集約する。
+技術用語seed、名詞の出現回数の表、参照するnoticeのリポジトリ相対パスとSHA-256を固定順で集約する。
 記録は入力全体のfingerprint、Sudachi revisionとアーカイブ（`matrix.def.zip` を含む）のSHA-256 pin、辞書2層と
 lattice_coreと帰属表示のSHA-256を結ぶ。生成の前後で入力が異なる場合は成功の記録を残さない。
 絶対パス、生成時刻、commitはこの記録に含めず、同一入力での決定性を保つ。

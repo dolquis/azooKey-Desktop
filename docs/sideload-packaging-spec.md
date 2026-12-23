@@ -469,7 +469,7 @@ ONNX Runtime に付属する第三者表記の全文を、MSI のビルドが区
 探索する。同梱する層、配布判定、取得元とサイズ予算の正典は
 `docs/auto-word-registration-spec.md` §14.9 / §14.10 と `docs/azdic-physical-layer-spec.md` §15.9 / §15.12 であり、本節は
 配置先だけを持つ。辞書は release workflow が `dictbuild/build_bundled.py` で SHA256 固定の
-上流とリポジトリ内の自作seedから生成し、`BundledDictionaryDir` property で MSI へ渡す。
+上流とリポジトリ内の自作seed・出現回数の表から生成し、`BundledDictionaryDir` property で MSI へ渡す。
 2回生成の再現性検査は `azdic-physical-layer-spec.md` §15.12 を正典とする。`dictbuild/check_bundle.py` は
 MSI をビルドする前に、standalone の `neologd_lexicon` pack の混入、層 ID とファイル名の不一致、
 `ThirdPartyNotices.txt` の帰属欠落、`Package.wxs` の同梱一覧と生成物の差、lattice_core の欠落を検出して失敗させる

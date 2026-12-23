@@ -165,7 +165,11 @@ enum class InputStateKind {
 > `Selecting` へ遷移する。打鍵ごとの `live = true` の応答はモデル候補 1 件で、typo 補正の提案
 > （M35 suggest）、英単語候補（M60）、記号・絵文字の rewriter を含まないため、候補窓には使わない。
 > 応答が届く前に届いた別の候補通知（予測、ライブ変換、Host 状態の更新など）は待ちを終わらせない。
+> Space の処理中に届いた打鍵中の応答でも窓を開かない（下の deadline 切れの並びには使う）。
 > これは TIP の前処理を通る Space の経路（英単語候補、記号・絵文字の rewriter）でも同じである。
+> 前処理を通る理由が数字リライターだけのときは、打鍵中の応答の候補列が既にあればそれで窓を開き
+> （`docs/candidate-rewriter-spec.md` §20.2）、無いとき、または Space が
+> 残りのローマ字をかなにして読みを変えたときは、候補窓用の要求を送って待つ。
 > 応答が TIP の deadline（`host-availability-spec.md` §8.5.2 の候補窓用 750ms）に間に合わなかったときは、
 > 打鍵中の応答を先頭に、TIP ローカル候補をその後ろに並べて窓を開く。打鍵中の応答は、ライブ変換 OFF
 > なら `live = true` の `QueryCandidates` の候補、ON なら `QueryLiveConversion` の表層（句読点を

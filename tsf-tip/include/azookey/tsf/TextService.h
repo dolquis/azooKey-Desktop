@@ -1065,6 +1065,14 @@ class TextService final : public ITfTextInputProcessorEx,
     ipc_state_published_hook_for_test_ = hook;
     ipc_state_published_hook_context_for_test_ = context;
   }
+  // Runs on the UI thread, outside every lock, just before a candidate query
+  // makes the answers of the earlier ones stale: the last moment one of them
+  // can still reach the cache (DEV-2628).
+  using BeforeCandidateQueryHook = void (*)(void* context);
+  void set_before_candidate_query_hook_for_test(BeforeCandidateQueryHook hook, void* context) {
+    before_candidate_query_hook_for_test_ = hook;
+    before_candidate_query_hook_context_for_test_ = context;
+  }
   std::optional<CandidateHealthState> health_display_state_for_test() {
     std::lock_guard<std::mutex> lock(health_state_mtx_);
     return health_display_state_;
@@ -1604,6 +1612,8 @@ class TextService final : public ITfTextInputProcessorEx,
   std::string ipc_pipe_name_for_test_;
   IpcStatePublishedHook ipc_state_published_hook_for_test_{nullptr};
   void* ipc_state_published_hook_context_for_test_{nullptr};
+  BeforeCandidateQueryHook before_candidate_query_hook_for_test_{nullptr};  // UI thread only.
+  void* before_candidate_query_hook_context_for_test_{nullptr};             // UI thread only.
 #endif
   std::string ipc_pending_reading_;
   std::string ipc_pending_left_context_;
@@ -1795,7 +1805,10 @@ class TextService final : public ITfTextInputProcessorEx,
   bool candidates_trace_pending_{false};                            // candidates_mtx_
   std::vector<ipc::BatchConversionSegment> cached_batch_segments_;
   std::wstring cached_batch_notice_;           // candidates_mtx_.
-  bool candidate_window_show_pending_{false};  // protected by candidates_mtx_
+  // candidates_mtx_; the window opens when the pending query is answered. A
+  // window query sets it in the scope that moves ipc_pending_id_, so the answer
+  // to an earlier query cannot open the window (DEV-2628).
+  bool candidate_window_show_pending_{false};
   struct LiveConversionResult {
     uint64_t request_id;
     std::string reading;
@@ -1931,11 +1944,20 @@ class TextService final : public ITfTextInputProcessorEx,
   void RequeueUnackedSendItems(std::vector<IpcSendItem>& items, size_t from_index);
   void TrimIpcSendQueueLocked();
   void CancelInflightWindowQueryLocked();
+  void RunBeforeCandidateQueryHook() {
+#ifdef AZOOKEY_TSF_TESTING
+    if (before_candidate_query_hook_for_test_)
+      before_candidate_query_hook_for_test_(before_candidate_query_hook_context_for_test_);
+#endif
+  }
   std::string NextCommitObservationId();
   std::string CurrentActionTraceId() const;
   // Both return the left context the query carries (empty when secure). A
   // nonempty `remaining_reading` makes it the first segment's window query
   // (segment-editing-spec §5.1), which carries none of the typed romaji.
+  // PostQueryCandidates empties the candidate cache together with moving the
+  // request id, and a window query (`live` = false) starts the wait for its
+  // answer there (DEV-2628). The first segment waits on its query token instead.
   std::string PostQueryCandidates(ITfContext* context, const std::string& reading, bool live = true,
                                   const std::string& emoji_trigger = {},
                                   const std::string& remaining_reading = {});

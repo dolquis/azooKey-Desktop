@@ -12,6 +12,7 @@
 #include <condition_variable>
 #include <cstdlib>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -159,6 +160,8 @@ bool CachedWholeReading(azookey::tsf::TextService& service) {
   return cached.size() == 1u && cached.front().reading == "にほんご";
 }
 
+enum class WindowAnswer { List, Empty, Malformed, None };
+
 // live = true answers one candidate, as the Host's live beam does; live = false
 // answers the full list once HoldWindow is released. Predictions always answer,
 // so their candidates-ready notification can reach the UI thread first.
@@ -171,7 +174,10 @@ struct FakeHost {
           HandshakeResponse payload;
           payload.host_version = "test-host";
           payload.accepted = true;
-          payload.capabilities = {"query_live_conversion", "query_predictions"};
+          payload.capabilities = {"query_live_conversion", "query_predictions",
+                                  "english_candidates"};
+          payload.number_rewriter = number_rewriter;
+          payload.symbol_rewriter = symbol_rewriter;
           response.payload_json = BuildHandshakeResponse(payload);
           return response;
         }
@@ -180,6 +186,13 @@ struct FakeHost {
           QueryCandidatesResponse result;
           if (payload && payload->live) {
             ++live_queries;
+            {
+              std::unique_lock lock(hold_mutex_);
+              if (payload->reading == held_live_reading_) {
+                ++held_live_queries;
+                hold_cv_.wait(lock, [&] { return payload->reading != held_live_reading_; });
+              }
+            }
             // Each per-key answer carries the reading it was asked for.
             result.candidates = {Field("日本語", payload->reading)};
           } else {
@@ -188,7 +201,14 @@ struct FakeHost {
               std::unique_lock lock(hold_mutex_);
               hold_cv_.wait(lock, [this] { return !hold_window_; });
             }
-            result.candidates = {Field("日本語"), Field("二本後"), Field("ニホンゴ")};
+            const auto answer = window_answer.load();
+            if (answer == WindowAnswer::None) return std::nullopt;
+            if (answer == WindowAnswer::Malformed) {
+              response.payload_json = "[]";  // Not an object: the parse fails.
+              return response;
+            }
+            if (answer == WindowAnswer::List)
+              result.candidates = {Field("日本語"), Field("二本後"), Field("ニホンゴ")};
           }
           response.payload_json = BuildQueryCandidatesResponse(result);
           return response;
@@ -208,6 +228,9 @@ struct FakeHost {
           response.payload_json = BuildQueryPredictionsResponse(result);
           return response;
         }
+        case MessageType::Cancel:
+          ++cancels;
+          return std::nullopt;
         default:
           return std::nullopt;
       }
@@ -219,6 +242,12 @@ struct FakeHost {
   std::atomic<int> live_conversions{0};
   std::atomic<int> window_queries{0};
   std::atomic<int> prediction_queries{0};
+  std::atomic<int> held_live_queries{0};
+  std::atomic<int> cancels{0};
+  std::atomic<WindowAnswer> window_answer{WindowAnswer::List};
+  // Set before Start: what the handshake turns on in the TIP.
+  bool number_rewriter{false};
+  bool symbol_rewriter{false};
 
   // Holds every window answer until ReleaseWindow, so a test can run UI work
   // while the answer is known to be outstanding.
@@ -233,11 +262,21 @@ struct FakeHost {
     }
     hold_cv_.notify_all();
   }
+  // Holds the per-key answers for `reading` until ReleaseLive.
+  void HoldLive(std::string reading) {
+    std::lock_guard lock(hold_mutex_);
+    held_live_reading_ = std::move(reading);
+  }
+  void ReleaseLive() {
+    HoldLive({});
+    hold_cv_.notify_all();
+  }
 
  private:
   std::mutex hold_mutex_;
   std::condition_variable hold_cv_;
   bool hold_window_{false};
+  std::string held_live_reading_;
 };
 
 std::string PipeName(const char* tag) {
@@ -271,6 +310,13 @@ class SpaceWindowHarness {
     service.Deactivate();
   }
 
+  // The handshake has told the TIP which rewriters are on.
+  bool WaitForHost() {
+    return WaitUntil([&] {
+      return service.ipc_connection_state_for_test() == azookey::tsf::IpcConnectionState::Ready;
+    });
+  }
+
   BOOL Press(WPARAM key) {
     keyboard_state.Reapply();
     BOOL eaten = FALSE;
@@ -294,23 +340,25 @@ class SpaceWindowHarness {
   // Runs every candidates-ready notification on the UI thread, as the message
   // loop would, until the window shows `count` candidates.
   std::vector<std::string> WaitForWindow(size_t count) {
-    std::vector<std::string> surfaces;
     WaitUntil([&] {
       service.process_candidates_ready_for_test();
       return service.shown_candidates_for_test().size() == count;
     });
-    for (const auto& field : service.shown_candidates_for_test()) surfaces.push_back(field.surface);
-    return surfaces;
+    return Shown();
   }
 
   // Waits for any window, for the late-answer tests whose fallback length
   // depends on the local katakana forms.
   std::vector<std::string> WaitForAnyWindow() {
-    std::vector<std::string> surfaces;
     WaitUntil([&] {
       service.process_candidates_ready_for_test();
       return !service.shown_candidates_for_test().empty();
     });
+    return Shown();
+  }
+
+  std::vector<std::string> Shown() const {
+    std::vector<std::string> surfaces;
     for (const auto& field : service.shown_candidates_for_test()) surfaces.push_back(field.surface);
     return surfaces;
   }
@@ -542,6 +590,261 @@ TEST(TsfTipSpaceCandidateWindowTest, ReconnectDropsThePerKeyCandidates) {
     host.ReleaseWindow();
   }
   host.ReleaseWindow();
+  host.server.Stop();
+}
+
+// DEV-2628: which code path Space takes to its window query.
+enum class SpacePath { Core, SymbolRewriter, EnglishCandidates };
+
+// Delivers the per-key answer of the last key at the last moment it still
+// counts: Space is being handled and its own query is not sent yet.
+class LiveAnswerDuringSpace {
+ public:
+  LiveAnswerDuringSpace(FakeHost& host, SpaceWindowHarness& harness, std::string reading)
+      : host_(host), harness_(harness), reading_(std::move(reading)) {}
+  ~LiveAnswerDuringSpace() {
+    harness_.service.set_before_candidate_query_hook_for_test(nullptr, nullptr);
+  }
+
+  // Call once the Host holds the answer. `or_cancelled`: Space may cancel the
+  // query before this point, and the answer then never reaches the cache.
+  void Arm(bool or_cancelled = false) {
+    or_cancelled_ = or_cancelled;
+    cancels_before_ = host_.cancels.load();
+    harness_.service.set_before_candidate_query_hook_for_test(&Deliver, this);
+  }
+  bool delivered() const { return delivered_; }
+
+ private:
+  static void Deliver(void* context) {
+    auto& self = *static_cast<LiveAnswerDuringSpace*>(context);
+    self.harness_.service.set_before_candidate_query_hook_for_test(nullptr, nullptr);
+    self.host_.ReleaseLive();
+    self.delivered_ = WaitUntil([&] {
+      const auto cached = self.harness_.service.cached_candidates_for_test();
+      return (!cached.empty() && cached.front().reading == self.reading_) ||
+             (self.or_cancelled_ && self.host_.cancels.load() > self.cancels_before_);
+    });
+  }
+
+  FakeHost& host_;
+  SpaceWindowHarness& harness_;
+  const std::string reading_;
+  bool or_cancelled_{false};
+  int cancels_before_{0};
+  bool delivered_{false};
+};
+
+class SpaceDuringTheLiveAnswerTest : public testing::TestWithParam<SpacePath> {
+ protected:
+  void SetUp() override {
+    host.symbol_rewriter = GetParam() == SpacePath::SymbolRewriter;
+    pipe_name = PipeName("raced");
+    ASSERT_TRUE(host.Start(pipe_name));
+    host.HoldWindow();
+    host.HoldLive("にほんご");
+    h = std::make_unique<SpaceWindowHarness>(pipe_name, HarnessOptions{});
+    ASSERT_TRUE(h->WaitForHost());
+    if (GetParam() == SpacePath::EnglishCandidates)
+      h->service.set_english_candidates_for_test(true);
+    h->TypeNihongo();
+    ASSERT_TRUE(WaitUntil([&] { return host.held_live_queries.load() == 1; }));
+
+    LiveAnswerDuringSpace race(host, *h, "にほんご");
+    race.Arm();
+    ASSERT_TRUE(h->Press(VK_SPACE));
+    ASSERT_TRUE(race.delivered());
+    ASSERT_EQ(h->service.core_input_active_for_test(), GetParam() == SpacePath::Core);
+    // The notification of the per-key answer is handled before the window's.
+    h->service.process_candidates_ready_for_test();
+    ASSERT_EQ(h->Shown(), std::vector<std::string>{});
+    ASSERT_TRUE(Waiting());
+    ASSERT_TRUE(WaitUntil([&] { return host.window_queries.load() == 1; }));
+  }
+  void TearDown() override {
+    host.ReleaseLive();
+    host.ReleaseWindow();
+    h.reset();
+    host.server.Stop();
+  }
+
+  bool Waiting() {
+    return h->service.candidate_window_show_pending_for_test() &&
+           (GetParam() != SpacePath::Core ||
+            h->service.input_state_for_test().awaiting_candidates());
+  }
+  // Neither side of the wait is left, and no window opened.
+  bool WaitEnds() {
+    return WaitUntil([&] {
+             h->service.process_candidates_ready_for_test();
+             return !h->service.candidate_window_show_pending_for_test() &&
+                    !h->service.input_state_for_test().awaiting_candidates();
+           }) &&
+           h->service.shown_candidates_for_test().empty();
+  }
+
+  std::string pipe_name;
+  FakeHost host;
+  std::unique_ptr<SpaceWindowHarness> h;
+};
+
+INSTANTIATE_TEST_SUITE_P(Paths, SpaceDuringTheLiveAnswerTest,
+                         testing::Values(SpacePath::Core, SpacePath::SymbolRewriter,
+                                         SpacePath::EnglishCandidates),
+                         [](const testing::TestParamInfo<SpacePath>& info) {
+                           switch (info.param) {
+                             case SpacePath::Core:
+                               return "Core";
+                             case SpacePath::SymbolRewriter:
+                               return "SymbolRewriter";
+                             default:
+                               return "EnglishCandidates";
+                           }
+                         });
+
+// DEV-2628: a per-key answer that arrives while Space is being handled opens no
+// window; the answer to the query that Space sent does.
+TEST_P(SpaceDuringTheLiveAnswerTest, OpensFromTheWindowQuery) {
+  host.ReleaseWindow();
+  EXPECT_EQ(h->WaitForWindow(kWindow.size()), kWindow);
+  EXPECT_EQ(host.window_queries.load(), 1);
+}
+
+// The wait ends without an answer too: past the deadline with the late window,
+// on an empty or a malformed answer so that the next Space asks again, and at
+// once on Esc.
+TEST_P(SpaceDuringTheLiveAnswerTest, DeadlineOpensTheLateWindow) {
+  h->ExpireWindowQuery(host);
+  const auto window = h->WaitForAnyWindow();
+  ASSERT_FALSE(window.empty());
+  EXPECT_EQ(window.front(), "日本語");
+  EXPECT_TRUE(Contains(window, "にほんご"));
+  EXPECT_FALSE(h->service.candidate_window_show_pending_for_test());
+}
+
+TEST_P(SpaceDuringTheLiveAnswerTest, EmptyAnswerEndsTheWait) {
+  host.window_answer.store(WindowAnswer::Empty);
+  host.ReleaseWindow();
+  ASSERT_TRUE(WaitEnds());
+  host.window_answer.store(WindowAnswer::List);
+  EXPECT_TRUE(h->Press(VK_SPACE));
+  EXPECT_EQ(h->WaitForWindow(kWindow.size()), kWindow);
+  EXPECT_EQ(host.window_queries.load(), 2);
+}
+
+TEST_P(SpaceDuringTheLiveAnswerTest, MalformedAnswerEndsTheWait) {
+  host.window_answer.store(WindowAnswer::Malformed);
+  host.ReleaseWindow();
+  ASSERT_TRUE(WaitEnds());
+  host.window_answer.store(WindowAnswer::List);
+  EXPECT_TRUE(h->Press(VK_SPACE));
+  EXPECT_EQ(h->WaitForWindow(kWindow.size()), kWindow);
+  EXPECT_EQ(host.window_queries.load(), 2);
+}
+
+// A Host that goes away leaves its query for the next one; the next Space opens
+// the local candidates instead of waiting (legacy-parity-spec §1.2).
+TEST_P(SpaceDuringTheLiveAnswerTest, SpaceAfterADisconnectOpensTheLocalWindow) {
+  host.window_answer.store(WindowAnswer::None);
+  host.ReleaseWindow();
+  host.server.Stop();
+  ASSERT_TRUE(WaitUntil([&] { return h->service.ipc_host_unavailable_for_test(); }));
+  EXPECT_TRUE(h->Press(VK_SPACE));
+  EXPECT_TRUE(Contains(h->WaitForAnyWindow(), "にほんご"));
+  EXPECT_FALSE(h->service.candidate_window_show_pending_for_test());
+  EXPECT_FALSE(h->service.input_state_for_test().awaiting_candidates());
+}
+
+TEST_P(SpaceDuringTheLiveAnswerTest, EscEndsTheWait) {
+  EXPECT_TRUE(h->Press(VK_ESCAPE));
+  EXPECT_TRUE(h->service.preedit_kana_.empty());
+  EXPECT_TRUE(WaitEnds());
+  host.ReleaseWindow();
+}
+
+// DEV-2628: Space on a reading of punctuation alone sends no query and opens the
+// fixed candidates; the answer for the reading before a Backspace is not one.
+TEST(TsfTipSpaceCandidateWindowTest, PunctuationWindowIgnoresAnEarlierLiveAnswer) {
+  const auto pipe_name = PipeName("raced-punctuation");
+  FakeHost host;
+  ASSERT_TRUE(host.Start(pipe_name));
+  host.HoldLive("、あ");
+  {
+    SpaceWindowHarness h(pipe_name, {});
+    ASSERT_TRUE(h.WaitForHost());
+    ASSERT_TRUE(h.Press(VK_OEM_COMMA));
+    ASSERT_TRUE(h.Press('A'));
+    ASSERT_TRUE(WaitUntil([&] { return host.held_live_queries.load() == 1; }));
+    ASSERT_TRUE(h.Press(VK_BACK));
+    ASSERT_EQ(h.service.input_state_for_test().confirmed_kana(), "、");
+
+    LiveAnswerDuringSpace race(host, h, "、あ");
+    race.Arm(/*or_cancelled=*/true);
+    ASSERT_TRUE(h.Press(VK_SPACE));
+    ASSERT_TRUE(race.delivered());
+    const auto shown = h.service.shown_candidates_for_test();
+    ASSERT_FALSE(shown.empty());
+    EXPECT_EQ(shown.front().surface, "、");
+    EXPECT_FALSE(h.service.candidate_window_show_pending_for_test());
+    EXPECT_EQ(host.window_queries.load(), 0);
+    host.ReleaseLive();
+  }
+  host.server.Stop();
+}
+
+// DEV-2628: with only the number rewriter on, Space opens the candidates it
+// already has; without any it sends the window query and does not open from the
+// per-key answer that is still on its way.
+TEST(TsfTipSpaceCandidateWindowTest, NumberRewriterSpaceBeforeTheLiveAnswerAsksForTheWindow) {
+  const auto pipe_name = PipeName("raced-number");
+  FakeHost host;
+  host.number_rewriter = true;
+  ASSERT_TRUE(host.Start(pipe_name));
+  host.HoldLive("にほんご");
+  {
+    SpaceWindowHarness h(pipe_name, {});
+    ASSERT_TRUE(h.WaitForHost());
+    for (const WPARAM key : {'N', 'I', 'H', 'O', 'N', 'G', 'O'}) ASSERT_TRUE(h.Press(key));
+    ASSERT_EQ(h.service.preedit_kana_, "にほんご");
+    ASSERT_TRUE(WaitUntil([&] { return host.held_live_queries.load() == 1; }));
+    ASSERT_TRUE(h.Press(VK_SPACE));
+    ASSERT_FALSE(h.service.core_input_active_for_test());
+    ASSERT_TRUE(h.service.candidate_window_show_pending_for_test());
+    host.ReleaseLive();
+    EXPECT_EQ(h.WaitForAnyWindow(), kWindow);
+    EXPECT_EQ(host.window_queries.load(), 1);
+    EXPECT_FALSE(h.service.candidate_window_show_pending_for_test());
+  }
+  host.server.Stop();
+}
+
+// DEV-2628: Space that completes the romaji ("n" to "ん") on that path drops the
+// answer for the reading before it and asks for the window of the completed one.
+TEST(TsfTipSpaceCandidateWindowTest, FlushingSpaceIgnoresTheAnswerBeforeTheFlush) {
+  const auto pipe_name = PipeName("raced-flush");
+  FakeHost host;
+  host.number_rewriter = true;
+  ASSERT_TRUE(host.Start(pipe_name));
+  host.HoldLive("にほn");
+  {
+    SpaceWindowHarness h(pipe_name, {});
+    ASSERT_TRUE(h.WaitForHost());
+    // Only a custom table shows a pending "n" as typed, so that completing it
+    // changes the reading.
+    h.service.set_romaji_table_for_test(
+        azookey::core::CustomRomajiLoader::Parse("ni\tに\nho\tほ\nn\tん\n").table);
+    for (const WPARAM key : {'N', 'I', 'H', 'O', 'N'}) ASSERT_TRUE(h.Press(key));
+    ASSERT_TRUE(WaitUntil([&] { return host.held_live_queries.load() == 1; }));
+
+    LiveAnswerDuringSpace race(host, h, "にほn");
+    race.Arm();
+    ASSERT_TRUE(h.Press(VK_SPACE));
+    ASSERT_TRUE(race.delivered());
+    ASSERT_FALSE(h.service.core_input_active_for_test());
+    ASSERT_EQ(h.service.preedit_kana_, "にほん");
+    EXPECT_EQ(h.WaitForAnyWindow(), kWindow);
+    EXPECT_EQ(host.window_queries.load(), 1);
+  }
   host.server.Stop();
 }
 

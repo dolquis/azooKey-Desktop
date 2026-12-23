@@ -3402,10 +3402,6 @@ HRESULT TextService::HandleEmojiKey(ITfContext* context, WPARAM key, LPARAM key_
   ClearCandidateStateForLifecycle();
   if (emoji_mode_ != EmojiMode::Inactive && preedit_kana_.size() > 1 &&
       preedit_kana_.size() - 1 >= emoji_trigger_min_query_length_.load(std::memory_order_relaxed)) {
-    {
-      std::lock_guard<std::mutex> lock(candidates_mtx_);
-      candidate_window_show_pending_ = true;
-    }
     PostQueryCandidates(context, {}, false, preedit_kana_.substr(1));
   }
   return S_OK;
@@ -4959,9 +4955,18 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM l
             // Snapshot the candidate list so commit always reflects what was
             // displayed, even if a late QueryCandidates response arrives later.
             const bool host_unavailable = IpcHostUnavailable();
-            if (!host_unavailable && (english_conversion || ambiguous_conversion ||
-                                      symbol_rewriter_.load(std::memory_order_relaxed) ||
-                                      emoji_rewriter_.load(std::memory_order_relaxed))) {
+            // Without candidates for this reading from before Space, the window
+            // waits for its own query (DEV-2628). The per-key query of a flush
+            // may be answered by now; that answer is not one of them.
+            bool needs_window_query = !flushed.empty();
+            {
+              std::lock_guard<std::mutex> lk(candidates_mtx_);
+              needs_window_query = needs_window_query || candidates_.empty();
+            }
+            if (!host_unavailable &&
+                (needs_window_query || english_conversion || ambiguous_conversion ||
+                 symbol_rewriter_.load(std::memory_order_relaxed) ||
+                 emoji_rewriter_.load(std::memory_order_relaxed))) {
               {
                 std::scoped_lock lk(candidates_mtx_, ipc_mtx_);
                 if (candidate_window_show_pending_ && !ipc_pending_live_ &&
@@ -4970,13 +4975,13 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM l
                   return S_OK;
                 candidates_.clear();
                 shown_candidates_.clear();
-                candidate_window_show_pending_ = true;
+                candidate_window_show_pending_ = false;
               }
+              // Starts the wait with the query (DEV-2628).
               PostQueryCandidates(context, CurrentPreeditSurface(), false);
               return S_OK;
             }
             std::vector<TipCandidate> snapshot;
-            bool wait_for_candidates = false;
             {
               std::lock_guard<std::mutex> lk(candidates_mtx_);
               if (candidates_.empty() && host_unavailable) {
@@ -4989,25 +4994,18 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM l
                                                  /*symbol_rewriter_enabled=*/false,
                                                  DynamicCandidates(reading));
               }
-              if (candidates_.empty()) {
-                candidate_window_show_pending_ = true;
-                wait_for_candidates = true;
-              } else {
-                candidate_window_show_pending_ = false;
-                shown_candidates_ = candidates_;
-                snapshot = shown_candidates_;
-              }
+              candidate_window_show_pending_ = false;
+              shown_candidates_ = candidates_;
+              snapshot = shown_candidates_;
             }
-            if (!wait_for_candidates) {
-              const auto items = BuildCandidateViews(snapshot);
-              if (!items.empty()) {
-                selected_candidate_idx_ = 0;
-                const RECT anchor = CompositionAnchorRect();
-                const HRESULT begin_hr = candidate_ui_.BeginUI(thread_mgr_, anchor, items, 0);
-                if (FAILED(begin_hr)) return begin_hr;
-                const HRESULT update_hr = request_preedit_update_or_restore_on_oom(rollback_state);
-                if (FAILED(update_hr)) return update_hr;
-              }
+            const auto items = BuildCandidateViews(snapshot);
+            if (!items.empty()) {
+              selected_candidate_idx_ = 0;
+              const RECT anchor = CompositionAnchorRect();
+              const HRESULT begin_hr = candidate_ui_.BeginUI(thread_mgr_, anchor, items, 0);
+              if (FAILED(begin_hr)) return begin_hr;
+              const HRESULT update_hr = request_preedit_update_or_restore_on_oom(rollback_state);
+              if (FAILED(update_hr)) return update_hr;
             }
           }
         }
@@ -9905,7 +9903,8 @@ std::string TextService::PostQueryCandidates(ITfContext* context, const std::str
   // secure field. ServeConnection drops them for a Host without "raw_keys".
   auto raw_keys =
       typed_keys && emoji_trigger.empty() && !privacy.secure ? RawKeysFor(reading) : std::string{};
-  std::lock_guard<std::mutex> lock(ipc_mtx_);
+  RunBeforeCandidateQueryHook();
+  std::scoped_lock lock(candidates_mtx_, ipc_mtx_);
   ipc_pending_secure_ = privacy.secure;
   ipc_pending_learning_allowed_ = privacy.learning_allowed;
   ipc_pending_detailed_logging_allowed_ = privacy.detailed_logging_allowed;
@@ -9929,6 +9928,12 @@ std::string TextService::PostQueryCandidates(ITfContext* context, const std::str
   ipc_pending_is_live_conversion_ = false;
   ipc_pending_apply_live_preview_ = apply_live_preview;
   ipc_pending_auto_punctuation_ = false;
+  // DEV-2628: an answer to an earlier query is fresh until the id moves. One
+  // that arrived since the caller cleared the cache is dropped here, and a later
+  // one is stale, so a window that waits sees only the answer to this query.
+  candidates_.clear();
+  candidates_query_token_ = 0;
+  candidate_window_show_pending_ = !live && remaining_reading.empty();
   ++ipc_pending_id_;
   ipc_has_request_ = true;
   CancelInflightWindowQueryLocked();
@@ -10775,14 +10780,22 @@ HRESULT TextService::ApplyClientAction(ITfContext* context, const core::ClientAc
       live_display_auto_punctuation_ = false;
     }
     core_cached_metadata_.clear();
+    // Space on standalone punctuation sends no query, so nothing else makes the
+    // answers of the earlier ones stale before the fixed candidates are read
+    // (DEV-2628).
+    const bool fixed_window = query->for_window && query->remaining_reading.empty() &&
+                              IsStandalonePunctuation(query->reading);
+    if (fixed_window) CancelOutstandingQueries();
     {
       std::lock_guard<std::mutex> lock(candidates_mtx_);
       candidates_ = IsStandalonePunctuation(query->reading)
                         ? BuildTipCandidates(query->reading, {}, false, false)
                         : std::vector<TipCandidate>{};
       candidates_query_token_ = 0;
-      candidate_window_show_pending_ = input_state_.awaiting_candidates();
+      // PostQueryCandidates starts the wait with the window query.
+      candidate_window_show_pending_ = false;
     }
+    if (fixed_window) RunBeforeCandidateQueryHook();
     if (!query->remaining_reading.empty()) {
       // Segment-editing-spec §5.1: a resize asks for the first segment's list
       // with the remaining reading. Standalone punctuation needs no Host; its

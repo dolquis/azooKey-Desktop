@@ -112,7 +112,8 @@ struct TypoHypothesisWord {
 // in score order stays in score order. Returns the index of the frame's first word (the first
 // placed word that is not the lead), or nullopt when no such word was placed. Without a first
 // candidate the frame starts at the front (after the lead, if any). A non-null `order` (indices
-// of `words`, each at most once; others are skipped) takes the place of the frame's order:
+// of `words`, each at most once; others are skipped, except the lead, which is placed even when
+// `order` leaves it out) takes the place of the frame's order:
 // docs/neural-reranker-nll-spec.md section B13 passes TypoHypothesisNllOrder's.
 std::optional<size_t> PlaceTypoHypothesisWords(std::vector<core::Candidate>& candidates,
                                                std::vector<TypoHypothesisWord> words,

@@ -65,6 +65,9 @@ struct TypoHypothesisEvidence {
   // Section 12.11 (DEV-2406): the user took this hypothesis's reading for the typed reading
   // before (TypoReadingPairAccepted on their typo_events).
   bool reading_pair_accepted{false};
+  // Section 12.9 with the app bonus, when the request's app is the pattern's dominant_app. Only
+  // the product of typo_score reads it: every guard and penalty keeps to `confidence`.
+  std::optional<double> app_confidence;
 };
 
 // Section 12.11 (DEV-2406) the aggressive lead's pair history: the typed reading and the
@@ -85,7 +88,7 @@ double TypoReadingSimilarity(size_t edit_distance, size_t observed_codepoints,
 // strong_pat: a pattern past the warm-up whose confidence reaches minConfidenceForRanking.
 bool IsStrongTypoPattern(const TypoHypothesisEvidence& evidence, const TypoGuards& guards);
 // Section 12.10 typo_score, with context_score and app_factor_typo at 1.0. `top1_strength` is
-// s1_strength.
+// s1_strength. The word scores with its app_confidence, if any.
 double TypoScore(const TypoHypothesisEvidence& evidence, double top1_strength,
                  const TypoGuards& guards);
 // Section 12.11 under aggressive: every guard passes, the pair history included, so the
@@ -102,13 +105,14 @@ struct TypoHypothesisWord {
 // typo_score first and the given order on a tie, right after the first candidate of
 // `candidates`. A word of a strong pattern (IsStrongTypoPattern) shows as a normal candidate;
 // the others are labelled "もしかして: <reading>". Under aggressive the best word that may lead
-// goes first instead, unlabelled. `suggestions_only` labels every word and requires a first
+// goes first instead, unlabelled; it is chosen in the typo_score order without app_confidence,
+// whatever `order` says. `suggestions_only` labels every word and requires a first
 // candidate to place the frame after. A surface already in `candidates` is skipped. A placed word
 // takes the score of the candidate it follows (the lead, that of the one it displaces), so a list
 // in score order stays in score order. Returns the index of the frame's first word (the first
 // placed word that is not the lead), or nullopt when no such word was placed. Without a first
 // candidate the frame starts at the front (after the lead, if any). A non-null `order` (indices
-// of `words`, each at most once; others are skipped) takes the place of the typo_score order:
+// of `words`, each at most once; others are skipped) takes the place of the frame's order:
 // docs/neural-reranker-nll-spec.md section B13 passes TypoHypothesisNllOrder's.
 std::optional<size_t> PlaceTypoHypothesisWords(std::vector<core::Candidate>& candidates,
                                                std::vector<TypoHypothesisWord> words,
@@ -123,7 +127,7 @@ std::optional<size_t> PlaceTypoHypothesisWords(std::vector<core::Candidate>& can
 struct TypoHypothesisNllPlan {
   // Every word, best typo_score first (PlaceTypoHypothesisWords's own order).
   std::vector<size_t> order;
-  // The word that leads under aggressive in that order, chosen before any reordering.
+  // The word that leads under aggressive, the one PlaceTypoHypothesisWords chooses.
   std::optional<size_t> lead;
   // The words NLL could reorder, in `order`: not the lead, no surface already in `candidates` or
   // of an earlier word, and, when no word leads, no word that may lead (so a reordering cannot
@@ -228,6 +232,8 @@ class TypoPatternIndex {
                                           const TypoPatternPair& patterns) const;
   // `pattern_id` as correction::ReadingHypothesis::pattern_id holds it (the id in decimal).
   const learning::TypoPatternRecord* FindById(std::string_view pattern_id) const;
+  // The ids of the rows that count together in FindById(pattern_id); empty for an unknown id.
+  std::vector<int64_t> RowIds(std::string_view pattern_id) const;
   // No pattern is past the warm-up while this is below typo_min_count.
   uint32_t max_accept_count() const { return max_accept_count_; }
 
@@ -242,6 +248,7 @@ class TypoPatternIndex {
   struct Edit;
 
   static EntryPtr MakeEntry(std::vector<learning::TypoPatternRecord> rows);
+  const Entry* EntryById(std::string_view pattern_id) const;
   // Takes the maps of `edit`; `max_may_drop` when a count that was the highest may be gone.
   std::shared_ptr<const TypoPatternIndex> Next(Edit& edit, uint32_t max_accept_count,
                                                bool max_may_drop) const;
@@ -272,6 +279,23 @@ class TypoReadingPairHistory {
   PartitionedMap<std::string, TypoPatternHistory> by_readings_;
 };
 
+// Section 12.9 dominant_app: the accepts of a typo store by pattern row and app name
+// (TypoLearningStore::PatternAppAccepts()).
+class TypoPatternAppHistory {
+ public:
+  explicit TypoPatternAppHistory(const std::vector<learning::TypoPatternAppAccepts>& accepts);
+  // As TypoReadingPairHistory::With.
+  std::shared_ptr<const TypoPatternAppHistory> With(
+      const std::vector<learning::TypoPatternAppAccepts>& added,
+      const std::vector<learning::TypoPatternAppAccepts>& removed) const;
+  // The app with the most accepts of the rows `ids` together; nullopt when none or tied.
+  std::optional<std::string> DominantApp(const std::vector<int64_t>& ids) const;
+
+ private:
+  using Apps = std::map<std::string, uint32_t>;
+  PartitionedMap<int64_t, Apps> by_pattern_;
+};
+
 // What the queries read of a typo store, kept until the store changes (DEV-2429). An event and a
 // save go through this class, which carries what they changed over to the next version; anything
 // else that may change the store's patterns or events takes a Drop, after which the next query
@@ -283,6 +307,9 @@ class TypoLearningCache {
   std::shared_ptr<const TypoPatternIndex> Patterns(const learning::TypoLearningStore& store);
   std::shared_ptr<const TypoReadingPairHistory> ReadingPairs(
       const learning::TypoLearningStore& store);
+  // Read only while typoCorrection.recordAppName is on; DropApps lets it go when it is not.
+  std::shared_ptr<const TypoPatternAppHistory> Apps(const learning::TypoLearningStore& store);
+  void DropApps() { apps_.reset(); }
   // TypoLearningStore::RecordPatternEvent and Save, with their results.
   std::optional<int64_t> Record(learning::TypoLearningStore& store,
                                 const learning::TypoPatternEvent& event);
@@ -296,24 +323,30 @@ class TypoLearningCache {
   const learning::TypoLearningStore* store_{nullptr};
   std::shared_ptr<const TypoPatternIndex> patterns_;
   std::shared_ptr<const TypoReadingPairHistory> reading_pairs_;
+  std::shared_ptr<const TypoPatternAppHistory> apps_;
 };
 
 // The personalized patterns of one query: section 12.9 confidence at `now_epoch_sec` without the
 // app bonus. Every pattern that matches is returned, a young or rejected one with no cost
-// reduction, so its history still reaches sections 12.10 and 12.11.
+// reduction, so its history still reaches sections 12.10 and 12.11. `apps` and `app` (a name as
+// typo_events keeps it) add AppConfidence; without either it has none.
 class TypoPatternLookup final : public correction::PersonalizedPatternSource {
  public:
-  TypoPatternLookup(const TypoPatternIndex& index, uint64_t now_epoch_sec,
-                    const TypoGuards& guards);
+  TypoPatternLookup(const TypoPatternIndex& index, uint64_t now_epoch_sec, const TypoGuards& guards,
+                    const TypoPatternAppHistory* apps = nullptr, std::string app = {});
   std::optional<correction::PersonalizedPattern> Find(
       correction::TypoType type, correction::EditSpace space,
       const std::vector<correction::CorrectionEdit>& edits) const override;
   std::optional<TypoPatternHistory> History(std::string_view pattern_id) const;
+  // TypoHypothesisEvidence::app_confidence; nullopt when `app` is not the pattern's dominant_app.
+  std::optional<double> AppConfidence(std::string_view pattern_id) const;
 
  private:
   const TypoPatternIndex& index_;
   uint64_t now_epoch_sec_;
   TypoGuards guards_;
+  const TypoPatternAppHistory* apps_;
+  std::string app_;
 };
 
 }  // namespace azookey::host

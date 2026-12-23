@@ -1401,6 +1401,7 @@ std::optional<ipc::Envelope> Dispatcher::HandleQueryCandidates(const ipc::Envelo
     // neural-reranker-nll-spec section B13: NLL orders the hypothesis words of a request.
     plain.typo_hypothesis_nll = true;
     if (!parsed->secure) plain.raw_keys = parsed->raw_keys;
+    if (!parsed->secure && parsed->app) plain.app_name = parsed->app->process_name;
     const auto* conversion = first_segment          ? &first_segment_options
                              : IsInlineSplit(split) ? &as_typed
                                                     : &plain;

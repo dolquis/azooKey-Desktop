@@ -633,8 +633,8 @@ v1 の `auto_replace` モードは v2 の `aggressive` 相当として読み替�
 
 `rank` と `aggressive` は、仮説の語（§12.4.4）を、§12.10 の `typo_score` の順（`QueryCandidates` で Zenzai の NLL による
 並べ替えが有効なときはその順。`docs/neural-reranker-nll-spec.md` §B13）に第一候補の直後へ最大 `maxReadingHypotheses` 件置く。
-`aggressive` で §12.11 の全ガードを満たす語（`typo_score` の順で最初のもの。NLL による並べ替えの前に選ぶ）は、その前の
-第一候補に置く（§12.16 の変換し直しで、変換し直した語に置き換わるか、先頭化を取り消すことがある）。
+`aggressive` で §12.11 の全ガードを満たす語（app bonus を含めない `typo_score` の順で最初のもの。NLL による並べ替えの
+前に選ぶ）は、その前の第一候補に置く（§12.16 の変換し直しで、変換し直した語に置き換わるか、先頭化を取り消すことがある）。
 枠の先頭の語の読みを変換し直した候補を、同じ件数の中で枠の先頭に足す（§12.16）。`aggressive` で語が先頭に出る要求では、
 変換し直しを先頭に出る語の読みに使い、枠の先頭には足さない（§12.16）。
 このときも `corrected_reading`（§5-3）は返さず、候補の reading を仮説の読みとする。TIP の preedit は打った読みのまま残る。
@@ -983,10 +983,12 @@ skipped に数える。
 `typo_events` は §12.11 の `aggressive` の第一候補化の判定（読みの組の採用履歴）にも使う。上限や忘却、
 全削除で組の行が消えると、その組の仮説は第一候補にならない側に倒れる（通常の枠には置く）。backup の item は
 `typo_events` を持たないので、取り込んだパターンも、その後に組の採用が記録されるまでは第一候補にならない。
-Host は組ごとの採用・拒否の数を `typo_events` の全体から読み、パターンの索引とともにメモリに持つ。パターンの
-イベントの記録と保存では、変わった分（記録した行、保存の上限で消えた行）だけを両方に反映する。ストアの差し替え、
-削除、取り込みでは両方を捨て、変わった分を反映できないときは反映できない方を捨てる。捨てたものは次の照会で
-全体を読み直す。途中で止まった読み直しの結果は、その照会だけに使い、メモリに持たない。
+Host は組ごとの採用・拒否の数を `typo_events` の全体から読み、パターンの索引とともにメモリに持つ。
+`typoCorrection.recordAppName`（§12.14）が true の間は、パターンと app ごとの採用の数（§12.9 の `dominant_app`）も
+同じように持ち、false にすると次の照会で捨てる。パターンのイベントの記録と保存では、変わった分（記録した行、保存の
+上限で消えた行）だけをそれぞれに反映する。反映できないものがあればそれだけを捨て、反映の途中でメモリが足りなく
+なったときと、ストアの差し替え、削除、取り込みでは、すべてを捨てる。捨てたものは次の照会で全体を読み直す。途中で
+止まった読み直しの結果は、その照会だけに使い、メモリに持たない。
 
 保存で消えた行は、書き込みに失敗しても反映する。上限はメモリ上の DB に当ててから書くので、失敗した保存でも、
 上限を超えた行はメモリ上の DB から消えている。保存できていない観測はメモリに残り、次の保存で書く。
@@ -1006,7 +1008,7 @@ recency_bonus = B_rec * (2 * exp(-ln(2) * days_idle / recency_half_life) - 1)
                 // で exp 項が 0.5 になり recency_bonus = 0（中立）。ln(2) 係数を
                 // 省くと半減期にならない（M54 §5 と同じ正規化）。
 app_specific_bonus =
-    B_app   if app_aware_learning_enabled
+    B_app   if typoCorrection.recordAppName            // §12.14
             and current_app == dominant_app(pattern)   // accept 多数派 app
     else 0
 
@@ -1036,15 +1038,24 @@ confidence = clamp(raw_conf, min_confidence, max_confidence)
 - **拒否の重みを採用より強くする**。誤補正は IME 体験を大きく壊すため、学習は
   保守的に行う。
 - **warm-up は confidence ではなく独立した件数ゲートで担保する**。`recency_bonus`
-  （直近 +0.30）と `app_specific_bonus`（同 app +0.20）が加わると、採用 2 回でも
+  （直近 +0.30）に `app_specific_bonus`（同 app +0.20）まで足すと、採用 2 回でも
   logit = `2×0.25 + 0.30 + 0.20 = 1.0` → `sigmoid ≈ 0.73` となり、bonus だけで
-  `minConfidenceForRanking`（0.70）を越えてしまう。confidence の値に warm-up を
+  `minConfidenceForRanking`（0.70）を越える（しきい値の判定に app の加点は入れない（下記）が、係数の
+  値しだいで残りの加点だけでも起こる）。confidence の値に warm-up を
   依存させない。代わりに §12.11 の **件数ゲート `accept_count >= typo_min_count`
   （既定 3）を confidence と独立した必須条件**として課し、bonus の有無に関わらず
   3 回の採用実績を経るまで `rank` / `aggressive` に昇格させない。confidence は
   順位付けの強さを表し、件数ゲートは昇格可否を表す（役割を分離する）。
 - `dominant_app(pattern)` は当該パターンの `typo_events`（§12.8）で
-  `event_type='typo_accept'` が最多の `app_name`。同数・該当なしは bonus 0。
+  `event_type='typo_accept'` が最多の `app_name`。同数・該当なしは bonus 0。Host が 1 つのパターンとして
+  合算する行（`keyboard_layout` だけが違う行）は、イベントもまとめて数える。
+- `app_specific_bonus` を含めた `confidence` は、`typo_score` の積の `typo_confidence`（§12.10）にだけ使う。仮説の
+  生成（§12.4）、しきい値の判定と第一候補の選び方（§12.11）、`P_lowconf` の項には、含めない値を使う。app の一致で
+  変わるのは、枠の中の順と、順の変化で上限の内と外が入れ替わる語だけである。
+- `current_app` は、`QueryCandidates` の要求の `app` のプロセス名を、記録するとき（§12.12）と同じ規則で正規化した
+  名前とする。要求に `app` が無いとき、§12.12 で NULL にする名前のとき、secure の要求では加点しない。`live` の要求、
+  区切りの変換、`QueryBatchConversion` も加点しない。TIP は要求に `app` を入れない
+  （`docs/user-learning-enhancement-spec.md` §4.1）ので、TIP からの要求には加点が働かない。
 - `last_used_at` は採用（`typo_accept`）で更新し、拒否（`typo_reject`）では更新しない。拒否で
   `recency_bonus` が上がらないようにするためである。採用の無いパターン（`last_used_at` が NULL）は
   `recency_bonus` を 0 とする。
@@ -1180,13 +1191,13 @@ overcorrection_penalty =
 ```
 
 - `app_factor_typo` は M54 §6.1 の `app_profile_weight`（同 app 1.2 / 別 app
-  0.8 / 不明 1.0）を `min(1.0, ·)` で `[0, 1]` に丸めた typo 専用因子。**補正
-  スコアでは app 一致を加点しない**（同 app でも 1.0 = 中立にとどめ、別 app は
+  0.8 / 不明 1.0）を `min(1.0, ·)` で `[0, 1]` に丸めた typo 専用因子。**この
+  因子では app 一致を加点しない**（同 app でも 1.0 = 中立にとどめ、別 app は
   0.8 に減点）。M54 の `user_score`（純粋な乗算合成で 1.2 倍まで許す）と異なり、
   ここで 1.2 を許すと §12.10 冒頭の「因子は `[0,1]`・1.0 中立」契約を破り、
   clamp 前に app 一致が補正候補を第一候補へ押し上げる隠れ boost になる。
   §12.11 の「app 一致だけで top 化させない」誤補正防止方針と整合させるため、
-  上限を 1.0 に固定する。
+  上限を 1.0 に固定する。app 一致の加点は §12.9 の `B_app` だけとし、第一候補の選び方には入れない（§12.11）。
 - `net_reject(pattern) = max(0, reject_count - accept_count)`（M54 §6.2 と
   同じ純拒否の考え方）。
 - `s1_strength` は **元読み top1 の絶対的な確からしさ** `[0, 1]` で、元 top1 の
@@ -1203,7 +1214,8 @@ overcorrection_penalty =
   元の読みの辞書の語ならその辞書スコア（同じ表層の語が複数あればその最大値）を `D_FULL`（§12.16）で割って `[0, 1]` に
   収めた値、そうでなければ 0 とする。
   `context_score` と `app_factor_typo` は 1.0 とする。
-  個人パターンの confidence（§12.2）は、照会の時点の §12.9 の値で、app bonus を含めない。
+  個人パターンの confidence（§12.2）は、照会の時点の §12.9 の値で、app bonus を含めない。上の式の
+  積の `typo_confidence` だけは、§12.9 の条件を満たすときに app bonus を含める（`P_lowconf` の項には含めない）。
 
 ### 12.11 誤補正防止条件
 
@@ -1236,6 +1248,9 @@ overcorrection_penalty =
 - `minConfidenceForRanking`（0.70）/ `minConfidenceForTopCandidate`（0.90）は
   設定スキーマ §12.14 の同名フィールドと一致させ、ここで再定義しない。両者は
   `typo_confidence` に対するしきい値である。
+- app 一致だけで第一候補にしない: しきい値の `typo_confidence` は `app_specific_bonus`（§12.9）を含めない値とする。
+  `aggressive` の第一候補も、app bonus を含めない `typo_score` の順で枠に入る語から選ぶので、app の一致で第一候補が
+  生まれることも、別の語に変わることもない。
 - モード別の rank cap: `suggest` = 常に「もしかして」枠（元候補を一切上書き
   しない）、`rank` = `typo_confidence >= 0.70` で通常候補に混在（ただし元 top1
   が強ければ 2 位以下）、`aggressive` = 全ガード通過時のみ第一候補化。これは
@@ -1259,13 +1274,13 @@ overcorrection_penalty =
 | `raw_keys` | 原則長期保存しない、抽象化パターンに変換して保存 |
 | `typo pattern` | 抽象化して保存（`j_insert_after_u` 等） |
 | `left_context` | hash 保存を標準（SHA-256 上位 4 bytes） |
-| `app_name` | `typoCorrection.recordAppName`（§12.14）で保存の ON/OFF を切り替える。既定は OFF（NULL）。下記 |
+| `app_name` | `typoCorrection.recordAppName`（§12.14）で保存と加点の ON/OFF を切り替える。既定は OFF（NULL）。下記 |
 | 学習停止 | 必須（`enabled = false` でストア更新せず） |
 | 全削除 | 必須（M49 と連携） |
 | エクスポート | JSON / CSV（M49 と連携） |
 | secret apps | 補正・学習ともに無効（M46。§12.12.2） |
 
-`app_name` の保存は次のとおりとする。
+`app_name` の保存と利用は次のとおりとする。
 
 - `typoCorrection.recordAppName` が true の間、§12.9.1 で記録する `typo_events` の行に、要求のプロセス名を
   `NormalizeLearningAppName`（basename を ASCII 小文字にしたもの）で正規化して入れる。R1 と採用は確定の要求の、R2 は
@@ -1273,7 +1288,10 @@ overcorrection_penalty =
 - false の間と、要求にアプリが無いときは NULL を入れる。
 - 正規化した名前が 260 バイトを超えるか制御文字を含むときは、その行の `app_name` だけを NULL にし、イベントは記録する。
 - 記録するかどうかは §12.9.1 の記録の条件 1〜4 で決まり、このキーは条件を足さない。
-- false に戻しても、既存の行の `app_name` は消さない。§12.8 の保持上限、忘却、全削除で行ごと消える。
+- true の間は、照会の要求のアプリを同じ規則で正規化し、`typo_score` の加点（§12.9 の `B_app`）にも使う。正規化した
+  名前はログに出さない。
+- false に戻しても、既存の行の `app_name` は消さない。§12.8 の保持上限、忘却、全削除で行ごと消える。残った行は加点に
+  使わない。
 - `typo_events` は backup に入らない（§12.8）。
 
 #### 12.12.1 `raw_keys` のパターン抽象化スキーム
@@ -1489,7 +1507,7 @@ v2 は nested `typoCorrection.*` に集約する。型・既定・範囲の正�
 | `typoCorrection.enabled` | `true` | false は `mode` によらず補正も学習もしない（実効値 `off`） | 既定 |
 | `typoCorrection.mode` | `suggest` | §12.6 の 4 モード。あれば root の `typoCorrectionMode` より優先する | 未設定と同じ（下の migration） |
 | `typoCorrection.learnPersonalPatterns` | `true` | false は `ObserveTypo` の蓄積と §12.9.1 の採用と拒否の記録だけを止め、学習済みの補正は使い続ける | 既定 |
-| `typoCorrection.recordAppName` | `false` | true は §12.9.1 で記録する `typo_events` の行に `app_name` を残す。false は NULL（§12.12） | 既定 |
+| `typoCorrection.recordAppName` | `false` | true は §12.9.1 で記録する `typo_events` の行に `app_name` を残し、照会の要求のアプリが一致するパターンの順位を加点する（§12.9）。false は NULL で、加点もしない（§12.12） | 既定 |
 | `typoCorrection.keyboardLayout` | `auto` | §12.4.2 の配列。値は `auto` だけ | 既定 |
 | `typoCorrection.maxReadingHypotheses` | `3` | 1 つの読みから作る §12.2 の補正 hypothesis の上限（1〜8）。§12.4.4 の辞書の制約の後に数える。`rank` / `aggressive` で §12.7 の枠に置く語数の上限でもあり、§12.16 の変換し直しで足す候補もこれに数える | 既定 |
 | `typoCorrection.minConfidenceForRanking` | `0.70` | §12.5・§12.11 のしきい値（0〜1） | 既定。2 つの大小が逆（等しいを含む）なら両方を既定 |
@@ -1531,7 +1549,7 @@ true に戻す。モードを変えない保存では、両方のモードキー
 既定値を使う。通常候補の確信度が第一候補の確信度以上なら保存を拒む。各項目は変更した値が既定と異なるか、キーが
 既にファイルにあるときに書く（`docs/settings-app-spec.md` §3.7）。`learnPersonalPatterns` は Host の
 `ObserveTypo` の蓄積と §12.9.1 の記録を切り替える（§12.9.1 の記録の条件 2）。`recordAppName` は §12.12 の
-`app_name` の保存だけを切り替える。
+`app_name` の保存と、§12.9 の `B_app` の加点を切り替える。
 
 v1 root key は M55 を含むリリースから 3 マイナーバージョンの間は読み込み、
 その後のリリースで削除する（deprecation warning を CHANGELOG に記載）。

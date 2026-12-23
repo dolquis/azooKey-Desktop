@@ -138,12 +138,22 @@ struct TypoEventReadingPair {
   uint32_t reject_count{};
 };
 
+// The accepted corrections that typo_events holds for one pattern under one app name (section 12.9
+// dominant_app). An event without an app name is in none.
+struct TypoPatternAppAccepts {
+  int64_t pattern_id{};
+  std::string app_name;
+  uint32_t accept_count{};
+};
+
 // What the retention limits of one save took out of typo_patterns and typo_events, so that a
 // caller can follow the store without reading it again.
 struct TypoRetentionRemovals {
   std::vector<int64_t> pattern_ids;
   // One entry per deleted event, its outcome counted as 1.
   std::vector<TypoEventReadingPair> events;
+  // One entry per deleted event that PatternAppAccepts counted.
+  std::vector<TypoPatternAppAccepts> app_accepts;
 };
 
 enum class TypoForgetResult { Removed, NotFound, Failed };
@@ -209,6 +219,9 @@ class TypoLearningStore {
   // readings), so a caller keeps the result and follows the events recorded and those a save
   // removed. `complete` as for Patterns().
   std::vector<TypoEventReadingPair> EventReadingPairs(bool* complete = nullptr) const;
+  // The accepts of typo_events counted by pattern_id and app_name, in that order; empty under
+  // V1Fallback. It reads the table whole as EventReadingPairs does, and `complete` is the same.
+  std::vector<TypoPatternAppAccepts> PatternAppAccepts(bool* complete = nullptr) const;
 
   // Section 12.8 "学習の削除". A reading pair is also removed from the v1
   // backup (and the v1 store while it remains) first; a pattern is identified

@@ -836,17 +836,18 @@ class TypoLearningStore::Database {
              // events that point at them.
              Step{"DELETE FROM typo_events WHERE pattern_id IN (SELECT id FROM typo_patterns "
                   "WHERE id NOT IN (SELECT id FROM typo_patterns ORDER BY updated_at DESC, "
-                  "id DESC LIMIT ?3)) RETURNING observed_reading, corrected_reading, event_type",
+                  "id DESC LIMIT ?3)) RETURNING observed_reading, corrected_reading, event_type, "
+                  "pattern_id, app_name",
                   Returns::Event},
              Step{"DELETE FROM typo_patterns WHERE id NOT IN (SELECT id FROM typo_patterns "
                   "ORDER BY updated_at DESC, id DESC LIMIT ?3) RETURNING id",
                   Returns::PatternId},
              Step{"DELETE FROM typo_events WHERE created_at < ?1 "
-                  "RETURNING observed_reading, corrected_reading, event_type",
+                  "RETURNING observed_reading, corrected_reading, event_type, pattern_id, app_name",
                   Returns::Event},
              Step{"DELETE FROM typo_events WHERE id NOT IN (SELECT id FROM typo_events "
                   "ORDER BY created_at DESC, id DESC LIMIT ?2) "
-                  "RETURNING observed_reading, corrected_reading, event_type",
+                  "RETURNING observed_reading, corrected_reading, event_type, pattern_id, app_name",
                   Returns::Event},
              Step{"DELETE FROM typo_reading_pairs WHERE last_updated_at < ?1", Returns::Nothing},
              Step{"DELETE FROM typo_reading_pairs WHERE rowid NOT IN (SELECT rowid FROM "
@@ -871,6 +872,12 @@ class TypoLearningStore::Database {
           removals.events.push_back({ColumnText(statement.get(), 0), ColumnText(statement.get(), 1),
                                      type == kEventAccept ? 1U : 0U,
                                      type == kEventReject ? 1U : 0U});
+          // The events that PatternAppAccepts counts.
+          auto app_name = ColumnText(statement.get(), 4);
+          if (type == kEventAccept && !app_name.empty() &&
+              sqlite3_column_type(statement.get(), 3) != SQLITE_NULL)
+            removals.app_accepts.push_back(
+                {sqlite3_column_int64(statement.get(), 3), std::move(app_name), 1U});
         }
       }
       if (step != SQLITE_DONE) return false;
@@ -1508,6 +1515,26 @@ std::vector<TypoEventReadingPair> TypoLearningStore::EventReadingPairs(bool* com
   }
   if (complete) *complete = step == SQLITE_DONE;
   return pairs;
+}
+
+std::vector<TypoPatternAppAccepts> TypoLearningStore::PatternAppAccepts(bool* complete) const {
+  std::vector<TypoPatternAppAccepts> accepts;
+  if (complete) *complete = true;
+  if (!db_ || mode_ == TypoLearningMode::V1Fallback) return accepts;
+  if (complete) *complete = false;
+  auto statement = db_->Prepare(
+      "SELECT pattern_id, app_name, COUNT(*) FROM typo_events WHERE event_type = ?1 "
+      "AND pattern_id IS NOT NULL AND app_name IS NOT NULL AND app_name <> '' "
+      "GROUP BY pattern_id, app_name ORDER BY pattern_id, app_name");
+  if (!statement) return accepts;
+  BindText(statement.get(), 1, kEventAccept);
+  int step = SQLITE_OK;
+  while ((step = sqlite3_step(statement.get())) == SQLITE_ROW) {
+    accepts.push_back({sqlite3_column_int64(statement.get(), 0), ColumnText(statement.get(), 1),
+                       CountFromSql(sqlite3_column_int64(statement.get(), 2))});
+  }
+  if (complete) *complete = step == SQLITE_DONE;
+  return accepts;
 }
 
 // --- Deletion ----------------------------------------------------------------

@@ -109,6 +109,20 @@ std::optional<uint32_t> CountCodepoints(std::string_view utf8) {
   return count;
 }
 
+// The app name a typo event keeps for the process name of a request, normalized as the learning
+// store does, and the one its app bonus is compared under (typo-correction-learning-spec section
+// 12.9). Empty for a name the typo store refuses (over 260 bytes or with a control character, the
+// checks of TypoLearningStore::RecordPatternEvent), so that the event itself is still recorded.
+std::string TypoEventAppName(std::string_view process_name) {
+  constexpr size_t kMaxStoredAppNameBytes = 260;
+  auto normalized = learning::NormalizeLearningAppName(process_name);
+  const bool storable = normalized.size() <= kMaxStoredAppNameBytes &&
+                        std::none_of(normalized.begin(), normalized.end(), [](char ch) {
+                          return static_cast<unsigned char>(ch) < 0x20 || ch == 0x7f;
+                        });
+  return storable ? normalized : std::string();
+}
+
 // Whether a request gets stage 1's N-best (lattice-conversion-spec section 3.2). `model_answered`
 // is a request the model converter answered without falling back; stage 2 (section 3.3) is
 // decided apart from this.
@@ -2323,12 +2337,19 @@ InferenceEngine::CandidatesResult InferenceEngine::QueryCandidatesExImpl(
   std::shared_ptr<const TypoPatternIndex> pattern_index;
   // Under aggressive, the store's reading pairs (section 12.11), read the same way.
   std::shared_ptr<const TypoReadingPairHistory> reading_pair_history;
+  // Section 12.9 dominant_app and the name it is compared with. Without
+  // typoCorrection.recordAppName or a usable name both stay empty, and no word gets the app bonus.
+  std::shared_ptr<const TypoPatternAppHistory> typo_apps;
+  std::string typo_app;
+  if (mixed && !mixed->secure) typo_app = TypoEventAppName(mixed->app_name);
   {
     learning::TypoLearningStore* store = nullptr;
     uint32_t min_count = 0;
+    bool app_bonus = false;
     {
       std::lock_guard<std::mutex> lock(state_mutex_);
       store = typo_store_;
+      app_bonus = config_.typo_record_app_name;
       typo_mode = ParseTypoCorrectionMode(config_.typo_correction_mode);
       min_count = config_.typo_min_count;
     }
@@ -2349,6 +2370,10 @@ InferenceEngine::CandidatesResult InferenceEngine::QueryCandidatesExImpl(
         if (typo_hypotheses) pattern_index = typo_learning_cache_.Patterns(*store);
         if (typo_hypotheses && typo_mode == TypoCorrectionMode::Aggressive)
           reading_pair_history = typo_learning_cache_.ReadingPairs(*store);
+        if (!app_bonus)
+          typo_learning_cache_.DropApps();
+        else if (typo_hypotheses && !typo_app.empty())
+          typo_apps = typo_learning_cache_.Apps(*store);
       }
       if (corrected && *corrected != requested_kana) {
         if (typo_mode == TypoCorrectionMode::Aggressive) {
@@ -2853,7 +2878,7 @@ InferenceEngine::CandidatesResult InferenceEngine::QueryCandidatesExImpl(
       std::optional<TypoPatternLookup> lookup;
       correction::TypoCorrectionOptions options;
       if (pattern_index) {
-        lookup.emplace(*pattern_index, now_epoch_sec, guards);
+        lookup.emplace(*pattern_index, now_epoch_sec, guards, typo_apps.get(), typo_app);
         options.personalized = &*lookup;
       }
       const auto hypotheses = correction::GenerateReadingHypotheses({kana, raw_keys}, options);
@@ -2874,8 +2899,10 @@ InferenceEngine::CandidatesResult InferenceEngine::QueryCandidatesExImpl(
           if (canceled() || !request_time_left()) break;
           TypoHypothesisWord word;
           word.evidence.confidence = hypothesis.confidence;
-          if (lookup && hypothesis.personalized)
+          if (lookup && hypothesis.personalized) {
             word.evidence.pattern = lookup->History(hypothesis.pattern_id);
+            word.evidence.app_confidence = lookup->AppConfidence(hypothesis.pattern_id);
+          }
           word.evidence.reading_pair_accepted =
               reading_pair_history && reading_pair_history->Accepted(kana, hypothesis.reading);
           if (!activates && !IsStrongTypoPattern(word.evidence, guards)) continue;
@@ -3880,20 +3907,9 @@ std::optional<int64_t> InferenceEngine::RecordTypoPatternLocked(
   event.observed_reading = typed_reading;
   event.corrected_reading = word.reading;
   event.selected_surface = word.surface;
-  // Section 12.12: typoCorrection.recordAppName keeps the process name,
-  // normalized as the learning store does. A name the typo store refuses
-  // (over 260 bytes or with a control character, the checks of
-  // TypoLearningStore::RecordPatternEvent) is left NULL so that the event
-  // itself is still recorded. Off, the column stays NULL.
-  if (config_.typo_record_app_name) {
-    constexpr size_t kMaxStoredAppNameBytes = 260;
-    auto normalized = learning::NormalizeLearningAppName(app_name);
-    const bool storable = normalized.size() <= kMaxStoredAppNameBytes &&
-                          std::none_of(normalized.begin(), normalized.end(), [](char ch) {
-                            return static_cast<unsigned char>(ch) < 0x20 || ch == 0x7f;
-                          });
-    if (storable) event.app_name = std::move(normalized);
-  }
+  // Section 12.12: typoCorrection.recordAppName keeps the process name. Off,
+  // the column stays NULL.
+  if (config_.typo_record_app_name) event.app_name = TypoEventAppName(app_name);
   event.left_context_hash = context_hash.substr(2);  // SQLite uses hex without the 0x prefix.
   event.outcome = outcome;
   event.now_epoch_sec = now_epoch_sec;

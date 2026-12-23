@@ -109,6 +109,9 @@ struct MixedConversionOptions {
   // NLL may reorder, when EngineConfig::typo_hypothesis_nll is enabled. A QueryBatchConversion
   // chunk leaves it false and keeps the typo_score order.
   bool typo_hypothesis_nll{};
+  // The request's process name, for the app bonus of typo-correction-learning-spec section 12.9.
+  // It counts only while EngineConfig::typo_record_app_name is on, and never when `secure`.
+  std::string app_name;
 };
 
 struct InferenceTelemetry {
@@ -255,7 +258,8 @@ struct EngineConfig {
   double typo_min_confidence_for_ranking{0.70};
   double typo_min_confidence_for_top_candidate{0.90};
   // typoCorrection.recordAppName (section 12.12): a recorded typo event keeps
-  // the normalized app name; false leaves it NULL.
+  // the normalized app name; false leaves it NULL. It also turns the app bonus
+  // of section 12.9 on.
   bool typo_record_app_name{false};
   // Section 12.16: rank and aggressive make reading hypotheses only for a reading of at most
   // this many code points and raw_keys of at most this many keys. Not settings keys.
@@ -1106,10 +1110,10 @@ class InferenceEngine {
   // Guarded by typo_store_mutex_. Flush must leave the published DB on disk
   // alone while a V2 deletion writes its replacement.
   bool typo_deletion_writing_{false};
-  // Guarded by typo_store_mutex_: the M55 pattern index (DEV-2149 decision 7) and the reading
-  // pair history (DEV-2406) of the typo store. A query copies the pointers and reads them after
-  // letting the lock go. Pattern events and saves go through it; whatever else may change the
-  // store's patterns or events drops it.
+  // Guarded by typo_store_mutex_: the M55 pattern index (DEV-2149 decision 7), the reading pair
+  // history (DEV-2406) and the accepts by app (DEV-2425) of the typo store. A query copies the
+  // pointers and reads them after letting the lock go. Pattern events and saves go through it;
+  // whatever else may change the store's patterns or events drops it.
   TypoLearningCache typo_learning_cache_;
   // The memory-only reply cache and commit records are guarded by state_mutex_.
   std::unordered_map<const Dispatcher*, TypoConnectionState> typo_connections_;

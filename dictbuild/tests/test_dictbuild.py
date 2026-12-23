@@ -462,13 +462,62 @@ class ConnectionTests(unittest.TestCase):
         self.assertEqual(lattice["C"], 10000)
         self.assertEqual(lattice["default_word_cost"], 5000)  # median_low of 3000, 5000, 7000, 9000
         # CMAT holds id 0 and every id of every row, whichever layer the word goes to. The left ids
-        # 700 and 900 have the same column ((r * 7 + l * 3) % 200), so they share one index.
+        # 700 and 900 have the same column in matrix.def ((r * 7 + l * 3) % 200), but 900 is a nominal
+        # suffix, so its cells after a noun cost more and the two no longer share one index.
         raw_left, raw_right, left_count, right_count = struct.unpack_from("<4I", sections[b"CMAT"])
-        self.assertEqual((raw_left, raw_right, left_count, right_count), (6000, 6000, 7, 8))
+        self.assertEqual((raw_left, raw_right, left_count, right_count), (6000, 6000, 8, 8))
         left, _ = dictbuild.matrix_indices(sections[b"CMAT"])
-        self.assertEqual(left[700], left[900])
+        self.assertNotEqual(left[700], left[900])
         # Only the kana words: かく (two variants), さ, は, ひと.
         self.assertEqual([len(v) for v in self.variants(image)], [2, 1, 1, 1])
+
+    def cell(self, cmat: bytes, right: int, left: int) -> int:
+        """The cost from the previous word's `right` id to the next word's `left` id."""
+        raw_left, raw_right, width = struct.unpack_from("<3I", cmat)
+        lefts, rights = dictbuild.matrix_indices(cmat)
+        head = 24 + 2 * (raw_left + raw_right)
+        return struct.unpack_from("<h", cmat, head + (-head % 8) + 2 * (rights[right] * width + lefts[left]))[0]
+
+    def test_cmat_costs_more_from_a_noun_to_a_nominal_suffix_and_nowhere_else(self):
+        def word(reading, value, conn_pos):
+            return (reading, reading, value, value, 5000, conn_pos, reading)
+
+        suffix = "接尾辞,名詞的,一般,*,*,*"
+        particle = "助詞,係助詞,*,*,*,*"
+        rows = [
+            word("ひと", 100, self.NOUN),
+            word("とうきょう", 110, "名詞,固有名詞,地名,一般,*,*"),
+            word("いち", 120, "名詞,数詞,*,*,*,*"),
+            word("かい", 130, "名詞,普通名詞,助数詞可能,*,*,*"),
+            word("は", 140, particle),
+            word("さ", 200, suffix),
+            word("にん", 210, "接尾辞,名詞的,助数詞,*,*,*"),
+            word("い", 220, "接尾辞,形容詞的,*,*,形容詞,終止形-一般"),
+            # An id shared between parts of speech follows the majority of its rows.
+            word("ほん", 300, self.NOUN), word("ほんと", 300, self.NOUN), word("も", 300, particle),
+            word("なか", 310, self.NOUN), word("な", 310, particle),
+            word("み", 400, suffix), word("みた", 400, suffix), word("た", 400, particle),
+        ]
+        image = self.build_lattice(rows)
+        self.assertEqual(image, self.build_lattice(rows))
+        dictbuild.verify(image)
+        cmat = sections_of(image)[b"CMAT"]
+        ids = sorted({0, *(row[2] for row in rows)})
+        nouns, suffixes = {100, 110, 300}, {200, 400}
+        for right in ids:
+            for left in ids:
+                expected = (right * 7 + left * 3) % 200 - 100  # The cost build_lattice writes to matrix.def.
+                if right in nouns and left in suffixes:
+                    expected += dictbuild.NOUN_SUFFIX_CONNECTION_COST
+                self.assertEqual(self.cell(cmat, right, left), expected, (right, left))
+
+    def test_cmat_addition_stops_at_the_int16_limit(self):
+        cells = {(r, l): 0 for r in range(3) for l in range(3)}
+        cells.update({(1, 1): 32000, (1, 2): -32768, (2, 1): 32000})
+        matrix = self.matrix("3 3", cells)
+        data = dictbuild.matrix_section(dictbuild.read_matrix(matrix), {0, 1, 2}, {0, 1, 2}, ({1}, {1, 2}))
+        self.assertEqual([[self.cell(data, r, l) for l in range(3)] for r in range(3)],
+                         [[0, 0, 0], [0, 32767, -31768], [0, 32000, 0]])
 
     def test_lattice_core_requires_connection_rows_for_every_kana_word(self):
         rows = self.lattice_rows()

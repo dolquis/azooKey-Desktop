@@ -45,6 +45,8 @@ TERMINAL_FORM = "終止形-一般"
 NOUN_COST_SCALE = 700
 NOUN_COUNT_SMOOTHING = 10  # the upstream counts below about 10 are not accurate
 NOUN_COST_LIMIT = 2100
+# Connection cost added between a noun and a nominal suffix (lattice-conversion-spec section 8.7).
+NOUN_SUFFIX_CONNECTION_COST = 1000
 # A surface written in ideographs only (々 〆 ヶ count as ideographs).
 KANJI_SURFACE = re.compile("[\u3005\u3006\u30f6\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U0002ffff]+")
 FREQUENCY_COLUMNS = ("surface", "count")
@@ -306,13 +308,41 @@ def connection_section(entries: list[dict], rows: Iterable[Connection],
     return bytes(table + records), positions
 
 
-def matrix_section(lines: Iterator[str], left_ids: Iterable[int], right_ids: Iterable[int]) -> bytes:
+def majority_ids(uses: Iterable[tuple[int, bool]]) -> set[int]:
+    """The connection ids that more than half of their rows give to one part of speech.
+
+    `uses` holds, for every connection row, its id on one side and whether it has that part of
+    speech. SudachiDict shares some ids between parts of speech.
+    """
+    balance: Counter = Counter()
+    for value, matches in uses:
+        balance[value] += 1 if matches else -1
+    return {value for value, n in balance.items() if n > 0}
+
+
+def noun_suffix_ids(rows: list[Connection]) -> tuple[set[int], set[int]]:
+    """The right ids of the nouns and the left ids of the nominal suffixes that follow them
+    (lattice-conversion-spec section 8.7).
+
+    Number expressions are left alone: a part of speech naming 数詞 is neither, which covers
+    numerals (数詞), nouns that also count (助数詞可能) and counter suffixes (助数詞).
+    """
+    return (majority_ids((row.right_id, row.conn_pos.startswith("名詞,") and "数詞" not in row.conn_pos)
+                         for row in rows),
+            majority_ids((row.left_id, row.conn_pos.startswith("接尾辞,名詞的,") and "数詞" not in row.conn_pos)
+                         for row in rows))
+
+
+def matrix_section(lines: Iterator[str], left_ids: Iterable[int], right_ids: Iterable[int],
+                   raised: tuple[set[int], set[int]] = (set(), set())) -> bytes:
     """CMAT (azdic spec section 15.5) holding the matrix.def cells the given ids need.
 
     matrix.def lists `right id of the previous word, left id of the next word, cost`, after a
     header with the sizes of those two id spaces in the same order (the MeCab and Sudachi layout).
     Id 0 (sentence start and end) always gets an index. Every needed cell must be listed once.
-    Ids whose rows (columns) hold the same costs share one index, in order of first use
+    `raised` holds some of the needed ids, as (right ids of the previous word, left ids of the
+    next word): each cell of such a pair costs NOUN_SUFFIX_CONNECTION_COST more, up to the int16
+    limit. Ids whose rows (columns) hold the same costs share one index, in order of first use
     (lattice-conversion-spec section 9, step 1).
     """
     header = next(lines, "").split()
@@ -353,6 +383,12 @@ def matrix_section(lines: Iterator[str], left_ids: Iterable[int], right_ids: Ite
         cost[cell] = value
     if seen.count(0):
         raise ValueError("matrix.def: missing cells")
+    previous, following = raised
+    columns = [left_index[value] for value in following]
+    for value in previous:
+        start = right_index[value] * width
+        for column in columns:
+            cost[start + column] = min(32767, cost[start + column] + NOUN_SUFFIX_CONNECTION_COST)
     cost, width, row_of, column_of = merge_matrix(cost, width, len(rights))
     for i, value in enumerate(lefts):
         left_index[value] = column_of[i]
@@ -542,13 +578,15 @@ def build_lattice_core(inputs: list[Path], connections: Path, matrix: Path, meta
 
     `inputs` hold the words spelled in the hiragana of their reading. CMAT keeps the matrix cells
     of every connection id in `connections` (both lattice_core and the layer built from the other
-    rows) and of the representative ids in META.lattice.
+    rows) and of the representative ids in META.lattice. The cells from a noun to a nominal
+    suffix cost more than in `matrix` (noun_suffix_ids).
     """
     rows = read_connections(connections)
     tables = lattice_tables(rows)
     representatives = [row[3:5] for row in tables["pos_ids"]] + [p for p in tables["pos_name_ids"] if p]
     cmat = matrix_section(read_matrix(matrix), {row.left_id for row in rows} | {p[0] for p in representatives},
-                          {row.right_id for row in rows} | {p[1] for p in representatives})
+                          {row.right_id for row in rows} | {p[1] for p in representatives},
+                          noun_suffix_ids(rows))
     return assemble(inputs, metadata, layer, catalog, [*inputs, connections, matrix],
                     [row for row in rows if row.kana_only], connection_space(matrix),
                     complete=True, extra_sections=[(b"CMAT", cmat)], extra_metadata={"lattice": tables})

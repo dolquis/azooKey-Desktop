@@ -673,6 +673,9 @@ SudachiDict 節、`dictbuild/notices/sudachidict-legal.txt`（上流 `LEGAL` の
   ヘッダの `layer_id` と `ENTS.source` は語の出どころの `sudachi_lexicon` とし、`META.sources` も `sudachi_lexicon` の
   metadata を使う。`build_bundled.py` は `sudachi_lexicon` に続けて lattice_core を生成し、
   下の「同梱ビルドと再現性」の層集合、`bundle-provenance.json`、`check_bundle.py --compare` の比較対象に含める。
+- `CMAT` のセルは `matrix.def` の値とする。ただし、名詞から名詞的接尾辞へのセルは値を上げる（対象の ID、値、上限は
+  `docs/lattice-conversion-spec.md` §8.7）。対象の ID は、`META.lattice` を求めるのと同じ全行から求める。行と列の併合は
+  上げた後の値で行う。
 
 `META.lattice` のキーは次のとおりとする。品詞の表・代表 ID・既定の語コストは、連接の中間 TSV の全行（かなだけの語を含む、
 足切り後の取り込み行。1 行を 1 回と数える）から求める。文字列の並びはすべて code point の昇順（UTF-8 のバイト順と同じ）とする。
@@ -703,7 +706,7 @@ SudachiDict 節、`dictbuild/notices/sudachidict-legal.txt`（上流 `LEGAL` の
 ID とコストをビルドエラーとする。
 
 20260723 版の語彙と上の規則では、語が使う連接 ID は左 3,332 種・右 3,336 種である。ID 0 を足して詰め、コストの並びが
-同じ行と列をまとめた `CMAT` の行列は、左 2,647・右 2,606 の添字で約 14 MB になる（まとめる前は約 22 MB）。lattice_core は
+同じ行と列をまとめた `CMAT` の行列は、左 2,647・右 2,608 の添字で約 14 MB になる（まとめる前は約 22 MB）。lattice_core は
 20,473 エントリ、約 17 MB で、同梱 `.azdic` の合計は約 97 MB になり §15.9 に収まる。足切りを外すと ID は約 5,800 種になり、
 まとめる前の行列は約 67 MB になる。
 

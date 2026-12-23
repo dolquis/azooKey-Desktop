@@ -118,7 +118,8 @@ def build_bundle(output: Path, cache: Path, offline: bool) -> None:
              f"{MATRIX_ARCHIVE[0]} (SHA256 {MATRIX_ARCHIVE[1]}), part of UniDic, by "
              "dictbuild/extract_sudachi.py and dictbuild/dictbuild.py: the words spelled in the "
              "hiragana of their reading with their connection ids and costs, the connection "
-             "matrix cells those and the sudachi_lexicon words use, and a part-of-speech table. "
+             "matrix cells those and the sudachi_lexicon words use (the costs from a noun to a "
+             "nominal suffix are raised), and a part-of-speech table. "
              "It is not the upstream distribution."),
             (TECHNICAL_LAYER, build_technical_terms,
              "Built from the project-authored Apache-2.0 seed in "

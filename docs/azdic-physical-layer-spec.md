@@ -314,8 +314,9 @@ Windows は `CreateFileMappingW` / `MapViewOfFile`、テスト用の POSIX 経�
 | 15 | 表層が上流の正規化形（§15.12 の列 13）と異なる |
 
 ラティス変換は bit 14 と bit 15 からカタカナ表記の罰金の種類を決める（`docs/lattice-conversion-spec.md` §5.2）。1 エントリ内の
-変種は `(cost, left_id, right_id, attr)` の昇順に並べる（決定的）。変種の `cost` は上流の語コストをそのまま持ち、
-`ENTS.cost`（同じ（読み, 表層）の最小値）とは別に保つ。`CONN` を持つアーティファクトは、`META` に
+変種は `(cost, left_id, right_id, attr)` の昇順に並べる（決定的）。変種の `cost` は上流の語コストを持ち、
+`ENTS.cost`（同じ（読み, 表層）の行の上流の語コストの最小値）とは別に保つ。`sudachi_lexicon` は、読みが同じ名詞の
+一部の変種の `cost` を上げる（`docs/lattice-conversion-spec.md` §8.6）。`CONN` を持つアーティファクトは、`META` に
 `conn_pos_table` と `connection_space`（ID 空間の識別子。値の形式は `docs/lattice-conversion-spec.md` §8.4 が定める）を持つ。
 
 **連接行列（`CMAT`）**。lattice_core（`docs/lattice-conversion-spec.md` §8.2）だけが持つ任意セクションである。
@@ -662,6 +663,11 @@ SudachiDict 節、`dictbuild/notices/sudachidict-legal.txt`（上流 `LEGAL` の
   （`left_id`, `right_id`, `cost`, 品詞と活用、表記の印）をすべて `CONN`（§15.5）に残す。組がすべて同じ行は 1 つにまとめる。
   表記の印は、表層が §15.5 の文字集合だけからなるか（`attr` の bit 14）と、表層が `normalized_form` と異なるか（bit 15）
   である。`ENTS` の内容は変えない。連接の行がどのエントリにも当たらなければビルドエラーとする。
+- `sudachi_lexicon` の `CONN` を作る前に、ビルダは `dictbuild/sources/ndl_magazine_frequency.tsv` の出現回数で、
+  読みが同じ漢字の普通名詞の行の `cost` を上げる（式と対象は `docs/lattice-conversion-spec.md` §8.6）。表はヘッダに
+  `THIRD_PARTY_LICENSES` への参照と `SPDX-License-Identifier:` を持ち、列は `surface` / `count` とする。ヘッダの欠け、
+  列の不一致、非負整数でない回数、表層の重複、必要な表層の欠けはビルドエラーとする。表は `sudachi_lexicon` の
+  `META.inputs` に載る。
 - lattice_core（`lattice_core.azdic`）は、表層形が読みと同じひらがなのエントリの `ENTS` と `CONN`、連接行列の `CMAT`、
   `META.lattice`（`docs/lattice-conversion-spec.md` §8.2。キーは下表）を持つ。`CONN` を持たないエントリはビルドエラーとする。
   ヘッダの `layer_id` と `ENTS.source` は語の出どころの `sudachi_lexicon` とし、`META.sources` も `sudachi_lexicon` の

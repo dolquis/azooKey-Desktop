@@ -22,6 +22,7 @@
 `scripts/symbol_porter.py --fetch` と `scripts/emoji_porter.py --fetch` で再生成する。
 原典の全ファイルは同梱しない。テスト用の抜粋にも同じ表記を適用する。
 SudachiDict は配布物の静的辞書層の原典であり、生成手順は同節に記す。
+`dictbuild/sources/ndl_magazine_frequency.tsv` の出典は「NDL Ngram Data」節に記す。
 `data/english-words.tsv` の 3 出典は「英単語辞書」節に記す。
 `data/homophone-notes.tsv` の出典は「japanese-usage-dictionary」節に記す。
 `core/src/` の内蔵ローマ字表と AZIK の表は「AzooKeyKanaKanjiConverter」節に記す。
@@ -175,6 +176,21 @@ SPDX-License-Identifier: MIT
   `dictbuild/notices/sudachidict-legal.txt` に逐語で置く。両者は辞書の `META` から生成する
   `ThirdPartyNotices.txt` に入り、MSI がインストール先へ同梱する。上流 `LEGAL` は `matrix.def.zip` を
   UniDic の一部と明記しているので、連接行列の帰属も同じ `sudachidict-legal` に含まれる。
+
+### NDL Ngram Data（雑誌資料。`sudachi_lexicon` の名詞の語コストの補正）
+
+- Source: https://github.com/ndl-lab/ndlngramdata の zasshi-all（`sorted-zasshi-allngram.json.gz`。取得 URL と
+  SHA256 は `dictbuild/sources/ndl_magazine_frequency.metadata.json`）
+- Publisher: 国立国会図書館
+- License: Public Domain Mark 1.0（https://creativecommons.org/publicdomain/mark/1.0/ ）。SPDX の識別子が無いので
+  `LicenseRef-PDM-1.0` と書く。このデータは自由に二次利用できる
+- Derived path: `dictbuild/sources/ndl_magazine_frequency.tsv`（表層ごとの 1970 年以降の出現回数）と、その回数で
+  語コストを変えた MSI の `dict\sudachi_lexicon.azdic`
+- Regeneration: `python dictbuild/extract_ndl_frequency.py --ngrams <n-gram の .gz> --analyzer <ngram_analyzer.json>
+  --cache <dir>`。前処理の置き換え表 `ngram_analyzer.json` は ndl-lab/ndlngramviewer_v1（CC-BY-4.0）のもので、
+  リポジトリにも配布物にも入れない
+- Notes: azooKey-Desktop プロジェクトが加工したもの（対象の表層の抽出と年ごとの回数の合計）であり、国立国会図書館が
+  作成・公表した表ではない
 
 ### 英単語辞書（`data/english-words.tsv`）
 

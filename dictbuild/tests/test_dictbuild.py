@@ -21,6 +21,7 @@ import check_bundle
 import build_bundled
 import bundle_provenance
 import dictbuild
+import extract_ndl_frequency
 import extract_neologd
 import extract_sudachi
 from make_fixtures import generate
@@ -500,6 +501,149 @@ class ConnectionTests(unittest.TestCase):
                 dictbuild.verify(self.rebuild(image, change))
 
 
+class NounCostTests(unittest.TestCase):
+    """Word costs of the nouns that share a reading (lattice-conversion-spec section 8.6)."""
+
+    setUp = ConnectionTests.setUp
+    lexicon = ConnectionTests.lexicon
+    connections = ConnectionTests.connections
+
+    NOUN = "名詞,普通名詞,一般,*,*,*"
+    PROPER = "名詞,固有名詞,一般,*,*,*"
+    VERB = "動詞,一般,*,*,五段-ラ行,終止形-一般"
+    WORDS = [("天気", "てんき", "名詞-普通名詞-一般", 4000), ("転記", "てんき", "名詞-普通名詞-一般", 4000),
+             ("転機", "てんき", "名詞-普通名詞-一般", 4000), ("テンキ", "てんき", "名詞-普通名詞-一般", 4000),
+             ("点き", "てんき", "動詞-一般", 4000), ("会社", "かいしゃ", "名詞-普通名詞-一般", 3000)]
+    LINKS = [
+        ("てんき", "天気", 20, 20, 4000, NOUN, "天気"),
+        ("てんき", "転記", 20, 20, 4000, NOUN, "転記"),
+        ("てんき", "転記", 21, 21, 4500, NOUN, "転記"),  # Every variant of a surface moves alike.
+        ("てんき", "転記", 30, 30, 4000, PROPER, "転記"),
+        ("てんき", "転機", 20, 20, 4000, NOUN, "転機"),
+        ("てんき", "テンキ", 20, 20, 4000, NOUN, "テンキ"),
+        ("てんき", "点き", 40, 40, 4000, VERB, "点く"),
+        ("かいしゃ", "会社", 20, 20, 3000, NOUN, "会社"),  # Alone under its reading.
+    ]
+    # ln((990 + 10) / (90 + 10)) = ln 10 and 700 * ln 10 = 1611.8; 700 * ln 100 is above the limit.
+    COUNTS = {"天気": 990, "転記": 90, "転機": 0}
+
+    def table(self, counts: dict[str, int]) -> Path:
+        path = self.path / "words_frequency.tsv"
+        path.write_text(SYNTHETIC_HEADER + "surface\tcount\n" +
+                        "".join(f"{surface}\t{count}\n" for surface, count in counts.items()),
+                        encoding="utf-8", newline="\n")
+        return path
+
+    def build_nouns(self, frequencies: Path | None) -> bytes:
+        image, _ = dictbuild.build([self.lexicon("words.lex.tsv", self.WORDS)], self.metadata, 1, self.path,
+                                   self.connections(self.LINKS), "sudachidict-matrix:" + "0" * 64, frequencies)
+        return image
+
+    def test_adds_to_the_rarer_nouns_of_a_reading_up_to_the_limit(self):
+        rows = dictbuild.read_connections(self.connections(self.LINKS))
+        adjusted = dictbuild.adjust_noun_costs(rows, self.COUNTS)
+        self.assertEqual([(row.surface, row.left_id, row.cost) for row in adjusted], [
+            ("天気", 20, 4000),
+            ("転記", 20, 5612),
+            ("転記", 21, 6112),
+            ("転記", 30, 4000),  # Proper noun.
+            ("転機", 20, 6100),  # Not in the corpus: the limit.
+            ("テンキ", 20, 4000),  # Not written in kanji.
+            ("点き", 40, 4000),  # Not a noun.
+            ("会社", 20, 3000),
+        ])
+
+    def test_a_missing_count_fails_only_where_there_is_something_to_rank(self):
+        rows = dictbuild.read_connections(self.connections(self.LINKS))
+        with self.assertRaisesRegex(ValueError, "no frequency for surface: 転機"):
+            dictbuild.adjust_noun_costs(rows, {"天気": 990, "転記": 90})
+        dictbuild.adjust_noun_costs(rows, self.COUNTS)  # 会社 needs no count.
+
+    def test_only_conn_and_meta_differ_from_a_build_without_frequencies(self):
+        plain = sections_of(self.build_nouns(None))
+        table = self.table(self.COUNTS)
+        adjusted = sections_of(self.build_nouns(table))
+        self.assertEqual({name for name in plain if plain[name] != adjusted[name]}, {b"CONN", b"META"})
+        inputs = json.loads(adjusted[b"META"])["inputs"]
+        self.assertIn({"name": table.name, "sha256": hashlib.sha256(table.read_bytes()).hexdigest()}, inputs)
+
+    def test_frequencies_need_connections(self):
+        words = self.lexicon("words.lex.tsv", self.WORDS)
+        with self.assertRaisesRegex(ValueError, "frequencies need connections"):
+            dictbuild.build([words], self.metadata, 1, self.path, frequencies=self.table(self.COUNTS))
+
+    def test_rejects_a_malformed_table(self):
+        path = self.path / "bad_frequency.tsv"
+        for text, message in (
+                ("surface\tcount\n天気\t1\n", "attribution header"),
+                (SYNTHETIC_HEADER + "surface\ttotal\n天気\t1\n", "frequency columns"),
+                (SYNTHETIC_HEADER + "surface\tcount\n天気\t-1\n", "invalid frequency row"),
+                (SYNTHETIC_HEADER + "surface\tcount\n天気\n", "invalid frequency row"),
+                (SYNTHETIC_HEADER + "surface\tcount\n天気\t1\n天気\t2\n", "duplicate surface")):
+            with self.subTest(message=message, text=text):
+                path.write_text(text, encoding="utf-8", newline="\n")
+                with self.assertRaisesRegex(ValueError, message):
+                    dictbuild.read_frequencies(path)
+
+
+class NdlFrequencyExtractTests(unittest.TestCase):
+    TABLE = {"聯": "連", "輯": "集", "ab": "x", "a": "y"}
+
+    def test_preprocesses_a_surface_as_the_ngram_analyzer_does(self):
+        for surface, key in (("人々", "人人"), ("部分々々", "部分部分"), ("々", "々"), ("ＡＢ", "x"),
+                             ("Ａ", "y"), ("関聯", "関連"), ("特輯", "特集"), ("天気", "天気")):
+            with self.subTest(surface=surface):
+                self.assertEqual(extract_ndl_frequency.preprocess(surface, self.TABLE), key)
+
+    def test_reads_the_mapping_lines_of_the_analyzer(self):
+        analyzer = {"settings": {"analysis": {"char_filter": {"normalize_char_filter": {
+            "mappings": ["聯=>連", "a => b"]}}}}}
+        self.assertEqual(extract_ndl_frequency.mappings(analyzer), {"聯": "連", "a": "b"})
+
+    def test_counts_the_years_from_1970_of_the_wanted_keys(self):
+        stream = io.BytesIO('天気\t6\t{"0":1,"1969":2,"1970":3}\n転記\t4\t{"2000":4}\n'
+                            '無関係\t1\t{"1990":1}'.encode("utf-8"))
+        targets = {"天気".encode("utf-8"), "転記".encode("utf-8"), "転機".encode("utf-8")}
+        self.assertEqual(extract_ndl_frequency.count_since(stream, targets),
+                         {"天気".encode("utf-8"): 3, "転記".encode("utf-8"): 4})
+
+    def test_rejects_a_line_whose_years_do_not_add_up(self):
+        for line in ('天気\t5\t{"1990":6}\n', "天気\t5\t{'1990': '5'}\n"):
+            with self.subTest(line=line), self.assertRaisesRegex(ValueError, "unexpected n-gram line"):
+                extract_ndl_frequency.count_since(io.BytesIO(line.encode("utf-8")), {"天気".encode("utf-8")})
+
+    def test_surfaces_with_one_key_get_one_count(self):
+        surfaces = ["関聯", "関連", "寒暖"]
+        counts = {"関連".encode("utf-8"): 90, "寒暖".encode("utf-8"): 990}
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "out_frequency.tsv"
+            path.write_text(extract_ndl_frequency.table_text(surfaces, self.TABLE, counts),
+                            encoding="utf-8", newline="\n")
+            self.assertEqual(dictbuild.read_frequencies(path), {"関聯": 90, "関連": 90, "寒暖": 990})
+
+    def test_lists_only_the_nouns_that_share_a_reading(self):
+        noun = "名詞,普通名詞,一般"
+        rows = [sudachi_row("天気", "20", "4000", "天気", noun, "テンキ"),
+                sudachi_row("転記", "20", "4000", "転記", noun, "テンキ"),
+                sudachi_row("テンキ", "20", "4000", "テンキ", noun, "テンキ"),
+                sudachi_row("会社", "20", "4000", "会社", noun, "カイシャ")]
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "lex.csv"
+            with path.open("w", encoding="utf-8", newline="") as stream:
+                csv.writer(stream).writerows(rows)
+            self.assertEqual(extract_ndl_frequency.ranked_surfaces([path]), ["天気", "転記"])
+
+    def test_the_committed_table_is_the_one_its_metadata_describes(self):
+        path = build_bundled.NOUN_FREQUENCIES
+        table = json.loads(path.with_suffix(".metadata.json").read_text(encoding="utf-8"))["table"]
+        counts = dictbuild.read_frequencies(path)
+        self.assertEqual((table["file"], table["rows"]), (path.name, len(counts)))
+        self.assertEqual(table["sha256"], hashlib.sha256(path.read_bytes()).hexdigest())
+        self.assertEqual(table["sudachidict_revision"], build_bundled.SUDACHI_REVISION)
+        self.assertEqual(table["first_year"], extract_ndl_frequency.FIRST_YEAR)
+        self.assertTrue(all(dictbuild.KANJI_SURFACE.fullmatch(surface) for surface in counts))
+
+
 def neologd_row(surface: str, cost: str, pos: str, reading: str) -> list[str]:
     fields = pos.split(",") + ["*"] * (4 - len(pos.split(",")))
     return [surface, "1288", "1288", cost, *fields, "*", "*", surface, reading, reading]
@@ -755,6 +899,7 @@ class BundledBuildTests(unittest.TestCase):
             self.assertIn(f"lattice_core.azdic\nDerived from the SudachiDict 20260723 raw lexicon and the "
                           f"SudachiDict matrix.def.zip (SHA256 {pins[2][1]}), part of UniDic", notices)
             self.assertIn("Attribution: the same as sudachi_lexicon.azdic above.", notices)
+            self.assertIn("NDL Ngram Data (magazines), National Diet Library, Public Domain Mark 1.0", notices)
             for artifact in (first / "dict").iterdir():
                 image = artifact.read_bytes()
                 dictbuild.verify(image)
@@ -766,7 +911,7 @@ class BundledBuildTests(unittest.TestCase):
             # Metadata carries input names and hashes, never output/work/cache absolute paths.
             meta = json.loads(sections_of(sudachi)[b"META"])
             self.assertEqual([item["name"] for item in meta["inputs"]],
-                             ["sudachi_lexicon.conn.tsv", "sudachi_lexicon.lex.tsv"])
+                             ["ndl_magazine_frequency.tsv", "sudachi_lexicon.conn.tsv", "sudachi_lexicon.lex.tsv"])
             self.assertTrue(all(len(item["sha256"]) == 64 for item in meta["inputs"]))
             space = "sudachidict-matrix:" + pins[2][1]
             self.assertEqual(meta["connection_space"], space)

@@ -25,7 +25,7 @@ Describe "VM verification package automation" {
           -Destination (Join-Path $Root "dictbuild\$module")
       }
       foreach ($source in @("sudachi_lexicon.metadata.json", "technical_terms_lexicon.metadata.json",
-          "technical_terms_lexicon.lex.tsv")) {
+          "technical_terms_lexicon.lex.tsv", "ndl_magazine_frequency.tsv")) {
         Copy-Item -LiteralPath (Join-Path $repoRoot "dictbuild\sources\$source") `
           -Destination (Join-Path $Root "dictbuild\sources\$source")
       }

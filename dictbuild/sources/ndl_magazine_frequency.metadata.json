@@ -1,0 +1,27 @@
+{
+  "table": {
+    "file": "ndl_magazine_frequency.tsv",
+    "rows": 49843,
+    "sha256": "5e83f2c6b6854a0ac42600eeb2ab209ef8576ac4536413eb0e2cb27514eb7d24",
+    "first_year": 1970,
+    "sudachidict_revision": "20260723",
+    "script": "dictbuild/extract_ndl_frequency.py",
+    "unicode_version": "17.0.0"
+  },
+  "ngram_data": {
+    "name": "NDL Ngram Data (magazines), National Diet Library",
+    "license": "Public Domain Mark 1.0",
+    "upstream_url": "https://github.com/ndl-lab/ndlngramdata",
+    "upstream_revision": "d7b57f4d54b6e5015e9bb60b7dcfe90360816158",
+    "file_url": "https://lab.ndl.go.jp/dataset/ngramviewer/sorted-zasshi-allngram.json.gz",
+    "file_bytes": 41394552906,
+    "file_sha256": "c9b4bc1da3ae161ef12c5cdd677cfde0d1cee13f3fb1356c6d5bc3ab6efa6d45",
+    "file_last_modified": "2022-11-30"
+  },
+  "analyzer": {
+    "name": "ngram_analyzer.json of ndl-lab/ndlngramviewer_v1 (read by the script, not redistributed)",
+    "license": "CC-BY-4.0",
+    "file_url": "https://raw.githubusercontent.com/ndl-lab/ndlngramviewer_v1/a8f78232ac4aa020e3fc73844e5254a4816006c8/datacreationtools/1_ngrammaker/ngram_analyzer.json",
+    "file_sha256": "0be9ec16d706f9e274b95d4de4beeb86a98fd052de59b6bb26af96cfe9a55583"
+  }
+}

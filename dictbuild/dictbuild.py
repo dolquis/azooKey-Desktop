@@ -11,6 +11,7 @@ import io
 import json
 import math
 from pathlib import Path
+import re
 import statistics
 import struct
 import sys
@@ -39,6 +40,14 @@ LATTICE_PENALTIES = {"P_kata_variant": 6000, "P_kata_own": 0, "P_node": 3000, "P
 LATTICE_C = 10000
 DEFAULT_POS = ("名詞", "普通名詞", "一般", "*")
 TERMINAL_FORM = "終止形-一般"
+# Word costs of the common nouns that share a reading (lattice-conversion-spec section 8.6).
+# 700 is the cost factor of UniDic (cost = -700 * ln p), whose scale the SudachiDict matrix uses.
+NOUN_COST_SCALE = 700
+NOUN_COUNT_SMOOTHING = 10  # the upstream counts below about 10 are not accurate
+NOUN_COST_LIMIT = 2100
+# A surface written in ideographs only (々 〆 ヶ count as ideographs).
+KANJI_SURFACE = re.compile("[\u3005\u3006\u30f6\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U0002ffff]+")
+FREQUENCY_COLUMNS = ("surface", "count")
 
 
 def normalize(text: str) -> str:
@@ -193,6 +202,68 @@ def read_connections(path: Path) -> list[Connection]:
         rows.append(Connection(key, reading, surface, left_id, right_id,
                                max(-32768, min(32767, int(cost))), sys.intern(conn_pos), normalized))
     return rows
+
+
+def read_frequencies(path: Path) -> dict[str, int]:
+    """Reads a frequency TSV: how often each surface occurs in the reference corpus."""
+    lines = path.read_text(encoding="utf-8").splitlines()
+    comments = "\n".join(line for line in lines if line.startswith("#"))
+    if "THIRD_PARTY_LICENSES" not in comments or "SPDX-License-Identifier:" not in comments:
+        raise ValueError(f"{path.name}: attribution header missing")
+    body = [line for line in lines if not line.startswith("#")]
+    if not body or tuple(body[0].split("\t")) != FREQUENCY_COLUMNS:
+        raise ValueError(f"{path.name}: unexpected frequency columns")
+    counts: dict[str, int] = {}
+    for line in body[1:]:
+        fields = line.split("\t")
+        if len(fields) != len(FREQUENCY_COLUMNS) or not fields[0] or not (
+                fields[1].isascii() and fields[1].isdigit()):
+            raise ValueError(f"{path.name}: invalid frequency row")
+        if fields[0] in counts:
+            raise ValueError(f"{path.name}: duplicate surface: {fields[0]}")
+        counts[fields[0]] = int(fields[1])
+    return counts
+
+
+def is_ranked_noun(surface: str, conn_pos: str) -> bool:
+    """Whether a connection row is a kanji common noun, which adjust_noun_costs ranks."""
+    return conn_pos.startswith("名詞,普通名詞,") and KANJI_SURFACE.fullmatch(surface) is not None
+
+
+def noun_groups(words: Iterable[tuple[str, str, str]]) -> dict[str, set[str]]:
+    """The ranked surfaces of each reading, from (normalized reading, surface, conn_pos) rows.
+
+    A reading with one such surface has nothing to rank and is left out.
+    """
+    groups: dict[str, set[str]] = {}
+    for key, surface, conn_pos in words:
+        if is_ranked_noun(surface, conn_pos):
+            groups.setdefault(key, set()).add(surface)
+    return {key: surfaces for key, surfaces in groups.items() if len(surfaces) > 1}
+
+
+def adjust_noun_costs(rows: list[Connection], counts: dict[str, int]) -> list[Connection]:
+    """Raises the word cost of a noun that is rarer than another one with the same reading.
+
+    Only kanji common nouns are ranked, among themselves: the most frequent surface of a reading
+    keeps its cost and no cost is lowered (lattice-conversion-spec section 8.6). `counts` must
+    cover every surface that has another one to be ranked against, with 0 for one the corpus does
+    not hold.
+    """
+    highest = {}
+    for key, surfaces in noun_groups((row.key, row.surface, row.conn_pos) for row in rows).items():
+        missing = surfaces - counts.keys()
+        if missing:
+            raise ValueError(f"no frequency for surface: {min(missing)}")
+        highest[key] = max(counts[surface] for surface in surfaces)
+    adjusted = []
+    for row in rows:
+        if row.key in highest and is_ranked_noun(row.surface, row.conn_pos):
+            ratio = (highest[row.key] + NOUN_COUNT_SMOOTHING) / (counts[row.surface] + NOUN_COUNT_SMOOTHING)
+            added = min(NOUN_COST_LIMIT, round(NOUN_COST_SCALE * math.log(ratio)))
+            row = row._replace(cost=min(32767, row.cost + added))
+        adjusted.append(row)
+    return adjusted
 
 
 def katakana_only(text: str) -> bool:
@@ -444,17 +515,25 @@ def connection_space(matrix: Path) -> str:
 
 
 def build(inputs: list[Path], metadata: dict, layer: int, catalog: Path,
-          connections: Path | None = None, space: str | None = None) -> tuple[bytes, str]:
+          connections: Path | None = None, space: str | None = None,
+          frequencies: Path | None = None) -> tuple[bytes, str]:
     """Builds a layer from lexicon TSVs.
 
     With `connections` (a connection TSV) and its `space`, CONN carries the connection variants of
     every entry (azdic spec section 15.12). Rows of words spelled in the hiragana of their reading
-    are left to lattice_core (build_lattice_core).
+    are left to lattice_core (build_lattice_core). `frequencies` (a frequency TSV) raises the word
+    costs in CONN (adjust_noun_costs); ENTS keeps the costs of the lexicon TSVs.
     """
     if connections is None:
+        if frequencies is not None:
+            raise ValueError("frequencies need connections")
         return assemble(inputs, metadata, layer, catalog, list(inputs))
     rows = [row for row in read_connections(connections) if not row.kana_only]
-    return assemble(inputs, metadata, layer, catalog, [*inputs, connections], rows, space)
+    files = [*inputs, connections]
+    if frequencies is not None:
+        rows = adjust_noun_costs(rows, read_frequencies(frequencies))
+        files.append(frequencies)
+    return assemble(inputs, metadata, layer, catalog, files, rows, space)
 
 
 def build_lattice_core(inputs: list[Path], connections: Path, matrix: Path, metadata: dict,

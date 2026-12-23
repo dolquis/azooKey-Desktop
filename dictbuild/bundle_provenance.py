@@ -31,6 +31,7 @@ def generation_inputs(repository: Path) -> dict[str, str]:
     """Use only known inputs and validated notice identifiers, never receipt paths."""
     paths = {f"dictbuild/{name}" for name in CODE_INPUTS}
     paths.add("dictbuild/sources/technical_terms_lexicon.lex.tsv")
+    paths.add("dictbuild/sources/ndl_magazine_frequency.tsv")
     for layer in LAYERS:
         relative = f"dictbuild/sources/{layer}.metadata.json"
         paths.add(relative)

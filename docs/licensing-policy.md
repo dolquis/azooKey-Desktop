@@ -97,6 +97,14 @@ tokenizer と語彙が `sbintuitions/sarashina2-13b` に由来することを記
 - **Apache-2.0（SudachiDict）**: `NOTICE` の継承が必要。内包 UniDic（BSD-3-Clause）の
   ライセンス連鎖も併記する。standalone NEologd は同梱せず別 DL pack とする方針
   （`plans/windows-port-roadmap.md` M53）。
+- **Public Domain Mark 1.0（NDL Ngram Data の出現回数。`sudachi_lexicon` の語コストの補正）**: 国立国会図書館が
+  権利主張なしで公開する雑誌資料の n-gram 頻度である。SPDX の識別子が無いため `LicenseRef-PDM-1.0` と書く。
+  - 配布元の利用のお願いに従い、加工したことを記す、国立国会図書館が加工したかのような書き方をしない、
+    データが自由に二次利用できる旨の表記を保つ。出典は `dictbuild/sources/ndl_magazine_frequency.tsv` の
+    ヘッダ、`THIRD_PARTY_LICENSES`、辞書の `ThirdPartyNotices.txt` に置く。
+  - 前処理の置き換え表 `ngram_analyzer.json`（ndl-lab/ndlngramviewer_v1、CC-BY-4.0）と n-gram の元データは
+    リポジトリにも配布物にも入れず、URL と SHA256 で固定する。
+  - 採用例: 名詞の語コストの補正（`docs/lattice-conversion-spec.md` §8.6）。
 
 ## ビルドツールの利用条件
 

@@ -4206,6 +4206,36 @@ size_t SavedTypoPairs(const std::string& v1_path, const azookey::learning::ByteC
   return reloaded.ReadingPairs().size();
 }
 
+// Waits for the flush worker to replace `saved_file` and for a fresh load to
+// open the new one. While the replacement is in progress on Windows, reading the
+// write time or opening the file can fail for a moment. The file is not opened
+// before its write time changes, so these reads do not hold up the replacement.
+::testing::AssertionResult WaitForReplacedTypoStore(
+    const std::string& v1_path, const std::filesystem::path& saved_file,
+    std::filesystem::file_time_type before, std::chrono::seconds limit,
+    const azookey::learning::ByteCrypto& crypto = azookey::learning::test::Crypto()) {
+  const auto deadline = std::chrono::steady_clock::now() + limit;
+  bool replaced = false;
+  std::error_code error;
+  do {
+    if (!replaced) {
+      const auto written = std::filesystem::last_write_time(saved_file, error);
+      replaced = !error && written != before;
+    }
+    if (replaced) {
+      azookey::learning::TypoLearningStore reloaded(v1_path, &crypto);
+      if (reloaded.Load(kNowBase).mode == azookey::learning::TypoLearningMode::V2) {
+        return ::testing::AssertionSuccess();
+      }
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  } while (std::chrono::steady_clock::now() < deadline);
+  return ::testing::AssertionFailure()
+         << "timed out after " << limit.count() << " s waiting for "
+         << (replaced ? "a load to open the replaced " : "a new write time on ") << saved_file
+         << (error ? " (last_write_time: " + error.message() + ")" : std::string());
+}
+
 uint64_t WallClockEpochSecForTest() {
   return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(
                                    std::chrono::system_clock::now().time_since_epoch())
@@ -4383,12 +4413,8 @@ TEST(EngineTypoCorrectionTest, TheFlushWorkerSavesObservationsAfterTheInterval) 
   const auto first_save = std::filesystem::last_write_time(saved_file, error);
   ASSERT_FALSE(error);
   ASSERT_TRUE(engine->ObserveTypo("ありがおう", "ありがとう", kNowBase));
-  // Waits for the worker to replace the file, without reading it meanwhile.
-  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-  while (std::filesystem::last_write_time(saved_file, error) == first_save &&
-         std::chrono::steady_clock::now() < deadline) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-  }
+  ASSERT_TRUE(
+      WaitForReplacedTypoStore(typo_path, saved_file, first_save, std::chrono::seconds(10)));
   EXPECT_EQ(SavedTypoPairs(typo_path), 2u);
 }
 
@@ -4640,17 +4666,8 @@ TEST(EngineTypoCorrectionTest, TheFlushWorkerRetriesAFailedImportSaveWhileSuspen
       engine->ImportLearningData({azookey::host::LearningDataStore::Typo}, archive,
                                  azookey::learning::ImportConflictPolicy::Merge);
   ASSERT_EQ(imported.error, azookey::host::BackupError::Io);
-  bool file_replaced = false;
-  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
-  while (std::chrono::steady_clock::now() < deadline) {
-    const auto written = std::filesystem::last_write_time(saved_file, ec);
-    if (!ec && written != before) {
-      file_replaced = true;
-      break;
-    }
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-  }
-  ASSERT_TRUE(file_replaced);
+  ASSERT_TRUE(
+      WaitForReplacedTypoStore(typo_path, saved_file, before, std::chrono::seconds(30), crypto));
   EXPECT_EQ(SavedTypoPairs(typo_path, crypto), 1u);
 }
 

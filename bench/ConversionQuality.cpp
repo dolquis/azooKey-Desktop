@@ -573,6 +573,8 @@ std::vector<std::string> IncompatibleBaselineKeys(const j::Value& baseline,
       "typo_guards",
       "typo_learning",
       "typo_hyp_nll",
+      "tiny_reranker",
+      "tiny_reranker_model_sha256",
   };
   // Keys added after results were first kept: a result without one took the value below
   // (spec section 14.1). Every other key must be present on both sides.
@@ -590,6 +592,8 @@ std::vector<std::string> IncompatibleBaselineKeys(const j::Value& baseline,
     if (key == "typo_guards") return j::Value("default");
     if (key == "typo_learning") return j::Value("none");
     if (key == "typo_hyp_nll") return j::Value("off");
+    if (key == "tiny_reranker") return j::Value("off");
+    if (key == "tiny_reranker_model_sha256") return j::Value("none");
     return std::nullopt;
   };
   for (const auto* key : compatible_keys) {
@@ -856,6 +860,11 @@ j::Object BuildConfig(const ConversionQualityOptions& options, std::string_view 
   config.emplace("profile_sha256", j::Value(options.profile_sha256));
   config.emplace("prompt_template_version", j::Value(options.prompt_template_version));
   config.emplace("thread_count", j::Value(options.thread_count));
+  if (const auto& tiny = options.tiny_reranker) {
+    config.emplace("tiny_reranker", j::Value(tiny->enabled ? "on" : "off"));
+    config.emplace("tiny_reranker_model_sha256",
+                   j::Value(tiny->enabled ? Sha256File(tiny->model_path) : std::string("none")));
+  }
   config.emplace("typo_correction_mode", j::Value(options.typo_mode));
   config.emplace("typo_guards", j::Value(options.typo_guards));
   config.emplace("typo_hyp_nll", j::Value(options.typo_hyp_nll));
@@ -915,6 +924,51 @@ std::string DictionaryBundleSha256(const std::filesystem::path& directory) {
 
 double LatencyPercentile(std::vector<double> values, double fraction) {
   return Percentile(std::move(values), fraction);
+}
+
+uint64_t TinyRerankTally::Unlogged(uint64_t requests) const {
+  const auto lines = Lines();
+  return requests > lines ? requests - lines : 0;
+}
+
+uint64_t TinyRerankTally::Lines() const {
+  uint64_t lines = applied;
+  for (const auto& [reason, count] : not_applied) lines += count;
+  return lines;
+}
+
+TinyRerankTally TallyTinyRerankLog(std::istream& log) {
+  TinyRerankTally tally;
+  for (std::string line; std::getline(log, line);) {
+    const auto value = j::Parse(line);
+    if (!value || value->GetString("event") != "tiny_rerank") continue;
+    if (value->GetBool("tiny_used").value_or(false)) {
+      ++tally.applied;
+      tally.last = "applied";
+    } else {
+      tally.last = value->GetString("reason").value_or("unknown");
+      ++tally.not_applied[tally.last];
+    }
+    if (tally.first.size() < kTinyRerankFirstOutcomes) tally.first.push_back(tally.last);
+  }
+  return tally;
+}
+
+std::string FormatTinyRerankTally(const TinyRerankTally& tally, uint64_t requests) {
+  std::string reasons;
+  for (const auto& [reason, count] : tally.not_applied) {
+    if (!reasons.empty()) reasons += ',';
+    reasons += reason + ':' + std::to_string(count);
+  }
+  std::string first;
+  for (const auto& outcome : tally.first) {
+    if (!first.empty()) first += ',';
+    first += outcome;
+  }
+  return "requests=" + std::to_string(requests) + " applied=" + std::to_string(tally.applied) +
+         " unlogged=" + std::to_string(tally.Unlogged(requests)) +
+         " reasons=" + (reasons.empty() ? "none" : reasons) +
+         " first=" + (first.empty() ? "none" : first);
 }
 
 bool ContainsKatakana(const std::string& text) {
@@ -1141,6 +1195,20 @@ bool RunConversionQualityEvaluation(const ConversionQualityOptions& options,
     }
 
     j::Object root;
+    if (const auto& tiny = options.tiny_reranker) {
+      const auto [tally, requests] = tiny->counts();
+      j::Object not_applied;
+      for (const auto& [reason, count] : tally.not_applied) {
+        not_applied.emplace(reason, j::Value(count));
+      }
+      j::Object node;
+      node.emplace("applied", j::Value(tally.applied));
+      node.emplace("not_applied", j::Value(std::move(not_applied)));
+      node.emplace("requests", j::Value(requests));
+      node.emplace("unlogged", j::Value(tally.Unlogged(requests)));
+      node.emplace("warmup", j::Value(tiny->warmup));
+      root.emplace("tiny_reranker", j::Value(std::move(node)));
+    }
     root.emplace("by_category", j::Value(categories_json));
     root.emplace("by_subset", j::Value(std::move(subsets_json)));
     root.emplace("diff_vs_baseline", j::Value(BaselineDiff(options.baseline_path, config,

@@ -63,6 +63,8 @@ tokenizer と語彙が `sbintuitions/sarashina2-13b` に由来することを記
    `dictbuild/check_bundle.py` で、帰属欠落と同梱不可の pack の混入を検査する
    （`docs/auto-word-registration-spec.md` §14.10）。
 
+変換モデル zenz の出力を特徴量として学習に使ったモデルは、zenz の派生物とせず、使った zenz の版と用途を来歴と `THIRD_PARTY_LICENSES` に書く。
+
 ## ライセンス別の要点
 
 - **BSD-3-Clause（Mozc 由来 `symbol.tsv` / `emoji_data.tsv`、© Google）**: 原著作権表記と

@@ -22,7 +22,7 @@ Describe "WiX MSI package consistency" {
   }
 
   It "pins the WiX SDK and builds an x64 package" {
-    $script:project | Should -Match 'Project Sdk="WixToolset\.Sdk/7\.0\.0"'
+    $script:project | Should -Match 'Project Sdk="WixToolset\.Sdk/7\.0\.1"'
     $script:project | Should -Match '<AcceptEula>wix7</AcceptEula>'
     $script:project | Should -Match '<InstallerPlatform>x64</InstallerPlatform>'
     $script:project | Should -Match '<TreatWarningsAsErrors>true</TreatWarningsAsErrors>'
@@ -431,7 +431,7 @@ Describe "Vulkan add-on MSI consistency" {
   }
 
   It "is a separate per-machine x64 package with its own upgrade code" {
-    $script:addonProject | Should -Match 'Project Sdk="WixToolset\.Sdk/7\.0\.0"'
+    $script:addonProject | Should -Match 'Project Sdk="WixToolset\.Sdk/7\.0\.1"'
     $script:addonProject | Should -Match '<InstallerPlatform>x64</InstallerPlatform>'
     $script:addonProject | Should -Match '<TreatWarningsAsErrors>true</TreatWarningsAsErrors>'
     $addon = $script:addonXml.SelectSingleNode('/w:Wix/w:Package', $script:ns)

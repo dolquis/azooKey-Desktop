@@ -2,7 +2,7 @@
 
 `azooKey.wixproj` は、`windows-release` の TIP と Inference Host を
 `%ProgramFiles%\azooKey` へ配置する x64 の per-machine MSI を生成します。
-WiX Toolset は MSBuild SDK として 7.0.0 に固定しているため、グローバルインストールは不要です。
+WiX Toolset は MSBuild SDK として 7.0.1 に固定しているため、グローバルインストールは不要です。
 WiX 7 は Open Source Maintenance Fee（OSMF）EULA への同意がないビルドを `WIX7015` で拒否するため、
 `azooKey.wixproj` の `AcceptEula` で同意を記録しています。この project をビルドすると同じ EULA の下で
 WiX のバイナリを使うことになります。条件は

@@ -442,6 +442,12 @@ azookey_bench.exe --eval bench/data/kana_kanji_eval.jsonl \
 | `--typo-min-count <N>` / `--typo-min-confidence-ranking <X>` / `--typo-min-confidence-top <X>` | 計測のために `docs/typo-correction-learning-spec.md` §12.11 の閾値を上書きする。`0 < ranking < top <= 1` を求める。`config.typo_guards` に記録（§14.1 互換キー） |
 | `--typo-hyp-nll off\|typed\|hypothesis` | 打ち間違えの仮説の語を Zenzai の NLL で並べ替える（`docs/neural-reranker-nll-spec.md` §B13）。`typed` は打った読みのプロンプト、`hypothesis` は仮説ごとの読みのプロンプトで採点する。CLI の既定は `off` で、`typo_score` の順のまま置く。並べ替えには `--eval`、`--model`、`--typo-mode rank` か `aggressive` が要る。この構成で手動計測する場合は製品の Host の `QueryCandidates` に合わせて `--typo-hyp-nll typed` を指定し、N と予算は既定の 3 と 30 ms を使う。`config.typo_hyp_nll` は `typed;n=3;budget=30` となり、`off` の結果とは baseline 比較しない（§14.1）。結果に診断（下記）を足す |
 | `--typo-hyp-nll-top-n <N>` / `--typo-hyp-nll-budget-ms <MS>` | 並べ替える語の数（1〜16、既定 3）と予算（5〜60 ms、既定 30）。`--typo-hyp-nll` が要る |
+| `--tiny-reranker on\|off` | Host の Tiny Reranker を ON か OFF にして評価する（M56 の計測、DEV-2155）。指定すると、エンジンの `tiny_rerank` ログを一時ディレクトリに取り、計測の前に warm-up の要求を 200 ms 間隔で送る。warm-up と計測の後に、要求数、並べ替えた件数、ログの無い件数（候補が無いなどで飛ばした要求と、ログを書けなかった要求）、並べ替えなかった理由ごとの件数、最初の 10 件の結果を 1 行ずつ標準出力に出す。warm-up は時間にも件数にも入らない。`config.tiny_reranker` と `config.tiny_reranker_model_sha256` に記録し（§14.1 互換キー）、結果に件数の節を足す（§8）。省略時は Tiny Reranker もログも使わず、出力は変わらない。`--eval` が要り、`--trace` と `--first-clause-probe` とは併用できない |
+| `--tiny-reranker-model <onnx>` | Tiny Reranker のモデルのファイル。`on` で必須で、`on` の外では指定できない。ONNX Runtime を含むビルド（Windows の `AZOOKEY_FETCH_ONNXRUNTIME=ON`）が要り、モデルを読めなければ exit 2 で止める |
+| `--tiny-reranker-warmup <N>` | warm-up の要求数（既定 3）。`on` で 1 以上のときは、すべての warm-up が `tiny_rerank` のログを残し、最後の warm-up が並べ替えられなければ exit 2 で止める。timeout と失敗の上限は製品の既定（15 ms、3 回）のままで、失敗が 3 回続くと実行の終わりまで並べ替えが止まる。warm-up の後で止まっても終了コードは 0 なので、`on` の結果は `tiny_reranker` の `applied`、`not_applied`、`unlogged` を確かめてから使う |
+
+M56 の受け入れ条件（roadmap の M56 節）の合否は Zenzai の実モデルありの構成で決め、top-1 の「+3%」は、同じ build の `--tiny-reranker off` との差が絶対値で +3.0 ポイント以上であることと読む。
+Tiny Reranker の ON / OFF を比べた計測は [decisions/2026-12-23-tiny-reranker-m52.md](decisions/2026-12-23-tiny-reranker-m52.md) に記録する。
 
 **typo 評価のモード指定（マイルストーン別運用）**: §6.2 の typo 補正指標は
 補正が有効なモードでのみ意味を持つ。ただし**補正有効モード `suggest` /
@@ -591,6 +597,10 @@ per-case には、`typo_hyp_nll` として、`reason`、`latency_ms`、対象に
 - `latency_p95_ms` と `latency_p99_ms` は、ケースごとの latency（§8.1）を昇順に並べた n 件の
   `floor(q × (n − 1))` 番目（0 始まり）の値である。
 - `by_subset.katakana`（§6.1）は `by_category` と同じ指標と件数 `n` を持つ。`diff_vs_baseline` の対象にしない。
+- §7 の `--tiny-reranker` を指定した実行だけ、`config` に `tiny_reranker` と `tiny_reranker_model_sha256`（§14.1）を、
+  最上位に `tiny_reranker` を足す。`tiny_reranker` は計測した要求の件数で、`requests`、`applied`（並べ替えた件数）、
+  `not_applied`（並べ替えなかった理由ごとの件数）、`unlogged`（ログの無い件数）と、件数に含めない `warmup` の要求数を持つ。
+  指定しない実行は、どれも出さない。
 - `diff_vs_baseline` の符号は「値の増分」。精度系（`top1_accuracy` /
   `exact_match_rate` など）は **正が改善**、誤り系（`cer` / `nfkc_cer` /
   `typo_false_positive_rate` など）は**負が改善**。回帰ゲート（§14.3）はこの向きを
@@ -698,6 +708,7 @@ M53〜M57 完了時点で達成する目標:
 | inference-host crash | 0 件 |
 
 各 M の受け入れ条件は本表を参照する。
+M56 の `top1_accuracy` の「+3%」の定義は §7 にある。
 
 ## 10. CI 連携
 
@@ -939,6 +950,11 @@ baseline 採取・比較時に以下の**決定的入力（互換キー）**を�
   並べ替えは候補の順と所要時間を変えるので互換キーに入れる。モデルありの手動 typo 計測は `typed;n=3;budget=30`
   を使う（§10）。このキーを持たない結果は `off` として扱う。`off` と `typed;n=3;budget=30` は非互換のため、
   `diff_vs_baseline` を出さない）
+- `tiny_reranker`（`on` / `off`。§7 の `--tiny-reranker` の値。Tiny Reranker は候補の順を変えるので互換キーに入れる。
+  このキーを持たない結果は、製品の既定と同じ `off` として扱う。値は指定した設定で、各要求で実際に並べ替えたかは
+  §8 の `tiny_reranker` の件数で見る）
+- `tiny_reranker_model_sha256`（`on` で読んだモデルのファイルの SHA-256。`off` は `none`。このキーを持たない結果は
+  `none` として扱う）
 - `dictionary_bundle_sha256`（`--dict-dir` で読んだ同梱辞書の内容ハッシュ。読まないときは `none`。
   `.azdic` のファイル名をバイト昇順に並べ、`ファイル名(UTF-8) + 0x00 + ファイル生バイト列` を連結した全体の
   SHA-256 とする。lattice_core の補正項（`docs/lattice-conversion-spec.md` §5.2）も含むので、校正し直すと
@@ -995,7 +1011,7 @@ baseline 採取・比較時に以下の**決定的入力（互換キー）**を�
 - baseline は §14.1 の**互換キー**（`model_sha256` / `backend` / `decode` /
   `beam_width` / `n_best` / `max_new_tokens` / `prompt_template_version` /
   `thread_count` / `batch_size` / `typo_correction_mode` / `learning_state` / `typo_learning` / `typo_guards` /
-  `typo_hyp_nll` / `dictionary_bundle_sha256` / `lattice` / `lattice_with_model` / `nll` / `nll_breaker` / `first_clause_probe` / `eval_source` / `profile_sha256` /
+  `typo_hyp_nll` / `tiny_reranker` / `tiny_reranker_model_sha256` / `dictionary_bundle_sha256` / `lattice` / `lattice_with_model` / `nll` / `nll_breaker` / `first_clause_probe` / `eval_source` / `profile_sha256` /
   `category_filter` / `eval_dataset_sha256` / `version`）の組ごとに固定する。
   **diff_vs_baseline は互換キーが一致するときのみ有効**で、`build_id` 差
   （=通常の commit 差）では無効化しない。よって `main` の直前の成功 run の結果（§10）に
@@ -1352,7 +1368,8 @@ top1 の不一致は軸 1 の指標として扱い、操作の数とは呼ばな
 ものとする。副群（§16.3）は、期待の確定文字列を正解の表層、文の読みを読みとして決める。期待の文節の区切りは、
 操作の方針が伸縮に使うだけで、評価しない。区切りが違っても、期待の文字列を確定できれば成功とする。
 `reading` は、`keys` を既定の設定で打ったときに TIP が作る読みと一致させる。操作試験は文ごとに一致を確かめ、
-一致しない文はデータの誤りとして試験を失敗させる（到達不能に数えない）。
+一致しない文はデータの誤りとして試験を失敗させる（到達不能に数えない）。一致は、末尾の n が「ん」になる
+Space の後に確かめる。下の 4 で文節だけを打った読みが、その文節の `reading` と違うときも同じ扱いとする。
 
 **操作の方針 v1**: 操作試験は、次の方針を機械的に実行する。方針を変えたら版を上げ、版の違う結果を比べない。
 キーの意味は `docs/segment-editing-spec.md` §4・§6 と `docs/legacy-parity-spec.md` §1.2・§1.4 による。設定は
@@ -1360,8 +1377,10 @@ top1 の不一致は軸 1 の指標として扱い、操作の数とは呼ばな
 （`docs/segment-editing-spec.md` §8）ので、文ごとに学習の状態を §16.2 の状態（既定は空のストア）に戻してから
 始め、前の文の確定を次の文へ持ち越さない。
 
-1. 文の打鍵を送り、Space で変換する。
-2. 候補に、まだ確定していない期待の文字列の全体があれば、↓ でその候補まで移り、Enter で確定して終える。
+1. 文の打鍵を送り、Space で変換する。Space は、最後の打鍵の問い合わせへの答えを TIP が受け取ってから送る
+   （4 も同じ）。答えが届く途中で送ると、その答えで候補窓が開くことがあり、操作の数が実行ごとに変わる。
+2. 候補に、まだ確定していない期待の文字列の全体があれば、↓ でその候補まで移り、Enter で確定して終える。同じ
+   表層の候補が複数あるときは、最初の位置を選ぶ（3 と 4 も同じ）。
 3. 無く、確定していない期待の文節が 2 つ以上あれば、Shift+← か Shift+→ で、先頭文節の長さ e を次の期待の文節の
    読みの長さに合わせる（要るキーが少ない方を使い、同じなら Shift+← を使う）。先頭文節の候補にその文節の表層が
    あれば、↓ で移り、Enter で部分確定する。部分確定の後は残りの読みの候補が開く（`docs/segment-editing-spec.md`
@@ -1373,8 +1392,16 @@ top1 の不一致は軸 1 の指標として扱い、操作の数とは呼ばな
 5. 次のどれかで、その文を到達不能として打ち切る。
    - 2 で候補に無く、確定していない期待の文節が 1 つである（打ち直しても同じ読みの候補になるため）。
    - 4 で打ち直した文節の表層が、候補に無い。
+   - Host が正常に応答し、2 の読み全体か、4 で打ち直した文節の候補が 0 件である。ほかの到達不能と理由を分けて
+     記録する。
    - 候補移動・伸縮・部分確定（下の表）のキーの和が 30 に達した。削除と打ち直しは文の長さで決まるので、
      この上限に数えない。
+
+Host の応答が無い、エラーを返した、試験の上限時間を過ぎた、TIP のローカル候補が出た（候補窓の
+問い合わせへの Host の正常な応答が 0 件のときを除く）文は、到達不能ではなく試験の失敗とする。1 と 4 で Space の前に
+待つ、最後の打鍵の問い合わせへの答えが 0 件の文も、失敗とする。残りの文は続け、失敗した文は合計と中央値に入れない。
+
+操作試験は TIP の問い合わせに期限を置かず、製品の候補窓の期限（750 ms）を超えた応答の数を `late_answers` に出す。
 
 **数えるもの**: どれも、操作試験が実際に送ったキーから数える。
 
@@ -1384,7 +1411,7 @@ top1 の不一致は軸 1 の指標として扱い、操作の数とは呼ばな
 | 伸縮 | 3 で送った Shift+← と Shift+→ |
 | 部分確定 | 3 で部分確定のために送った Enter |
 | 削除 | 4 で送った Backspace |
-| 打ち直し | 4 で送った、Backspace 以外のキー（打鍵、Space、↓、Enter） |
+| 打ち直し | 4 で送った、Backspace 以外のキー（打鍵、Space、↓、Enter）。残りの文節の打鍵と Space を含む。2 に戻った後の ↓ は候補移動に数える |
 
 1 の打鍵と Space、2 で読み全体を確定する Enter は数えない。修正のキーは、上の 5 つの和とする。群ごとに、
 修正のキーが 0 のまま確定した文の数、各指標の合計、修正のキーの文あたりの中央値、到達不能の文の数を出す。
@@ -1401,6 +1428,7 @@ top1 の不一致は軸 1 の指標として扱い、操作の数とは呼ばな
 **欠落・重複**は、変換の誤りと別に出す。文の打鍵を送り、変換せずに Enter で読みのまま確定して、確定した
 文字列を文の読みと比べる。コードポイント（§6.1.1）の列として、両者の最長共通部分列の長さを L とし、
 欠落 = 文の読みの長さ − L、重複 = 確定した文字列の長さ − L とする。1 字の置き換わりは、欠落 1 と重複 1 になる。
+変換の試験とは別の実行で測り、`left_context` は比較から除く。
 
 ### 16.6 判定の規則
 
@@ -1437,6 +1465,15 @@ top1 の不一致は軸 1 の指標として扱い、操作の数とは呼ばな
 前後で変わらないキーは指定できない。対にできないケースのある群は、事故（規則 1）だけを判定し、規則 2 と
 0 件の上限を出さない。対例の相手が対にできないケースを含む群も、事故を未確定とする。規則に当たっても終了コードは 0 で、
 入力が使えないときは 2 とする。
+
+軸 2 の表 2 と表 3 の値は、`azookey_interaction_eval` に `--data <操作試験のデータ> --dict-dir <辞書のフォルダ>
+--output <JSON>`（モデルありは `--model <GGUF>` も）を渡して、前と後の build で 1 回ずつ測る。JSON は、群と副群の
+集計、文ごとの記録、失敗した文の `id` と理由、操作の方針の版、互換キー、TIP の問い合わせの期限を持つ。
+互換キーの `version` は最上位に置き、この JSON のスキーマ版とする。終了コードは、失敗した文があれば 1、開始か
+書き込みに失敗すれば 2 とする。モデルの変換が時間の予算で打ち切られたか、エラーに
+なっても、Host は正常に応答する。その文は失敗にせず、候補窓の問い合わせの件数を `model_deadline_answers` と
+`model_error_answers` に出す。同じ build で 2 回流したときに操作の数が一致することは、モデルなしの構成だけで保証し、
+モデルありの構成では差のあった文の `id` を比較の記録に書く。
 
 判定の欄には、当たった規則（§16.6）をすべて書く。どれにも当たらなければ「規則に当たらない」と書く。件数が
 20 未満の群には「判定不能（20 件未満）」を添える。事故の欄は、0 件のときも規則 3 の上限を添える。

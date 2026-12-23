@@ -52,6 +52,7 @@ canonical_for: ["Tiny Neural Reranker"]
 Zenzai / 辞書 / ユーザー辞書 / 補正候補から得た**候補を、文脈と各種
 特徴量で並べ替える**。生成は行わず、候補選択に専念する。M52 ベンチで
 top1 を baseline 比 +3% 以上 / p95 latency 悪化 +10ms 以内を目標。
+この「+3%」の定義は [`conversion-quality-benchmark-spec.md`](conversion-quality-benchmark-spec.md) §7 にある。
 
 ## 2. 設計原則
 

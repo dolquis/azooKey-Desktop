@@ -43,8 +43,9 @@
 [評価仕様 §16.3](../../docs/conversion-quality-benchmark-spec.md#163-入力群と対例) の主群・副群・対例を
 見るためのケースです。名前の `_eval` を `_holdout` に替えた 2 ファイルは保留例で、値を選ぶのには使いません。
 `interaction_eval.jsonl` は[同 §16.5](../../docs/conversion-quality-benchmark-spec.md#165-軸-2-確定までの修正操作) の
-操作試験の文で、`azookey_bench --eval` の入力ではありません。5 ファイルはどれも本リポジトリで書き起こした
-`authored` のケースで、品質ゲートと baseline の入力には含めません。
+操作試験の文で、`azookey_bench --eval` の入力ではありません。`azookey_interaction_eval` で流します
+（[同 §16.7](../../docs/conversion-quality-benchmark-spec.md#167-集計表と一覧)）。
+5 ファイルはどれも本リポジトリで書き起こした `authored` のケースで、品質ゲートと baseline の入力には含めません。
 これらの `input` は TIP が既定の設定で Host に送る読みの形にします。記号は
 [TIP の全角記号の表](../../docs/tsf-deep-integration-spec.md#35-oem-記号キーと明示句読点) の字にし、
 数字の間の `.` と `/`（テンキー）は半角のままにして、読みの先頭に数字を置きません。

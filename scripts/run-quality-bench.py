@@ -15,12 +15,14 @@ COMPATIBLE_KEYS = (
     "typo_hyp_nll", "dictionary_bundle_sha256", "lattice",
     "lattice_with_model", "nll", "nll_breaker", "first_clause_probe", "eval_source",
     "profile_sha256", "category_filter", "eval_dataset_sha256",
+    "tiny_reranker", "tiny_reranker_model_sha256",
 )
 # Keys added after results were first kept: a result without one took this value.
 COMPATIBLE_KEY_DEFAULTS = {
     "nll": "off", "lattice_with_model": "off", "nll_breaker": "product",
     "first_clause_probe": "off", "eval_source": "bundled", "profile_sha256": "none",
     "typo_learning": "none", "typo_guards": "default", "typo_hyp_nll": "off",
+    "tiny_reranker": "off", "tiny_reranker_model_sha256": "none",
 }
 _MISSING = object()
 METRICS = ("top1_accuracy", "top5_accuracy", "exact_match_rate",

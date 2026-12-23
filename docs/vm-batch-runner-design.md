@@ -343,7 +343,7 @@ lock に対応していない版のセッションスクリプトを持つ workt
 `-Run` では、これらと §5.5 の確認をすべて通った後、ゲストを変える直前に、外部の操作として書き足す。それ以後の再開は拒む。確認より先に書くと、始まらなかった `-Run` のために再開できなくなるためである。`-Run` の結果はその run の証跡に混ぜない。
 run ID を明示しない `-Run` は、確認待ちに気づいていない実行とみなして拒否する。
 
-人が確認しているかどうかは、スクリプトから分からない。`unobservable` のケースが 1 件残るだけで再開の条件は満たせるので、条件を満たすことは、始めてよいことを意味しない。`-Run` と再開を始めてよいのは、人が確認を終えたか、人が指示したときに限る。拒否の表示や記録から run ID を知っても、それだけで実行し直さない。
+人が確認しているかどうかは、スクリプトから分からない。`unobservable` のケースが 1 件残るだけで再開の条件は満たせるので、条件を満たすことは、始めてよいことを意味しない。エージェントが確認待ちの間に `-Run` と再開を実行する条件は、[`handoff/hyper-v-tip-verification.md`](handoff/hyper-v-tip-verification.md)「エージェントへの委任」が定める。拒否の表示や記録から run ID を知っても、それだけで実行し直さない。
 
 ### 6.2 復元
 
@@ -351,7 +351,7 @@ run ID を明示しない `-Run` は、確認待ちに気づいていない実�
 `awaiting_human` のときは、run ID か、確認待ちの run を消すことを認める確認スイッチのどちらかを求める。`-Restore` の既定の checkpoint の名前は、zip の隣の manifest の commit と preset から決まる。同じ zip を渡せば、事情を知らない別の `-Restore` でも run の checkpoint に当たり、人が確認している登録状態を消してしまうためである。どちらも無ければ、復元の前に止め、登録状態が消えること、run ID、2 つの指定の方法を表示する。渡された run ID が違うときも止める。
 
 未完了の記録が空か壊れていて、段階も run ID も読めないときは、`awaiting_human` とみなし、確認スイッチだけで受け付ける。確認スイッチは、記録がどの状態でも効く。人が VM を戻せなくなる状態を作らないためである。
-エージェントがこれらの指定を付けてよい時期は、委任の条件のとおり、人が層 3 の完了を伝えた後に限る。
+エージェントがこれらの指定を付けて復元してよい時期は、[`handoff/hyper-v-tip-verification.md`](handoff/hyper-v-tip-verification.md)「エージェントへの委任」の復元の条件に従う。
 
 バッチの復元は run ID を必ず受け取り、run の checkpoint を復元先にして同じ処理を呼ぶ。
 
@@ -623,7 +623,6 @@ pilot は Human Gate として人が立ち会う。見るのはランナーの�
 
 - 人が、対象の VM、実施の時間、使う検証 zip（commit と SHA-256）を指定している。
 - 委任の条件を満たし、run の checkpoint がある。
-- §10 の「pilot の前に人が決めること」が決まっている。
 - 計画の Gate の ID に、pilot の Human Gate の課題を書いている。
 - コンソールは基本セッションで、対象の利用者がサインインしている。
 
@@ -660,11 +659,6 @@ pilot は Human Gate として人が立ち会う。見るのはランナーの�
 | ⑤ | 許可済みの VM での pilot（§9.3）。Human Gate | 実機 | ①〜④ |
 
 ②がセッションスクリプトの操作の受け付け方を変えるので、[`handoff/hyper-v-tip-verification.md`](handoff/hyper-v-tip-verification.md) と [`handoff/human-gate-batch-runbook.md`](handoff/human-gate-batch-runbook.md) の該当する手順は、②の PR で直す。対象は、MSI の `-Prepare` に渡す引数、MSI の SHA-256 の控え方（human-gate-batch-runbook の「セッション前にホスト側で用意するもの」は `msi-record.json` の値を使うとしているので、MSI を作った時点の値に改める）、確認待ちの `-Run` と `-Restore` に渡す指定、ゲストに残った実行で止まったときの進め方である。MSI の `-Prepare` は、VM がクリーン checkpoint から派生していないときに `Restore-VMSnapshot` を直接使うよう案内するので、`-Restore` の案内に改める。直接戻すと、未完了の記録が残るためである。
-
-pilot の前に人が決めること。どちらも規約の改訂に当たるので、エージェントは決めない。
-
-- 委任の範囲にバッチの操作を加えるか。[`handoff/hyper-v-tip-verification.md`](handoff/hyper-v-tip-verification.md)「エージェントへの委任」は範囲内の操作を列挙しており、バッチの開始と再開、ゲストの User 環境変数の設定はそこに無い。加えないなら、開始と再開は人が行う。
-- 確認待ちの間に、エージェントが run ID を渡して `-Run` や再開を実行してよい時期（§6.1）と、`-Restore` に run ID や確認スイッチを付けてよい時期（§6.2）を、同じ節に書くか。
 
 TIP 登録の round-trip を自動で実行する試験は、登録そのものが対象で、昇格も要る。本書の範囲には含めない。
 

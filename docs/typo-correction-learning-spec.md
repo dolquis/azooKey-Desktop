@@ -985,8 +985,8 @@ skipped に数える。
 `typo_events` を持たないので、取り込んだパターンも、その後に組の採用が記録されるまでは第一候補にならない。
 Host は組ごとの採用・拒否の数を `typo_events` の全体から読み、パターンの索引とともにメモリに持つ。
 `typoCorrection.recordAppName`（§12.14）が true の間は、パターンと app ごとの採用の数（§12.9 の `dominant_app`）も
-同じように持ち、false にすると次の照会で捨てる。パターンのイベントの記録と保存では、変わった分（記録した行、保存の
-上限で消えた行）だけをそれぞれに反映する。反映できないものがあればそれだけを捨て、反映の途中でメモリが足りなく
+同じように持ち、false にすると、補正の語を作る次の照会で捨てる。パターンのイベントの記録と保存では、変わった分
+（記録した行、保存の上限で消えた行）だけをそれぞれに反映する。反映できないものがあればそれだけを捨て、反映の途中でメモリが足りなく
 なったときと、ストアの差し替え、削除、取り込みでは、すべてを捨てる。捨てたものは次の照会で全体を読み直す。途中で
 止まった読み直しの結果は、その照会だけに使い、メモリに持たない。
 
@@ -1051,11 +1051,12 @@ confidence = clamp(raw_conf, min_confidence, max_confidence)
   合算する行（`keyboard_layout` だけが違う行）は、イベントもまとめて数える。
 - `app_specific_bonus` を含めた `confidence` は、`typo_score` の積の `typo_confidence`（§12.10）にだけ使う。仮説の
   生成（§12.4）、しきい値の判定と第一候補の選び方（§12.11）、`P_lowconf` の項には、含めない値を使う。app の一致で
-  変わるのは、枠の中の順と、順の変化で上限の内と外が入れ替わる語だけである。
+  変わるのは枠の中の順と、その順で決まるもの（上限の内に入る語、NLL の対象の語、§12.16 で変換し直す枠の先頭の
+  語）だけである。
 - `current_app` は、`QueryCandidates` の要求の `app` のプロセス名を、記録するとき（§12.12）と同じ規則で正規化した
   名前とする。要求に `app` が無いとき、§12.12 で NULL にする名前のとき、secure の要求では加点しない。`live` の要求、
-  区切りの変換、`QueryBatchConversion` も加点しない。TIP は要求に `app` を入れない
-  （`docs/user-learning-enhancement-spec.md` §4.1）ので、TIP からの要求には加点が働かない。
+  区切りの変換、`QueryBatchConversion` も加点しない。TIP は `QueryCandidates` にも確定の
+  要求（`docs/user-learning-enhancement-spec.md` §4.1）にも `app` を入れないので、TIP からの要求には加点が働かない。
 - `last_used_at` は採用（`typo_accept`）で更新し、拒否（`typo_reject`）では更新しない。拒否で
   `recency_bonus` が上がらないようにするためである。採用の無いパターン（`last_used_at` が NULL）は
   `recency_bonus` を 0 とする。

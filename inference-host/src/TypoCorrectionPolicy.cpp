@@ -279,7 +279,9 @@ TypoHypothesisNllPlan PlanTypoHypothesisNll(const std::vector<core::Candidate>& 
         std::find(seen.begin(), seen.end(), word.candidate.surface) != seen.end())
       continue;
     seen.push_back(word.candidate.surface);
-    if (may_lead && !plan.lead && TypoHypothesisMayLead(word.evidence, top1_strength, guards))
+    // The app bonus may have brought a word that may lead into the frame, where it stays.
+    if (may_lead && !plan.lead && seen.size() > max_words &&
+        TypoHypothesisMayLead(word.evidence, top1_strength, guards))
       continue;
     plan.eligible.push_back(index);
     if (plan.targets.size() < top_n) plan.targets.push_back(index);

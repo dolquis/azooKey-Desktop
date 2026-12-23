@@ -130,8 +130,8 @@ struct TypoHypothesisNllPlan {
   // The word that leads under aggressive, the one PlaceTypoHypothesisWords chooses.
   std::optional<size_t> lead;
   // The words NLL could reorder, in `order`: not the lead, no surface already in `candidates` or
-  // of an earlier word, and, when no word leads, no word that may lead (so a reordering cannot
-  // make one lead). `targets` are the first `top_n` of them.
+  // of an earlier word, and, when no word leads, no word that may lead but is not among the first
+  // `max_words`. `targets` are the first `top_n` of them.
   std::vector<size_t> eligible;
   std::vector<size_t> targets;
 };

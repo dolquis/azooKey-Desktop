@@ -16,6 +16,7 @@
 #include <mutex>
 #include <optional>
 #include <random>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -5532,8 +5533,10 @@ TEST(TypoCorrectionPolicyTest, TheAppBonusMovesOnlyTheOrderOfTheFrame) {
     return candidates;
   };
   // The word that may lead is out of a frame of one word; the bonus brings it in, not to the front.
-  std::vector<azookey::host::TypoHypothesisWord> words = {{{"電気", "でんき", 1.0}, {}},
+  std::vector<azookey::host::TypoHypothesisWord> words = {{{"電気", "でんき", 1.0}, learned},
                                                           {{"転義", "てんぎ", 1.0}, learned}};
+  words[0].evidence.confidence = 0.80;
+  words[0].evidence.reading_similarity = 0.50;
   words[1].evidence.confidence = 0.91;
   words[1].evidence.reading_similarity = 0.435;
   ASSERT_TRUE(azookey::host::TypoHypothesisMayLead(words[1].evidence, 0.0, guards));
@@ -5576,6 +5579,24 @@ TEST(TypoCorrectionPolicyTest, TheAppBonusMovesOnlyTheOrderOfTheFrame) {
       EXPECT_EQ(actual[0].surface, expected[0].surface);
       EXPECT_EQ(actual[0].reading, plan.lead ? with[*plan.lead].candidate.reading : "てんき");
       if (plan.lead) ++led;
+      // Section B13: with as many targets as the frame has words, NLL moves words inside the frame
+      // and, without a lead, neither brings one in nor takes one out.
+      const auto nll = azookey::host::PlanTypoHypothesisNll(converted, with, mode, 0.0, guards,
+                                                            max_words, false, max_words);
+      const auto order = azookey::host::TypoHypothesisNllOrder(
+          nll, std::vector<size_t>(nll.targets.rbegin(), nll.targets.rend()));
+      auto reordered = converted;
+      azookey::host::PlaceTypoHypothesisWords(reordered, with, mode, 0.0, guards, max_words, false,
+                                              nullptr, &order);
+      EXPECT_EQ(reordered[0].reading, actual[0].reading);
+      if (!plan.lead) {
+        const auto readings = [](const std::vector<azookey::core::Candidate>& candidates) {
+          std::multiset<std::string> out;
+          for (const auto& c : candidates) out.insert(c.reading);
+          return out;
+        };
+        EXPECT_EQ(readings(reordered), readings(actual));
+      }
       for (size_t i = 0; i < actual.size(); ++i) {
         if (actual[i].reading != expected[i].reading) ++moved;
         const auto word = std::find_if(with.begin(), with.end(), [&](const auto& w) {
@@ -6224,8 +6245,9 @@ TEST(EngineTypoCorrectionTest, TheAppOfTheRequestOrdersTheFrameOnlyWhileAppNames
     EXPECT_EQ(frame(query(f, "tengi.exe")), (std::vector<std::string>{"転義", "電気"}));
   }
 
-  // Both may lead under aggressive: the word that does is the same in every app.
-  TypoHypothesisEngine f(cfg);
+  // Both may lead under aggressive: the word that does is the same in every app. Their readings
+  // convert to them, so the lead's reconversion (section 12.16) keeps it.
+  TypoHypothesisEngine f(cfg, {{"てんき", "天気"}, {"でんき", "電気"}, {"てんぎ", "転義"}});
   ASSERT_NO_FATAL_FAILURE(learn(f, 8));
   const auto lead = query(f, "").front();
   ASSERT_NE(std::get<0>(lead), "天気");

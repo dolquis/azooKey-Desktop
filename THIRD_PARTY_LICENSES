@@ -169,7 +169,8 @@ SPDX-License-Identifier: MIT
 - Derived path: MSI の `dict\sudachi_lexicon.azdic`（語ごとの連接 ID と語コストの `CONN` を含む）と、
   `dictbuild/build_bundled.py` が同じ `dict` に作り MSI が同梱する `dict\lattice_core.azdic`（表層が読みと同じひらがなの語と
   その `CONN`、`matrix.def.zip` から作る連接行列 `CMAT`、品詞の表）。`CMAT` は、名詞から名詞的接尾辞へのセルの値を
-  `dictbuild/dictbuild.py` が上げた改変物である。どちらもリポジトリには置かない
+  `dictbuild/dictbuild.py` が上げた改変物である。`sudachi_lexicon` の `CONN` も、一部の名詞の語コストを上げた改変物である
+  （「NDL Ngram Data」節）。どちらもリポジトリには置かない
 - Regeneration: `python dictbuild/build_bundled.py --output <dir> --cache <dir>`
   （`dictbuild/extract_sudachi.py` が品詞・読み・cost で絞り込み、`dictbuild/dictbuild.py` が変換する）
 - Notes: Apache-2.0 本文は `dictbuild/notices/Apache-2.0.txt`、SudachiDict の `LEGAL`

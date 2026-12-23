@@ -564,7 +564,10 @@ class NounCostTests(unittest.TestCase):
     VERB = "動詞,一般,*,*,五段-ラ行,終止形-一般"
     WORDS = [("天気", "てんき", "名詞-普通名詞-一般", 4000), ("転記", "てんき", "名詞-普通名詞-一般", 4000),
              ("転機", "てんき", "名詞-普通名詞-一般", 4000), ("テンキ", "てんき", "名詞-普通名詞-一般", 4000),
-             ("点き", "てんき", "動詞-一般", 4000), ("会社", "かいしゃ", "名詞-普通名詞-一般", 3000)]
+             ("点き", "てんき", "動詞-一般", 4000), ("会社", "かいしゃ", "名詞-普通名詞-一般", 3000),
+             ("食物", "たべもの", "名詞-普通名詞-一般", 4000), ("食べ物", "たべもの", "名詞-普通名詞-一般", 4000),
+             ("旁", "かたがた", "名詞-普通名詞-一般", 4000), ("方々", "かたがた", "名詞-普通名詞-一般", 4000),
+             ("機械", "きかい", "名詞-普通名詞-一般", 4000), ("機会", "きかい", "名詞-普通名詞-一般", 4000)]
     LINKS = [
         ("てんき", "天気", 20, 20, 4000, NOUN, "天気"),
         ("てんき", "転記", 20, 20, 4000, NOUN, "転記"),
@@ -574,9 +577,16 @@ class NounCostTests(unittest.TestCase):
         ("てんき", "テンキ", 20, 20, 4000, NOUN, "テンキ"),
         ("てんき", "点き", 40, 40, 4000, VERB, "点く"),
         ("かいしゃ", "会社", 20, 20, 3000, NOUN, "会社"),  # Alone under its reading.
+        ("たべもの", "食物", 20, 20, 4000, NOUN, "食物"),
+        ("たべもの", "食べ物", 20, 20, 4000, NOUN, "食べ物"),
+        ("かたがた", "旁", 20, 20, 4000, NOUN, "旁"),
+        ("かたがた", "方々", 20, 20, 4000, NOUN, "方々"),
+        ("きかい", "機械", 20, 20, 4000, NOUN, "機械"),
+        ("きかい", "機会", 20, 20, 4000, NOUN, "機会"),
     ]
     # ln((990 + 10) / (90 + 10)) = ln 10 and 700 * ln 10 = 1611.8; 700 * ln 100 is above the limit.
-    COUNTS = {"天気": 990, "転記": 90, "転機": 0}
+    COUNTS = {"天気": 990, "転記": 90, "転機": 0, "食物": 990, "食べ物": 0,
+              "旁": 990, "方々": 90, "機械": 500, "機会": 500}
 
     def table(self, counts: dict[str, int]) -> Path:
         path = self.path / "words_frequency.tsv"
@@ -602,6 +612,12 @@ class NounCostTests(unittest.TestCase):
             ("テンキ", 20, 4000),  # Not written in kanji.
             ("点き", 40, 4000),  # Not a noun.
             ("会社", 20, 3000),
+            ("食物", 20, 4000),
+            ("食べ物", 20, 4000),  # Not written in kanji only.
+            ("旁", 20, 4000),
+            ("方々", 20, 5612),  # 々 counts as an ideograph.
+            ("機械", 20, 4000),  # Equally frequent: neither moves.
+            ("機会", 20, 4000),
         ])
 
     def test_a_missing_count_fails_only_where_there_is_something_to_rank(self):
@@ -655,6 +671,16 @@ class NdlFrequencyExtractTests(unittest.TestCase):
         stream = io.BytesIO('天気\t6\t{"0":1,"1969":2,"1970":3}\n転記\t4\t{"2000":4}\n'
                             '無関係\t1\t{"1990":1}'.encode("utf-8"))
         targets = {"天気".encode("utf-8"), "転記".encode("utf-8"), "転機".encode("utf-8")}
+        self.assertEqual(extract_ndl_frequency.count_since(stream, targets),
+                         {"天気".encode("utf-8"): 3, "転記".encode("utf-8"): 4})
+
+    def test_carries_a_line_over_the_end_of_a_read_block(self):
+        class ShortReads(io.BytesIO):
+            def read(self, size=-1):
+                return super().read(5)
+
+        stream = ShortReads('天気\t3\t{"1970":3}\n無関係\t1\t{"1990":1}\n転記\t4\t{"2000":4}'.encode("utf-8"))
+        targets = {"天気".encode("utf-8"), "転記".encode("utf-8")}
         self.assertEqual(extract_ndl_frequency.count_since(stream, targets),
                          {"天気".encode("utf-8"): 3, "転記".encode("utf-8"): 4})
 

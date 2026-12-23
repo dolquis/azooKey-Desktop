@@ -65,7 +65,7 @@ OpenMP 経路で暗黙インポートするため、欠けるとクリーン環�
 本体の `LICENSE` と、同梱依存を記録した `THIRD_PARTY_LICENSES` も
 テキストファイルとして配置します。
 
-静的辞書層は `dictbuild\build_bundled.py` が SHA256 固定の SudachiDict と自作の技術用語seedから生成します
+静的辞書層は `dictbuild\build_bundled.py` が SHA256 固定の SudachiDict、自作の技術用語seed、名詞の出現回数の表から生成します
 （Python 3.10 以降、初回は語彙の 2 本と連接行列の `matrix.def.zip` で約 165 MB をダウンロードし、生成に数分かかります）。MSI は
 `BundledDictionaryDir`（既定 `build\bundled-dictionaries`）の `dict\sudachi_lexicon.azdic`、
 `dict\technical_terms_lexicon.azdic`、`dict\lattice_core.azdic` を

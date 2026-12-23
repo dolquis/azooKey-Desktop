@@ -729,7 +729,8 @@ M55 の受け入れは引き続き `rank` の typo top5 が 40% 以上かで判�
 M52 の通常変換（`kana_kanji_eval`）は補正の対象外であり、この並べ替えの影響を受けない。
 実辞書で検証する場合は `--dict-dir` で同梱辞書を指定する。モデルを指定せず `--lattice off` と `--lattice on` を
 比べる構成は M65 の測定に使う（`docs/lattice-conversion-spec.md` §10）。品質 workflow は release と同じ
-`dictbuild/build_bundled.py --cache` で、SHA256 で固定した raw lexicon と `matrix.def.zip` から同梱辞書を生成する。
+`dictbuild/build_bundled.py --cache` で、SHA256 で固定した raw lexicon と `matrix.def.zip`、リポジトリ内の出現回数の表から
+同梱辞書を生成する。
 `scripts/run-quality-bench.py --dict-dir <同梱辞書>` は辞書なし採取に加え、`kana_kanji_eval` を
 `--dict-dir` 付きのラティス off / on で採取する。結果名と `comparison.json` のキーはそれぞれ
 `kana_kanji_eval_lattice_off` / `kana_kanji_eval_lattice_on` とし、結果ファイルの拡張子は `.json` とする。

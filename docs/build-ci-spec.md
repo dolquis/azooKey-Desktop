@@ -247,6 +247,7 @@ clang-cl での内訳は傾向を示すものであり、MSVC での短縮幅の
 | ModernBERT-Ja-70M（利用者が取得・変換） | `scripts/modernbert-ja-70m.manifest.json`、`scripts/modernbert_model.py`、`scripts/modernbert_model.py.lock` | 上流のフル revision、入出力のサイズと SHA256、変換条件、toolchain と依存の版 |
 | M56 の学習・変換の Python 依存 | `reranker/training/tiny_reranker.py` の inline metadata、`reranker/training/tiny_reranker.py.lock` | 版と lock の hash |
 | SudachiDict（同梱辞書の原典） | `dictbuild/build_bundled.py`、`dictbuild/sources/sudachi_lexicon.metadata.json`（`azdic-physical-layer-spec.md` §15.12）、M56 の学習の読み辞書が `reranker/training/sources.json` の `reading_dictionary`、解析用の複製が `dictbuild/analyze_base_scores.py` | 版と取得ファイルの SHA256 |
+| NDL Ngram Data と `ngram_analyzer.json`（名詞の出現回数の表の原典） | `dictbuild/extract_ndl_frequency.py`、`dictbuild/sources/ndl_magazine_frequency.metadata.json`（`lattice-conversion-spec.md` §8.6） | 取得ファイルの SHA256（`ngram_analyzer.json` は上流のフル revision も） |
 | Vulkan SDK | `.github/workflows/windows.yml` と `.github/workflows/release.yml` の `VULKAN_SDK_VERSION` / `VULKAN_SDK_SHA256` | 版と installer の SHA256 |
 | WiX | `pkg/msi/azooKey.wixproj` と `pkg/msi-vulkan/azooKey.VulkanAddon.wixproj` の `Sdk` 属性 | 版 |
 | settings-app の NuGet | `settings-app/azookey_settings.vcxproj` の `PackageReference`、`settings-app/packages.lock.json` | 版と contentHash |

@@ -314,8 +314,9 @@ Windows は `CreateFileMappingW` / `MapViewOfFile`、テスト用の POSIX 経�
 | 15 | 表層が上流の正規化形（§15.12 の列 13）と異なる |
 
 ラティス変換は bit 14 と bit 15 からカタカナ表記の罰金の種類を決める（`docs/lattice-conversion-spec.md` §5.2）。1 エントリ内の
-変種は `(cost, left_id, right_id, attr)` の昇順に並べる（決定的）。変種の `cost` は上流の語コストをそのまま持ち、
-`ENTS.cost`（同じ（読み, 表層）の最小値）とは別に保つ。`CONN` を持つアーティファクトは、`META` に
+変種は `(cost, left_id, right_id, attr)` の昇順に並べる（決定的）。変種の `cost` は上流の語コストを持ち、
+`ENTS.cost`（同じ（読み, 表層）の行の上流の語コストの最小値）とは別に保つ。`sudachi_lexicon` は、読みが同じ名詞の
+一部の変種の `cost` を上げる（`docs/lattice-conversion-spec.md` §8.6）。`CONN` を持つアーティファクトは、`META` に
 `conn_pos_table` と `connection_space`（ID 空間の識別子。値の形式は `docs/lattice-conversion-spec.md` §8.4 が定める）を持つ。
 
 **連接行列（`CMAT`）**。lattice_core（`docs/lattice-conversion-spec.md` §8.2）だけが持つ任意セクションである。
@@ -483,6 +484,10 @@ SPDX 識別子だけでは `ThirdPartyNotices.txt` を作れない。共通ラ�
 置き、`META` は `notice_ids` でそれを参照する。カタログ本文はリポジトリで版管理され、
 アーティファクトのビルドとは独立に差分がレビューできる。
 
+語の行を持ち込まず、`CONN` の語コストの補正にだけ使う資料（`docs/lattice-conversion-spec.md` §8.6 の出現回数）は、
+`META` の上流の一覧に載せない。入力の名前と SHA-256 を `META.inputs` に残し、出典と利用条件は `build_bundled.py` が
+`ThirdPartyNotices.txt` の層の説明に書く。
+
 生成の失敗条件を次のとおり定める。`ThirdPartyNotices.txt` の生成は、`META` に
 `source_id` / `spdx` / `upstream_url` / `upstream_revision` / `copyright` のいずれかを欠く
 上流がある場合、`notice_ids` が参照する ID が catalog に存在しない場合、いずれもエラーで
@@ -612,7 +617,8 @@ SHA256 は同スクリプトに固定し、ハッシュが一致しない取得�
 取得済みアーカイブの置き場で、`--offline` はキャッシュだけを使う。生成した `.azdic` も
 上流アーカイブもリポジトリには置かない。上流の版を上げるときは版と SHA256 を同時に更新し、
 `dictbuild/sources/sudachi_lexicon.metadata.json` の `upstream_revision`、`THIRD_PARTY_LICENSES` の
-SudachiDict 節、`dictbuild/notices/sudachidict-legal.txt`（上流 `LEGAL` の逐語）を合わせる。
+SudachiDict 節、`dictbuild/notices/sudachidict-legal.txt`（上流 `LEGAL` の逐語）を合わせる。名詞の出現回数の表
+`dictbuild/sources/ndl_magazine_frequency.tsv` も作り直す（`docs/lattice-conversion-spec.md` §8.6）。
 
 **抽出規則**（`dictbuild/extract_sudachi.py`）。raw lexicon の 1 行を次のとおり中間 TSV へ写す。
 
@@ -662,11 +668,19 @@ SudachiDict 節、`dictbuild/notices/sudachidict-legal.txt`（上流 `LEGAL` の
   （`left_id`, `right_id`, `cost`, 品詞と活用、表記の印）をすべて `CONN`（§15.5）に残す。組がすべて同じ行は 1 つにまとめる。
   表記の印は、表層が §15.5 の文字集合だけからなるか（`attr` の bit 14）と、表層が `normalized_form` と異なるか（bit 15）
   である。`ENTS` の内容は変えない。連接の行がどのエントリにも当たらなければビルドエラーとする。
+- `sudachi_lexicon` の `CONN` を作る前に、ビルダは `dictbuild/sources/ndl_magazine_frequency.tsv` の出現回数で、
+  読みが同じ漢字の普通名詞の行の `cost` を上げる（式と対象は `docs/lattice-conversion-spec.md` §8.6）。表はヘッダに
+  `THIRD_PARTY_LICENSES` への参照と `SPDX-License-Identifier:` を持ち、列は `surface` / `count` とする。ヘッダの欠け、
+  列の不一致、非負整数でない回数、表層の重複、必要な表層の欠けはビルドエラーとする。表は `sudachi_lexicon` の
+  `META.inputs` に載る。
 - lattice_core（`lattice_core.azdic`）は、表層形が読みと同じひらがなのエントリの `ENTS` と `CONN`、連接行列の `CMAT`、
   `META.lattice`（`docs/lattice-conversion-spec.md` §8.2。キーは下表）を持つ。`CONN` を持たないエントリはビルドエラーとする。
   ヘッダの `layer_id` と `ENTS.source` は語の出どころの `sudachi_lexicon` とし、`META.sources` も `sudachi_lexicon` の
   metadata を使う。`build_bundled.py` は `sudachi_lexicon` に続けて lattice_core を生成し、
   下の「同梱ビルドと再現性」の層集合、`bundle-provenance.json`、`check_bundle.py --compare` の比較対象に含める。
+- `CMAT` のセルは `matrix.def` の値とする。ただし、名詞から名詞的接尾辞へのセルは値を上げる（対象の ID、値、上限は
+  `docs/lattice-conversion-spec.md` §8.7）。対象の ID は、`META.lattice` を求めるのと同じ全行から求める。行と列の併合は
+  上げた後の値で行う。
 
 `META.lattice` のキーは次のとおりとする。品詞の表・代表 ID・既定の語コストは、連接の中間 TSV の全行（かなだけの語を含む、
 足切り後の取り込み行。1 行を 1 回と数える）から求める。文字列の並びはすべて code point の昇順（UTF-8 のバイト順と同じ）とする。
@@ -697,7 +711,7 @@ SudachiDict 節、`dictbuild/notices/sudachidict-legal.txt`（上流 `LEGAL` の
 ID とコストをビルドエラーとする。
 
 20260723 版の語彙と上の規則では、語が使う連接 ID は左 3,332 種・右 3,336 種である。ID 0 を足して詰め、コストの並びが
-同じ行と列をまとめた `CMAT` の行列は、左 2,647・右 2,606 の添字で約 14 MB になる（まとめる前は約 22 MB）。lattice_core は
+同じ行と列をまとめた `CMAT` の行列は、左 2,647・右 2,608 の添字で約 14 MB になる（まとめる前は約 22 MB）。lattice_core は
 20,473 エントリ、約 17 MB で、同梱 `.azdic` の合計は約 97 MB になり §15.9 に収まる。足切りを外すと ID は約 5,800 種になり、
 まとめる前の行列は約 67 MB になる。
 
@@ -707,7 +721,7 @@ revision は `authored-v1`、ライセンスは Apache-2.0、category は `techn
 `software` も付与）とし、由来は隣接する metadata JSON に記録する。外部辞書は転記しない。
 帰属は層の固定順で `ThirdPartyNotices.txt` へ集約する。
 生成完了時に `bundle-provenance.json` を書き、生成器とその依存コード、両層のmetadata、
-技術用語seed、参照するnoticeのリポジトリ相対パスとSHA-256を固定順で集約する。
+技術用語seed、名詞の出現回数の表、参照するnoticeのリポジトリ相対パスとSHA-256を固定順で集約する。
 記録は入力全体のfingerprint、Sudachi revisionとアーカイブ（`matrix.def.zip` を含む）のSHA-256 pin、辞書2層と
 lattice_coreと帰属表示のSHA-256を結ぶ。生成の前後で入力が異なる場合は成功の記録を残さない。
 絶対パス、生成時刻、commitはこの記録に含めず、同一入力での決定性を保つ。

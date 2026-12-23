@@ -30,6 +30,8 @@ PINNED_ARCHIVES = (*SUDACHI_ARCHIVES, MATRIX_ARCHIVE)
 LAYER = "sudachi_lexicon"
 LATTICE_CORE = "lattice_core"
 TECHNICAL_LAYER = "technical_terms_lexicon"
+# Corpus counts that rank the nouns of one reading in CONN (lattice-conversion-spec section 8.6).
+NOUN_FREQUENCIES = HERE / "sources" / "ndl_magazine_frequency.tsv"
 
 
 def sha256(path: Path) -> str:
@@ -74,7 +76,7 @@ def build_sudachi(cache: Path, offline: bool, work: Path) -> tuple[bytes, str]:
     extract_sudachi.write_tsv(archives, SUDACHI_REVISION, tsv, connections=connections,
                               kana=work / f"{LATTICE_CORE}.lex.tsv")
     return dictbuild.build([tsv], sudachi_metadata(), dictbuild.LAYERS.index(LAYER), HERE / "notices",
-                           connections, dictbuild.connection_space(matrix))
+                           connections, dictbuild.connection_space(matrix), NOUN_FREQUENCIES)
 
 
 def build_lattice_core(cache: Path, offline: bool, work: Path) -> tuple[bytes, str]:
@@ -105,14 +107,19 @@ def build_bundle(output: Path, cache: Path, offline: bool) -> None:
              f"Derived from the SudachiDict {SUDACHI_REVISION} raw lexicon by "
              f"dictbuild/extract_sudachi.py (entries filtered by part of speech, reading and cost "
              f"<= {extract_sudachi.DEFAULT_MAX_COST}; readings converted to hiragana; connection ids "
-             "and costs kept in the CONN section) and dictbuild/dictbuild.py. "
+             "and costs kept in the CONN section) and dictbuild/dictbuild.py. In CONN, the word "
+             "costs of kanji common nouns that are rarer than another one with the same reading "
+             "are raised, using occurrence counts from 1970 or later of NDL Ngram Data (magazines), "
+             "National Diet Library, Public Domain Mark 1.0, freely reusable, processed by the "
+             "azooKey-Desktop project (dictbuild/sources/ndl_magazine_frequency.tsv). "
              "It is not the upstream distribution."),
             (LATTICE_CORE, lambda: build_lattice_core(cache, offline, Path(work)),
              f"Derived from the SudachiDict {SUDACHI_REVISION} raw lexicon and the SudachiDict "
              f"{MATRIX_ARCHIVE[0]} (SHA256 {MATRIX_ARCHIVE[1]}), part of UniDic, by "
              "dictbuild/extract_sudachi.py and dictbuild/dictbuild.py: the words spelled in the "
              "hiragana of their reading with their connection ids and costs, the connection "
-             "matrix cells those and the sudachi_lexicon words use, and a part-of-speech table. "
+             "matrix cells those and the sudachi_lexicon words use (the costs from a noun to a "
+             "nominal suffix are raised), and a part-of-speech table. "
              "It is not the upstream distribution."),
             (TECHNICAL_LAYER, build_technical_terms,
              "Built from the project-authored Apache-2.0 seed in "

@@ -50,7 +50,7 @@ MSI の `RewriterDataDir` と同じ `data/english-words.tsv`、`data/symbol.tsv`
 辞書を同梱する場合は Python 3.10 以降で `dictbuild/check_bundle.py --vm-package-json` を実行し、
 既存ビルダと同じ `.azdic` 形式検査、層ID、METAの出所・帰属と、生成入力の記録を検査する。
 生成時の入力SHA-256・Sudachi revision・取得アーカイブのpinを現在のcheckoutと照合し、
-記録の欠落、古い生成器・seed・metadata・notice、出力の不一致を拒否する。
+記録の欠落、古い生成器・seed・出現回数の表・metadata・notice、出力の不一致を拒否する。
 生成入力が同一なら無関係なcommit更新だけで再生成を要求しない。既存のclean判定と組み合わせ、
 manifestのcommitに含まれる生成入力と同梱辞書を結び付ける。コピー後の辞書・帰属表示・記録のSHA-256も
 検証時の値と一致しなければzipを生成しない。

@@ -608,8 +608,10 @@ class LiveAnswerDuringSpace {
 
   // Call once the Host holds the answer. `or_cancelled`: Space may cancel the
   // query before this point, and the answer then never reaches the cache.
-  void Arm(bool or_cancelled = false) {
+  // `skip`: how many of these moments pass before the answer is delivered.
+  void Arm(bool or_cancelled = false, int skip = 0) {
     or_cancelled_ = or_cancelled;
+    skip_ = skip;
     cancels_before_ = host_.cancels.load();
     harness_.service.set_before_candidate_query_hook_for_test(&Deliver, this);
   }
@@ -618,6 +620,7 @@ class LiveAnswerDuringSpace {
  private:
   static void Deliver(void* context) {
     auto& self = *static_cast<LiveAnswerDuringSpace*>(context);
+    if (self.skip_-- > 0) return;
     self.harness_.service.set_before_candidate_query_hook_for_test(nullptr, nullptr);
     self.host_.ReleaseLive();
     self.delivered_ = WaitUntil([&] {
@@ -631,6 +634,7 @@ class LiveAnswerDuringSpace {
   SpaceWindowHarness& harness_;
   const std::string reading_;
   bool or_cancelled_{false};
+  int skip_{0};
   int cancels_before_{0};
   bool delivered_{false};
 };
@@ -818,9 +822,11 @@ TEST(TsfTipSpaceCandidateWindowTest, NumberRewriterSpaceBeforeTheLiveAnswerAsksF
   host.server.Stop();
 }
 
-// DEV-2628: Space that completes the romaji ("n" to "ん") on that path drops the
-// answer for the reading before it and asks for the window of the completed one.
-TEST(TsfTipSpaceCandidateWindowTest, FlushingSpaceIgnoresTheAnswerBeforeTheFlush) {
+// DEV-2628: Space that completes the romaji ("n" to "ん") on that path opens the
+// window of the completed reading, whichever per-key answer reaches the cache
+// while it is handled: the one for the reading before it, or the one to the
+// per-key query that completing it sends.
+void ExpectFlushingSpaceOpensTheWindowQuery(const std::string& answered_reading, int skip) {
   const auto pipe_name = PipeName("raced-flush");
   FakeHost host;
   host.number_rewriter = true;
@@ -836,8 +842,8 @@ TEST(TsfTipSpaceCandidateWindowTest, FlushingSpaceIgnoresTheAnswerBeforeTheFlush
     for (const WPARAM key : {'N', 'I', 'H', 'O', 'N'}) ASSERT_TRUE(h.Press(key));
     ASSERT_TRUE(WaitUntil([&] { return host.held_live_queries.load() == 1; }));
 
-    LiveAnswerDuringSpace race(host, h, "にほn");
-    race.Arm();
+    LiveAnswerDuringSpace race(host, h, answered_reading);
+    race.Arm(/*or_cancelled=*/false, skip);
     ASSERT_TRUE(h.Press(VK_SPACE));
     ASSERT_TRUE(race.delivered());
     ASSERT_FALSE(h.service.core_input_active_for_test());
@@ -846,6 +852,14 @@ TEST(TsfTipSpaceCandidateWindowTest, FlushingSpaceIgnoresTheAnswerBeforeTheFlush
     EXPECT_EQ(host.window_queries.load(), 1);
   }
   host.server.Stop();
+}
+
+TEST(TsfTipSpaceCandidateWindowTest, FlushingSpaceIgnoresTheAnswerBeforeTheFlush) {
+  ExpectFlushingSpaceOpensTheWindowQuery("にほn", 0);
+}
+
+TEST(TsfTipSpaceCandidateWindowTest, FlushingSpaceIgnoresTheAnswerToItsPerKeyQuery) {
+  ExpectFlushingSpaceOpensTheWindowQuery("にほん", 1);
 }
 
 }  // namespace

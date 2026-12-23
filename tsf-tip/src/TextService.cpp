@@ -4939,6 +4939,7 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM l
             candidate_window_show_pending_ = false;
           }
           PostQueryCandidates(context, CurrentPreeditSurface());
+          RunBeforeCandidateQueryHook();
         }
         if (!preedit_kana_.empty()) {
           // Always eat Space during preedit — even if candidates haven't arrived

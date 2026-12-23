@@ -1067,7 +1067,8 @@ class TextService final : public ITfTextInputProcessorEx,
   }
   // Runs on the UI thread, outside every lock, just before a candidate query
   // makes the answers of the earlier ones stale: the last moment one of them
-  // can still reach the cache (DEV-2628).
+  // can still reach the cache (DEV-2628). A Space that flushes romaji also runs
+  // it after its per-key query, before it looks for candidates to show.
   using BeforeCandidateQueryHook = void (*)(void* context);
   void set_before_candidate_query_hook_for_test(BeforeCandidateQueryHook hook, void* context) {
     before_candidate_query_hook_for_test_ = hook;

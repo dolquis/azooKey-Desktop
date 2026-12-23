@@ -119,15 +119,23 @@ bool IsStrongTypoPattern(const TypoHypothesisEvidence& evidence, const TypoGuard
          evidence.confidence >= guards.min_confidence_for_ranking;
 }
 
-double TypoScore(const TypoHypothesisEvidence& evidence, double top1_strength,
-                 const TypoGuards& guards) {
+namespace {
+double TypoScoreWith(const TypoHypothesisEvidence& evidence, double confidence,
+                     double top1_strength, const TypoGuards& guards) {
   double penalty = NetReject(evidence) >= 1 ? kTypoRejectPenalty : 0.0;
   penalty += kTypoStrongTop1Penalty * (std::max)(0.0, top1_strength - kTypoStrongTop1);
   penalty += kTypoLowConfidencePenalty *
              (std::max)(0.0, guards.min_confidence_for_ranking - evidence.confidence);
   const double score =
-      evidence.confidence * evidence.dictionary_hit_score * evidence.reading_similarity - penalty;
+      confidence * evidence.dictionary_hit_score * evidence.reading_similarity - penalty;
   return std::clamp(score, 0.0, 1.0);
+}
+}  // namespace
+
+double TypoScore(const TypoHypothesisEvidence& evidence, double top1_strength,
+                 const TypoGuards& guards) {
+  return TypoScoreWith(evidence, evidence.app_confidence.value_or(evidence.confidence),
+                       top1_strength, guards);
 }
 
 bool TypoReadingPairAccepted(uint32_t accept_count, uint32_t reject_count) {
@@ -143,13 +151,19 @@ bool TypoHypothesisMayLead(const TypoHypothesisEvidence& evidence, double top1_s
 }
 
 namespace {
-// Best typo_score first, the given order on a tie.
+// Best typo_score first, the given order on a tie; `app_bonus` false leaves app_confidence out.
 std::vector<size_t> TypoScoreOrder(const std::vector<TypoHypothesisWord>& words,
-                                   double top1_strength, const TypoGuards& guards) {
+                                   double top1_strength, const TypoGuards& guards,
+                                   bool app_bonus = true) {
   std::vector<std::pair<double, size_t>> scored;
   scored.reserve(words.size());
-  for (size_t i = 0; i < words.size(); ++i)
-    scored.emplace_back(TypoScore(words[i].evidence, top1_strength, guards), i);
+  for (size_t i = 0; i < words.size(); ++i) {
+    const auto& evidence = words[i].evidence;
+    scored.emplace_back(app_bonus
+                            ? TypoScore(evidence, top1_strength, guards)
+                            : TypoScoreWith(evidence, evidence.confidence, top1_strength, guards),
+                        i);
+  }
   std::stable_sort(scored.begin(), scored.end(),
                    [](const auto& a, const auto& b) { return a.first > b.first; });
   std::vector<size_t> order;
@@ -163,6 +177,29 @@ bool PlacesTypoHypothesisWords(const std::vector<core::Candidate>& candidates,
                                TypoCorrectionMode mode, size_t max_words, bool suggestions_only) {
   return max_words != 0 && !words.empty() && !(suggestions_only && candidates.empty()) &&
          (mode == TypoCorrectionMode::Rank || mode == TypoCorrectionMode::Aggressive);
+}
+
+// Section 12.11: the word that goes first under aggressive. It is the first that may lead among
+// the words a frame of `max_words` takes in the typo_score order without the app bonus, so the
+// bonus neither makes a word lead nor changes which one does.
+std::optional<size_t> TypoHypothesisLead(const std::vector<core::Candidate>& candidates,
+                                         const std::vector<TypoHypothesisWord>& words,
+                                         TypoCorrectionMode mode, double top1_strength,
+                                         const TypoGuards& guards, size_t max_words,
+                                         bool suggestions_only) {
+  if (suggestions_only || mode != TypoCorrectionMode::Aggressive) return std::nullopt;
+  std::vector<std::string> frame;
+  for (const auto index : TypoScoreOrder(words, top1_strength, guards, false)) {
+    if (frame.size() == max_words) break;
+    const auto& surface = words[index].candidate.surface;
+    if (std::any_of(candidates.begin(), candidates.end(),
+                    [&](const core::Candidate& c) { return c.surface == surface; }) ||
+        std::find(frame.begin(), frame.end(), surface) != frame.end())
+      continue;
+    if (TypoHypothesisMayLead(words[index].evidence, top1_strength, guards)) return index;
+    frame.push_back(surface);
+  }
+  return std::nullopt;
 }
 }  // namespace
 
@@ -179,9 +216,14 @@ std::optional<size_t> PlaceTypoHypothesisWords(std::vector<core::Candidate>& can
       order ? std::vector<size_t>{} : TypoScoreOrder(words, top1_strength, guards);
   const auto& sequence = order ? *order : by_score;
 
-  std::optional<core::Candidate> lead;
   std::vector<core::Candidate> frame;
   std::vector<bool> taken(words.size(), false);
+  std::optional<core::Candidate> lead;
+  if (const auto index = TypoHypothesisLead(candidates, words, mode, top1_strength, guards,
+                                            max_words, suggestions_only)) {
+    lead = std::move(words[*index].candidate);
+    taken[*index] = true;
+  }
   const auto shown = [&](const std::string& surface) {
     const auto same = [&](const core::Candidate& c) { return c.surface == surface; };
     return std::any_of(candidates.begin(), candidates.end(), same) ||
@@ -193,11 +235,6 @@ std::optional<size_t> PlaceTypoHypothesisWords(std::vector<core::Candidate>& can
     taken[index] = true;
     auto& word = words[index];
     if (shown(word.candidate.surface)) continue;
-    if (!suggestions_only && mode == TypoCorrectionMode::Aggressive && !lead &&
-        TypoHypothesisMayLead(word.evidence, top1_strength, guards)) {
-      lead = std::move(word.candidate);
-      continue;
-    }
     if (suggestions_only || !IsStrongTypoPattern(word.evidence, guards))
       word.candidate.description = "もしかして: " + word.candidate.reading;
     frame.push_back(std::move(word.candidate));
@@ -231,23 +268,8 @@ TypoHypothesisNllPlan PlanTypoHypothesisNll(const std::vector<core::Candidate>& 
     return std::any_of(candidates.begin(), candidates.end(),
                        [&](const core::Candidate& c) { return c.surface == surface; });
   };
-  // PlaceTypoHypothesisWords's own walk in typo_score order: which word leads, if any.
-  if (may_lead) {
-    std::vector<std::string> placed;
-    size_t frame = 0;
-    for (const auto index : plan.order) {
-      if (frame + (plan.lead ? 1 : 0) == max_words) break;
-      const auto& surface = words[index].candidate.surface;
-      if (in_candidates(surface) ||
-          std::find(placed.begin(), placed.end(), surface) != placed.end())
-        continue;
-      placed.push_back(surface);
-      if (!plan.lead && TypoHypothesisMayLead(words[index].evidence, top1_strength, guards))
-        plan.lead = index;
-      else
-        ++frame;
-    }
-  }
+  plan.lead = TypoHypothesisLead(candidates, words, mode, top1_strength, guards, max_words,
+                                 suggestions_only);
   std::vector<std::string> seen;
   if (plan.lead) seen.push_back(words[*plan.lead].candidate.surface);
   for (const auto index : plan.order) {
@@ -257,7 +279,9 @@ TypoHypothesisNllPlan PlanTypoHypothesisNll(const std::vector<core::Candidate>& 
         std::find(seen.begin(), seen.end(), word.candidate.surface) != seen.end())
       continue;
     seen.push_back(word.candidate.surface);
-    if (may_lead && !plan.lead && TypoHypothesisMayLead(word.evidence, top1_strength, guards))
+    // The app bonus may have brought a word that may lead into the frame, where it stays.
+    if (may_lead && !plan.lead && seen.size() > max_words &&
+        TypoHypothesisMayLead(word.evidence, top1_strength, guards))
       continue;
     plan.eligible.push_back(index);
     if (plan.targets.size() < top_n) plan.targets.push_back(index);
@@ -408,13 +432,25 @@ const learning::TypoPatternRecord* TypoPatternIndex::Find(std::string_view typo_
   return entry ? &(*entry)->record() : nullptr;
 }
 
-const learning::TypoPatternRecord* TypoPatternIndex::FindById(std::string_view pattern_id) const {
+const TypoPatternIndex::Entry* TypoPatternIndex::EntryById(std::string_view pattern_id) const {
   int64_t id = 0;
   const auto* const end = pattern_id.data() + pattern_id.size();
   const auto parsed = std::from_chars(pattern_id.data(), end, id);
   if (parsed.ec != std::errc{} || parsed.ptr != end) return nullptr;
   const auto* const entry = by_id_.Find(id);
-  return entry && (*entry)->record().id == id ? &(*entry)->record() : nullptr;
+  return entry && (*entry)->record().id == id ? entry->get() : nullptr;
+}
+
+const learning::TypoPatternRecord* TypoPatternIndex::FindById(std::string_view pattern_id) const {
+  const auto* const entry = EntryById(pattern_id);
+  return entry ? &entry->record() : nullptr;
+}
+
+std::vector<int64_t> TypoPatternIndex::RowIds(std::string_view pattern_id) const {
+  std::vector<int64_t> ids;
+  if (const auto* const entry = EntryById(pattern_id))
+    for (const auto& row : entry->rows) ids.push_back(row.id);
+  return ids;
 }
 
 TypoReadingPairHistory::TypoReadingPairHistory(
@@ -461,10 +497,65 @@ bool TypoReadingPairHistory::Accepted(std::string_view observed_reading,
   return known && TypoReadingPairAccepted(known->accept_count, known->reject_count);
 }
 
+TypoPatternAppHistory::TypoPatternAppHistory(
+    const std::vector<learning::TypoPatternAppAccepts>& accepts) {
+  PartitionedMap<int64_t, Apps>::Edit edit(by_pattern_);
+  for (const auto& row : accepts) {
+    auto& count = edit.PartFor(row.pattern_id)[row.pattern_id][row.app_name];
+    count = SaturatingAdd(count, row.accept_count);
+  }
+  by_pattern_ = edit.Take();
+}
+
+std::shared_ptr<const TypoPatternAppHistory> TypoPatternAppHistory::With(
+    const std::vector<learning::TypoPatternAppAccepts>& added,
+    const std::vector<learning::TypoPatternAppAccepts>& removed) const {
+  PartitionedMap<int64_t, Apps>::Edit edit(by_pattern_);
+  for (const auto& row : added) {
+    auto& count = edit.PartFor(row.pattern_id)[row.pattern_id][row.app_name];
+    count = SaturatingAdd(count, row.accept_count);
+  }
+  for (const auto& row : removed) {
+    const auto* const known = edit.Find(row.pattern_id);
+    if (!known) return nullptr;
+    const auto counted = known->find(row.app_name);
+    // A saturated count no longer tells how many events it stands for.
+    if (counted == known->end() || counted->second < row.accept_count ||
+        counted->second == (std::numeric_limits<uint32_t>::max)())
+      return nullptr;
+    auto& part = edit.PartFor(row.pattern_id);
+    const auto at = part.find(row.pattern_id);
+    const auto app = at->second.find(row.app_name);
+    app->second -= row.accept_count;
+    if (app->second == 0) at->second.erase(app);
+    if (at->second.empty()) part.erase(at);
+  }
+  auto next = std::make_shared<TypoPatternAppHistory>(*this);
+  next->by_pattern_ = edit.Take();
+  return next;
+}
+
+std::optional<std::string> TypoPatternAppHistory::DominantApp(
+    const std::vector<int64_t>& ids) const {
+  Apps together;
+  for (const auto id : ids)
+    if (const auto* const apps = by_pattern_.Find(id))
+      for (const auto& [app, count] : *apps) together[app] = SaturatingAdd(together[app], count);
+  const auto top =
+      std::max_element(together.begin(), together.end(),
+                       [](const auto& a, const auto& b) { return a.second < b.second; });
+  if (top == together.end()) return std::nullopt;
+  const bool tied = std::any_of(together.begin(), together.end(), [&](const auto& app) {
+    return app.first != top->first && app.second == top->second;
+  });
+  return tied ? std::nullopt : std::optional<std::string>(top->first);
+}
+
 void TypoLearningCache::Drop() {
   store_ = nullptr;
   patterns_.reset();
   reading_pairs_.reset();
+  apps_.reset();
 }
 
 void TypoLearningCache::Follow(const learning::TypoLearningStore& store) {
@@ -494,6 +585,16 @@ std::shared_ptr<const TypoReadingPairHistory> TypoLearningCache::ReadingPairs(
   return reading_pairs;
 }
 
+std::shared_ptr<const TypoPatternAppHistory> TypoLearningCache::Apps(
+    const learning::TypoLearningStore& store) {
+  Follow(store);
+  if (apps_) return apps_;
+  bool complete = false;
+  auto apps = std::make_shared<const TypoPatternAppHistory>(store.PatternAppAccepts(&complete));
+  if (complete) apps_ = apps;
+  return apps;
+}
+
 // Record and Save take the held versions out before the store changes, so that a version comes
 // back only once it has followed the change; any other way out leaves the cache dropped.
 std::optional<int64_t> TypoLearningCache::Record(learning::TypoLearningStore& store,
@@ -501,23 +602,27 @@ std::optional<int64_t> TypoLearningCache::Record(learning::TypoLearningStore& st
   Follow(store);
   auto patterns = std::exchange(patterns_, nullptr);
   auto reading_pairs = std::exchange(reading_pairs_, nullptr);
+  auto apps = std::exchange(apps_, nullptr);
   const auto id = store.RecordPatternEvent(event);
   if (!id) {
     // Refused, or rolled back.
     patterns_ = std::move(patterns);
     reading_pairs_ = std::move(reading_pairs);
+    apps_ = std::move(apps);
     return id;
   }
   // The event is in the store whether or not the versions can follow it.
+  const bool accepted = event.outcome == learning::TypoPatternOutcome::Accept;
   try {
     if (patterns)
       if (const auto row = store.Pattern(*id)) patterns_ = patterns->WithRow(*row);
-    if (reading_pairs) {
-      const bool accepted = event.outcome == learning::TypoPatternOutcome::Accept;
+    if (reading_pairs)
       reading_pairs_ = reading_pairs->With({{event.observed_reading, event.corrected_reading,
                                              accepted ? 1U : 0U, accepted ? 0U : 1U}},
                                            {});
-    }
+    if (apps)
+      apps_ = accepted && !event.app_name.empty() ? apps->With({{*id, event.app_name, 1U}}, {})
+                                                  : std::move(apps);
   } catch (const std::bad_alloc&) {
     Drop();
   }
@@ -528,6 +633,7 @@ bool TypoLearningCache::Save(learning::TypoLearningStore& store, uint64_t now_ep
   Follow(store);
   auto patterns = std::exchange(patterns_, nullptr);
   auto reading_pairs = std::exchange(reading_pairs_, nullptr);
+  auto apps = std::exchange(apps_, nullptr);
   // The retention limits apply in memory before the write, so the versions follow a failed save
   // as well.
   std::optional<learning::TypoRetentionRemovals> removals;
@@ -540,6 +646,9 @@ bool TypoLearningCache::Save(learning::TypoLearningStore& store, uint64_t now_ep
     if (reading_pairs)
       reading_pairs_ = removals->events.empty() ? std::move(reading_pairs)
                                                 : reading_pairs->With({}, removals->events);
+    if (apps)
+      apps_ =
+          removals->app_accepts.empty() ? std::move(apps) : apps->With({}, removals->app_accepts);
   } catch (const std::bad_alloc&) {
     Drop();
   }
@@ -547,8 +656,13 @@ bool TypoLearningCache::Save(learning::TypoLearningStore& store, uint64_t now_ep
 }
 
 TypoPatternLookup::TypoPatternLookup(const TypoPatternIndex& index, uint64_t now_epoch_sec,
-                                     const TypoGuards& guards)
-    : index_(index), now_epoch_sec_(now_epoch_sec), guards_(guards) {}
+                                     const TypoGuards& guards, const TypoPatternAppHistory* apps,
+                                     std::string app)
+    : index_(index),
+      now_epoch_sec_(now_epoch_sec),
+      guards_(guards),
+      apps_(apps),
+      app_(std::move(app)) {}
 
 std::optional<correction::PersonalizedPattern> TypoPatternLookup::Find(
     correction::TypoType type, correction::EditSpace /*space*/,
@@ -575,6 +689,14 @@ std::optional<TypoPatternHistory> TypoPatternLookup::History(std::string_view pa
   const auto* row = index_.FindById(pattern_id);
   if (!row) return std::nullopt;
   return TypoPatternHistory{row->accept_count, row->reject_count};
+}
+
+std::optional<double> TypoPatternLookup::AppConfidence(std::string_view pattern_id) const {
+  if (!apps_ || app_.empty()) return std::nullopt;
+  const auto* row = index_.FindById(pattern_id);
+  if (!row || apps_->DominantApp(index_.RowIds(pattern_id)) != app_) return std::nullopt;
+  return learning::ComputeTypoConfidence(row->accept_count, row->reject_count, row->last_used_at,
+                                         now_epoch_sec_, true);
 }
 
 }  // namespace azookey::host

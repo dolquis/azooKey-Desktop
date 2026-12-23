@@ -16,6 +16,7 @@
 #include <mutex>
 #include <optional>
 #include <random>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -5436,6 +5437,179 @@ TEST(TypoCorrectionPolicyTest, ALearningVersionRefusesAChangeItDoesNotHold) {
   ASSERT_NE(history.Find("てんき", "でんき"), nullptr);
   EXPECT_EQ(history.Find("てんき", "でんき")->reject_count, 2u);
   EXPECT_EQ(history.Find("とうき", "とおき"), nullptr);
+
+  const azookey::host::TypoPatternAppHistory apps(
+      {{3, "a.exe", 2}, {5, "b.exe", 1}, {8, "a.exe", kMax}});
+  EXPECT_EQ(apps.With({}, {{4, "a.exe", 1}}), nullptr);
+  EXPECT_EQ(apps.With({}, {{3, "b.exe", 1}}), nullptr);
+  EXPECT_EQ(apps.With({}, {{5, "b.exe", 1}, {5, "b.exe", 1}}), nullptr);
+  EXPECT_EQ(apps.With({}, {{8, "a.exe", 1}}), nullptr);
+  const auto moved = apps.With({{5, "a.exe", 1}}, {{3, "a.exe", 2}, {5, "b.exe", 1}});
+  ASSERT_NE(moved, nullptr);
+  EXPECT_EQ(moved->DominantApp({3}), std::nullopt);
+  EXPECT_EQ(moved->DominantApp({5}), "a.exe");
+  EXPECT_EQ(apps.DominantApp({3}), "a.exe");
+  EXPECT_EQ(apps.DominantApp({5}), "b.exe");
+}
+
+// Section 12.9: the app bonus goes to the dominant app of the rows that count together, and what
+// the hypothesis search reads never holds it.
+TEST(TypoCorrectionPolicyTest, TheAppBonusFollowsTheDominantAppOfTheRowsThatCountTogether) {
+  const auto denki = DenkiHypothesis();
+  ASSERT_TRUE(denki.has_value());
+  const auto patterns = azookey::host::AbstractCorrectionEdits(denki->edits);
+  ASSERT_TRUE(patterns.has_value());
+  const auto row = [&](int64_t id, std::string layout, uint32_t accepts) {
+    azookey::learning::TypoPatternRecord record;
+    record.id = id;
+    record.observed_pattern = patterns->observed;
+    record.intended_pattern = patterns->intended;
+    record.typo_type = std::string(azookey::correction::TypoTypeName(*denki->typo_type));
+    record.keyboard_layout = std::move(layout);
+    record.accept_count = accepts;
+    record.last_used_at = kNowBase;
+    return record;
+  };
+  const azookey::host::TypoPatternIndex index({row(3, "auto", 3), row(5, "", 3)});
+  // Alone, row 3 is a.exe's; with row 5 the pattern is b.exe's.
+  const azookey::host::TypoPatternAppHistory apps(
+      {{3, "a.exe", 2}, {3, "b.exe", 1}, {5, "b.exe", 2}});
+  const azookey::host::TypoGuards guards;
+  const auto confidence = [&](const azookey::host::TypoPatternAppHistory* history, const char* app,
+                              const char* id = "3") {
+    return azookey::host::TypoPatternLookup(index, kNowBase, guards, history, app)
+        .AppConfidence(id);
+  };
+  EXPECT_EQ(confidence(&apps, "b.exe"),
+            azookey::learning::ComputeTypoConfidence(6, 0, kNowBase, kNowBase, true));
+  EXPECT_EQ(confidence(&apps, "a.exe"), std::nullopt);
+  EXPECT_EQ(confidence(&apps, ""), std::nullopt);
+  EXPECT_EQ(confidence(nullptr, "b.exe"), std::nullopt);
+  EXPECT_EQ(confidence(&apps, "b.exe", "5"), std::nullopt);
+  EXPECT_EQ(confidence(&apps, "b.exe", "general"), std::nullopt);
+  const auto tied = apps.With({{5, "a.exe", 1}}, {});
+  ASSERT_NE(tied, nullptr);
+  for (const auto* app : {"a.exe", "b.exe"}) EXPECT_EQ(confidence(tied.get(), app), std::nullopt);
+
+  const auto found = azookey::host::TypoPatternLookup(index, kNowBase, guards, &apps, "b.exe")
+                         .Find(*denki->typo_type, denki->edit_space, denki->edits);
+  const auto plain = azookey::host::TypoPatternLookup(index, kNowBase, guards)
+                         .Find(*denki->typo_type, denki->edit_space, denki->edits);
+  ASSERT_TRUE(found.has_value() && plain.has_value());
+  EXPECT_EQ(found->confidence, plain->confidence);
+  EXPECT_EQ(found->cost_reduction, plain->cost_reduction);
+}
+
+// Sections 12.9 and 12.11: the app bonus moves words within the frame. It takes no word over a
+// threshold, changes no label, and neither gives nor changes the word that leads.
+TEST(TypoCorrectionPolicyTest, TheAppBonusMovesOnlyTheOrderOfTheFrame) {
+  using azookey::host::TypoCorrectionMode;
+  const azookey::host::TypoGuards guards;
+  azookey::host::TypoHypothesisEvidence learned;
+  learned.pattern = azookey::host::TypoPatternHistory{8, 0};
+  learned.reading_pair_accepted = true;
+  learned.reading_similarity = 0.75;
+  for (const double limit :
+       {guards.min_confidence_for_ranking, guards.min_confidence_for_top_candidate}) {
+    SCOPED_TRACE(limit);
+    auto below = learned;
+    below.confidence = std::nextafter(limit, 0.0);
+    auto bonus = below;
+    bonus.app_confidence = 0.95;
+    EXPECT_EQ(azookey::host::IsStrongTypoPattern(bonus, guards),
+              limit > guards.min_confidence_for_ranking);
+    EXPECT_FALSE(azookey::host::TypoHypothesisMayLead(bonus, 0.0, guards));
+    // Only the product reads the bonus, not the low confidence penalty.
+    EXPECT_NEAR(
+        azookey::host::TypoScore(bonus, 0.0, guards) - azookey::host::TypoScore(below, 0.0, guards),
+        (0.95 - below.confidence) * bonus.dictionary_hit_score * 0.75, 1e-12);
+  }
+
+  const std::vector<azookey::core::Candidate> converted = {{"天気", "てんき", 3.0}};
+  const auto place = [&](const std::vector<azookey::host::TypoHypothesisWord>& words,
+                         TypoCorrectionMode mode, size_t max_words) {
+    auto candidates = converted;
+    azookey::host::PlaceTypoHypothesisWords(candidates, words, mode, 0.0, guards, max_words);
+    return candidates;
+  };
+  // The word that may lead is out of a frame of one word; the bonus brings it in, not to the front.
+  std::vector<azookey::host::TypoHypothesisWord> words = {{{"電気", "でんき", 1.0}, learned},
+                                                          {{"転義", "てんぎ", 1.0}, learned}};
+  words[0].evidence.confidence = 0.80;
+  words[0].evidence.reading_similarity = 0.50;
+  words[1].evidence.confidence = 0.91;
+  words[1].evidence.reading_similarity = 0.435;
+  ASSERT_TRUE(azookey::host::TypoHypothesisMayLead(words[1].evidence, 0.0, guards));
+  auto placed = place(words, TypoCorrectionMode::Aggressive, 1);
+  ASSERT_EQ(placed.size(), 2u);
+  EXPECT_EQ(placed[1].surface, "電気");
+  words[1].evidence.app_confidence = 0.95;
+  placed = place(words, TypoCorrectionMode::Aggressive, 1);
+  ASSERT_EQ(placed.size(), 2u);
+  EXPECT_EQ(placed[0].surface, "天気");
+  EXPECT_EQ(placed[1].surface, "転義");
+
+  std::mt19937 random(2425);
+  const auto unit = [&random] { return static_cast<double>(random() % 1000) / 1000.0; };
+  size_t led = 0;
+  size_t moved = 0;
+  for (int round = 0; round < 2000 && !testing::Test::HasFailure(); ++round) {
+    SCOPED_TRACE(round);
+    std::vector<azookey::host::TypoHypothesisWord> with(5);
+    for (size_t i = 0; i < with.size(); ++i) {
+      with[i].candidate = {"語" + std::to_string(random() % 6), "よみ" + std::to_string(i), 1.0};
+      auto& evidence = with[i].evidence;
+      evidence = learned;
+      evidence.confidence = 0.65 + 0.30 * unit();
+      evidence.reading_similarity = 0.5 + 0.5 * unit();
+      if (random() % 2 == 0) evidence.app_confidence = evidence.confidence + 0.05;
+    }
+    auto without = with;
+    for (auto& word : without) word.evidence.app_confidence.reset();
+    const size_t max_words = 1 + random() % 4;
+    for (const auto mode : {TypoCorrectionMode::Rank, TypoCorrectionMode::Aggressive}) {
+      const auto plan = azookey::host::PlanTypoHypothesisNll(converted, with, mode, 0.0, guards,
+                                                             max_words, false, 8);
+      EXPECT_EQ(plan.lead, azookey::host::PlanTypoHypothesisNll(converted, without, mode, 0.0,
+                                                                guards, max_words, false, 8)
+                               .lead);
+      const auto actual = place(with, mode, max_words);
+      const auto expected = place(without, mode, max_words);
+      ASSERT_EQ(actual.size(), expected.size());
+      EXPECT_EQ(actual[0].surface, expected[0].surface);
+      EXPECT_EQ(actual[0].reading, plan.lead ? with[*plan.lead].candidate.reading : "てんき");
+      if (plan.lead) ++led;
+      // Section B13: with as many targets as the frame has words, NLL moves words inside the frame
+      // and, without a lead, neither brings one in nor takes one out.
+      const auto nll = azookey::host::PlanTypoHypothesisNll(converted, with, mode, 0.0, guards,
+                                                            max_words, false, max_words);
+      const auto order = azookey::host::TypoHypothesisNllOrder(
+          nll, std::vector<size_t>(nll.targets.rbegin(), nll.targets.rend()));
+      auto reordered = converted;
+      azookey::host::PlaceTypoHypothesisWords(reordered, with, mode, 0.0, guards, max_words, false,
+                                              nullptr, &order);
+      EXPECT_EQ(reordered[0].reading, actual[0].reading);
+      if (!plan.lead) {
+        const auto readings = [](const std::vector<azookey::core::Candidate>& candidates) {
+          std::multiset<std::string> out;
+          for (const auto& c : candidates) out.insert(c.reading);
+          return out;
+        };
+        EXPECT_EQ(readings(reordered), readings(actual));
+      }
+      for (size_t i = 0; i < actual.size(); ++i) {
+        if (actual[i].reading != expected[i].reading) ++moved;
+        const auto word = std::find_if(with.begin(), with.end(), [&](const auto& w) {
+          return w.candidate.reading == actual[i].reading;
+        });
+        if (word == with.end()) continue;
+        EXPECT_EQ(actual[i].description.empty(),
+                  azookey::host::IsStrongTypoPattern(word->evidence, guards));
+      }
+    }
+  }
+  EXPECT_GT(led, 0u);
+  EXPECT_GT(moved, 0u);
 }
 
 // Records `count` corrections of てんき's pattern to でんき with `outcome` in the fixture's store,
@@ -5787,10 +5961,12 @@ TEST(EngineTypoCorrectionTest, AFailedSaveLeavesNoTrimmedPatternInTheIndex) {
 // history built from the whole store hold, a record or a save carries the entries it did not
 // touch over, and a version handed out before stays as it was.
 TEST(TypoLearningCacheTest, TheVersionsFollowTheStoreThroughAnySequence) {
+  using azookey::host::TypoPatternAppHistory;
   using azookey::host::TypoPatternIndex;
   using azookey::host::TypoReadingPairHistory;
   using azookey::learning::TypoPatternOutcome;
   const std::string types[] = {"adjacent_key", "extra_char"};
+  const std::string app_names[] = {"", "a.exe", "b.exe"};
   const std::string observed_readings[] = {"てんき", "とうき", "たべり"};
   const std::string corrected_readings[] = {"でんき", "どうき", "たべる", "てんぎ"};
   const auto patterns_of = [](size_t i) {
@@ -5835,6 +6011,15 @@ TEST(TypoLearningCacheTest, TheVersionsFollowTheStoreThroughAnySequence) {
         EXPECT_EQ(actual.Accepted(observed, corrected), expected.Accepted(observed, corrected));
       }
   };
+  // Rows in pairs as well, whose counts add up.
+  const auto expect_same_apps = [&](const TypoPatternAppHistory& actual,
+                                    const TypoPatternAppHistory& expected) {
+    for (int64_t id = 1; id <= highest_id; ++id) {
+      EXPECT_EQ(actual.DominantApp({id}), expected.DominantApp({id})) << "id " << id;
+      EXPECT_EQ(actual.DominantApp({id, id + 1}), expected.DominantApp({id, id + 1}))
+          << "id " << id;
+    }
+  };
   // The keys of `next` whose record is not the very one of `previous`.
   const auto replaced = [&](const TypoPatternIndex& previous, const TypoPatternIndex& next) {
     size_t count = 0;
@@ -5876,8 +6061,10 @@ TEST(TypoLearningCacheTest, TheVersionsFollowTheStoreThroughAnySequence) {
   struct Held {
     std::shared_ptr<const TypoPatternIndex> patterns;
     std::shared_ptr<const TypoReadingPairHistory> pairs;
+    std::shared_ptr<const TypoPatternAppHistory> apps;
     TypoPatternIndex patterns_then;
     TypoReadingPairHistory pairs_then;
+    TypoPatternAppHistory apps_then;
   };
   std::vector<Held> held;
   azookey::host::TypoLearningCache cache;
@@ -5896,6 +6083,7 @@ TEST(TypoLearningCacheTest, TheVersionsFollowTheStoreThroughAnySequence) {
     auto& store = stores[active];
     const auto previous = cache.Patterns(store);
     const auto previous_pairs = cache.ReadingPairs(store);
+    const auto previous_apps = cache.Apps(store);
     const auto rows_before = store.Patterns().size();
     const auto events_before = store.EventCount();
     azookey::learning::TypoPatternEvent event;
@@ -5908,16 +6096,20 @@ TEST(TypoLearningCacheTest, TheVersionsFollowTheStoreThroughAnySequence) {
     event.corrected_reading = corrected_readings[random() % 4];
     event.outcome = random() % 3 == 0 ? TypoPatternOutcome::Reject : TypoPatternOutcome::Accept;
     event.now_epoch_sec = now - random() % 20;
+    event.app_name = app_names[random() % 3];
     if (op < 70) {
       const auto id = cache.Record(store, event);
       ASSERT_TRUE(id.has_value());
       EXPECT_LE(replaced(*previous, *cache.Patterns(store)), 1u);
       pairs_carried_by_records += carried_over(*previous_pairs, *cache.ReadingPairs(store));
+      EXPECT_EQ(cache.Apps(store) == previous_apps,
+                event.app_name.empty() || event.outcome == TypoPatternOutcome::Reject);
     } else if (op < 74) {
       event.observed_pattern = "a raw key";
       EXPECT_FALSE(cache.Record(store, event).has_value());
       EXPECT_EQ(cache.Patterns(store), previous);
       EXPECT_EQ(cache.ReadingPairs(store), previous_pairs);
+      EXPECT_EQ(cache.Apps(store), previous_apps);
     } else if (op < 90) {
       crypto.fail_encrypt = random() % 3 == 0;
       EXPECT_EQ(cache.Save(store, now), !crypto.fail_encrypt);
@@ -5925,6 +6117,7 @@ TEST(TypoLearningCacheTest, TheVersionsFollowTheStoreThroughAnySequence) {
       const auto events_gone = events_before - store.EventCount();
       EXPECT_LE(replaced(*previous, *cache.Patterns(store)), rows_gone);
       if (rows_gone == 0) EXPECT_EQ(cache.Patterns(store), previous);
+      if (events_gone == 0) EXPECT_EQ(cache.Apps(store), previous_apps);
       if (events_gone == 0)
         EXPECT_EQ(cache.ReadingPairs(store), previous_pairs);
       else
@@ -5957,9 +6150,13 @@ TEST(TypoLearningCacheTest, TheVersionsFollowTheStoreThroughAnySequence) {
     const TypoReadingPairHistory whole_pairs(stores[active].EventReadingPairs());
     expect_same_patterns(*cache.Patterns(stores[active]), whole);
     expect_same_pairs(*cache.ReadingPairs(stores[active]), whole_pairs);
+    const TypoPatternAppHistory whole_apps(stores[active].PatternAppAccepts());
+    expect_same_apps(*cache.Apps(stores[active]), whole_apps);
+    for (const auto& row : rows)
+      EXPECT_EQ(whole_apps.DominantApp({row.id}), stores[active].DominantApp(row.id));
     if (step % 25 == 0)
-      held.push_back(
-          {cache.Patterns(stores[active]), cache.ReadingPairs(stores[active]), whole, whole_pairs});
+      held.push_back({cache.Patterns(stores[active]), cache.ReadingPairs(stores[active]),
+                      cache.Apps(stores[active]), whole, whole_pairs, whole_apps});
   }
   EXPECT_GT(trimmed_patterns, 0u);
   EXPECT_GT(trimmed_events, 0u);
@@ -5969,7 +6166,125 @@ TEST(TypoLearningCacheTest, TheVersionsFollowTheStoreThroughAnySequence) {
   for (const auto& version : held) {
     expect_same_patterns(*version.patterns, version.patterns_then);
     expect_same_pairs(*version.pairs, version.pairs_then);
+    expect_same_apps(*version.apps, version.apps_then);
   }
+}
+
+// Sections 12.9 and 12.12: of two words learned alike, the one whose pattern was accepted in the
+// request's app comes first in the frame. Without typoCorrection.recordAppName, a usable app name
+// or a normal request the result is the one without an app, whatever the store holds.
+TEST(EngineTypoCorrectionTest, TheAppOfTheRequestOrdersTheFrameOnlyWhileAppNamesAreRecorded) {
+  using Row = std::tuple<std::string, std::string, std::string, double>;
+  const auto learn = [](TypoHypothesisEngine& f, uint32_t accepts) {
+    for (const auto& [reading, surface, app] :
+         {std::tuple{"でんき", "電気", "denki.exe"}, std::tuple{"てんぎ", "転義", "tengi.exe"}}) {
+      const std::string target = reading;
+      const auto hypotheses = azookey::correction::GenerateReadingHypotheses({"てんき", ""});
+      const auto hypothesis =
+          std::find_if(hypotheses.begin(), hypotheses.end(),
+                       [&](const auto& h) { return h.reading == target && h.typo_type; });
+      ASSERT_NE(hypothesis, hypotheses.end());
+      const auto patterns = azookey::host::AbstractCorrectionEdits(hypothesis->edits);
+      ASSERT_TRUE(patterns.has_value());
+      azookey::learning::TypoPatternEvent event;
+      event.observed_pattern = patterns->observed;
+      event.intended_pattern = patterns->intended;
+      event.typo_type = std::string(azookey::correction::TypoTypeName(*hypothesis->typo_type));
+      event.observed_reading = "てんき";
+      event.corrected_reading = reading;
+      event.selected_surface = surface;
+      event.app_name = app;
+      event.now_epoch_sec = kNowBase;
+      for (uint32_t i = 0; i < accepts; ++i)
+        ASSERT_TRUE(f.typo.RecordPatternEvent(event).has_value());
+    }
+    f.engine->SetTypoStore(&f.typo);
+  };
+  const auto query = [](TypoHypothesisEngine& f, const std::string& app, bool secure = false) {
+    azookey::host::MixedConversionOptions mixed;
+    mixed.app_name = app;
+    mixed.secure = secure;
+    const auto result = f.engine->QueryCandidatesEx("てんき", "", kNowBase, nullptr, 0, false,
+                                                    nullptr, nullptr, &mixed);
+    std::vector<Row> rows;
+    for (const auto& c : result.candidates)
+      rows.emplace_back(c.surface, c.reading, c.description, c.score);
+    return rows;
+  };
+  const auto frame = [](const std::vector<Row>& rows) {
+    std::vector<std::string> out;
+    for (const auto& row : rows)
+      if (std::get<0>(row) == "電気" || std::get<0>(row) == "転義") out.push_back(std::get<0>(row));
+    return out;
+  };
+  azookey::host::EngineConfig cfg;
+  cfg.typo_record_app_name = true;
+  cfg.learning_flush_interval_sec = 3600;
+  for (const std::string mode : {"rank", "aggressive"}) {
+    SCOPED_TRACE(mode);
+    cfg.typo_correction_mode = mode;
+    TypoHypothesisEngine f(cfg);
+    ASSERT_NO_FATAL_FAILURE(learn(f, 3));
+    const auto plain = query(f, "");
+    ASSERT_EQ(frame(plain).size(), 2u);
+    EXPECT_EQ(frame(query(f, "denki.exe")), (std::vector<std::string>{"電気", "転義"}));
+    EXPECT_EQ(frame(query(f, "C:\\Apps\\Tengi.EXE")), (std::vector<std::string>{"転義", "電気"}));
+    for (const auto& app :
+         {std::string("other.exe"), std::string(257, 'a') + ".exe", std::string("tengi\x01.exe")})
+      EXPECT_EQ(query(f, app), plain);
+    for (const auto* app : {"denki.exe", "tengi.exe"}) EXPECT_EQ(query(f, app, true), plain);
+
+    // Off, the names already in the store no longer count; on again, they do.
+    auto changed = f.engine->config();
+    changed.typo_record_app_name = false;
+    f.engine->ApplyConfig(changed);
+    for (const auto* app : {"denki.exe", "tengi.exe"}) EXPECT_EQ(query(f, app), plain);
+    changed.typo_record_app_name = true;
+    f.engine->ApplyConfig(changed);
+    EXPECT_EQ(frame(query(f, "denki.exe")), (std::vector<std::string>{"電気", "転義"}));
+    EXPECT_EQ(frame(query(f, "tengi.exe")), (std::vector<std::string>{"転義", "電気"}));
+  }
+
+  // Both may lead under aggressive: the word that does is the same in every app. Their readings
+  // convert to them, so the lead's reconversion (section 12.16) keeps it.
+  TypoHypothesisEngine f(cfg, {{"てんき", "天気"}, {"でんき", "電気"}, {"てんぎ", "転義"}});
+  ASSERT_NO_FATAL_FAILURE(learn(f, 8));
+  const auto lead = query(f, "").front();
+  ASSERT_NE(std::get<0>(lead), "天気");
+  for (const auto* app : {"denki.exe", "tengi.exe"}) EXPECT_EQ(query(f, app).front(), lead);
+}
+
+// DEV-2429: an import changes the store past the index a query holds, so the next query reads the
+// store again and the imported pattern's word is no longer a plain suggestion.
+TEST(EngineTypoCorrectionTest, AnImportedPatternReachesTheNextQuery) {
+  using azookey::host::LearningDataStore;
+  azookey::host::EngineConfig cfg;
+  cfg.typo_correction_mode = "aggressive";
+  cfg.learning_flush_interval_sec = 3600;
+  TypoHypothesisEngine f(cfg);
+  f.engine->SetBackupCrypto(&azookey::learning::test::Crypto());
+  // The import applies the retention limits at the wall clock.
+  const auto now = WallClockEpochSecForTest();
+  const auto denki_label = [&]() -> std::optional<std::string> {
+    const auto result = f.engine->QueryCandidatesEx("てんき", "", now, nullptr);
+    for (const auto& c : result.candidates)
+      if (c.surface == "電気") return c.description;
+    return std::nullopt;
+  };
+  RecordDenkiPattern(f, 3, "てんき", "でんき", azookey::learning::TypoPatternOutcome::Accept, now);
+  ASSERT_EQ(denki_label(), "");
+  const auto archive = f.temp.File("typo.zip");
+  ASSERT_EQ(f.engine->ExportLearningData({LearningDataStore::Typo}, archive, true, {}).error,
+            azookey::host::BackupError::None);
+  ASSERT_EQ(f.engine->ResetLearningStore(LearningDataStore::Typo),
+            azookey::host::InferenceEngine::ResetOutcome::Reset);
+  ASSERT_EQ(denki_label(), "もしかして: でんき");
+  ASSERT_EQ(f.engine
+                ->ImportLearningData({LearningDataStore::Typo}, archive,
+                                     azookey::learning::ImportConflictPolicy::Merge)
+                .error,
+            azookey::host::BackupError::None);
+  EXPECT_EQ(denki_label(), "");
 }
 
 // Section 12.16 (DEV-2150 plan X): the first candidate of the conversion of the frame's first

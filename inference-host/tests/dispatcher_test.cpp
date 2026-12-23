@@ -6898,6 +6898,58 @@ TEST_F(DispatcherTypoLearningTest, RecordAppNameKeepsTheNormalizedAppOfEachEvent
   EXPECT_EQ(EventApps("typo_reject"), (Apps{"editor.exe"}));
 }
 
+// DEV-2425, section 12.9: with typoCorrection.recordAppName the app of a QueryCandidates request
+// orders the frame by where each correction was accepted. Off, it does not, though the names stay
+// in the store.
+TEST_F(DispatcherTypoLearningTest, TheAppOfAQueryOrdersTheCorrectionsAcceptedInIt) {
+  azookey::learning::UserWord other;
+  other.word = "転義";
+  other.ruby = "てんぎ";
+  ASSERT_TRUE(host_engine.AddUserWord(other));
+  ASSERT_NO_FATAL_FAILURE(SetPolicy("rank", true, "normal", true));
+  const auto corrections = [&](const std::string& process, bool secure = false) {
+    ipc::QueryCandidatesRequest request;
+    request.reading = kTyped;
+    request.secure = secure;
+    request.learning_allowed = true;
+    if (!process.empty()) request.app = ipc::AppIdentity{process, ""};
+    const auto response =
+        Send(ipc::MessageType::QueryCandidates, ipc::BuildQueryCandidatesRequest(request));
+    const auto parsed =
+        response ? ipc::ParseQueryCandidatesResponse(response->payload_json) : std::nullopt;
+    EXPECT_TRUE(parsed);
+    std::vector<ipc::CandidateField> words;
+    for (const auto& c : parsed ? parsed->candidates : std::vector<ipc::CandidateField>{})
+      if ((c.surface == kWord && c.reading == kCorrected) ||
+          (c.surface == other.word && c.reading == other.ruby))
+        words.push_back(c);
+    return words;
+  };
+  const auto surfaces = [&](const std::string& process, bool secure = false) {
+    std::vector<std::string> out;
+    for (const auto& c : corrections(process, secure)) out.push_back(c.surface);
+    return out;
+  };
+  const auto offered = corrections("");
+  ASSERT_EQ(offered.size(), 2u);
+  for (int i = 0; i < 3; ++i)
+    for (const auto& word : offered) {
+      app = word.surface == kWord ? "Denki.exe" : "Tengi.exe";
+      ASSERT_TRUE(Commit(word, word.surface + std::to_string(i)));
+    }
+  using Surfaces = std::vector<std::string>;
+  const auto plain = surfaces("");
+  ASSERT_EQ(plain.size(), 2u);
+  EXPECT_EQ(surfaces("C:\\Apps\\denki.exe"), (Surfaces{kWord, other.word}));
+  EXPECT_EQ(surfaces("tengi.exe"), (Surfaces{other.word, kWord}));
+  EXPECT_EQ(surfaces("third.exe"), plain);
+  EXPECT_TRUE(surfaces("denki.exe", true).empty());
+
+  ASSERT_NO_FATAL_FAILURE(SetPolicy("rank"));
+  EXPECT_EQ(surfaces("denki.exe"), plain);
+  EXPECT_EQ(surfaces("tengi.exe"), plain);
+}
+
 // DEV-2399, section 12.12: turning recordAppName off keeps the apps already
 // recorded, and later events get NULL.
 TEST_F(DispatcherTypoLearningTest, TurningRecordAppNameOffKeepsEarlierAppsAndRecordsNull) {

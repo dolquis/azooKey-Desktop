@@ -943,6 +943,48 @@ TEST_F(TypoLearningStoreTest, EventReadingPairsCountTheEventsOfEachReadingPair) 
                                       {"こんちには", "こんにちは", 1u, 0u}}));
 }
 
+// Section 12.9 dominant_app: the accepts of typo_events by pattern and app name. A reject and an
+// event without an app name count nowhere.
+TEST_F(TypoLearningStoreTest, PatternAppAcceptsCountTheAcceptsOfEachPatternAndApp) {
+  auto store = MakeStore();
+  ASSERT_EQ(store->Load(kNow).mode, TypoLearningMode::V2);
+  EXPECT_TRUE(store->PatternAppAccepts().empty());
+  const auto record = [&](const char* observed, const char* intended, TypoPatternOutcome outcome,
+                          const char* app) {
+    const auto id = store->RecordPatternEvent(PatternEvent(observed, intended, outcome, kNow, app));
+    EXPECT_TRUE(id.has_value());
+    return id.value_or(0);
+  };
+  const auto first = record("z_sub_x", "x_sub_z", TypoPatternOutcome::Accept, "notepad.exe");
+  record("z_sub_x", "x_sub_z", TypoPatternOutcome::Accept, "code.exe");
+  record("z_sub_x", "x_sub_z", TypoPatternOutcome::Accept, "notepad.exe");
+  record("z_sub_x", "x_sub_z", TypoPatternOutcome::Accept, "");
+  record("z_sub_x", "x_sub_z", TypoPatternOutcome::Reject, "code.exe");
+  record("ts_swap", "st_swap", TypoPatternOutcome::Reject, "code.exe");
+  record("ts_swap", "st_swap", TypoPatternOutcome::Accept, "");
+  const auto last =
+      record("j_insert_after_u", "j_delete_after_u", TypoPatternOutcome::Accept, "code.exe");
+
+  using Row = std::tuple<int64_t, std::string, uint32_t>;
+  const auto rows = [&store] {
+    std::vector<Row> out;
+    bool complete = false;
+    for (const auto& row : store->PatternAppAccepts(&complete))
+      out.emplace_back(row.pattern_id, row.app_name, row.accept_count);
+    EXPECT_TRUE(complete);
+    return out;
+  };
+  const std::vector<Row> all = {
+      {first, "code.exe", 1u}, {first, "notepad.exe", 2u}, {last, "code.exe", 1u}};
+  EXPECT_EQ(rows(), all);
+  ASSERT_TRUE(store->Save(kNow));
+  store = MakeStore();
+  ASSERT_EQ(store->Load(kNow).mode, TypoLearningMode::V2);
+  EXPECT_EQ(rows(), all);
+  ASSERT_EQ(store->ForgetPattern("z_sub_x", "x_sub_z", kNow), TypoForgetResult::Removed);
+  EXPECT_EQ(rows(), (std::vector<Row>{{last, "code.exe", 1u}}));
+}
+
 TEST_F(TypoLearningStoreTest, ResetRemovesV1FilesAndLearningButKeepsSettings) {
   WriteEncrypted(v1_, std::string(kHeader) + "こんちには\tこんにちは\t3 1700000000\n");
   WriteEncrypted(paths_.v1_backup, std::string(kHeader) + "きょうわ\tきょうは\t3 1700000000\n");
@@ -1391,6 +1433,7 @@ TEST_F(TypoLearningStoreTest, ASaveReportsExactlyTheRowsTheLimitsTakeOut) {
                        kNow - random() % 40);
       event.observed_reading = "た" + kana[random() % 7];
       event.corrected_reading = "だ" + kana[random() % 3];
+      if (i % 3 != 0) event.app_name = i % 3 == 1 ? "a.exe" : "b.exe";
       ASSERT_TRUE(store->RecordPatternEvent(event).has_value());
       // The store takes a pair of two kana only when exactly one differs.
       const auto wrong = random() % 7;
@@ -1464,6 +1507,15 @@ TEST_F(TypoLearningStoreTest, ASaveReportsExactlyTheRowsTheLimitsTakeOut) {
     std::sort(reported.begin(), reported.end());
     EXPECT_EQ(reported,
               gone("SELECT id, observed_reading, corrected_reading, event_type FROM typo_events"));
+    reported.clear();
+    for (const auto& app : removals->app_accepts) {
+      EXPECT_EQ(app.accept_count, 1u);
+      reported.push_back({std::to_string(app.pattern_id), app.app_name});
+    }
+    std::sort(reported.begin(), reported.end());
+    EXPECT_EQ(reported, gone("SELECT id, pattern_id, app_name FROM typo_events "
+                             "WHERE event_type = 'typo_accept' AND app_name IS NOT NULL"));
+    EXPECT_EQ(!reported.empty(), c.trims_events);
     reported.clear();
     for (const auto id : removals->pattern_ids) reported.push_back({std::to_string(id)});
     std::sort(reported.begin(), reported.end());

@@ -341,7 +341,8 @@ int main(int argc, char** argv) {
               << " iterations=" << iterations << " dictionary_layers=" << loaded_layers << '/'
               << layers.size() << '\n';
     // The size of the DEV-2406 measurement, then the limits with hardly any and with many
-    // repeated reading pairs.
+    // repeated reading pairs. MeasureQueries runs at these sizes. MeasureCommits then records
+    // events of its own, so the store that MeasureParts reads is no longer exactly of them.
     const StoreShape shapes[] = {{"small", 312, 39, 39},
                                  {"distinct_pairs", rows, rows, rows},
                                  {"repeated_pairs", rows, rows / 25, rows}};

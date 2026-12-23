@@ -4956,9 +4956,10 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM l
             // Snapshot the candidate list so commit always reflects what was
             // displayed, even if a late QueryCandidates response arrives later.
             const bool host_unavailable = IpcHostUnavailable();
-            // Without candidates for this reading from before Space, the window
-            // waits for its own query (DEV-2628). The per-key query of a flush
-            // may be answered by now; that answer is not one of them.
+            // Without cached candidates for this reading the window waits for its
+            // own query (DEV-2628). So it does whenever Space flushed romaji, even
+            // if the shown reading is the same: the cache was cleared above, and
+            // all it can hold by now is the answer to the flush's per-key query.
             bool needs_window_query = !flushed.empty();
             {
               std::lock_guard<std::mutex> lk(candidates_mtx_);

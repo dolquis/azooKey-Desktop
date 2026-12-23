@@ -178,6 +178,7 @@ struct FakeHost {
                                   "english_candidates"};
           payload.number_rewriter = number_rewriter;
           payload.symbol_rewriter = symbol_rewriter;
+          payload.calculator_rewriter = calculator_rewriter.load();
           response.payload_json = BuildHandshakeResponse(payload);
           return response;
         }
@@ -245,6 +246,7 @@ struct FakeHost {
   std::atomic<int> held_live_queries{0};
   std::atomic<int> cancels{0};
   std::atomic<WindowAnswer> window_answer{WindowAnswer::List};
+  std::atomic<bool> calculator_rewriter{false};
   // Set before Start: what the handshake turns on in the TIP.
   bool number_rewriter{false};
   bool symbol_rewriter{false};
@@ -763,7 +765,16 @@ TEST_P(SpaceDuringTheLiveAnswerTest, EscEndsTheWait) {
   EXPECT_TRUE(h->Press(VK_ESCAPE));
   EXPECT_TRUE(h->service.preedit_kana_.empty());
   EXPECT_TRUE(WaitEnds());
+
+  // The answer that Esc gave up on still arrives. The TIP reads a connection in
+  // order, so it has handled that answer once the option of a later handshake is
+  // in effect; unlike a key, a handshake leaves the query id alone.
   host.ReleaseWindow();
+  host.calculator_rewriter.store(true);
+  h->service.request_host_option_refresh_for_test();
+  ASSERT_TRUE(WaitUntil([&] { return h->service.calculator_rewriter_enabled_for_test(); }));
+  EXPECT_TRUE(WaitEnds());
+  EXPECT_EQ(host.window_queries.load(), 1);
 }
 
 // DEV-2628: Space on a reading of punctuation alone sends no query and opens the

@@ -32,6 +32,7 @@
 #include "azookey/host/LearningDataManager.h"
 #include "azookey/host/NllScorer.h"
 #include "azookey/host/RewriterData.h"
+#include "azookey/host/TypoCorrectionPolicy.h"
 #include "azookey/host/UserLearningScorer.h"
 #include "azookey/host/ZenzaiDecodeStats.h"
 #include "azookey/host/ZenzaiPromptFormat.h"
@@ -52,8 +53,6 @@
 namespace azookey::host {
 
 class Dispatcher;
-class TypoPatternIndex;
-class TypoReadingPairHistory;
 
 // Removes candidates whose surface holds a Private Use Area character (U+E000..U+F8FF), the
 // last filter before a candidate list is returned. The rest keep their order.
@@ -1032,18 +1031,6 @@ class InferenceEngine {
   // Whether the typo store has unsaved data eligible for a flush. Returns false
   // while a deletion writes or the store is blocked. Expects typo_store_mutex_ held.
   bool TypoSavePendingLocked() const;
-  // DEV-2149 decision 7: the M55 pattern index of `store`, rebuilt from its Patterns() after an
-  // invalidation or for another store. Whatever may change the store's patterns invalidates it
-  // (DEV-2197 with each pattern event). Both expect typo_store_mutex_ held.
-  std::shared_ptr<const TypoPatternIndex> TypoPatternIndexLocked(
-      const learning::TypoLearningStore& store);
-  // Section 12.11 (DEV-2406): the reading pair history of `store` for the aggressive lead, kept
-  // and invalidated with the pattern index (the same writes change both). Expects
-  // typo_store_mutex_ held.
-  std::shared_ptr<const TypoReadingPairHistory> TypoReadingPairHistoryLocked(
-      const learning::TypoLearningStore& store);
-  // Drops the pattern index and the reading pair history.
-  void InvalidateTypoPatternIndexLocked();
   // Asks the flush worker to save the typo store after
   // learning_flush_interval_sec; takes state_mutex_ alone.
   void ScheduleTypoFlush();
@@ -1119,16 +1106,14 @@ class InferenceEngine {
   // Guarded by typo_store_mutex_. Flush must leave the published DB on disk
   // alone while a V2 deletion writes its replacement.
   bool typo_deletion_writing_{false};
-  // Guarded by typo_store_mutex_; a query copies the pointer and reads the index after letting
-  // the lock go.
-  std::shared_ptr<const TypoPatternIndex> typo_pattern_index_;
+  // Guarded by typo_store_mutex_: the M55 pattern index (DEV-2149 decision 7) and the reading
+  // pair history (DEV-2406) of the typo store. A query copies the pointers and reads them after
+  // letting the lock go. Pattern events and saves go through it; whatever else may change the
+  // store's patterns or events drops it.
+  TypoLearningCache typo_learning_cache_;
   // The memory-only reply cache and commit records are guarded by state_mutex_.
   std::unordered_map<const Dispatcher*, TypoConnectionState> typo_connections_;
   uint64_t next_typo_capture_generation_{};
-  const learning::TypoLearningStore* typo_pattern_index_store_{nullptr};
-  // Guarded by typo_store_mutex_, as typo_pattern_index_ is.
-  std::shared_ptr<const TypoReadingPairHistory> typo_reading_pair_history_;
-  const learning::TypoLearningStore* typo_reading_pair_history_store_{nullptr};
   mutable std::mutex state_mutex_;
   mutable std::mutex converter_call_mutex_;
   // Serializes commits with erasure across disk writes and the reset's final

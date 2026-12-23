@@ -1,13 +1,15 @@
-// DEV-2429 (docs/typo-correction-learning-spec.md sections 12.8 and 12.11): what an aggressive
-// query pays to read the pattern index and the reading pair history again after they were
-// dropped, with a typo store at its retention limits.
+// DEV-2429 (docs/typo-correction-learning-spec.md sections 12.8 and 12.11): what keeping the
+// pattern index and the reading pair history costs an aggressive query and a commit, with a typo
+// store at its retention limits.
 //
 //   azookey_typo_store_bench --dict-dir DIR [--model PATH] [--iterations N] [--rows N]
 //
 // DIR holds the bundled .azdic layers. The stores are synthetic and live in a temporary
 // directory. Prints, per store, the time of a query right after the caches were dropped and of
-// one that finds them, then the parts: reading the patterns and building their index, reading
-// the pairs and building their history, and saving the store (which holds the same lock).
+// one that finds them, the time of a query right after a commit recorded an event and right after
+// a save, the time of that commit and of that save, then the parts: reading the patterns and
+// building their index, reading the pairs and building their history, and saving the store (which
+// holds the same lock).
 // Runs on Windows only: the stores are saved with DPAPI.
 // The first line gives the dictionary layers loaded out of those looked for; the times depend on
 // them. --iterations takes a multiple of 8, the number of readings: see MeasureQueries.
@@ -26,8 +28,10 @@
 
 #include "BenchmarkCommandLine.h"
 #include "azookey/core/SimpleConverter.h"
+#include "azookey/host/Dispatcher.h"
 #include "azookey/host/InferenceEngine.h"
 #include "azookey/host/TypoCorrectionPolicy.h"
+#include "azookey/ipc/Payloads.h"
 #include "azookey/learning/TypoLearningStore.h"
 
 namespace {
@@ -166,7 +170,7 @@ void MeasureQueries(host::InferenceEngine& engine, learning::TypoLearningStore& 
                     const StoreShape& shape, size_t iterations, bool hypothesis_nll) {
   std::vector<double> dropped, cached;
   for (size_t i = 0; i < iterations; ++i) {
-    // Setting the store drops both caches, as recording an event or a save does.
+    // Setting the store drops both caches.
     engine.SetTypoStore(&store);
     dropped.push_back(TimeQuery(engine, kQueries[i % kQueryCount], hypothesis_nll));
     cached.push_back(
@@ -176,6 +180,75 @@ void MeasureQueries(host::InferenceEngine& engine, learning::TypoLearningStore& 
   Report(shape, "query_cached", cached);
   std::cout << "store=" << shape.name
             << " p95_difference_ms=" << Percentile(dropped, 95) - Percentile(cached, 95) << '\n';
+}
+
+// Commits the correction of Event(shape, index, kNow) as the user's choice.
+double TimeCommit(host::InferenceEngine& engine, const host::Dispatcher& connection,
+                  const StoreShape& shape, size_t index) {
+  const auto event = Event(shape, index, kNow);
+  const auto generation = engine.BeginTypoCapture(&connection);
+  if (!generation) throw std::runtime_error("the engine captures no typo words");
+  host::InferenceEngine::CandidatesResult::TypoWord word;
+  word.surface = event.selected_surface;
+  word.reading = event.corrected_reading;
+  word.observed_pattern = event.observed_pattern;
+  word.intended_pattern = event.intended_pattern;
+  word.typo_type = event.typo_type;
+  engine.PublishTypoWords(&connection, *generation, event.observed_reading, {word});
+  azookey::ipc::CommitObservationRequest observation;
+  observation.reading = event.observed_reading;
+  observation.chosen.surface = word.surface;
+  observation.chosen.reading = word.reading;
+  // Unique in the run, or the engine takes the commit for one sent again.
+  const auto id = std::string(shape.name) + "-" + std::to_string(index);
+  const auto start = Clock::now();
+  const bool applied =
+      engine.CommitObservation(event.observed_reading, event.selected_surface, kNow, id, {}, {},
+                               nullptr, nullptr, {}, &connection, &observation);
+  const auto end = Clock::now();
+  if (!applied) throw std::runtime_error("the engine refused a commit");
+  return Ms(start, end);
+}
+
+// A commit that records one event, a query, the save of that event, a query, and one more query
+// that follows neither. Each reading is queried equally often in the three states, as in
+// MeasureQueries.
+void MeasureCommits(host::InferenceEngine& engine, learning::TypoLearningStore& store,
+                    const StoreShape& shape, size_t iterations, bool hypothesis_nll) {
+  const host::Dispatcher connection(&engine, nullptr, nullptr);
+  const auto query = [&](size_t index) {
+    return TimeQuery(engine, kQueries[index % kQueryCount], hypothesis_nll);
+  };
+  // The first commit to a store is saved at once. With the flush settings of main(), a later one
+  // stays in memory until the flush below.
+  (void)TimeCommit(engine, connection, shape, 0);
+  const auto events = store.EventCount();
+  (void)TimeCommit(engine, connection, shape, 1);
+  if (store.EventCount() != events + 1)
+    throw std::runtime_error("a commit did not record its event, or was saved at once");
+  if (!engine.FlushLearningStore()) throw std::runtime_error("cannot save the typo store");
+
+  std::vector<double> committed, after_commit, saved, after_save, cached, commit_and_save;
+  for (size_t i = 0; i < iterations; ++i) {
+    committed.push_back(TimeCommit(engine, connection, shape, i + 2));
+    after_commit.push_back(query(i));
+    const auto start = Clock::now();
+    if (!engine.FlushLearningStore()) throw std::runtime_error("cannot save the typo store");
+    saved.push_back(Ms(start, Clock::now()));
+    commit_and_save.push_back(committed.back() + saved.back());
+    after_save.push_back(query(i + 3));
+    cached.push_back(query(i + 6));
+  }
+  Report(shape, "commit", committed);
+  Report(shape, "commit_save", saved);
+  Report(shape, "commit_and_save", commit_and_save);
+  Report(shape, "query_after_commit", after_commit);
+  Report(shape, "query_after_save", after_save);
+  Report(shape, "query_between_commits", cached);
+  std::cout << "store=" << shape.name << " after_commit_p95_difference_ms="
+            << Percentile(after_commit, 95) - Percentile(cached, 95)
+            << " after_save_p95_difference_ms="
+            << Percentile(after_save, 95) - Percentile(cached, 95) << '\n';
 }
 
 void MeasureParts(learning::TypoLearningStore& store, const StoreShape& shape, size_t iterations) {
@@ -245,8 +318,9 @@ int main(int argc, char** argv) {
     std::vector<std::unique_ptr<learning::TypoLearningStore>> stores;
     host::EngineConfig config;
     config.typo_correction_mode = "aggressive";
-    // No save by the flush worker during the run.
+    // No save by the flush worker or by the number of commits during the run.
     config.learning_flush_interval_sec = 3600;
+    config.learning_flush_every_n = 0;
     host::InferenceEngine engine(std::make_unique<azookey::core::SimpleConverter>(), nullptr,
                                  config);
     const auto layers = engine.LoadBundledDictionaryLayers(dict_dir);
@@ -282,8 +356,12 @@ int main(int argc, char** argv) {
       engine.SetTypoStore(&store);
       for (const auto& query : kQueries) (void)TimeQuery(engine, query, !model.empty());
       MeasureQueries(engine, store, shape, iterations, !model.empty());
+      // Both save the store in each round, so they take fewer rounds.
+      const auto rounds = (std::min)(iterations, size_t{200});
+      static_assert(200 % kQueryCount == 0);
+      MeasureCommits(engine, store, shape, rounds, !model.empty());
       engine.SetTypoStore(nullptr);
-      MeasureParts(store, shape, (std::min)(iterations, size_t{200}));
+      MeasureParts(store, shape, rounds);
     }
   } catch (const std::exception& ex) {
     std::cerr << ex.what() << '\n';

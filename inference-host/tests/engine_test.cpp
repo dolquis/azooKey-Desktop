@@ -15,10 +15,12 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -5376,6 +5378,66 @@ TEST(TypoCorrectionPolicyTest, ThePatternIndexFindsWhatAHypothesisLearned) {
   }
 }
 
+// DEV-2429: the next version of an index or of a pair history holds the change, the one it came
+// from stays as it was, and a change that does not fit what is held gives none.
+TEST(TypoCorrectionPolicyTest, ALearningVersionRefusesAChangeItDoesNotHold) {
+  const auto row = [](int64_t id, std::string type, std::string layout, uint32_t accepts) {
+    azookey::learning::TypoPatternRecord record;
+    record.id = id;
+    record.observed_pattern = "i_sub_u";
+    record.intended_pattern = "u_sub_i";
+    record.typo_type = std::move(type);
+    record.keyboard_layout = std::move(layout);
+    record.accept_count = accepts;
+    return record;
+  };
+  const azookey::host::TypoPatternPair patterns{"i_sub_u", "u_sub_i"};
+  const azookey::host::TypoPatternIndex index({row(3, "adjacent_key", "", 4),
+                                               row(5, "adjacent_key", "auto", 2),
+                                               row(8, "extra_char", "", 1)});
+  ASSERT_EQ(index.max_accept_count(), 6u);
+  EXPECT_EQ(index.WithRow(row(3, "extra_char", "", 5)), nullptr);
+  EXPECT_EQ(index.WithRow(row(8, "missing_char", "", 2)), nullptr);
+  EXPECT_EQ(index.WithoutRows({5, 9}), nullptr);
+  EXPECT_EQ(index.WithoutRows({5, 5}), nullptr);
+
+  // The lowest id of a key leaves: the other row stands for the key, and the highest count drops.
+  const auto without = index.WithoutRows({3});
+  ASSERT_NE(without, nullptr);
+  ASSERT_NE(without->Find("adjacent_key", patterns), nullptr);
+  EXPECT_EQ(without->Find("adjacent_key", patterns)->id, 5);
+  EXPECT_EQ(without->Find("adjacent_key", patterns)->accept_count, 2u);
+  EXPECT_EQ(without->FindById("3"), nullptr);
+  EXPECT_EQ(without->FindById("5"), without->Find("adjacent_key", patterns));
+  EXPECT_EQ(without->max_accept_count(), 2u);
+  const auto none = without->WithoutRows({5, 8});
+  ASSERT_NE(none, nullptr);
+  EXPECT_EQ(none->Find("adjacent_key", patterns), nullptr);
+  EXPECT_EQ(none->max_accept_count(), 0u);
+  EXPECT_EQ(index.Find("adjacent_key", patterns)->accept_count, 6u);
+  EXPECT_EQ(index.max_accept_count(), 6u);
+
+  constexpr auto kMax = (std::numeric_limits<uint32_t>::max)();
+  const azookey::host::TypoReadingPairHistory history(
+      {{"てんき", "でんき", 1, 2}, {"とうき", "どうき", kMax, 0}});
+  EXPECT_EQ(history.With({}, {{"でんき", "てんき", 1, 0}}), nullptr);
+  EXPECT_EQ(history.With({}, {{"てんき", "でんき", 1, 0}, {"てんき", "でんき", 1, 0}}), nullptr);
+  EXPECT_EQ(history.With({}, {{"とうき", "どうき", 1, 0}}), nullptr);
+  const auto next = history.With({{"とうき", "とおき", 0, 1}},
+                                 {{"てんき", "でんき", 1, 0}, {"てんき", "でんき", 0, 1}});
+  ASSERT_NE(next, nullptr);
+  ASSERT_NE(next->Find("てんき", "でんき"), nullptr);
+  EXPECT_EQ(next->Find("てんき", "でんき")->accept_count, 0u);
+  EXPECT_EQ(next->Find("てんき", "でんき")->reject_count, 1u);
+  ASSERT_NE(next->Find("とうき", "とおき"), nullptr);
+  const auto emptied = next->With({}, {{"てんき", "でんき", 0, 1}});
+  ASSERT_NE(emptied, nullptr);
+  EXPECT_EQ(emptied->Find("てんき", "でんき"), nullptr);
+  ASSERT_NE(history.Find("てんき", "でんき"), nullptr);
+  EXPECT_EQ(history.Find("てんき", "でんき")->reject_count, 2u);
+  EXPECT_EQ(history.Find("とうき", "とおき"), nullptr);
+}
+
 // Records `count` corrections of てんき's pattern to でんき with `outcome` in the fixture's store,
 // under the reading pair given (the pair an aggressive lead reads, section 12.11).
 void RecordDenkiPattern(TypoHypothesisEngine& f, uint32_t count,
@@ -5719,6 +5781,195 @@ TEST(EngineTypoCorrectionTest, AFailedSaveLeavesNoTrimmedPatternInTheIndex) {
   ASSERT_TRUE(f.engine->ObserveTypo("こんちには", "こんにちは", kNowBase));
   ASSERT_EQ(f.typo.Patterns().size(), 1u);
   EXPECT_EQ(denki_label(), "もしかして: でんき");
+}
+
+// DEV-2429: whatever happens to a store, what TypoLearningCache hands out is what an index and a
+// history built from the whole store hold, a record or a save carries the entries it did not
+// touch over, and a version handed out before stays as it was.
+TEST(TypoLearningCacheTest, TheVersionsFollowTheStoreThroughAnySequence) {
+  using azookey::host::TypoPatternIndex;
+  using azookey::host::TypoReadingPairHistory;
+  using azookey::learning::TypoPatternOutcome;
+  const std::string types[] = {"adjacent_key", "extra_char"};
+  const std::string observed_readings[] = {"てんき", "とうき", "たべり"};
+  const std::string corrected_readings[] = {"でんき", "どうき", "たべる", "てんぎ"};
+  const auto patterns_of = [](size_t i) {
+    const std::string letter(1, static_cast<char>('a' + i));
+    return azookey::host::TypoPatternPair{letter + "_sub_z", "z_sub_" + letter};
+  };
+  constexpr size_t kPatterns = 7;
+  int64_t highest_id = 0;
+
+  const auto fields = [](const azookey::learning::TypoPatternRecord* row) {
+    using Fields = std::tuple<int64_t, uint32_t, uint32_t, std::optional<uint64_t>, double,
+                              uint64_t, uint64_t>;
+    return row ? std::optional<Fields>(std::in_place, row->id, row->accept_count, row->reject_count,
+                                       row->last_used_at, row->confidence, row->created_at,
+                                       row->updated_at)
+               : std::nullopt;
+  };
+  const auto expect_same_patterns = [&](const TypoPatternIndex& actual,
+                                        const TypoPatternIndex& expected) {
+    EXPECT_EQ(actual.max_accept_count(), expected.max_accept_count());
+    for (const auto& type : types)
+      for (size_t i = 0; i < kPatterns; ++i)
+        EXPECT_TRUE(fields(actual.Find(type, patterns_of(i))) ==
+                    fields(expected.Find(type, patterns_of(i))))
+            << type << ' ' << i;
+    for (int64_t id = 1; id <= highest_id; ++id)
+      EXPECT_TRUE(fields(actual.FindById(std::to_string(id))) ==
+                  fields(expected.FindById(std::to_string(id))))
+          << "id " << id;
+  };
+  const auto expect_same_pairs = [&](const TypoReadingPairHistory& actual,
+                                     const TypoReadingPairHistory& expected) {
+    for (const auto& observed : observed_readings)
+      for (const auto& corrected : corrected_readings) {
+        SCOPED_TRACE(observed + " " + corrected);
+        const auto* const a = actual.Find(observed, corrected);
+        const auto* const e = expected.Find(observed, corrected);
+        ASSERT_EQ(a != nullptr, e != nullptr);
+        if (!a) continue;
+        EXPECT_EQ(a->accept_count, e->accept_count);
+        EXPECT_EQ(a->reject_count, e->reject_count);
+        EXPECT_EQ(actual.Accepted(observed, corrected), expected.Accepted(observed, corrected));
+      }
+  };
+  // The keys of `next` whose record is not the very one of `previous`.
+  const auto replaced = [&](const TypoPatternIndex& previous, const TypoPatternIndex& next) {
+    size_t count = 0;
+    for (const auto& type : types)
+      for (size_t i = 0; i < kPatterns; ++i) {
+        const auto* const record = next.Find(type, patterns_of(i));
+        if (record && record != previous.Find(type, patterns_of(i))) ++count;
+      }
+    return count;
+  };
+
+  // The reading pairs of `next` that are the very ones of `previous`. A change copies the other
+  // pairs of its part as well, so the test asks for some of them over all steps.
+  const auto carried_over = [&](const TypoReadingPairHistory& previous,
+                                const TypoReadingPairHistory& next) {
+    size_t count = 0;
+    for (const auto& observed : observed_readings)
+      for (const auto& corrected : corrected_readings) {
+        const auto* const pair = next.Find(observed, corrected);
+        if (pair && pair == previous.Find(observed, corrected)) ++count;
+      }
+    return count;
+  };
+
+  SwitchableTypoCrypto crypto;
+  // Every limit takes rows out during the test.
+  azookey::learning::TypoLearningLimits limits;
+  limits.max_age_sec = 60;
+  limits.max_rows = 25;
+  limits.max_patterns = 9;
+  // The v2 store has a fixed name, so each store has its own directory.
+  ScopedTempDirectory directories[2];
+  azookey::learning::TypoLearningStore stores[] = {
+      azookey::learning::TypoLearningStore(directories[0].File("typo.tsv"), &crypto, limits),
+      azookey::learning::TypoLearningStore(directories[1].File("typo.tsv"), &crypto, limits)};
+  for (auto& store : stores)
+    ASSERT_EQ(store.Load(kNowBase).mode, azookey::learning::TypoLearningMode::V2);
+
+  struct Held {
+    std::shared_ptr<const TypoPatternIndex> patterns;
+    std::shared_ptr<const TypoReadingPairHistory> pairs;
+    TypoPatternIndex patterns_then;
+    TypoReadingPairHistory pairs_then;
+  };
+  std::vector<Held> held;
+  azookey::host::TypoLearningCache cache;
+  std::mt19937 random(2429);
+  size_t active = 0;
+  size_t trimmed_patterns = 0;
+  size_t trimmed_events = 0;
+  size_t trimmed_by_failed_saves = 0;
+  size_t pairs_carried_by_records = 0;
+  size_t pairs_carried_by_trims = 0;
+  uint64_t now = kNowBase;
+  for (int step = 0; step < 150 && !testing::Test::HasFailure(); ++step) {
+    now += random() % 4;
+    const auto op = random() % 100;
+    SCOPED_TRACE(testing::Message() << "step " << step << " op " << op);
+    auto& store = stores[active];
+    const auto previous = cache.Patterns(store);
+    const auto previous_pairs = cache.ReadingPairs(store);
+    const auto rows_before = store.Patterns().size();
+    const auto events_before = store.EventCount();
+    azookey::learning::TypoPatternEvent event;
+    const auto patterns = patterns_of(random() % kPatterns);
+    event.observed_pattern = patterns.observed;
+    event.intended_pattern = patterns.intended;
+    event.typo_type = types[random() % 2];
+    if (random() % 2 == 0) event.keyboard_layout = "auto";
+    event.observed_reading = observed_readings[random() % 3];
+    event.corrected_reading = corrected_readings[random() % 4];
+    event.outcome = random() % 3 == 0 ? TypoPatternOutcome::Reject : TypoPatternOutcome::Accept;
+    event.now_epoch_sec = now - random() % 20;
+    if (op < 70) {
+      const auto id = cache.Record(store, event);
+      ASSERT_TRUE(id.has_value());
+      EXPECT_LE(replaced(*previous, *cache.Patterns(store)), 1u);
+      pairs_carried_by_records += carried_over(*previous_pairs, *cache.ReadingPairs(store));
+    } else if (op < 74) {
+      event.observed_pattern = "a raw key";
+      EXPECT_FALSE(cache.Record(store, event).has_value());
+      EXPECT_EQ(cache.Patterns(store), previous);
+      EXPECT_EQ(cache.ReadingPairs(store), previous_pairs);
+    } else if (op < 90) {
+      crypto.fail_encrypt = random() % 3 == 0;
+      EXPECT_EQ(cache.Save(store, now), !crypto.fail_encrypt);
+      const auto rows_gone = rows_before - store.Patterns().size();
+      const auto events_gone = events_before - store.EventCount();
+      EXPECT_LE(replaced(*previous, *cache.Patterns(store)), rows_gone);
+      if (rows_gone == 0) EXPECT_EQ(cache.Patterns(store), previous);
+      if (events_gone == 0)
+        EXPECT_EQ(cache.ReadingPairs(store), previous_pairs);
+      else
+        pairs_carried_by_trims += carried_over(*previous_pairs, *cache.ReadingPairs(store));
+      trimmed_patterns += rows_gone;
+      trimmed_events += events_gone;
+      if (crypto.fail_encrypt) trimmed_by_failed_saves += rows_gone + events_gone;
+      crypto.fail_encrypt = false;
+    } else if (op < 93) {
+      EXPECT_NE(store.ForgetPattern(event.observed_pattern, event.intended_pattern, now),
+                azookey::learning::TypoForgetResult::Failed);
+      cache.Drop();
+    } else if (op < 95) {
+      EXPECT_TRUE(store
+                      .MergePatterns(stores[1 - active].Patterns(),
+                                     azookey::learning::ImportConflictPolicy::Merge, now)
+                      .has_value());
+      cache.Drop();
+    } else if (op < 96) {
+      EXPECT_TRUE(store.ResetAll(now));
+      cache.Drop();
+    } else {
+      // The cache notices another store by itself.
+      active = 1 - active;
+    }
+
+    const auto rows = stores[active].Patterns();
+    for (const auto& row : rows) highest_id = (std::max)(highest_id, row.id);
+    const TypoPatternIndex whole(rows);
+    const TypoReadingPairHistory whole_pairs(stores[active].EventReadingPairs());
+    expect_same_patterns(*cache.Patterns(stores[active]), whole);
+    expect_same_pairs(*cache.ReadingPairs(stores[active]), whole_pairs);
+    if (step % 25 == 0)
+      held.push_back(
+          {cache.Patterns(stores[active]), cache.ReadingPairs(stores[active]), whole, whole_pairs});
+  }
+  EXPECT_GT(trimmed_patterns, 0u);
+  EXPECT_GT(trimmed_events, 0u);
+  EXPECT_GT(trimmed_by_failed_saves, 0u);
+  EXPECT_GT(pairs_carried_by_records, 0u);
+  EXPECT_GT(pairs_carried_by_trims, 0u);
+  for (const auto& version : held) {
+    expect_same_patterns(*version.patterns, version.patterns_then);
+    expect_same_pairs(*version.pairs, version.pairs_then);
+  }
 }
 
 // Section 12.16 (DEV-2150 plan X): the first candidate of the conversion of the frame's first

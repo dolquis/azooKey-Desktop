@@ -1,10 +1,13 @@
 #include "azookey/host/TypoCorrectionPolicy.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <iterator>
 #include <limits>
+#include <new>
 #include <string>
+#include <system_error>
 #include <utility>
 
 #include "azookey/learning/TypoPattern.h"
@@ -43,9 +46,30 @@ std::string PatternKey(std::string_view typo_type, std::string_view observed,
   return key;
 }
 
+std::string PatternKey(const learning::TypoPatternRecord& row) {
+  return PatternKey(row.typo_type, row.observed_pattern, row.intended_pattern);
+}
+
+std::string ReadingPairKey(std::string_view observed_reading, std::string_view corrected_reading) {
+  // The store takes no reading with a control character.
+  std::string key(observed_reading);
+  key.append(1, '\t').append(corrected_reading);
+  return key;
+}
+
 uint32_t SaturatingAdd(uint32_t a, uint32_t b) {
   return b > (std::numeric_limits<uint32_t>::max)() - a ? (std::numeric_limits<uint32_t>::max)()
                                                         : a + b;
+}
+
+// A pair without an accept or a reject says nothing, so it is left out.
+void AddPair(PartitionedMap<std::string, TypoPatternHistory>::Edit& edit,
+             const learning::TypoEventReadingPair& pair) {
+  if (pair.accept_count == 0 && pair.reject_count == 0) return;
+  const auto key = ReadingPairKey(pair.observed_reading, pair.corrected_reading);
+  auto& row = edit.PartFor(key)[key];
+  row.accept_count = SaturatingAdd(row.accept_count, pair.accept_count);
+  row.reject_count = SaturatingAdd(row.reject_count, pair.reject_count);
 }
 
 // Section 12.10 net_reject.
@@ -279,55 +303,247 @@ std::optional<TypoPatternPair> AbstractCorrectionEdits(
   return TypoPatternPair{std::move(*observed), std::move(*intended)};
 }
 
-TypoPatternIndex::TypoPatternIndex(const std::vector<learning::TypoPatternRecord>& patterns) {
-  for (const auto& pattern : patterns) {
-    auto key = PatternKey(pattern.typo_type, pattern.observed_pattern, pattern.intended_pattern);
-    auto [at, added] = by_key_.try_emplace(key, pattern);
-    auto& row = at->second;
-    if (!added) {
-      row.accept_count = SaturatingAdd(row.accept_count, pattern.accept_count);
-      row.reject_count = SaturatingAdd(row.reject_count, pattern.reject_count);
-      if (pattern.last_used_at && (!row.last_used_at || *pattern.last_used_at > *row.last_used_at))
-        row.last_used_at = pattern.last_used_at;
-      if (pattern.id < row.id) {
-        key_by_id_.erase(std::to_string(row.id));
-        row.id = pattern.id;
-      }
+struct TypoPatternIndex::Edit {
+  explicit Edit(const TypoPatternIndex& from) : by_key(from.by_key_), by_id(from.by_id_) {}
+  void Put(const std::string& key, const EntryPtr& entry) {
+    by_key.PartFor(key).insert_or_assign(key, entry);
+    for (const auto& row : entry->rows) by_id.PartFor(row.id).insert_or_assign(row.id, entry);
+  }
+
+  PartitionedMap<std::string, EntryPtr>::Edit by_key;
+  PartitionedMap<int64_t, EntryPtr>::Edit by_id;
+};
+
+TypoPatternIndex::EntryPtr TypoPatternIndex::MakeEntry(
+    std::vector<learning::TypoPatternRecord> rows) {
+  auto entry = std::make_shared<Entry>();
+  entry->rows = std::move(rows);
+  std::sort(entry->rows.begin(), entry->rows.end(),
+            [](const auto& a, const auto& b) { return a.id < b.id; });
+  if (entry->rows.size() > 1) {
+    auto& together = entry->together.emplace(entry->rows[0]);
+    for (size_t i = 1; i < entry->rows.size(); ++i) {
+      const auto& row = entry->rows[i];
+      together.accept_count = SaturatingAdd(together.accept_count, row.accept_count);
+      together.reject_count = SaturatingAdd(together.reject_count, row.reject_count);
+      if (row.last_used_at &&
+          (!together.last_used_at || *row.last_used_at > *together.last_used_at))
+        together.last_used_at = row.last_used_at;
     }
-    key_by_id_.insert_or_assign(std::to_string(row.id), std::move(key));
-    max_accept_count_ = (std::max)(max_accept_count_, row.accept_count);
   }
+  return entry;
 }
 
-TypoReadingPairHistory::TypoReadingPairHistory(
-    const std::vector<learning::TypoEventReadingPair>& pairs) {
-  for (const auto& pair : pairs) {
-    auto& row = by_readings_[pair.observed_reading][pair.corrected_reading];
-    row.accept_count = SaturatingAdd(row.accept_count, pair.accept_count);
-    row.reject_count = SaturatingAdd(row.reject_count, pair.reject_count);
+TypoPatternIndex::TypoPatternIndex(const std::vector<learning::TypoPatternRecord>& patterns) {
+  std::map<std::string, std::vector<learning::TypoPatternRecord>> rows_by_key;
+  for (const auto& pattern : patterns) rows_by_key[PatternKey(pattern)].push_back(pattern);
+  Edit edit(*this);
+  for (auto& [key, rows] : rows_by_key) {
+    const auto entry = MakeEntry(std::move(rows));
+    edit.Put(key, entry);
+    max_accept_count_ = (std::max)(max_accept_count_, entry->record().accept_count);
   }
+  by_key_ = edit.by_key.Take();
+  by_id_ = edit.by_id.Take();
 }
 
-bool TypoReadingPairHistory::Accepted(std::string_view observed_reading,
-                                      std::string_view corrected_reading) const {
-  const auto observed = by_readings_.find(observed_reading);
-  if (observed == by_readings_.end()) return false;
-  const auto corrected = observed->second.find(corrected_reading);
-  return corrected != observed->second.end() &&
-         TypoReadingPairAccepted(corrected->second.accept_count, corrected->second.reject_count);
+std::shared_ptr<const TypoPatternIndex> TypoPatternIndex::Next(Edit& edit,
+                                                               uint32_t max_accept_count,
+                                                               bool max_may_drop) const {
+  auto next = std::make_shared<TypoPatternIndex>(*this);
+  next->by_key_ = edit.by_key.Take();
+  next->by_id_ = edit.by_id.Take();
+  next->max_accept_count_ = max_accept_count;
+  if (max_may_drop) {
+    // No count is above max_accept_count, so the first that reaches it ends the search.
+    uint32_t highest = 0;
+    next->by_key_.VisitValues([&](const EntryPtr& entry) {
+      highest = (std::max)(highest, entry->record().accept_count);
+      return highest < max_accept_count;
+    });
+    next->max_accept_count_ = highest;
+  }
+  return next;
+}
+
+std::shared_ptr<const TypoPatternIndex> TypoPatternIndex::WithRow(
+    const learning::TypoPatternRecord& row) const {
+  const auto key = PatternKey(row);
+  const auto* const known = by_key_.Find(key);
+  const auto* const holder = by_id_.Find(row.id);
+  if (holder && (!known || *holder != *known)) return nullptr;  // The id moved to another key.
+  auto rows = known ? (*known)->rows : std::vector<learning::TypoPatternRecord>{};
+  std::erase_if(rows, [&](const auto& other) { return other.id == row.id; });
+  rows.push_back(row);
+  const auto entry = MakeEntry(std::move(rows));
+  Edit edit(*this);
+  edit.Put(key, entry);
+  const auto accepts = entry->record().accept_count;
+  return Next(edit, (std::max)(max_accept_count_, accepts),
+              known && (*known)->record().accept_count > accepts);
+}
+
+std::shared_ptr<const TypoPatternIndex> TypoPatternIndex::WithoutRows(
+    const std::vector<int64_t>& ids) const {
+  Edit edit(*this);
+  for (const auto id : ids) {
+    const auto* const holder = edit.by_id.Find(id);
+    if (!holder) return nullptr;
+    auto rows = (*holder)->rows;
+    const auto key = PatternKey(rows[0]);
+    std::erase_if(rows, [&](const auto& row) { return row.id == id; });
+    edit.by_id.PartFor(id).erase(id);
+    if (rows.empty())
+      edit.by_key.PartFor(key).erase(key);
+    else
+      edit.Put(key, MakeEntry(std::move(rows)));
+  }
+  return Next(edit, max_accept_count_, true);
 }
 
 const learning::TypoPatternRecord* TypoPatternIndex::Find(std::string_view typo_type,
                                                           const TypoPatternPair& patterns) const {
-  const auto at = by_key_.find(PatternKey(typo_type, patterns.observed, patterns.intended));
-  return at == by_key_.end() ? nullptr : &at->second;
+  const auto* const entry =
+      by_key_.Find(PatternKey(typo_type, patterns.observed, patterns.intended));
+  return entry ? &(*entry)->record() : nullptr;
 }
 
 const learning::TypoPatternRecord* TypoPatternIndex::FindById(std::string_view pattern_id) const {
-  const auto key = key_by_id_.find(pattern_id);
-  if (key == key_by_id_.end()) return nullptr;
-  const auto at = by_key_.find(key->second);
-  return at == by_key_.end() ? nullptr : &at->second;
+  int64_t id = 0;
+  const auto* const end = pattern_id.data() + pattern_id.size();
+  const auto parsed = std::from_chars(pattern_id.data(), end, id);
+  if (parsed.ec != std::errc{} || parsed.ptr != end) return nullptr;
+  const auto* const entry = by_id_.Find(id);
+  return entry && (*entry)->record().id == id ? &(*entry)->record() : nullptr;
+}
+
+TypoReadingPairHistory::TypoReadingPairHistory(
+    const std::vector<learning::TypoEventReadingPair>& pairs) {
+  PartitionedMap<std::string, TypoPatternHistory>::Edit edit(by_readings_);
+  for (const auto& pair : pairs) AddPair(edit, pair);
+  by_readings_ = edit.Take();
+}
+
+std::shared_ptr<const TypoReadingPairHistory> TypoReadingPairHistory::With(
+    const std::vector<learning::TypoEventReadingPair>& added,
+    const std::vector<learning::TypoEventReadingPair>& removed) const {
+  PartitionedMap<std::string, TypoPatternHistory>::Edit edit(by_readings_);
+  for (const auto& pair : added) AddPair(edit, pair);
+  for (const auto& pair : removed) {
+    if (pair.accept_count == 0 && pair.reject_count == 0) continue;
+    const auto key = ReadingPairKey(pair.observed_reading, pair.corrected_reading);
+    const auto* const known = edit.Find(key);
+    // A saturated count no longer tells how many events it stands for.
+    constexpr auto kSaturated = (std::numeric_limits<uint32_t>::max)();
+    if (!known || known->accept_count < pair.accept_count ||
+        known->reject_count < pair.reject_count || known->accept_count == kSaturated ||
+        known->reject_count == kSaturated)
+      return nullptr;
+    auto& part = edit.PartFor(key);
+    const auto at = part.find(key);
+    at->second.accept_count -= pair.accept_count;
+    at->second.reject_count -= pair.reject_count;
+    if (at->second.accept_count == 0 && at->second.reject_count == 0) part.erase(at);
+  }
+  auto next = std::make_shared<TypoReadingPairHistory>(*this);
+  next->by_readings_ = edit.Take();
+  return next;
+}
+
+const TypoPatternHistory* TypoReadingPairHistory::Find(std::string_view observed_reading,
+                                                       std::string_view corrected_reading) const {
+  return by_readings_.Find(ReadingPairKey(observed_reading, corrected_reading));
+}
+
+bool TypoReadingPairHistory::Accepted(std::string_view observed_reading,
+                                      std::string_view corrected_reading) const {
+  const auto* const known = Find(observed_reading, corrected_reading);
+  return known && TypoReadingPairAccepted(known->accept_count, known->reject_count);
+}
+
+void TypoLearningCache::Drop() {
+  store_ = nullptr;
+  patterns_.reset();
+  reading_pairs_.reset();
+}
+
+void TypoLearningCache::Follow(const learning::TypoLearningStore& store) {
+  if (store_ == &store) return;
+  Drop();
+  store_ = &store;
+}
+
+std::shared_ptr<const TypoPatternIndex> TypoLearningCache::Patterns(
+    const learning::TypoLearningStore& store) {
+  Follow(store);
+  if (patterns_) return patterns_;
+  bool complete = false;
+  auto patterns = std::make_shared<const TypoPatternIndex>(store.Patterns(&complete));
+  if (complete) patterns_ = patterns;
+  return patterns;
+}
+
+std::shared_ptr<const TypoReadingPairHistory> TypoLearningCache::ReadingPairs(
+    const learning::TypoLearningStore& store) {
+  Follow(store);
+  if (reading_pairs_) return reading_pairs_;
+  bool complete = false;
+  auto reading_pairs =
+      std::make_shared<const TypoReadingPairHistory>(store.EventReadingPairs(&complete));
+  if (complete) reading_pairs_ = reading_pairs;
+  return reading_pairs;
+}
+
+// Record and Save take the held versions out before the store changes, so that a version comes
+// back only once it has followed the change; any other way out leaves the cache dropped.
+std::optional<int64_t> TypoLearningCache::Record(learning::TypoLearningStore& store,
+                                                 const learning::TypoPatternEvent& event) {
+  Follow(store);
+  auto patterns = std::exchange(patterns_, nullptr);
+  auto reading_pairs = std::exchange(reading_pairs_, nullptr);
+  const auto id = store.RecordPatternEvent(event);
+  if (!id) {
+    // Refused, or rolled back.
+    patterns_ = std::move(patterns);
+    reading_pairs_ = std::move(reading_pairs);
+    return id;
+  }
+  // The event is in the store whether or not the versions can follow it.
+  try {
+    if (patterns)
+      if (const auto row = store.Pattern(*id)) patterns_ = patterns->WithRow(*row);
+    if (reading_pairs) {
+      const bool accepted = event.outcome == learning::TypoPatternOutcome::Accept;
+      reading_pairs_ = reading_pairs->With({{event.observed_reading, event.corrected_reading,
+                                             accepted ? 1U : 0U, accepted ? 0U : 1U}},
+                                           {});
+    }
+  } catch (const std::bad_alloc&) {
+    Drop();
+  }
+  return id;
+}
+
+bool TypoLearningCache::Save(learning::TypoLearningStore& store, uint64_t now_epoch_sec) {
+  Follow(store);
+  auto patterns = std::exchange(patterns_, nullptr);
+  auto reading_pairs = std::exchange(reading_pairs_, nullptr);
+  // The retention limits apply in memory before the write, so the versions follow a failed save
+  // as well.
+  std::optional<learning::TypoRetentionRemovals> removals;
+  const bool saved = store.Save(now_epoch_sec, &removals);
+  if (!removals) return saved;
+  try {
+    if (patterns)
+      patterns_ = removals->pattern_ids.empty() ? std::move(patterns)
+                                                : patterns->WithoutRows(removals->pattern_ids);
+    if (reading_pairs)
+      reading_pairs_ = removals->events.empty() ? std::move(reading_pairs)
+                                                : reading_pairs->With({}, removals->events);
+  } catch (const std::bad_alloc&) {
+    Drop();
+  }
+  return saved;
 }
 
 TypoPatternLookup::TypoPatternLookup(const TypoPatternIndex& index, uint64_t now_epoch_sec,

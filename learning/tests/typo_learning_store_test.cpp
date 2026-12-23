@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 #include <sqlite3.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstring>
@@ -37,6 +38,7 @@ using azookey::learning::TypoLearningStore;
 using azookey::learning::TypoPatternEvent;
 using azookey::learning::TypoPatternOutcome;
 using azookey::learning::TypoPatternRecord;
+using azookey::learning::TypoRetentionRemovals;
 using azookey::learning::TypoStoreOrigin;
 
 constexpr uint64_t kNow = 1'700'000'000;
@@ -135,6 +137,32 @@ bool ExecSucceeds(const std::string& bytes, const char* sql) {
   const bool ok = opened && sqlite3_exec(db, sql, nullptr, nullptr, nullptr) == SQLITE_OK;
   sqlite3_close(db);
   return ok;
+}
+
+// The rows `sql` returns on a serialized database, each as its columns' text.
+using TextRow = std::vector<std::string>;
+std::vector<TextRow> RowsOf(const std::string& bytes, const char* sql) {
+  std::vector<TextRow> rows;
+  sqlite3* db = nullptr;
+  EXPECT_EQ(sqlite3_open(":memory:", &db), SQLITE_OK);
+  auto* buffer = static_cast<unsigned char*>(sqlite3_malloc64(bytes.size()));
+  std::memcpy(buffer, bytes.data(), bytes.size());
+  const auto size = static_cast<sqlite3_int64>(bytes.size());
+  EXPECT_EQ(sqlite3_deserialize(db, "main", buffer, size, size,
+                                SQLITE_DESERIALIZE_FREEONCLOSE | SQLITE_DESERIALIZE_RESIZEABLE),
+            SQLITE_OK);
+  sqlite3_stmt* statement = nullptr;
+  EXPECT_EQ(sqlite3_prepare_v2(db, sql, -1, &statement, nullptr), SQLITE_OK) << sql;
+  while (sqlite3_step(statement) == SQLITE_ROW) {
+    auto& row = rows.emplace_back();
+    for (int i = 0; i < sqlite3_column_count(statement); ++i) {
+      const auto* text = reinterpret_cast<const char*>(sqlite3_column_text(statement, i));
+      row.emplace_back(text ? text : "NULL");
+    }
+  }
+  sqlite3_finalize(statement);
+  sqlite3_close(db);
+  return rows;
 }
 
 size_t CountCorruptCopies(const std::filesystem::path& dir) {
@@ -1340,6 +1368,163 @@ TEST_F(TypoLearningStoreTest, SavingKeepsTheMostRecentlyUpdatedPatternsAndTheirE
   ASSERT_EQ(patterns.size(), 2u);
   for (const auto& pattern : patterns) EXPECT_NE(pattern.observed_pattern, "z_sub_x");
   EXPECT_EQ(store->EventCount(), 2u);
+}
+
+// Section 12.8 (DEV-2429): a save deletes the rows that the limits, written out here on their own,
+// take, no others, and reports each of them once.
+TEST_F(TypoLearningStoreTest, ASaveReportsExactlyTheRowsTheLimitsTakeOut) {
+  constexpr const char* kTables[] = {
+      "SELECT * FROM typo_events ORDER BY id", "SELECT * FROM typo_patterns ORDER BY id",
+      "SELECT * FROM typo_reading_pairs ORDER BY wrong_reading, correct_reading"};
+  const std::string kana[] = {"あ", "い", "う", "え", "お", "か", "き"};
+  std::mt19937 random(2429);
+  {
+    auto store = MakeStore();
+    ASSERT_EQ(store->Load(kNow).mode, TypoLearningMode::V2);
+    for (int i = 0; i < 80; ++i) {
+      const char from = static_cast<char>('a' + random() % 12);
+      const auto sub = [](char a, char b) { return std::string(1, a) + "_sub_" + b; };
+      // Few enough times that rows share one, which leaves the order to the ids.
+      auto event =
+          PatternEvent(sub(from, 'z'), sub('z', from),
+                       random() % 3 == 0 ? TypoPatternOutcome::Reject : TypoPatternOutcome::Accept,
+                       kNow - random() % 40);
+      event.observed_reading = "た" + kana[random() % 7];
+      event.corrected_reading = "だ" + kana[random() % 3];
+      ASSERT_TRUE(store->RecordPatternEvent(event).has_value());
+      // The store takes a pair of two kana only when exactly one differs.
+      const auto wrong = random() % 7;
+      const auto correct = (wrong + 1 + random() % 6) % 7;
+      ASSERT_TRUE(store->ObserveReadingPair("た" + kana[wrong], "た" + kana[correct],
+                                            kNow - random() % 40));
+    }
+    ASSERT_TRUE(store->Save(kNow));
+  }
+  const auto before = DecryptedText(paths_.v2_store);
+  const auto events_before = RowsOf(before, kTables[0]);
+  ASSERT_EQ(events_before.size(), 80u);
+
+  struct Case {
+    uint64_t age;
+    size_t rows;
+    size_t patterns;
+    bool trims_events;
+    bool trims_patterns;
+  };
+  for (const auto& c : {Case{1000, 10000, 10000, false, false}, Case{25, 10000, 10000, true, false},
+                        Case{1000, 17, 10000, true, false}, Case{1000, 10000, 5, true, true},
+                        Case{25, 17, 5, true, true}, Case{1000, 0, 0, true, true}}) {
+    SCOPED_TRACE(testing::Message() << c.age << ' ' << c.rows << ' ' << c.patterns);
+    // The limits of section 12.8: ?1 the oldest time kept, ?2 the rows, ?3 the patterns.
+    std::string limits =
+        "DELETE FROM typo_events WHERE pattern_id IN (SELECT id FROM typo_patterns WHERE id NOT IN "
+        "(SELECT id FROM typo_patterns ORDER BY updated_at DESC, id DESC LIMIT ?3));"
+        "DELETE FROM typo_patterns WHERE id NOT IN "
+        "(SELECT id FROM typo_patterns ORDER BY updated_at DESC, id DESC LIMIT ?3);"
+        "DELETE FROM typo_events WHERE created_at < ?1;"
+        "DELETE FROM typo_events WHERE id NOT IN "
+        "(SELECT id FROM typo_events ORDER BY created_at DESC, id DESC LIMIT ?2);"
+        "DELETE FROM typo_reading_pairs WHERE last_updated_at < ?1;"
+        "DELETE FROM typo_reading_pairs WHERE rowid NOT IN "
+        "(SELECT rowid FROM typo_reading_pairs ORDER BY last_updated_at DESC, rowid DESC LIMIT "
+        "?2);";
+    const std::string values[] = {std::to_string(kNow - c.age), std::to_string(c.rows),
+                                  std::to_string(c.patterns)};
+    for (size_t at; (at = limits.find('?')) != std::string::npos;)
+      limits.replace(at, 2, values[limits[at + 1] - '1']);
+    const auto expected = ExecOnDatabase(before, limits.c_str());
+
+    WriteEncrypted(paths_.v2_store, before);
+    auto store = MakeStore(TypoLearningLimits{c.age, c.rows, c.patterns});
+    ASSERT_EQ(store->Load(kNow).mode, TypoLearningMode::V2);
+    std::optional<TypoRetentionRemovals> removals;
+    ASSERT_TRUE(store->Save(kNow, &removals));
+    const auto after = DecryptedText(paths_.v2_store);
+    for (const auto* table : kTables) EXPECT_EQ(RowsOf(after, table), RowsOf(expected, table));
+
+    ASSERT_TRUE(removals.has_value());
+    EXPECT_EQ(!removals->events.empty(), c.trims_events);
+    EXPECT_EQ(!removals->pattern_ids.empty(), c.trims_patterns);
+    const auto gone = [&](const char* sql) {
+      auto out = RowsOf(before, sql);
+      const auto left = RowsOf(after, sql);
+      std::erase_if(out, [&](const TextRow& row) {
+        return std::find(left.begin(), left.end(), row) != left.end();
+      });
+      for (auto& row : out) row.erase(row.begin());  // the id
+      std::sort(out.begin(), out.end());
+      return out;
+    };
+    std::vector<TextRow> reported;
+    for (const auto& event : removals->events) {
+      EXPECT_EQ(event.accept_count + event.reject_count, 1u);
+      reported.push_back({event.observed_reading, event.corrected_reading,
+                          event.accept_count == 1 ? "typo_accept" : "typo_reject"});
+    }
+    std::sort(reported.begin(), reported.end());
+    EXPECT_EQ(reported,
+              gone("SELECT id, observed_reading, corrected_reading, event_type FROM typo_events"));
+    reported.clear();
+    for (const auto id : removals->pattern_ids) reported.push_back({std::to_string(id)});
+    std::sort(reported.begin(), reported.end());
+    EXPECT_EQ(reported, gone("SELECT id, id FROM typo_patterns"));
+  }
+}
+
+// The limits apply in memory before the write, so a save that cannot write reports what they took
+// out as well, and only once.
+TEST_F(TypoLearningStoreTest, AFailedSaveReportsWhatTheLimitsTookOut) {
+  auto store = MakeStore(TypoLearningLimits{180 * kDay, 10000, 1});
+  ASSERT_EQ(store->Load(kNow).mode, TypoLearningMode::V2);
+  const auto old = store->RecordPatternEvent(
+      PatternEvent("z_sub_x", "x_sub_z", TypoPatternOutcome::Reject, kNow - 1));
+  ASSERT_TRUE(old.has_value());
+  const auto kept = store->RecordPatternEvent(
+      PatternEvent("ts_swap", "st_swap", TypoPatternOutcome::Accept, kNow));
+  ASSERT_TRUE(kept.has_value());
+
+  crypto_.fail_encrypt = true;
+  std::optional<TypoRetentionRemovals> removals;
+  EXPECT_FALSE(store->Save(kNow, &removals));
+  ASSERT_TRUE(removals.has_value());
+  EXPECT_EQ(removals->pattern_ids, std::vector<int64_t>{*old});
+  ASSERT_EQ(removals->events.size(), 1u);
+  EXPECT_EQ(removals->events[0].observed_reading, "こうじしょう");
+  EXPECT_EQ(removals->events[0].accept_count, 0u);
+  EXPECT_EQ(removals->events[0].reject_count, 1u);
+  EXPECT_FALSE(store->Pattern(*old).has_value());
+  const auto pattern = store->Pattern(*kept);
+  ASSERT_TRUE(pattern.has_value());
+  EXPECT_EQ(pattern->observed_pattern, "ts_swap");
+  EXPECT_EQ(pattern->accept_count, 1u);
+
+  crypto_.fail_encrypt = false;
+  EXPECT_TRUE(store->Save(kNow, &removals));
+  ASSERT_TRUE(removals.has_value());
+  EXPECT_TRUE(removals->pattern_ids.empty());
+  EXPECT_TRUE(removals->events.empty());
+}
+
+// Without a v2 database in use there is nothing to follow, so the last save's report goes too.
+TEST_F(TypoLearningStoreTest, ASaveOutsideV2ReportsNoRemovals) {
+  std::optional<TypoRetentionRemovals> removals(std::in_place);
+  MakeMigratedV2();
+  WriteEncrypted(paths_.v2_store, WithUserVersion(DecryptedText(paths_.v2_store), 2));
+  auto blocked = MakeStore();
+  ASSERT_EQ(blocked->Load(kNow).mode, TypoLearningMode::Blocked);
+  EXPECT_FALSE(blocked->Save(kNow, &removals));
+  EXPECT_FALSE(removals.has_value());
+
+  std::filesystem::remove(EncryptedPathFor(paths_.v2_store));
+  std::filesystem::remove(EncryptedPathFor(paths_.v1_backup));
+  WriteEncrypted(v1_, std::string(kHeader) + "こんちには\tこんにちは\t3 1700000000\n");
+  crypto_.fail_encrypt = true;
+  auto fallback = MakeStore();
+  ASSERT_EQ(fallback->Load(kNow).mode, TypoLearningMode::V1Fallback);
+  crypto_.fail_encrypt = false;
+  removals.emplace();
+  EXPECT_TRUE(fallback->Save(kNow, &removals));
+  EXPECT_FALSE(removals.has_value());
 }
 
 TEST_F(TypoLearningStoreTest, AnUnwritableRebuildDoesNotCopyTheSameCorruptFileAgain) {

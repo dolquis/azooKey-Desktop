@@ -764,7 +764,7 @@ v2 のストアはメモリ上の SQLite DB として開き、ディスクへは
 - 保存: `sqlite3_serialize` で得たバイト列を `RewriteProtectedText`（DPAPI 暗号化、file lock、atomic replace）で書く。
 - 上書きの条件: 既にある v2 のファイルを上書きするのは、復号できることを確かめたときと、このストアが最後に書いた暗号文の
   ままのときだけとする。後者は、file lock の中で読んだファイルの SHA-256 を、書いたときの値と比べて判定し、復号を省く。
-  書き込みに失敗した後の書き込みは、復号して確かめる。復号できないファイルは、上書きせずに保存を失敗とする。
+  file lock を取った後で失敗した書き込みの次は、復号して確かめる。復号できないファイルは、上書きせずに保存を失敗とする。
 - 読み込み: 復号したバイト列を `sqlite3_malloc64` で確保した領域へ写し、`sqlite3_deserialize` に
   `SQLITE_DESERIALIZE_FREEONCLOSE | SQLITE_DESERIALIZE_RESIZEABLE` を付けて渡す。
 - ディスク上に平文の DB を置かない。ジャーナル（`-journal`、`-wal`、`-shm`）も、`VACUUM` や並べ替えが使う

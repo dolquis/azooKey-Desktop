@@ -58,7 +58,8 @@ bool WriteProtectedText(const std::filesystem::path& plain_path, std::string_vie
                         std::chrono::milliseconds retry_budget = kTransientFileRetryBudget);
 
 // What RewriteProtectedText last wrote to one path: the SHA-256 of the
-// ciphertext, or nothing when the last call failed.
+// ciphertext, or nothing when the last call failed under the file lock. A call
+// that could not take the lock leaves the record as it was.
 struct ProtectedWriteRecord {
   std::optional<std::array<uint8_t, 32>> ciphertext_sha256;
 };

@@ -1532,7 +1532,10 @@ TEST_F(TypoLearningStoreTest, ASaveReportsExactlyTheRowsTheLimitsTakeOut) {
     }
     ASSERT_TRUE(store->Save(kNow));
   }
-  const auto before = DecryptedText(paths_.v2_store);
+  // The same for the patterns: two times for all of them, so that a limit cuts between rows of one.
+  const auto two_times =
+      "UPDATE typo_patterns SET updated_at = " + std::to_string(kNow) + " - id % 2";
+  const auto before = ExecOnDatabase(DecryptedText(paths_.v2_store), two_times.c_str());
   ASSERT_EQ(RowsOf(before, kTables[0]).size(), 80u);
   const auto patterns_before = RowsOf(before, kTables[1]).size();
   ASSERT_GT(patterns_before, 5u);

@@ -154,7 +154,7 @@ enum class InputStateKind {
 | Selecting | Backspace | Composing（liveConv ON なら Previewing） | 候補窓を閉じ、reading の末尾 1 単位を消して再問い合わせ（選択中の候補は確定しない） |
 | Selecting | 文節の伸縮（`ShrinkSegment` / `ExtendSegment`） | Selecting | 先頭文節の長さを変え、先頭文節の読みで候補窓用の `QueryCandidates` を送る。伸縮中の Enter・→・Ctrl+F・数字・F6〜F10 は先頭文節だけを確定して残りの読みを続け、文字入力などは表示中の文字列を確定する（`docs/segment-editing-spec.md` §4・§6） |
 | Composing / Previewing / Selecting | Input（`、` `。` `？` `！`、`punctuationConversion = commit`） | Idle | 第 1 候補（Selecting は選択中の候補）に句読点を続けて確定し、句読点を除いた読みと候補を観測する。条件と待ち方は `docs/tsf-deep-integration-spec.md` §3.5.1 |
-| Composing / Previewing / Selecting / UnicodeInput | Cancel | Idle | 候補窓を閉じ（Selecting のとき）、CancelComposition。候補キャッシュは破棄し、学習観測は送らない。確定済みテキストには触れない |
+| Composing / Previewing / Selecting / UnicodeInput | Cancel | Idle | 候補窓を閉じ（Selecting のとき）、CancelComposition。候補キャッシュは破棄し、保留中と送信済みの候補・予測の要求も取り消し、学習観測は送らない。確定済みテキストには触れない |
 | Idle | StartAlnumDouble / StartKanaDouble | Idle | `ShowReplaceSuggestionPrompt`（英数は初期プロンプト英訳、かなは和訳。§4.1）。プロンプト窓は自分の欄とキーを持つ別の窓なので、この文書の状態は Idle のまま変えない |
 | Idle | StartUnicodeInput | UnicodeInput | StartComposition + hex buffer |
 | Idle | UndoCommit（確定の直後の Ctrl+Backspace） | Composing（liveConv ON なら Previewing） | 直前の確定を、確定する前の読みの composition へ戻す。戻す読みは `UserActionEvent.reading` で受け、読みが空なら何もしない。composition の文字列は TIP が書くので `ReplaceMarkedText` は出さず、`QueryCandidates` だけを出す。取り消せる確定、条件、edit session は `docs/commit-undo-spec.md` |

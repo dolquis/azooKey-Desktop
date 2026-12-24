@@ -4625,13 +4625,16 @@ TEST(TsfTipOnKeyDownPreeditTest, CommitObservationIsResentAfterHostDiesBeforeAck
   std::string second_payload;
   std::atomic<bool> first_commit_received{false};
   std::atomic<bool> second_commit_received{false};
+  std::atomic<bool> second_cancel_received{false};
 
   TextServiceHarness h;
   h.service.set_ipc_pipe_name_for_test(pipe_name);
   ASSERT_FALSE(h.service.ipc_client_id_for_test().empty());
 
-  // Queue the observation before any worker runs, so the send queue holds
-  // exactly the commit traffic this test cares about.
+  // Queue the traffic of a commit before any worker runs, so the send queue
+  // holds exactly what this test cares about: the Cancel of the commit's query,
+  // then the observation. Only the observation is resent.
+  h.service.post_cancel_for_test(42);
   azookey::ipc::CandidateField chosen;
   chosen.surface = "仮名";
   chosen.reading = "かな";
@@ -4677,8 +4680,9 @@ TEST(TsfTipOnKeyDownPreeditTest, CommitObservationIsResentAfterHostDiesBeforeAck
       }));
 
   h.service.start_ipc_worker_for_test();
-  // A connect or handshake that times out once is retried, so allow more than
-  // the default wait.
+  // The queued Cancel is drained first and can spend its own connect/handshake
+  // timeouts before the observation reaches the pipe, so allow more than the
+  // default wait.
   ASSERT_TRUE(
       WaitUntil([&] { return first_commit_received.load(); }, std::chrono::milliseconds(5000)));
   first_server.Stop();
@@ -4714,6 +4718,7 @@ TEST(TsfTipOnKeyDownPreeditTest, CommitObservationIsResentAfterHostDiesBeforeAck
           res.payload_json = azookey::ipc::BuildCommitObservationResponse(ack);
           return res;
         }
+        if (req.type == azookey::ipc::MessageType::Cancel) second_cancel_received.store(true);
         return std::nullopt;
       }));
 
@@ -4730,6 +4735,7 @@ TEST(TsfTipOnKeyDownPreeditTest, CommitObservationIsResentAfterHostDiesBeforeAck
     EXPECT_EQ(second_observation_id, queued->observation_id);
     EXPECT_EQ(second_payload, first_payload);
   }
+  EXPECT_FALSE(second_cancel_received.load());
 
   h.service.stop_ipc_worker_for_test();
   second_server.Stop();

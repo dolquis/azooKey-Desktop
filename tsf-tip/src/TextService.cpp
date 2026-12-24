@@ -5106,6 +5106,8 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM l
         const HRESULT update_hr = request_preedit_update_or_restore_on_oom(rollback_state);
         if (FAILED(update_hr)) return update_hr;
         ResetTypoTracking();
+        // First: a worker freed by the cancel would go on to an unsent prediction.
+        ClearPrediction();
         CancelPendingQueriesForLifecycle();
         {
           // The answer may have come in during the update above (DEV-2684).
@@ -13013,6 +13015,8 @@ HRESULT TextService::AbortTipCandidateList(ITfContext* context) {
   }
   if (batch) return S_OK;
   ResetTypoTracking();
+  // First: a worker freed by the cancel would go on to an unsent prediction.
+  ClearPrediction();
   CancelPendingQueriesForLifecycle();
   {
     // The answer may have come in during the update above (DEV-2684).

@@ -721,11 +721,12 @@ class NdlFrequencyExtractTests(unittest.TestCase):
     def test_ranks_a_surface_by_all_of_its_entries(self):
         noun = "名詞,普通名詞,一般"
         proper = "名詞,固有名詞,一般"
-        rows = [sudachi_row("天気", "20", "4000", "天気", noun, "テンキ"),
-                sudachi_row("天気", "30", "2500", "天気", proper, "テンキ"),
-                sudachi_row("転記", "20", "4500", "転記", noun, "テンキ"),
-                sudachi_row("転記", "20", "4000", "転記", noun, "テンキ")]
-        rows[0][12] = "天候"  # Only the proper noun entry of 天気 is its own normalized form.
+        # What decides a surface comes first, so that reading only its last row gets it wrong.
+        rows = [sudachi_row("天気", "30", "2500", "天気", proper, "テンキ"),
+                sudachi_row("天気", "20", "4000", "天気", noun, "テンキ"),
+                sudachi_row("転記", "20", "4000", "転記", noun, "テンキ"),
+                sudachi_row("転記", "20", "4500", "転記", noun, "テンキ")]
+        rows[1][12] = "天候"  # Only the proper noun entry of 天気 is its own normalized form.
         for row in rows[2:]:
             row[12] = "天気"  # No entry of 転記 is its own normalized form.
         with tempfile.TemporaryDirectory() as temporary:
@@ -756,8 +757,9 @@ class NdlFrequencyExtractTests(unittest.TestCase):
         self.assertEqual(table["sudachidict_revision"], build_bundled.SUDACHI_REVISION)
         self.assertEqual(table["first_year"], extract_ndl_frequency.FIRST_YEAR)
         self.assertTrue(all(dictbuild.KANJI_SURFACE.fullmatch(surface) for surface in counts))
-        # Each pair is one n-gram key. Only the surface that is its own normalized form has the
-        # count; 囲 and 圍 are both normalized to 囲い, and 囲 has it as the surface that is the key.
+        # Each pair is one n-gram key, and only the first of the pair has its count. 学校 and 関係
+        # are their own normalized form. 囲 and 圍 are both normalized to 囲い, so neither is, and
+        # 囲 has the count as the surface that is the key.
         for standard, old in (("学校", "學校"), ("関係", "關係"), ("囲", "圍")):
             self.assertGreater(counts[standard], 0)
             self.assertEqual(counts[old], 0)

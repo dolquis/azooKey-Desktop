@@ -53,6 +53,8 @@
 `noun_frequency_holdout.jsonl` は、名詞の出現回数の表の採否に使う保留例です（[ラティス仕様 §10.3](../../docs/lattice-conversion-spec.md#103-補正項の校正)）。
 同音の名詞、旧字体や異体字を持つ語、対照の文の 3 群を持つ `authored` のケースで、値を選ぶのには使わず、
 品質ゲートと baseline の入力には含めません。`input` の形は上のケースと同じです。
+同音の名詞の群も含め、`left_context` と `right_context` は全件空にしています。同音の名詞を選ぶ手がかりは
+入力の中の語だけで、`bare`（単語だけ）と `word_particle`（単語と助詞）の印がある入力には手がかりがありません。
 
 ## 評価の実行
 

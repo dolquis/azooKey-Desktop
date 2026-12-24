@@ -991,7 +991,7 @@ bool TypoLearningStore::WriteDatabase(Database& db, bool apply_limits, uint64_t 
   if (removals) *removals = std::move(removed);
   SqliteBuffer buffer;
   if (!db.Serialize(buffer)) return false;
-  return WriteProtectedText(paths_.v2_store, buffer.view(), *crypto_);
+  return RewriteProtectedText(paths_.v2_store, buffer.view(), *crypto_, last_v2_write_);
 }
 
 // Migration steps 1 to 5 (section 12.8 "v1 からの移行").

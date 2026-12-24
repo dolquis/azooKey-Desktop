@@ -7,6 +7,7 @@
 #include <functional>
 #include <iterator>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #ifdef _WIN32
@@ -31,6 +32,7 @@ class TestCrypto final : public ByteCrypto {
   bool available = true;
   bool encrypt_ok = true;
   bool decrypt_ok = true;
+  mutable int decrypts = 0;
   std::function<void()> on_encrypt;
 
   bool IsAvailable() const override { return available; }
@@ -44,6 +46,7 @@ class TestCrypto final : public ByteCrypto {
   }
 
   bool Decrypt(const std::vector<uint8_t>& cipher, std::vector<uint8_t>& plain) const override {
+    ++decrypts;
     if (!decrypt_ok || cipher.empty() || cipher.front() != 0xA5) return false;
     plain.clear();
     for (size_t i = 1; i < cipher.size(); ++i) plain.push_back(cipher[i] ^ 0x5A);
@@ -205,6 +208,58 @@ TEST(DpapiCryptoTest, OrphanBackupBlocksLoadAndFreshSave) {
   EXPECT_FALSE(fresh.Save());
   EXPECT_EQ(Read(Backup(path)), original);
   EXPECT_FALSE(std::filesystem::exists(EncryptedPathFor(path)));
+}
+
+TEST(DpapiCryptoTest, ARewriteChecksEveryFileButItsOwnLastWrite) {
+  TempRoot root;
+  TestCrypto crypto;
+  const auto path = root.path() / "store.db";
+  const auto encrypted = EncryptedPathFor(path);
+  ProtectedWriteRecord last;
+  const auto rewrite = [&](std::string_view text) {
+    crypto.decrypts = 0;
+    return RewriteProtectedText(path, text, crypto, last);
+  };
+  std::string text;
+
+  // A file from before the record is decrypted; the record's own is not.
+  ASSERT_TRUE(WriteProtectedText(path, "earlier", crypto));
+  EXPECT_TRUE(rewrite("first"));
+  EXPECT_EQ(crypto.decrypts, 1);
+  EXPECT_TRUE(rewrite("second"));
+  EXPECT_EQ(crypto.decrypts, 0);
+  EXPECT_EQ(ReadProtectedText(path, crypto, text), ProtectedFileSource::Encrypted);
+  EXPECT_EQ(text, "second");
+
+  // What another writer left is decrypted.
+  ASSERT_TRUE(WriteProtectedText(path, "other", crypto));
+  EXPECT_TRUE(rewrite("third"));
+  EXPECT_EQ(crypto.decrypts, 1);
+
+  // One changed byte, with the size as it was, stops every attempt.
+  auto damaged = Read(encrypted);
+  damaged.front() = '\0';
+  Write(encrypted, damaged);
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    EXPECT_FALSE(rewrite("fourth"));
+    EXPECT_EQ(Read(encrypted), damaged);
+  }
+
+  // A failed write leaves no record, although the file is still the last one written.
+  std::filesystem::remove(encrypted);
+  ASSERT_TRUE(rewrite("fifth"));
+  crypto.encrypt_ok = false;
+  EXPECT_FALSE(rewrite("sixth"));
+  crypto.encrypt_ok = true;
+  EXPECT_TRUE(rewrite("seventh"));
+  EXPECT_EQ(crypto.decrypts, 1);
+
+  // The other checks do not depend on the record.
+  Write(path, "plaintext");
+  EXPECT_FALSE(rewrite("eighth"));
+  EXPECT_EQ(Read(path), "plaintext");
+  EXPECT_EQ(ReadProtectedText(path, crypto, text), ProtectedFileSource::Encrypted);
+  EXPECT_EQ(text, "seventh");
 }
 
 TEST(DpapiCryptoTest, DictionaryMigrationAndExplicitPlaintextExport) {

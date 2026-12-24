@@ -729,8 +729,8 @@ v2 は TSV の拡張を経ずに SQLite で始める（DEV-1955）。
 
 v2 のファイルと移行した v1 は、v1 の論理パス（既定は `%LOCALAPPDATA%\azooKey\data\typo_corrections.tsv`。
 host CLI の `--typo-store` で上書きできる。§5-1）と同じディレクトリに置き、名前は下表と次の規則で決める。
-どれも既存の `ReadProtectedText` / `WriteProtectedText`（`learning/include/azookey/learning/DpapiCrypto.h`）に
-論理パスを渡して読み書きし、ディスク上は `<論理パス>.enc` になる。
+どれも `learning/include/azookey/learning/DpapiCrypto.h` の `ReadProtectedText` と `WriteProtectedText`（v2 は
+`RewriteProtectedText`。下記の「保存の形」）に論理パスを渡して読み書きし、ディスク上は `<論理パス>.enc` になる。
 
 | ファイル | 論理パス | ディスク上 |
 |---|---|---|
@@ -761,7 +761,10 @@ host CLI の `--typo-store` で上書きできる。§5-1）と同じディレ�
 
 v2 のストアはメモリ上の SQLite DB として開き、ディスクへは DB 全体のバイト列として保存する。
 
-- 保存: `sqlite3_serialize` で得たバイト列を `WriteProtectedText`（DPAPI 暗号化、file lock、atomic replace）で書く。
+- 保存: `sqlite3_serialize` で得たバイト列を `RewriteProtectedText`（DPAPI 暗号化、file lock、atomic replace）で書く。
+- 上書きの条件: 既にある v2 のファイルを上書きするのは、復号できることを確かめたときと、このストアが最後に書いた暗号文の
+  ままのときだけとする。後者は、file lock の中で読んだファイルの SHA-256 を、書いたときの値と比べて判定し、復号を省く。
+  書き込みに失敗した後の書き込みは、復号して確かめる。復号できないファイルは、上書きせずに保存を失敗とする。
 - 読み込み: 復号したバイト列を `sqlite3_malloc64` で確保した領域へ写し、`sqlite3_deserialize` に
   `SQLITE_DESERIALIZE_FREEONCLOSE | SQLITE_DESERIALIZE_RESIZEABLE` を付けて渡す。
 - ディスク上に平文の DB を置かない。ジャーナル（`-journal`、`-wal`、`-shm`）も、`VACUUM` や並べ替えが使う
@@ -864,7 +867,7 @@ Host は起動時にストアを読み、次の順に判定する。状態（あ
 - `journal_mode` は `MEMORY` とする。ジャーナルをディスクに作らない。WAL は使わない。
 - 書き込むプロセスは Host だけとする。設定アプリと `azookey_diag` は v2 のファイルを直接開かず、
   学習データの操作は Host への IPC（`docs/learning-data-management-spec.md` §4）を通す。
-- 排他は `WriteProtectedText` が取る file lock（`AcquireExclusiveFileLockForPath`）と atomic replace に従う。
+- 排他は `RewriteProtectedText` が取る file lock（`AcquireExclusiveFileLockForPath`）と atomic replace に従う。
   writer の一覧は `docs/learning-data-management-spec.md` §14 が持つ。
 - ストアは自分のロックを持たず、読み書きの直列化は呼び出し側が行う（v1 と同じ）。
 

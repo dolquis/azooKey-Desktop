@@ -68,13 +68,16 @@ class SwitchableCrypto final : public ByteCrypto {
   bool Decrypt(const std::vector<uint8_t>& cipher, std::vector<uint8_t>& plain) const override {
     if (!inner_.Decrypt(cipher, plain)) return false;
     if (after_next_decrypt) std::exchange(after_next_decrypt, nullptr)();
-    // Refuses only a database (the v2 store), so v1 files still read.
     static constexpr char kDatabaseHeader[] = "SQLite format 3";
-    return !(fail_database_decrypt && plain.size() >= sizeof(kDatabaseHeader) &&
-             std::memcmp(plain.data(), kDatabaseHeader, sizeof(kDatabaseHeader)) == 0);
+    const bool database = plain.size() >= sizeof(kDatabaseHeader) &&
+                          std::memcmp(plain.data(), kDatabaseHeader, sizeof(kDatabaseHeader)) == 0;
+    if (database) ++database_decrypts;
+    // Refuses only a database (the v2 store), so v1 files still read.
+    return !(fail_database_decrypt && database);
   }
   bool fail_encrypt{false};
   bool fail_database_decrypt{false};
+  mutable int database_decrypts{0};
   // Runs once, after the next file is read and decrypted.
   mutable std::function<void()> after_next_decrypt;
 
@@ -1541,13 +1544,13 @@ TEST_F(TypoLearningStoreTest, ASaveReportsExactlyTheRowsTheLimitsTakeOut) {
     bool trims_events;
     bool trims_patterns;
   };
-  for (const auto& c : {Case{1000, 10000, 10000, false, false}, Case{25, 10000, 10000, true, false},
-                        Case{1000, 17, 10000, true, false}, Case{1000, 10000, 5, true, true},
-                        Case{25, 17, 5, true, true}, Case{1000, 0, 0, true, true},
-                        // As many rows as the limit, and one more.
-                        Case{1000, 80, patterns_before, false, false},
-                        Case{1000, 79, patterns_before, true, false},
-                        Case{1000, 80, patterns_before - 1, true, true}}) {
+  for (const auto& c :
+       {Case{1000, 10000, 10000, false, false}, Case{25, 10000, 10000, true, false},
+        Case{1000, 17, 10000, true, false}, Case{1000, 10000, 5, true, true},
+        Case{25, 17, 5, true, true}, Case{1000, 0, 0, true, true},
+        // As many rows as the limit, and one more.
+        Case{1000, 80, patterns_before, false, false}, Case{1000, 79, patterns_before, true, false},
+        Case{1000, 80, patterns_before - 1, true, true}}) {
     SCOPED_TRACE(testing::Message() << c.age << ' ' << c.rows << ' ' << c.patterns);
     // The limits of section 12.8: ?1 the oldest time kept, ?2 the rows, ?3 the patterns.
     std::string limits =
@@ -1646,6 +1649,57 @@ TEST_F(TypoLearningStoreTest, AFailedSaveReportsWhatTheLimitsTookOut) {
   ASSERT_TRUE(removals.has_value());
   EXPECT_TRUE(removals->pattern_ids.empty());
   EXPECT_TRUE(removals->events.empty());
+}
+
+// Section 12.8 (DEV-2631): the store decrypts the v2 file before it overwrites it, unless the file
+// is what the store itself wrote last, by a save or by a forget.
+TEST_F(TypoLearningStoreTest, AWriteChecksTheV2FileUnlessTheStoreWroteItLast) {
+  MakeMigratedV2();
+  auto store = MakeStore();
+  ASSERT_EQ(store->Load(kNow).mode, TypoLearningMode::V2);
+  const auto decrypts = [&](const auto& write) {
+    crypto_.database_decrypts = 0;
+    EXPECT_TRUE(write());
+    return crypto_.database_decrypts;
+  };
+  const auto save = [&](const char* wrong, const char* correct) {
+    EXPECT_TRUE(store->ObserveReadingPair(wrong, correct, kNow));
+    return decrypts([&] { return store->Save(kNow); });
+  };
+  const auto forget = [&](const char* wrong, const char* correct) {
+    return decrypts([&] {
+      return store->ForgetReadingPair(wrong, correct, kNow) == TypoForgetResult::Removed;
+    });
+  };
+  EXPECT_EQ(save("おはよお", "おはよう"), 1);
+  EXPECT_EQ(save("きょうわ", "きょうは"), 0);
+  EXPECT_EQ(forget("きょうわ", "きょうは"), 0);
+  EXPECT_EQ(save("ありがと", "ありがとう"), 0);
+  EXPECT_TRUE(Contains(DecryptedText(paths_.v2_store), "ありがと"));
+
+  // Another store writes the same file.
+  auto other = MakeStore();
+  ASSERT_EQ(other->Load(kNow).mode, TypoLearningMode::V2);
+  ASSERT_TRUE(other->ObserveReadingPair("かいしや", "かいしゃ", kNow));
+  ASSERT_TRUE(other->Save(kNow));
+  EXPECT_EQ(forget("ありがと", "ありがとう"), 1);
+  EXPECT_EQ(save("きょうわ", "きょうは"), 0);
+
+  // A damaged file is never overwritten, however often the store tries.
+  const auto written = ReadBytes(EncryptedPathFor(paths_.v2_store));
+  auto damaged = written;
+  damaged.front() = '\0';
+  WriteBytes(EncryptedPathFor(paths_.v2_store), damaged);
+  ASSERT_TRUE(store->ObserveReadingPair("ありがと", "ありがとう", kNow));
+  EXPECT_FALSE(store->Save(kNow));
+  EXPECT_EQ(store->ForgetReadingPair("おはよお", "おはよう", kNow), TypoForgetResult::Failed);
+  EXPECT_FALSE(store->Save(kNow));
+  EXPECT_EQ(ReadBytes(EncryptedPathFor(paths_.v2_store)), damaged);
+  // The published contents stay, and are saved once the file can be read again.
+  WriteBytes(EncryptedPathFor(paths_.v2_store), written);
+  EXPECT_EQ(decrypts([&] { return store->Save(kNow); }), 1);
+  EXPECT_TRUE(Contains(DecryptedText(paths_.v2_store), "おはよお"));
+  EXPECT_TRUE(Contains(DecryptedText(paths_.v2_store), "ありがと"));
 }
 
 // Without a v2 database in use there is nothing to follow, so the last save's report goes too.

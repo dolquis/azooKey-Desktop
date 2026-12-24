@@ -1,8 +1,10 @@
 #pragma once
 
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -54,6 +56,20 @@ bool RemovePlaintextMigrationLeftovers(const std::filesystem::path& plain_path);
 bool WriteProtectedText(const std::filesystem::path& plain_path, std::string_view text,
                         const ByteCrypto& crypto,
                         std::chrono::milliseconds retry_budget = kTransientFileRetryBudget);
+
+// What RewriteProtectedText last wrote to one path: the SHA-256 of the
+// ciphertext, or nothing when the last call failed.
+struct ProtectedWriteRecord {
+  std::optional<std::array<uint8_t, 32>> ciphertext_sha256;
+};
+
+// WriteProtectedText for a store that rewrites its file often. Ciphertext that
+// `last` still describes was encrypted by this process from the store's earlier
+// content, so it is overwritten without being decrypted first. Any other
+// ciphertext is checked as in WriteProtectedText. `last` belongs to plain_path
+// and crypto, and is used only under the file lock.
+bool RewriteProtectedText(const std::filesystem::path& plain_path, std::string_view text,
+                          const ByteCrypto& crypto, ProtectedWriteRecord& last);
 
 // Runs WriteProtectedText's checks on plain_path without writing it: fails on
 // an orphan .bak, undecipherable ciphertext or unmigrated plaintext, and

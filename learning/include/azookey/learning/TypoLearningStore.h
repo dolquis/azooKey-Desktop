@@ -24,7 +24,8 @@ inline constexpr std::string_view kTypoPatternsEscapedTsvHeader =
     "# azookey-typo-patterns-tsv escaped=1";
 
 // Logical paths (section 12.8 "パス"); each is read and written through
-// ReadProtectedText / WriteProtectedText, so it is "<path>.enc" on disk.
+// ReadProtectedText / WriteProtectedText (RewriteProtectedText for v2), so it
+// is "<path>.enc" on disk.
 struct TypoLearningPaths {
   std::filesystem::path v1_store;
   std::filesystem::path v2_store;
@@ -159,7 +160,7 @@ struct TypoRetentionRemovals {
 enum class TypoForgetResult { Removed, NotFound, Failed };
 
 // The typo v2 store: an in-memory SQLite database saved whole, encrypted,
-// through WriteProtectedText. It holds no lock; the caller serializes access
+// through RewriteProtectedText. It holds no lock; the caller serializes access
 // to the published store. WriteDeletion operates on a detached copy.
 class TypoLearningStore {
   class Database;
@@ -303,6 +304,9 @@ class TypoLearningStore {
   // The v1 store, used as the store in V1Fallback.
   std::unique_ptr<TypoCorrectionStore> v1_;
   bool writes_suspended_{false};
+  // Mutable for WriteDeletion, which writes the v2 file without the store lock:
+  // RewriteProtectedText uses it under the file lock only.
+  mutable ProtectedWriteRecord last_v2_write_;
 
   void LoadWithoutV2(uint64_t now, TypoLearningLoadResult& result, TransientReadRetry* retry);
   void RecoverFromCorruption(uint64_t now, const std::string& reason,

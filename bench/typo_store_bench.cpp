@@ -91,26 +91,26 @@ void Report(const char* store, const std::string& name, const std::vector<double
 // statements, which are its only DELETE statements, and the store calls the crypto for the rest.
 //   retention  the DELETE statements, each of which commits by itself
 //   commit     the part of them after SQLite began the commit
-//   serialize  from the last of them to the decryption: the database's bytes, the file lock and
-//              reading the old file
-//   check_old  decrypting the old file, which the save refuses to overwrite when it cannot
+//   serialize  the rest from the last of them to the encryption: the database's bytes, the file
+//              lock, reading the old file and comparing it with what the store last wrote
+//   check_old  decrypting the old file, which the save skips when the store wrote it last (0)
 //   encrypt    encrypting the new bytes
-//   write      from there to the end: the temporary file, its flush and the replacement
+//   write      from there to the end: the temporary file, its flush, the replacement and the
+//              digest that the next save compares
 struct SaveProbe {
   static constexpr size_t kDeletes = 6;
   // A save has reached its first DELETE. Another thread may read it.
   std::atomic<bool> saving{false};
   bool recording{false};
-  Clock::time_point statement_start, commit_start, last_delete, decrypt_start, decrypt_end,
-      encrypt_start, encrypt_end;
+  Clock::time_point statement_start, commit_start, last_delete, encrypt_start, encrypt_end;
   size_t deletes{}, bytes{};
   std::array<double, kDeletes> delete_ms{};
-  double commit_ms{};
+  double commit_ms{}, decrypt_ms{};
 
   void Start() {
     deletes = 0;
     delete_ms = {};
-    commit_ms = 0;
+    commit_ms = decrypt_ms = 0;
     recording = true;
   }
 };
@@ -157,9 +157,9 @@ class TimedCrypto : public learning::ByteCrypto {
     return ok;
   }
   bool Decrypt(const std::vector<uint8_t>& cipher, std::vector<uint8_t>& plain) const override {
-    g_probe.decrypt_start = Clock::now();
+    const auto start = Clock::now();
     const bool ok = learning::DpapiCrypto().Decrypt(cipher, plain);
-    g_probe.decrypt_end = Clock::now();
+    g_probe.decrypt_ms += Ms(start, Clock::now());
     return ok;
   }
   bool IsAvailable() const override { return learning::DpapiCrypto().IsAvailable(); }
@@ -369,8 +369,8 @@ void MeasureSaveSteps(learning::TypoLearningStore& store, const char* name, size
     }
     const double values[] = {retention,
                              g_probe.commit_ms,
-                             Ms(g_probe.last_delete, g_probe.decrypt_start),
-                             Ms(g_probe.decrypt_start, g_probe.decrypt_end),
+                             Ms(g_probe.last_delete, g_probe.encrypt_start) - g_probe.decrypt_ms,
+                             g_probe.decrypt_ms,
                              Ms(g_probe.encrypt_start, g_probe.encrypt_end),
                              Ms(g_probe.encrypt_end, end)};
     for (size_t step = 0; step < std::size(kSteps); ++step) steps[step].push_back(values[step]);

@@ -844,6 +844,7 @@ TEST_P(SpaceDuringTheLiveAnswerTest, EscDropsAnAnswerThatArrivesDuringIt) {
 // next Host. Esc takes that query back, and so does Abort, which is Esc for an
 // app that draws the list (tsf-deep-integration-spec §2.3).
 TEST_P(SpaceDuringTheLiveAnswerTest, ClosingTheLocalWindowLeavesNoQueryForTheNextHost) {
+  host.window_answer.store(WindowAnswer::None);
   for (const bool abort : {false, true}) {
     SCOPED_TRACE(abort ? "Abort" : "Esc");
     host.ReleaseWindow();

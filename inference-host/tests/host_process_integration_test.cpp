@@ -738,6 +738,9 @@ struct StartLoad {
   const char* event;
 };
 
+// As for StartupBackendSelectionCase, the default printer would show pointers.
+void PrintTo(const StartLoad& load, std::ostream* output) { *output << load.name; }
+
 class ScopedEnvironmentValue {
  public:
   // The Hosts started later inherit the change.

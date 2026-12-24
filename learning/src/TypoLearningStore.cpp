@@ -845,25 +845,29 @@ class TypoLearningStore::Database {
     };
     for (const auto& [sql, returns] : {
              // Patterns by count only, least recently updated first, with the
-             // events that point at them.
+             // events that point at them. A count limit selects the rows over
+             // it, which are few, and not the rows it keeps. MAX keeps LIMIT
+             // from being negative, which SQLite takes for no limit.
              Step{"DELETE FROM typo_events WHERE pattern_id IN (SELECT id FROM typo_patterns "
-                  "WHERE id NOT IN (SELECT id FROM typo_patterns ORDER BY updated_at DESC, "
-                  "id DESC LIMIT ?3)) RETURNING observed_reading, corrected_reading, event_type, "
-                  "pattern_id, app_name",
+                  "ORDER BY updated_at, id LIMIT MAX(0, (SELECT COUNT(*) FROM typo_patterns) - "
+                  "?3)) RETURNING observed_reading, corrected_reading, event_type, pattern_id, "
+                  "app_name",
                   Returns::Event},
-             Step{"DELETE FROM typo_patterns WHERE id NOT IN (SELECT id FROM typo_patterns "
-                  "ORDER BY updated_at DESC, id DESC LIMIT ?3) RETURNING id",
+             Step{"DELETE FROM typo_patterns WHERE id IN (SELECT id FROM typo_patterns "
+                  "ORDER BY updated_at, id LIMIT MAX(0, (SELECT COUNT(*) FROM typo_patterns) - "
+                  "?3)) RETURNING id",
                   Returns::PatternId},
              Step{"DELETE FROM typo_events WHERE created_at < ?1 "
                   "RETURNING observed_reading, corrected_reading, event_type, pattern_id, app_name",
                   Returns::Event},
-             Step{"DELETE FROM typo_events WHERE id NOT IN (SELECT id FROM typo_events "
-                  "ORDER BY created_at DESC, id DESC LIMIT ?2) "
+             Step{"DELETE FROM typo_events WHERE id IN (SELECT id FROM typo_events "
+                  "ORDER BY created_at, id LIMIT MAX(0, (SELECT COUNT(*) FROM typo_events) - ?2)) "
                   "RETURNING observed_reading, corrected_reading, event_type, pattern_id, app_name",
                   Returns::Event},
              Step{"DELETE FROM typo_reading_pairs WHERE last_updated_at < ?1", Returns::Nothing},
-             Step{"DELETE FROM typo_reading_pairs WHERE rowid NOT IN (SELECT rowid FROM "
-                  "typo_reading_pairs ORDER BY last_updated_at DESC, rowid DESC LIMIT ?2)",
+             Step{"DELETE FROM typo_reading_pairs WHERE rowid IN (SELECT rowid FROM "
+                  "typo_reading_pairs ORDER BY last_updated_at, rowid LIMIT "
+                  "MAX(0, (SELECT COUNT(*) FROM typo_reading_pairs) - ?2))",
                   Returns::Nothing},
          }) {
       auto statement = Prepare(sql);

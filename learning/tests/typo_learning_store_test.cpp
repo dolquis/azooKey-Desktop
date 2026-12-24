@@ -1530,8 +1530,9 @@ TEST_F(TypoLearningStoreTest, ASaveReportsExactlyTheRowsTheLimitsTakeOut) {
     ASSERT_TRUE(store->Save(kNow));
   }
   const auto before = DecryptedText(paths_.v2_store);
-  const auto events_before = RowsOf(before, kTables[0]);
-  ASSERT_EQ(events_before.size(), 80u);
+  ASSERT_EQ(RowsOf(before, kTables[0]).size(), 80u);
+  const auto patterns_before = RowsOf(before, kTables[1]).size();
+  ASSERT_GT(patterns_before, 5u);
 
   struct Case {
     uint64_t age;
@@ -1542,7 +1543,11 @@ TEST_F(TypoLearningStoreTest, ASaveReportsExactlyTheRowsTheLimitsTakeOut) {
   };
   for (const auto& c : {Case{1000, 10000, 10000, false, false}, Case{25, 10000, 10000, true, false},
                         Case{1000, 17, 10000, true, false}, Case{1000, 10000, 5, true, true},
-                        Case{25, 17, 5, true, true}, Case{1000, 0, 0, true, true}}) {
+                        Case{25, 17, 5, true, true}, Case{1000, 0, 0, true, true},
+                        // As many rows as the limit, and one more.
+                        Case{1000, 80, patterns_before, false, false},
+                        Case{1000, 79, patterns_before, true, false},
+                        Case{1000, 80, patterns_before - 1, true, true}}) {
     SCOPED_TRACE(testing::Message() << c.age << ' ' << c.rows << ' ' << c.patterns);
     // The limits of section 12.8: ?1 the oldest time kept, ?2 the rows, ?3 the patterns.
     std::string limits =

@@ -101,9 +101,11 @@ if(WIN32)
   target_link_libraries(azookey_dictionary_bench PRIVATE psapi)
 endif()
 # DEV-2429: what keeping the typo store's caches costs a query and a commit at its retention limits. Run by hand, not a CTest.
+# DEV-2631: the steps of a save, and a query that meets one.
 add_executable(azookey_typo_store_bench typo_store_bench.cpp)
 target_link_libraries(azookey_typo_store_bench
-  PRIVATE azookey_benchmark_result azookey_host azookey_project_options azookey_project_warnings
+  PRIVATE azookey_benchmark_result azookey_host azookey_sqlite3
+          azookey_project_options azookey_project_warnings
 )
 target_compile_definitions(azookey_typo_store_bench PRIVATE
   AZOOKEY_BENCH_CONFIG="$<IF:$<BOOL:$<CONFIG>>,$<CONFIG>,unknown>"

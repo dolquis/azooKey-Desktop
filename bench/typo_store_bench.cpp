@@ -10,10 +10,16 @@
 // a save, the time of that commit and of that save, then the parts: reading the patterns and
 // building their index, reading the pairs and building their history, and saving the store (which
 // holds the same lock).
+// DEV-2631: that save step by step (see SaveProbe), and, under suggest with stores of reading
+// pairs, the time of a query that starts while the store is being saved.
 // Runs on Windows only: the stores are saved with DPAPI.
 // The first line gives the dictionary layers loaded out of those looked for; the times depend on
 // them. --iterations takes a multiple of 8, the number of readings: see MeasureQueries.
+#include <sqlite3.h>
+
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -23,7 +29,10 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <system_error>
+#include <thread>
+#include <utility>
 #include <vector>
 
 #include "BenchmarkCommandLine.h"
@@ -32,6 +41,7 @@
 #include "azookey/host/InferenceEngine.h"
 #include "azookey/host/TypoCorrectionPolicy.h"
 #include "azookey/ipc/Payloads.h"
+#include "azookey/learning/DpapiCrypto.h"
 #include "azookey/learning/TypoLearningStore.h"
 
 namespace {
@@ -71,11 +81,89 @@ double Percentile(std::vector<double> values, double percentile) {
   return values[index];
 }
 
-void Report(const StoreShape& shape, const char* name, const std::vector<double>& values) {
-  std::cout << "store=" << shape.name << ' ' << name << " n=" << values.size()
+void Report(const char* store, const std::string& name, const std::vector<double>& values) {
+  std::cout << "store=" << store << ' ' << name << " n=" << values.size()
             << " p50_ms=" << Percentile(values, 50) << " p95_ms=" << Percentile(values, 95)
             << " max_ms=" << *std::max_element(values.begin(), values.end()) << '\n';
 }
+
+// The steps of one TypoLearningStore::Save, timed from outside: SQLite reports the retention
+// statements, which are its only DELETE statements, and the store calls the crypto for the rest.
+//   retention  the DELETE statements, each of which commits by itself
+//   commit     the part of them after SQLite began the commit
+//   serialize  from the last of them to the decryption: the database's bytes, the file lock and
+//              reading the old file
+//   check_old  decrypting the old file, which the save refuses to overwrite when it cannot
+//   encrypt    encrypting the new bytes
+//   write      from there to the end: the temporary file, its flush and the replacement
+struct SaveProbe {
+  static constexpr size_t kDeletes = 6;
+  // A save has reached its first DELETE. Another thread may read it.
+  std::atomic<bool> saving{false};
+  bool recording{false};
+  Clock::time_point statement_start, commit_start, last_delete, decrypt_start, decrypt_end,
+      encrypt_start, encrypt_end;
+  size_t deletes{}, bytes{};
+  std::array<double, kDeletes> delete_ms{};
+  double commit_ms{};
+
+  void Start() {
+    deletes = 0;
+    delete_ms = {};
+    commit_ms = 0;
+    recording = true;
+  }
+};
+SaveProbe g_probe;
+
+bool IsDelete(sqlite3_stmt* statement) {
+  const char* sql = sqlite3_sql(statement);
+  return sql && std::string_view(sql).starts_with("DELETE");
+}
+
+int TraceStatement(unsigned type, void*, void* statement, void*) {
+  if (!IsDelete(static_cast<sqlite3_stmt*>(statement))) return 0;
+  const auto now = Clock::now();
+  if (type == SQLITE_TRACE_STMT) {
+    g_probe.saving = true;
+    g_probe.statement_start = g_probe.commit_start = now;
+  } else if (g_probe.recording && g_probe.deletes < SaveProbe::kDeletes) {
+    g_probe.delete_ms[g_probe.deletes++] = Ms(g_probe.statement_start, now);
+    if (g_probe.commit_start != g_probe.statement_start)
+      g_probe.commit_ms += Ms(g_probe.commit_start, now);
+    g_probe.last_delete = now;
+  }
+  return 0;
+}
+
+int NoteCommit(void*) {
+  g_probe.commit_start = Clock::now();
+  return 0;
+}
+
+// Registered before the measured stores open their databases, so that each is traced.
+int TraceConnection(sqlite3* db, const char**, const sqlite3_api_routines*) {
+  sqlite3_commit_hook(db, NoteCommit, nullptr);
+  return sqlite3_trace_v2(db, SQLITE_TRACE_STMT | SQLITE_TRACE_PROFILE, TraceStatement, nullptr);
+}
+
+class TimedCrypto : public learning::ByteCrypto {
+ public:
+  bool Encrypt(const std::vector<uint8_t>& plain, std::vector<uint8_t>& cipher) const override {
+    g_probe.bytes = plain.size();
+    g_probe.encrypt_start = Clock::now();
+    const bool ok = learning::DpapiCrypto().Encrypt(plain, cipher);
+    g_probe.encrypt_end = Clock::now();
+    return ok;
+  }
+  bool Decrypt(const std::vector<uint8_t>& cipher, std::vector<uint8_t>& plain) const override {
+    g_probe.decrypt_start = Clock::now();
+    const bool ok = learning::DpapiCrypto().Decrypt(cipher, plain);
+    g_probe.decrypt_end = Clock::now();
+    return ok;
+  }
+  bool IsAvailable() const override { return learning::DpapiCrypto().IsAvailable(); }
+};
 
 class TemporaryDirectory {
  public:
@@ -176,8 +264,8 @@ void MeasureQueries(host::InferenceEngine& engine, learning::TypoLearningStore& 
     cached.push_back(
         TimeQuery(engine, kQueries[(i + kQueryCount / 2) % kQueryCount], hypothesis_nll));
   }
-  Report(shape, "query_after_drop", dropped);
-  Report(shape, "query_cached", cached);
+  Report(shape.name, "query_after_drop", dropped);
+  Report(shape.name, "query_cached", cached);
   std::cout << "store=" << shape.name
             << " p95_difference_ms=" << Percentile(dropped, 95) - Percentile(cached, 95) << '\n';
 }
@@ -222,6 +310,9 @@ void MeasureCommits(host::InferenceEngine& engine, learning::TypoLearningStore& 
   // The first commit to a store is saved at once. With the flush settings of main(), a later one
   // stays in memory until the flush below.
   (void)TimeCommit(engine, connection, shape, 0);
+  // That commit also wakes the flush worker, which would save the next one if it came before the
+  // worker has found nothing to do.
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
   const auto events = store.EventCount();
   (void)TimeCommit(engine, connection, shape, 1);
   if (store.EventCount() != events + 1)
@@ -239,16 +330,106 @@ void MeasureCommits(host::InferenceEngine& engine, learning::TypoLearningStore& 
     after_save.push_back(query(i + 3));
     cached.push_back(query(i + 6));
   }
-  Report(shape, "commit", committed);
-  Report(shape, "commit_save", saved);
-  Report(shape, "commit_and_save", commit_and_save);
-  Report(shape, "query_after_commit", after_commit);
-  Report(shape, "query_after_save", after_save);
-  Report(shape, "query_between_commits", cached);
+  Report(shape.name, "commit", committed);
+  Report(shape.name, "commit_save", saved);
+  Report(shape.name, "commit_and_save", commit_and_save);
+  Report(shape.name, "query_after_commit", after_commit);
+  Report(shape.name, "query_after_save", after_save);
+  Report(shape.name, "query_between_commits", cached);
   std::cout << "store=" << shape.name << " after_commit_p95_difference_ms="
             << Percentile(after_commit, 95) - Percentile(cached, 95)
             << " after_save_p95_difference_ms="
             << Percentile(after_save, 95) - Percentile(cached, 95) << '\n';
+}
+
+// Saves the store `iterations` times, each after `change` has given it something to write.
+template <class Change>
+void MeasureSaveSteps(learning::TypoLearningStore& store, const char* name, size_t iterations,
+                      const Change& change) {
+  constexpr const char* kSteps[] = {"retention", "commit",  "serialize",
+                                    "check_old", "encrypt", "write"};
+  std::vector<double> total;
+  std::array<std::vector<double>, std::size(kSteps)> steps;
+  std::array<std::vector<double>, SaveProbe::kDeletes> deletes;
+  for (size_t i = 0; i < iterations; ++i) {
+    change(i);
+    g_probe.Start();
+    const auto start = Clock::now();
+    const bool saved = store.Save(kNow);
+    const auto end = Clock::now();
+    g_probe.recording = false;
+    if (!saved) throw std::runtime_error("cannot save the typo store");
+    if (g_probe.deletes != SaveProbe::kDeletes)
+      throw std::runtime_error("the retention limits are not the expected statements");
+    total.push_back(Ms(start, end));
+    double retention = 0;
+    for (size_t d = 0; d < SaveProbe::kDeletes; ++d) {
+      deletes[d].push_back(g_probe.delete_ms[d]);
+      retention += g_probe.delete_ms[d];
+    }
+    const double values[] = {retention,
+                             g_probe.commit_ms,
+                             Ms(g_probe.last_delete, g_probe.decrypt_start),
+                             Ms(g_probe.decrypt_start, g_probe.decrypt_end),
+                             Ms(g_probe.encrypt_start, g_probe.encrypt_end),
+                             Ms(g_probe.encrypt_end, end)};
+    for (size_t step = 0; step < std::size(kSteps); ++step) steps[step].push_back(values[step]);
+  }
+  std::cout << "store=" << name << " save_bytes=" << g_probe.bytes << '\n';
+  Report(name, "save_total", total);
+  for (size_t step = 0; step < std::size(kSteps); ++step)
+    Report(name, std::string("save_") + kSteps[step], steps[step]);
+  for (size_t d = 0; d < SaveProbe::kDeletes; ++d)
+    Report(name, "save_retention_delete_" + std::to_string(d + 1), deletes[d]);
+}
+
+// Under suggest: a query that starts while another thread saves the store, at points spread over
+// the save, and the same query with no save. A query whose save ended before it started is not
+// counted.
+void MeasureOverlap(host::InferenceEngine& engine, const char* name, size_t pairs,
+                    size_t iterations) {
+  const auto observe = [&](size_t index) {
+    if (!engine.ObserveTypo(Reading(index % pairs, "ま"), Reading(index % pairs, "み"), kNow))
+      throw std::runtime_error("the engine refused a reading pair");
+  };
+  const auto flush = [&] {
+    if (!engine.FlushLearningStore()) throw std::runtime_error("cannot save the typo store");
+  };
+  // The first observation is saved at once; the later ones wait for a flush.
+  observe(0);
+  std::vector<double> saved;
+  for (size_t i = 0; i < 10; ++i) {
+    observe(i);
+    const auto start = Clock::now();
+    flush();
+    saved.push_back(Ms(start, Clock::now()));
+  }
+  const double save_ms = Percentile(saved, 50);
+  std::vector<double> alone, during;
+  for (size_t i = 0; i < iterations; ++i) {
+    const auto& query = kQueries[i % kQueryCount];
+    alone.push_back(TimeQuery(engine, query, false));
+    observe(i);
+    const double offset_ms = save_ms * static_cast<double>(i) / static_cast<double>(iterations);
+    std::atomic<bool> done{false};
+    bool ok = false;
+    g_probe.saving = false;
+    std::thread saver([&] {
+      ok = engine.FlushLearningStore();
+      done = true;
+    });
+    while (!g_probe.saving && !done) std::this_thread::yield();
+    const auto save_start = Clock::now();
+    while (Ms(save_start, Clock::now()) < offset_ms) std::this_thread::yield();
+    const bool overlaps = !done;
+    const double query_ms = TimeQuery(engine, query, false);
+    saver.join();
+    if (!ok) throw std::runtime_error("cannot save the typo store");
+    if (overlaps) during.push_back(query_ms);
+  }
+  Report(name, "suggest_save", saved);
+  Report(name, "suggest_query_alone", alone);
+  if (!during.empty()) Report(name, "suggest_query_during_save", during);
 }
 
 void MeasureParts(learning::TypoLearningStore& store, const StoreShape& shape, size_t iterations) {
@@ -276,11 +457,11 @@ void MeasureParts(learning::TypoLearningStore& store, const StoreShape& shape, s
     if (!store.Save(kNow)) throw std::runtime_error("cannot save the typo store");
     saved.push_back(Ms(start, Clock::now()));
   }
-  Report(shape, "patterns_read", patterns_read);
-  Report(shape, "pattern_index_built", index_built);
-  Report(shape, "reading_pairs_read", pairs_read);
-  Report(shape, "pair_history_built", history_built);
-  Report(shape, "store_saved", saved);
+  Report(shape.name, "patterns_read", patterns_read);
+  Report(shape.name, "pattern_index_built", index_built);
+  Report(shape.name, "reading_pairs_read", pairs_read);
+  Report(shape.name, "pair_history_built", history_built);
+  Report(shape.name, "store_saved", saved);
 }
 
 }  // namespace
@@ -315,6 +496,14 @@ int main(int argc, char** argv) {
 
     // Declared first, so the engine and the stores are gone before the files are.
     TemporaryDirectory directory;
+    const TimedCrypto crypto;
+    // The first store to open a database sets SQLite's allocator, which must come before the call
+    // below: that initializes SQLite.
+    if (learning::TypoLearningStore(directory.path() / "typo.tsv").Load(kNow).mode !=
+        learning::TypoLearningMode::V2)
+      throw std::runtime_error("cannot start an empty typo store");
+    if (sqlite3_auto_extension(reinterpret_cast<void (*)()>(TraceConnection)) != SQLITE_OK)
+      throw std::runtime_error("cannot trace the typo stores");
     std::vector<std::unique_ptr<learning::TypoLearningStore>> stores;
     host::EngineConfig config;
     config.typo_correction_mode = "aggressive";
@@ -351,8 +540,8 @@ int main(int argc, char** argv) {
       const auto folder = directory.path() / shape.name;
       if (!std::filesystem::create_directory(folder))
         throw std::runtime_error("cannot create a store folder");
-      auto& store =
-          *stores.emplace_back(std::make_unique<learning::TypoLearningStore>(folder / "typo.tsv"));
+      auto& store = *stores.emplace_back(
+          std::make_unique<learning::TypoLearningStore>(folder / "typo.tsv", &crypto));
       Fill(store, shape);
       engine.SetTypoStore(&store);
       for (const auto& query : kQueries) (void)TimeQuery(engine, query, !model.empty());
@@ -363,6 +552,39 @@ int main(int argc, char** argv) {
       MeasureCommits(engine, store, shape, rounds, !model.empty());
       engine.SetTypoStore(nullptr);
       MeasureParts(store, shape, rounds);
+      MeasureSaveSteps(store, shape.name, rounds, [&](size_t i) {
+        if (!store.RecordPatternEvent(Event(shape, i, kNow)))
+          throw std::runtime_error("the typo store refused a synthetic event");
+      });
+    }
+
+    // suggest keeps reading pairs and no events.
+    config.typo_correction_mode = "suggest";
+    host::InferenceEngine suggest(std::make_unique<azookey::core::SimpleConverter>(), nullptr,
+                                  config);
+    (void)suggest.LoadBundledDictionaryLayers(dict_dir);
+    for (const auto& [name, pairs] :
+         {std::pair{"suggest_small", size_t{39}}, std::pair{"suggest_limit", rows}}) {
+      const auto folder = directory.path() / name;
+      if (!std::filesystem::create_directory(folder))
+        throw std::runtime_error("cannot create a store folder");
+      auto& store = *stores.emplace_back(
+          std::make_unique<learning::TypoLearningStore>(folder / "typo.tsv", &crypto));
+      if (store.Load(kNow).mode != learning::TypoLearningMode::V2)
+        throw std::runtime_error("cannot start an empty typo store");
+      const auto observe = [&](size_t index, uint64_t now) {
+        if (!store.ObserveReadingPair(Reading(index % pairs, "ま"), Reading(index % pairs, "み"),
+                                      now))
+          throw std::runtime_error("the typo store refused a reading pair");
+      };
+      for (size_t i = 0; i < pairs; ++i) observe(i, kNow - (pairs - i));
+      if (!store.Save(kNow)) throw std::runtime_error("cannot save the typo store");
+      const auto rounds = (std::min)(iterations, size_t{200});
+      MeasureSaveSteps(store, name, rounds, [&](size_t i) { observe(i, kNow); });
+      suggest.SetTypoStore(&store);
+      for (const auto& query : kQueries) (void)TimeQuery(suggest, query, false);
+      MeasureOverlap(suggest, name, pairs, rounds);
+      suggest.SetTypoStore(nullptr);
     }
   } catch (const std::exception& ex) {
     std::cerr << ex.what() << '\n';

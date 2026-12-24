@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -737,8 +738,36 @@ struct StartLoad {
   const char* event;
 };
 
+class ScopedEnvironmentValue {
+ public:
+  // The Hosts started later inherit the change.
+  ScopedEnvironmentValue(const char* name, const char* value) : name_(name) {
+    char* prior = nullptr;
+    size_t length = 0;
+    if (_dupenv_s(&prior, &length, name) == 0 && prior) original_ = prior;
+    std::free(prior);
+    applied_ = _putenv_s(name, value) == 0;
+  }
+  // An empty original removes the variable.
+  ~ScopedEnvironmentValue() { _putenv_s(name_, original_.c_str()); }
+  ScopedEnvironmentValue(const ScopedEnvironmentValue&) = delete;
+  ScopedEnvironmentValue& operator=(const ScopedEnvironmentValue&) = delete;
+
+  bool applied() const { return applied_; }
+
+ private:
+  const char* name_;
+  std::string original_;
+  bool applied_ = false;
+};
+
 class HostStartLoadTest : public HostProcessTest, public ::testing::WithParamInterface<StartLoad> {
  protected:
+  void SetUp() override {
+    ASSERT_NO_FATAL_FAILURE(HostProcessTest::SetUp());
+    ASSERT_TRUE(log_.applied() && log_level_.applied());
+  }
+
   // The time of day of a log line, whose "ts" is "YYYY-MM-DDTHH:MM:SS.mmm...".
   static std::chrono::milliseconds TimeOfDay(const std::string& line) {
     constexpr std::string_view kKey = "\"ts\":\"";
@@ -766,6 +795,10 @@ class HostStartLoadTest : public HostProcessTest, public ::testing::WithParamInt
     }
     return std::nullopt;
   }
+
+  // The structured log is off by default. --data-root puts it under directory_.
+  ScopedEnvironmentValue log_{"AZOOKEY_LOG", "1"};
+  ScopedEnvironmentValue log_level_{"AZOOKEY_LOG_LEVEL", "info"};
 };
 
 INSTANTIATE_TEST_SUITE_P(

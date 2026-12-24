@@ -119,7 +119,8 @@ class LearningStore {
   explicit LearningStore(std::filesystem::path path, const ByteCrypto* crypto = nullptr);
   virtual ~LearningStore() = default;
 
-  bool Load();
+  // `retry` is for a Host start only (TransientReadRetry).
+  bool Load(TransientReadRetry* retry = nullptr);
   // Load without migrating a legacy plaintext file or otherwise changing the source files.
   // `malformed_rows`, when given, receives the number of rows skipped because they did not parse.
   bool LoadReadOnly(size_t* malformed_rows = nullptr);
@@ -193,7 +194,7 @@ class LearningStore {
   ImportCounts Merge(const LearningStore& other, ImportConflictPolicy policy);
 
  private:
-  bool LoadImpl(bool migrate_plaintext, size_t* malformed_rows);
+  bool LoadImpl(bool migrate_plaintext, size_t* malformed_rows, TransientReadRetry* retry);
   // nullopt removes every row.
   bool RewriteLegacyFile(const std::optional<std::pair<std::string, std::string>>& pair,
                          bool* removed_rows) const;

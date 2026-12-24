@@ -80,7 +80,8 @@ class TypoCorrectionStore {
 
   // Missing file -> empty store, returns true. Malformed rows are skipped;
   // decrypt or migration failure returns false and blocks Save.
-  bool Load();
+  // `retry` is for a Host start only (TransientReadRetry).
+  bool Load(TransientReadRetry* retry = nullptr);
   bool Save() const;
   void Reset();
 

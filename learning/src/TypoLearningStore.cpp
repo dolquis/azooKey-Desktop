@@ -305,11 +305,22 @@ bool RemoveCorruptCopies(const std::filesystem::path& v2_store) {
   return true;
 }
 
+// Whether neither form of a logical path is there. False when that is unknown.
+bool IsAbsent(const std::filesystem::path& logical) {
+  bool encrypted = false;
+  bool plain = false;
+  return PathExists(EncryptedPathFor(logical), encrypted) && PathExists(logical, plain) &&
+         !encrypted && !plain;
+}
+
 // Section 12.8 "パス": the state of a logical path from ReadProtectedText. For
-// the v1 store, a lone M34 plaintext backup counts as missing.
+// the v1 store, a lone M34 plaintext backup counts as missing. A store that
+// goes away during the read does not make its backup a lone one.
 FileState ReadState(const std::filesystem::path& logical, const ByteCrypto& crypto,
-                    std::string& text, bool lone_m34_backup_is_missing) {
-  switch (ReadProtectedText(logical, crypto, text)) {
+                    std::string& text, bool lone_m34_backup_is_missing,
+                    TransientReadRetry* retry = nullptr) {
+  const bool absent_before = lone_m34_backup_is_missing && IsAbsent(logical);
+  switch (ReadProtectedText(logical, crypto, text, retry)) {
     case ProtectedFileSource::Missing:
       return FileState::Missing;
     case ProtectedFileSource::Encrypted:
@@ -319,16 +330,11 @@ FileState ReadState(const std::filesystem::path& logical, const ByteCrypto& cryp
       break;
   }
   SecureErase(text);
-  if (lone_m34_backup_is_missing) {
+  if (absent_before && IsAbsent(logical)) {
     auto m34_backup = logical;
     m34_backup += ".bak";
-    bool encrypted = false;
-    bool plain = false;
     bool backup = false;
-    if (PathExists(EncryptedPathFor(logical), encrypted) && PathExists(logical, plain) &&
-        PathExists(m34_backup, backup) && !encrypted && !plain && backup) {
-      return FileState::Missing;
-    }
+    if (PathExists(m34_backup, backup) && backup) return FileState::Missing;
   }
   return FileState::Unreadable;
 }
@@ -336,20 +342,20 @@ FileState ReadState(const std::filesystem::path& logical, const ByteCrypto& cryp
 // `store` is constructed on the v1 store path. Load finishes the M34
 // plaintext migration before the pairs move on.
 FileState LoadV1Store(const std::filesystem::path& path, const ByteCrypto& crypto,
-                      TypoCorrectionStore& store) {
+                      TypoCorrectionStore& store, TransientReadRetry* retry) {
   std::string text;
-  const auto state = ReadState(path, crypto, text, true);
+  const auto state = ReadState(path, crypto, text, true, retry);
   SecureErase(text);
   if (state != FileState::Present) return state;
-  return store.Load() ? FileState::Present : FileState::Unreadable;
+  return store.Load(retry) ? FileState::Present : FileState::Unreadable;
 }
 
 // Rows the v1 parser cannot read stay in the backup; the readable ones move.
 // The backup is never migrated or rewritten here.
 FileState LoadV1Backup(const std::filesystem::path& path, const ByteCrypto& crypto,
-                       TypoCorrectionStore& store) {
+                       TypoCorrectionStore& store, TransientReadRetry* retry) {
   std::string text;
-  const auto state = ReadState(path, crypto, text, false);
+  const auto state = ReadState(path, crypto, text, false, retry);
   if (state == FileState::Present) store.LoadText(text);
   SecureErase(text);
   return state;
@@ -1095,7 +1101,7 @@ bool TypoLearningStore::SettleV1Store(TypoLearningLoadResult& result) {
   return true;
 }
 
-TypoLearningLoadResult TypoLearningStore::Load(uint64_t now_epoch_sec) {
+TypoLearningLoadResult TypoLearningStore::Load(uint64_t now_epoch_sec, TransientReadRetry* retry) {
   TypoLearningLoadResult result;
   v1_.reset();
   db_.reset();
@@ -1106,14 +1112,14 @@ TypoLearningLoadResult TypoLearningStore::Load(uint64_t now_epoch_sec) {
   }
 
   std::string text;
-  const auto v2_state = ReadState(paths_.v2_store, *crypto_, text, false);
+  const auto v2_state = ReadState(paths_.v2_store, *crypto_, text, false, retry);
   if (v2_state == FileState::Unreadable) {
     // Decision 2: neither v2 nor v1 is written.
     EnterBlocked(result, TypoLearningLoadIssue::V2Unreadable);
     return result;
   }
   if (v2_state == FileState::Missing) {
-    LoadWithoutV2(now_epoch_sec, result);
+    LoadWithoutV2(now_epoch_sec, result, retry);
     return result;
   }
 
@@ -1127,7 +1133,7 @@ TypoLearningLoadResult TypoLearningStore::Load(uint64_t now_epoch_sec) {
       EnterBlocked(result, TypoLearningLoadIssue::V2TooNew);
       return result;
     case Database::OpenResult::Corrupt:
-      RecoverFromCorruption(now_epoch_sec, reason, result);
+      RecoverFromCorruption(now_epoch_sec, reason, result, retry);
       return result;
     case Database::OpenResult::Failure:
       EnterBlocked(result, TypoLearningLoadIssue::SqliteUnavailable);
@@ -1136,14 +1142,14 @@ TypoLearningLoadResult TypoLearningStore::Load(uint64_t now_epoch_sec) {
   db_ = std::move(loaded);
 
   if (db_->Origin() == TypoStoreOrigin::None) {
-    RedoUnverifiedMigration(now_epoch_sec, result);
+    RedoUnverifiedMigration(now_epoch_sec, result, retry);
     return result;
   }
 
   // Decision 7: a v1 store left by an unfinished step 5 (or written by an
   // older Host since) is folded in by column-wise maximum, then moved aside.
   auto v1 = std::make_unique<TypoCorrectionStore>(paths_.v1_store, crypto_);
-  const auto v1_state = LoadV1Store(paths_.v1_store, *crypto_, *v1);
+  const auto v1_state = LoadV1Store(paths_.v1_store, *crypto_, *v1, retry);
   if (v1_state == FileState::Present) {
     bool imported = db_->Exec("BEGIN");
     auto v1_pairs = v1->All();
@@ -1165,7 +1171,7 @@ TypoLearningLoadResult TypoLearningStore::Load(uint64_t now_epoch_sec) {
   } else {
     // Only the backup is left on the v1 side; a reading-pair forget needs it.
     std::string backup_text;
-    if (ReadState(paths_.v1_backup, *crypto_, backup_text, false) == FileState::Unreadable) {
+    if (ReadState(paths_.v1_backup, *crypto_, backup_text, false, retry) == FileState::Unreadable) {
       result.v1_side_unreadable = true;
     }
     SecureErase(backup_text);
@@ -1175,9 +1181,10 @@ TypoLearningLoadResult TypoLearningStore::Load(uint64_t now_epoch_sec) {
 }
 
 // Decision 1: there is no v2 store.
-void TypoLearningStore::LoadWithoutV2(uint64_t now, TypoLearningLoadResult& result) {
+void TypoLearningStore::LoadWithoutV2(uint64_t now, TypoLearningLoadResult& result,
+                                      TransientReadRetry* retry) {
   auto v1 = std::make_unique<TypoCorrectionStore>(paths_.v1_store, crypto_);
-  switch (LoadV1Store(paths_.v1_store, *crypto_, *v1)) {
+  switch (LoadV1Store(paths_.v1_store, *crypto_, *v1, retry)) {
     case FileState::Present:
       if (MigrateFrom(*v1, true, now, result)) {
         EnterV2(result);
@@ -1193,7 +1200,7 @@ void TypoLearningStore::LoadWithoutV2(uint64_t now, TypoLearningLoadResult& resu
       break;
   }
   TypoCorrectionStore backup(paths_.v1_backup, crypto_);
-  switch (LoadV1Backup(paths_.v1_backup, *crypto_, backup)) {
+  switch (LoadV1Backup(paths_.v1_backup, *crypto_, backup, retry)) {
     case FileState::Present:
       // No "v1 のまま読む" here: a new v1 store would be taken for the backup.
       if (MigrateFrom(backup, false, now, result)) {
@@ -1218,7 +1225,8 @@ void TypoLearningStore::LoadWithoutV2(uint64_t now, TypoLearningLoadResult& resu
 // Decisions 3 and 5: copy the encrypted file aside once, then migrate again
 // from whichever v1 file exists, or start over empty. Learning continues.
 void TypoLearningStore::RecoverFromCorruption(uint64_t now, const std::string& reason,
-                                              TypoLearningLoadResult& result) {
+                                              TypoLearningLoadResult& result,
+                                              TransientReadRetry* retry) {
   result.corruption_reason = reason;
   std::error_code ec;
   auto stored = EncryptedPathFor(paths_.v2_store);
@@ -1249,14 +1257,14 @@ void TypoLearningStore::RecoverFromCorruption(uint64_t now, const std::string& r
   std::cerr << "TypoLearningStore: v2 store was corrupt (" << reason << "); rebuilding\n";
 
   TypoCorrectionStore v1(paths_.v1_store, crypto_);
-  const auto v1_state = LoadV1Store(paths_.v1_store, *crypto_, v1);
+  const auto v1_state = LoadV1Store(paths_.v1_store, *crypto_, v1, retry);
   bool migrated = false;
   if (v1_state == FileState::Present) {
     migrated = MigrateFrom(v1, true, now, result);
   } else {
     if (v1_state == FileState::Unreadable) result.v1_side_unreadable = true;
     TypoCorrectionStore backup(paths_.v1_backup, crypto_);
-    const auto backup_state = LoadV1Backup(paths_.v1_backup, *crypto_, backup);
+    const auto backup_state = LoadV1Backup(paths_.v1_backup, *crypto_, backup, retry);
     if (backup_state == FileState::Present) {
       migrated = MigrateFrom(backup, false, now, result);
     } else if (backup_state == FileState::Unreadable) {
@@ -1279,9 +1287,10 @@ void TypoLearningStore::RecoverFromCorruption(uint64_t now, const std::string& r
 }
 
 // Decision 6: a v2 store whose migration was never verified.
-void TypoLearningStore::RedoUnverifiedMigration(uint64_t now, TypoLearningLoadResult& result) {
+void TypoLearningStore::RedoUnverifiedMigration(uint64_t now, TypoLearningLoadResult& result,
+                                                TransientReadRetry* retry) {
   auto v1 = std::make_unique<TypoCorrectionStore>(paths_.v1_store, crypto_);
-  switch (LoadV1Store(paths_.v1_store, *crypto_, *v1)) {
+  switch (LoadV1Store(paths_.v1_store, *crypto_, *v1, retry)) {
     case FileState::Present:
       db_.reset();
       RemoveProtectedFile(paths_.v2_store);
@@ -1298,7 +1307,7 @@ void TypoLearningStore::RedoUnverifiedMigration(uint64_t now, TypoLearningLoadRe
       break;
   }
   TypoCorrectionStore backup(paths_.v1_backup, crypto_);
-  switch (LoadV1Backup(paths_.v1_backup, *crypto_, backup)) {
+  switch (LoadV1Backup(paths_.v1_backup, *crypto_, backup, retry)) {
     case FileState::Present:
       if (MigrateFrom(backup, false, now, result)) {
         EnterV2(result);

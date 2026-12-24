@@ -32,8 +32,12 @@ enum class ProtectedFileSource { Missing, Encrypted, Plaintext, Error };
 
 // Encrypted data always takes precedence when both paths exist. Error never
 // falls back to plaintext: doing so could replace another user's ciphertext.
+// With `retry`, a read refused by a sharing violation, a lock violation or an
+// access denial is tried again within its allowance. Undecipherable data is not,
+// and a file that was refused and then disappeared is an Error, never Missing.
 ProtectedFileSource ReadProtectedText(const std::filesystem::path& plain_path,
-                                      const ByteCrypto& crypto, std::string& text);
+                                      const ByteCrypto& crypto, std::string& text,
+                                      TransientReadRetry* retry = nullptr);
 
 // Call only after the caller has accepted the plaintext format. Keeps the
 // original bytes in .bak, and removes plaintext only after the encrypted

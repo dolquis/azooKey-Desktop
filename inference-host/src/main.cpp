@@ -923,12 +923,15 @@ int main(int argc, char** argv) {
     std::cerr << std::endl;
   }
 
+  // Shared by the five loads below, so held files delay the start once
+  // (learning-data-management-spec section 11.1).
+  azookey::learning::TransientReadRetry load_retry;
   std::error_code learning_path_error;
   const bool learning_file_existed =
       std::filesystem::exists(user_paths->learning_path, learning_path_error) &&
       !learning_path_error;
   azookey::learning::LearningStore store(user_paths->learning_path);
-  const bool learning_loaded = store.Load();
+  const bool learning_loaded = store.Load(&load_retry);
   const bool learning_load_failed = learning_file_existed && !learning_loaded;
   LogBusinessOutcome(runtime_log,
                      learning_load_failed ? azookey::logging::RuntimeLogLevel::Warn
@@ -937,7 +940,7 @@ int main(int argc, char** argv) {
                      learning_loaded ? "ok" : (learning_file_existed ? "error" : "missing"));
 
   azookey::learning::UserDictionary user_dict(user_paths->user_dict_path);
-  const bool user_dict_loaded = user_dict.Load();
+  const bool user_dict_loaded = user_dict.Load(&load_retry);
   LogBusinessOutcome(runtime_log,
                      user_dict_loaded ? azookey::logging::RuntimeLogLevel::Info
                                       : azookey::logging::RuntimeLogLevel::Warn,
@@ -950,7 +953,8 @@ int main(int argc, char** argv) {
   const auto typo_load =
       typo_store.Load(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(
                                                 std::chrono::system_clock::now().time_since_epoch())
-                                                .count()));
+                                                .count()),
+                      &load_retry);
   {
     using azookey::learning::TypoLearningLoadIssue;
     using azookey::learning::TypoLearningMode;
@@ -1013,7 +1017,7 @@ int main(int argc, char** argv) {
   }
 
   azookey::learning::AutoWordStore auto_word_store(user_paths->auto_word_store_path);
-  const bool auto_word_store_loaded = auto_word_store.Load();
+  const bool auto_word_store_loaded = auto_word_store.Load(&load_retry);
   LogBusinessOutcome(runtime_log,
                      auto_word_store_loaded ? azookey::logging::RuntimeLogLevel::Info
                                             : azookey::logging::RuntimeLogLevel::Warn,
@@ -1033,7 +1037,7 @@ int main(int argc, char** argv) {
     }
   }
   azookey::learning::LearningStore english_store(user_paths->english_learning_path);
-  const bool english_store_loaded = english_store.Load();
+  const bool english_store_loaded = english_store.Load(&load_retry);
   LogBusinessOutcome(runtime_log,
                      english_file_existed && !english_store_loaded
                          ? azookey::logging::RuntimeLogLevel::Warn

@@ -175,8 +175,10 @@ class TypoLearningStore {
 
   // Section 12.8 "起動時の読み込みと破損時の復旧" decisions 1 to 8, including
   // the migration from the v1 store or the v1 backup. `now_epoch_sec` stamps
-  // the .corrupt-<epoch> copy.
-  TypoLearningLoadResult Load(uint64_t now_epoch_sec);
+  // the .corrupt-<epoch> copy. `retry` is for a Host start only
+  // (TransientReadRetry); it covers the reads that choose the decision, not the
+  // read-back of a migration nor the copy of a corrupt file.
+  TypoLearningLoadResult Load(uint64_t now_epoch_sec, TransientReadRetry* retry = nullptr);
   // Applies the retention limits and persists the store. Returns false when
   // the store is Blocked or the write fails. `removals`, when given, gets what
   // the limits took out, also when the write after them failed (the limits
@@ -302,10 +304,11 @@ class TypoLearningStore {
   std::unique_ptr<TypoCorrectionStore> v1_;
   bool writes_suspended_{false};
 
-  void LoadWithoutV2(uint64_t now, TypoLearningLoadResult& result);
+  void LoadWithoutV2(uint64_t now, TypoLearningLoadResult& result, TransientReadRetry* retry);
   void RecoverFromCorruption(uint64_t now, const std::string& reason,
-                             TypoLearningLoadResult& result);
-  void RedoUnverifiedMigration(uint64_t now, TypoLearningLoadResult& result);
+                             TypoLearningLoadResult& result, TransientReadRetry* retry);
+  void RedoUnverifiedMigration(uint64_t now, TypoLearningLoadResult& result,
+                               TransientReadRetry* retry);
   bool MigrateFrom(const TypoCorrectionStore& source, bool from_v1_store, uint64_t now,
                    TypoLearningLoadResult& result);
   bool SettleV1Store(TypoLearningLoadResult& result);

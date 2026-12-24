@@ -485,11 +485,14 @@ std::string NormalizeLearningAppName(std::string_view process_name) {
 LearningStore::LearningStore(std::filesystem::path path, const ByteCrypto* crypto)
     : path_(std::move(path)), crypto_(crypto ? crypto : &DpapiCrypto()) {}
 
-bool LearningStore::Load() { return LoadImpl(true, nullptr); }
+bool LearningStore::Load(TransientReadRetry* retry) { return LoadImpl(true, nullptr, retry); }
 
-bool LearningStore::LoadReadOnly(size_t* malformed_rows) { return LoadImpl(false, malformed_rows); }
+bool LearningStore::LoadReadOnly(size_t* malformed_rows) {
+  return LoadImpl(false, malformed_rows, nullptr);
+}
 
-bool LearningStore::LoadImpl(bool migrate_plaintext, size_t* malformed_rows) {
+bool LearningStore::LoadImpl(bool migrate_plaintext, size_t* malformed_rows,
+                             TransientReadRetry* retry) {
   if (malformed_rows) *malformed_rows = 0;
   table_.clear();
   dirty_ = false;
@@ -499,11 +502,11 @@ bool LearningStore::LoadImpl(bool migrate_plaintext, size_t* malformed_rows) {
   // it remains in M7 format until a verified v2 save removes it.
   auto source_path = LearningStoreV2PathFor(path_);
   std::string text;
-  auto source = ReadProtectedText(source_path, *crypto_, text);
+  auto source = ReadProtectedText(source_path, *crypto_, text, retry);
   const bool from_legacy = source == ProtectedFileSource::Missing;
   if (from_legacy) {
     source_path = path_;
-    source = ReadProtectedText(source_path, *crypto_, text);
+    source = ReadProtectedText(source_path, *crypto_, text, retry);
   }
   if (source == ProtectedFileSource::Missing) {
     return false;

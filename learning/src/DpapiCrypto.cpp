@@ -5,6 +5,7 @@
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <memory>
 #include <string>
 #include <system_error>
 
@@ -82,7 +83,62 @@ class UserDpapiCrypto final : public ByteCrypto {
   }
 };
 
-bool ReadBytes(const std::filesystem::path& path, std::string& bytes) {
+#ifdef _WIN32
+// Runs a read that returns a Win32 error, once or within the caller's
+// allowance, and charges the allowance for the time it waited.
+template <class Operation>
+DWORD RunRead(Operation operation, TransientReadRetry* retry) {
+  if (!retry) return operation();
+  bool waited = false;
+  const auto start = retry->now();
+  const DWORD error =
+      detail::RetryTransientFileOperation(operation, retry->remaining, true, retry->now,
+                                          [&](std::chrono::steady_clock::duration duration) {
+                                            waited = true;
+                                            retry->sleep(duration);
+                                          });
+  if (waited) {
+    const auto spent = std::chrono::ceil<std::chrono::milliseconds>(retry->now() - start);
+    retry->remaining -= (std::min)(spent, retry->remaining);
+  }
+  return error;
+}
+
+// Shares the file as std::ifstream does. Unlike a stream, a read that fails
+// after the open is an error and not the end of the file.
+DWORD ReadBytesOnce(const std::filesystem::path& path, std::string& bytes, const char*& stage) {
+  bytes.clear();
+  stage = "read-open";
+  const HANDLE handle =
+      ::CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (handle == INVALID_HANDLE_VALUE) return ::GetLastError();
+  const std::unique_ptr<void, decltype(&::CloseHandle)> file(handle, &::CloseHandle);
+  stage = "read";
+  char buffer[16 * 1024];
+  DWORD read = 0;
+  DWORD error = ERROR_SUCCESS;
+  do {
+    if (!::ReadFile(handle, buffer, sizeof(buffer), &read, nullptr)) {
+      error = ::GetLastError();
+      break;
+    }
+    bytes.append(buffer, read);
+  } while (read > 0);
+  ::SecureZeroMemory(buffer, sizeof(buffer));
+  return error;
+}
+#endif
+
+bool ReadBytes(const std::filesystem::path& path, std::string& bytes,
+               TransientReadRetry* retry = nullptr) {
+#ifdef _WIN32
+  const char* stage = nullptr;
+  const DWORD error = RunRead([&] { return ReadBytesOnce(path, bytes, stage); }, retry);
+  return error == ERROR_SUCCESS ||
+         detail::ReportPersistenceFailure(stage, {static_cast<int>(error), std::system_category()});
+#else
+  (void)retry;
   errno = 0;
   std::ifstream input(path, std::ios::binary);
   if (!input)
@@ -90,11 +146,27 @@ bool ReadBytes(const std::filesystem::path& path, std::string& bytes) {
   errno = 0;
   bytes.assign(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
   return !input.bad() || detail::ReportPersistenceFailure("read", {errno, std::generic_category()});
+#endif
 }
 
-bool Exists(const std::filesystem::path& path, bool& exists) {
+bool Exists(const std::filesystem::path& path, bool& exists, TransientReadRetry* retry = nullptr) {
   std::error_code ec;
+#ifdef _WIN32
+  std::error_code refused;
+  RunRead(
+      [&] {
+        exists = std::filesystem::exists(path, ec);
+        if (ec) refused = ec;
+        return static_cast<DWORD>(ec.value());
+      },
+      retry);
+  // A file that was refused was there. If it is gone now, its data may be lost
+  // for good, but it is not a store that was never written.
+  if (!ec && !exists) ec = refused;
+#else
+  (void)retry;
   exists = std::filesystem::exists(path, ec);
+#endif
   return !ec || detail::ReportPersistenceFailure("stat", ec);
 }
 
@@ -196,9 +268,9 @@ std::optional<ScopedFileLock> LockProtectedFile(const std::filesystem::path& enc
 }
 
 bool DecryptFile(const std::filesystem::path& encrypted_path, const ByteCrypto& crypto,
-                 std::string& text) {
+                 std::string& text, TransientReadRetry* retry = nullptr) {
   std::string bytes;
-  if (!ReadBytes(encrypted_path, bytes)) return false;
+  if (!ReadBytes(encrypted_path, bytes, retry)) return false;
   const std::vector<uint8_t> cipher(bytes.begin(), bytes.end());
   std::vector<uint8_t> plain;
   if (!crypto.Decrypt(cipher, plain)) {
@@ -295,24 +367,27 @@ bool RemovePlaintextMigrationLeftovers(const std::filesystem::path& plain_path) 
 }
 
 ProtectedFileSource ReadProtectedText(const std::filesystem::path& plain_path,
-                                      const ByteCrypto& crypto, std::string& text) {
+                                      const ByteCrypto& crypto, std::string& text,
+                                      TransientReadRetry* retry) {
   SecureErase(text);
   bool encrypted_exists = false;
-  if (!Exists(EncryptedPathFor(plain_path), encrypted_exists)) return ProtectedFileSource::Error;
+  if (!Exists(EncryptedPathFor(plain_path), encrypted_exists, retry))
+    return ProtectedFileSource::Error;
   if (encrypted_exists) {
-    return DecryptFile(EncryptedPathFor(plain_path), crypto, text) ? ProtectedFileSource::Encrypted
-                                                                   : ProtectedFileSource::Error;
+    return DecryptFile(EncryptedPathFor(plain_path), crypto, text, retry)
+               ? ProtectedFileSource::Encrypted
+               : ProtectedFileSource::Error;
   }
   bool plain_exists = false;
-  if (!Exists(plain_path, plain_exists)) return ProtectedFileSource::Error;
+  if (!Exists(plain_path, plain_exists, retry)) return ProtectedFileSource::Error;
   if (!plain_exists) {
     auto backup = plain_path;
     backup += ".bak";
     bool backup_exists = false;
-    if (!Exists(backup, backup_exists)) return ProtectedFileSource::Error;
+    if (!Exists(backup, backup_exists, retry)) return ProtectedFileSource::Error;
     return backup_exists ? ProtectedFileSource::Error : ProtectedFileSource::Missing;
   }
-  if (!ReadBytes(plain_path, text)) {
+  if (!ReadBytes(plain_path, text, retry)) {
     SecureErase(text);
     return ProtectedFileSource::Error;
   }

@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
@@ -17,9 +18,20 @@
 
 #include "TestByteCrypto.h"
 #include "azookey/learning/DpapiCrypto.h"
+#include "azookey/learning/PersistenceRetry.h"
 #include "azookey/learning/TypoCorrectionStore.h"
 #include "azookey/learning/TypoLearningStore.h"
 #include "azookey/learning/TypoPattern.h"
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <Windows.h>
+#endif
 
 namespace {
 
@@ -580,6 +592,56 @@ TEST_F(TypoLearningStoreTest, UnmarkedV2WithoutV1FilesIsRebuiltAndWithUnreadable
   EXPECT_EQ(result.issue, TypoLearningLoadIssue::V1StoreUnreadable);
   EXPECT_EQ(ReadBytes(EncryptedPathFor(paths_.v2_store)), v2_bytes);
 }
+
+#ifdef _WIN32
+// The v1 store is deleted while the load waits for it, next to an M34 backup.
+// A lone backup counts as missing (section 12.8), but this store was there when
+// the load began, so no v2 store may be created or replaced.
+TEST_F(TypoLearningStoreTest, V1StoreDeletedWhileTheLoadWaitsIsNotALoneM34Backup) {
+  MakeMigratedV2();
+  const auto unmarked = ExecOnDatabase(DecryptedText(paths_.v2_store), "DELETE FROM typo_settings");
+  for (const bool with_unmarked_v2 : {false, true}) {
+    SCOPED_TRACE(with_unmarked_v2);
+    std::filesystem::remove(EncryptedPathFor(paths_.v1_backup));
+    std::filesystem::remove(EncryptedPathFor(paths_.v2_store));
+    if (with_unmarked_v2) WriteEncrypted(paths_.v2_store, unmarked);
+    const auto v2_bytes = ReadBytes(EncryptedPathFor(paths_.v2_store));
+    auto m34_backup = v1_;
+    m34_backup += ".bak";
+    WriteBytes(m34_backup, "rows");
+    const auto path = EncryptedPathFor(v1_);
+    WriteEncrypted(v1_, std::string(kHeader) + "こんちには\tこんにちは\t3 1700000000\n");
+    // The name stays, refusing every open, until the handle closes.
+    const HANDLE holder = CreateFileW(path.c_str(), GENERIC_READ | DELETE,
+                                      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                      nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    ASSERT_NE(holder, INVALID_HANDLE_VALUE);
+    FILE_DISPOSITION_INFO disposition{TRUE};
+    EXPECT_TRUE(
+        SetFileInformationByHandle(holder, FileDispositionInfo, &disposition, sizeof(disposition)));
+    std::chrono::steady_clock::time_point now;
+    size_t waits = 0;
+    azookey::learning::TransientReadRetry retry;
+    retry.now = [&] { return now; };
+    retry.sleep = [&](std::chrono::steady_clock::duration duration) {
+      now += duration;
+      if (++waits == 1) CloseHandle(holder);
+    };
+
+    auto store = MakeStore();
+    const auto result = store->Load(kNow, &retry);
+
+    EXPECT_EQ(waits, 1u);
+    EXPECT_FALSE(Exists(path));
+    EXPECT_EQ(result.mode, TypoLearningMode::Blocked);
+    EXPECT_EQ(result.issue, TypoLearningLoadIssue::V1StoreUnreadable);
+    EXPECT_FALSE(store->Save(kNow));
+    EXPECT_EQ(Exists(EncryptedPathFor(paths_.v2_store)), with_unmarked_v2);
+    // Not EXPECT_EQ, which would diff two whole databases.
+    EXPECT_TRUE(ReadBytes(EncryptedPathFor(paths_.v2_store)) == v2_bytes);
+  }
+}
+#endif
 
 TEST_F(TypoLearningStoreTest, LeftoverV1StoreIsFoldedInByColumnMaximum) {
   MakeMigratedV2();

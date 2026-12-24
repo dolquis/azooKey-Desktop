@@ -66,7 +66,8 @@ class AutoWordStore {
   explicit AutoWordStore(std::filesystem::path path, const ByteCrypto* crypto = nullptr);
 
   // Missing file -> empty store, returns true. Malformed rows are skipped.
-  bool Load();
+  // `retry` is for a Host start only (TransientReadRetry).
+  bool Load(TransientReadRetry* retry = nullptr);
   bool Save() const;
   void Reset();
   // Writers remain serialized through persistence. Readers keep seeing the

@@ -481,6 +481,9 @@ ctest --preset windows-debug --no-tests=error
   `category=system` の `atomic-replace` / `code=5` は Windows のアクセス拒否、
   `flush-open` / `code=32` は共有違反を表す。一時的な競合では保存処理が短時間再試行する。
   ただし Host の観測契機・定期・モデルロード前の学習 flush は再試行せず、次の flush へ持ち越す。
+  `stat` / `read-open` / `read` はファイルの状態の確認・オープン・読み取りの失敗であり、保存や移行の中の読みでも出る。
+  起動時の読み込みがこの行を出したら、
+  そのファイルを読めておらず、多くのストアは Host を起動し直すまで保存を止める。
   `dpapi-encrypt` / `dpapi-decrypt` は暗号処理、`lock-create` / `lock-wait` は保存時の排他ロックの失敗を表す。
   重複 Host の検出や設定の読取りのように、ロック競合を想定する経路はこの行を出さない。
   再試行・終了時 flush の境界は `docs/learning-data-management-spec.md` §11.1 を参照する。

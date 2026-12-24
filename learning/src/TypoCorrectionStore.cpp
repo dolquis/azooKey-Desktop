@@ -295,11 +295,11 @@ std::optional<std::string> TypoCorrectionStore::Lookup(const std::string& wrong,
   return *best;
 }
 
-bool TypoCorrectionStore::Load() {
+bool TypoCorrectionStore::Load(TransientReadRetry* retry) {
   table_.clear();
   save_blocked_by_load_failure_ = false;
   std::string text;
-  const auto source = ReadProtectedText(path_, *crypto_, text);
+  const auto source = ReadProtectedText(path_, *crypto_, text, retry);
   if (source == ProtectedFileSource::Missing) {
     // A store that was never written is an empty store, not a failure.
     return true;

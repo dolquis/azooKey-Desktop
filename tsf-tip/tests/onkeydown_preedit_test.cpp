@@ -4610,6 +4610,11 @@ TEST(TsfTipOnKeyDownPreeditTest, CommitObservationQueueIsBoundedWhileHostIsUnrea
 // commit's learning telemetry, because the worker dropped the ACK-awaiting item
 // when it left the connection loop. The item must survive the reconnect and be
 // resent with the same observation_id so the host can dedupe it.
+// No candidate window is drawn here (DEV-2682). Drawing one makes the display
+// driver start some twenty threads. In a process with a console each of them
+// waits for the console host under the loader lock, and the threads of the fake
+// Host then start too late for any wait. TsfTipCandidateExposureTest covers how
+// the exposure gets from the window into an observation.
 TEST(TsfTipOnKeyDownPreeditTest, CommitObservationIsResentAfterHostDiesBeforeAck) {
   const std::string pipe_name = "\\\\.\\pipe\\azookey-tip-commit-observation-resend-test-" +
                                 std::to_string(GetCurrentProcessId());
@@ -4620,32 +4625,21 @@ TEST(TsfTipOnKeyDownPreeditTest, CommitObservationIsResentAfterHostDiesBeforeAck
   std::string second_payload;
   std::atomic<bool> first_commit_received{false};
   std::atomic<bool> second_commit_received{false};
+  std::atomic<bool> second_cancel_received{false};
 
   TextServiceHarness h;
-  ResetCandidateExposureTime reset_exposure_time;
-  azookey::tsf::CandidateWindow::SetExposureTimeForTest(101);
-  ASSERT_TRUE(h.service.create_candidate_window_for_test());
-  h.service.set_foreground_app_for_test({"notepad.exe", "Notepad", true});
-  h.service.set_privacy_settings_for_test(R"({"privacy":{"mode":"normal"}})");
   h.service.set_ipc_pipe_name_for_test(pipe_name);
   ASSERT_FALSE(h.service.ipc_client_id_for_test().empty());
 
-  // Queue the observation before any worker runs, so the send queue holds
-  // exactly the commit traffic this test cares about.
-  h.service.preedit_kana_ = "かな";
-  std::vector<azookey::ipc::CandidateField> host_candidates(1);
-  host_candidates[0].surface = "仮名";
-  host_candidates[0].reading = "かな";
-  host_candidates[0].source = "test";
-  ASSERT_TRUE(PressSpaceAndDeliver(h, [&] {
-    h.service.set_rewritten_cached_candidates_for_test("かな", std::move(host_candidates),
-                                                       "resend-exposure");
-  }));
-  h.service.set_selected_candidate_index_for_test(0);
-  {
-    FakeCompositionAttachment attachment(h);
-    ASSERT_EQ(h.service.commit_selected_for_test(&h.context), S_OK);
-  }
+  // Queue the traffic of a commit before any worker runs, so the send queue
+  // holds exactly what this test cares about: the Cancel of the commit's query,
+  // then the observation. Only the observation is resent.
+  h.service.post_cancel_for_test(42);
+  azookey::ipc::CandidateField chosen;
+  chosen.surface = "仮名";
+  chosen.reading = "かな";
+  chosen.source = "test";
+  h.service.post_exposed_commit_observation_for_test("かな", chosen, "resend-exposure", 101);
   const auto queued = h.service.last_queued_commit_observation_for_test();
   ASSERT_TRUE(queued.has_value());
   ASSERT_FALSE(queued->observation_id.empty());
@@ -4653,7 +4647,6 @@ TEST(TsfTipOnKeyDownPreeditTest, CommitObservationIsResentAfterHostDiesBeforeAck
   EXPECT_EQ(queued->exposure_id, "resend-exposure");
   ASSERT_TRUE(queued->shown_candidate_indices);
   EXPECT_EQ(*queued->shown_candidate_indices, std::vector<uint32_t>{0});
-  azookey::tsf::CandidateWindow::SetExposureTimeForTest(202);
 
   // First host: accepts the handshake, receives the observation, then dies
   // without replying (kill-before-ACK).
@@ -4687,7 +4680,7 @@ TEST(TsfTipOnKeyDownPreeditTest, CommitObservationIsResentAfterHostDiesBeforeAck
       }));
 
   h.service.start_ipc_worker_for_test();
-  // A queued Cancel is drained first and can spend its own connect/handshake
+  // The queued Cancel is drained first and can spend its own connect/handshake
   // timeouts before the observation reaches the pipe, so allow more than the
   // default wait.
   ASSERT_TRUE(
@@ -4725,6 +4718,7 @@ TEST(TsfTipOnKeyDownPreeditTest, CommitObservationIsResentAfterHostDiesBeforeAck
           res.payload_json = azookey::ipc::BuildCommitObservationResponse(ack);
           return res;
         }
+        if (req.type == azookey::ipc::MessageType::Cancel) second_cancel_received.store(true);
         return std::nullopt;
       }));
 
@@ -4741,6 +4735,7 @@ TEST(TsfTipOnKeyDownPreeditTest, CommitObservationIsResentAfterHostDiesBeforeAck
     EXPECT_EQ(second_observation_id, queued->observation_id);
     EXPECT_EQ(second_payload, first_payload);
   }
+  EXPECT_FALSE(second_cancel_received.load());
 
   h.service.stop_ipc_worker_for_test();
   second_server.Stop();

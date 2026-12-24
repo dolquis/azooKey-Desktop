@@ -25,16 +25,21 @@
 
 namespace {
 
+using azookey::ipc::BuildCommitObservationResponse;
 using azookey::ipc::BuildHandshakeResponse;
 using azookey::ipc::BuildQueryCandidatesResponse;
 using azookey::ipc::BuildQueryLiveConversionResponse;
 using azookey::ipc::BuildQueryPredictionsResponse;
 using azookey::ipc::CandidateField;
+using azookey::ipc::CommitObservationResponse;
 using azookey::ipc::Envelope;
 using azookey::ipc::HandshakeResponse;
 using azookey::ipc::MessageType;
 using azookey::ipc::NamedPipeServer;
+using azookey::ipc::ParseCancel;
+using azookey::ipc::ParseCommitObservationRequest;
 using azookey::ipc::ParseQueryCandidatesRequest;
+using azookey::ipc::ParseQueryPredictionsRequest;
 using azookey::ipc::QueryCandidatesResponse;
 using azookey::ipc::QueryLiveConversionResponse;
 using azookey::ipc::QueryPredictionsResponse;
@@ -56,8 +61,11 @@ class SessionContext final : public ITfContext {
   }
   STDMETHODIMP_(ULONG) AddRef() override { return 2; }
   STDMETHODIMP_(ULONG) Release() override { return 1; }
+  // Runs on every edit session request, before it is answered.
+  std::function<void()> on_edit_session;
   STDMETHODIMP RequestEditSession(TfClientId, ITfEditSession*, DWORD, HRESULT* result) override {
     if (!result) return E_POINTER;
+    if (on_edit_session) on_edit_session();
     *result = S_OK;
     return S_OK;
   }
@@ -197,6 +205,7 @@ struct FakeHost {
             // Each per-key answer carries the reading it was asked for.
             result.candidates = {Field("日本語", payload->reading)};
           } else {
+            window_request_id.store(request.request_id);
             ++window_queries;
             {
               std::unique_lock lock(hold_mutex_);
@@ -224,14 +233,32 @@ struct FakeHost {
         }
         case MessageType::QueryPredictions: {
           ++prediction_queries;
+          if (const auto payload = ParseQueryPredictionsRequest(request.payload_json);
+              payload && payload->kana == "にほんご") {
+            ++whole_prediction_queries;
+            std::unique_lock lock(hold_mutex_);
+            hold_cv_.wait(lock, [this] { return !hold_prediction_; });
+          }
           QueryPredictionsResponse result;
           result.predictions.push_back({"日本語入力", "にほんごにゅうりょく", 1.0, "model", ""});
           response.payload_json = BuildQueryPredictionsResponse(result);
           return response;
         }
         case MessageType::Cancel:
+          if (const auto cancel = ParseCancel(request.payload_json))
+            last_cancelled_id.store(cancel->target_request_id);
           ++cancels;
           return std::nullopt;
+        case MessageType::CommitObservation: {
+          if (const auto payload = ParseCommitObservationRequest(request.payload_json)) {
+            std::lock_guard lock(hold_mutex_);
+            observation_ids_.push_back(payload->observation_id);
+          }
+          CommitObservationResponse ack;
+          ack.ok = true;
+          response.payload_json = BuildCommitObservationResponse(ack);
+          return response;
+        }
         default:
           return std::nullopt;
       }
@@ -243,8 +270,11 @@ struct FakeHost {
   std::atomic<int> live_conversions{0};
   std::atomic<int> window_queries{0};
   std::atomic<int> prediction_queries{0};
+  std::atomic<int> whole_prediction_queries{0};
   std::atomic<int> held_live_queries{0};
   std::atomic<int> cancels{0};
+  std::atomic<uint64_t> window_request_id{0};
+  std::atomic<uint64_t> last_cancelled_id{0};
   std::atomic<WindowAnswer> window_answer{WindowAnswer::List};
   std::atomic<bool> calculator_rewriter{false};
   // Set before Start: what the handshake turns on in the TIP.
@@ -273,11 +303,29 @@ struct FakeHost {
     HoldLive({});
     hold_cv_.notify_all();
   }
+  // Holds the predictions for the whole reading until ReleasePrediction.
+  void HoldPrediction() {
+    std::lock_guard lock(hold_mutex_);
+    hold_prediction_ = true;
+  }
+  void ReleasePrediction() {
+    {
+      std::lock_guard lock(hold_mutex_);
+      hold_prediction_ = false;
+    }
+    hold_cv_.notify_all();
+  }
+  std::vector<std::string> ObservationIds() {
+    std::lock_guard lock(hold_mutex_);
+    return observation_ids_;
+  }
 
  private:
   std::mutex hold_mutex_;
+  std::vector<std::string> observation_ids_;
   std::condition_variable hold_cv_;
   bool hold_window_{false};
+  bool hold_prediction_{false};
   std::string held_live_reading_;
 };
 
@@ -337,6 +385,17 @@ class SpaceWindowHarness {
     ASSERT_TRUE(WaitUntil([&] { return host.window_queries.load() == 1; }));
     service.expire_query_deadline_for_test();
     ASSERT_TRUE(WaitUntil([&] { return !service.query_deadline_expire_pending_for_test(); }));
+  }
+
+  // Returns once the worker has sent whatever it still had to ask. It drains
+  // the queue, then sends a waiting query, and a prediction only in a round
+  // without a query, so an observation may arrive two rounds ahead of it.
+  void WaitForIdleWorker(FakeHost& host) {
+    for (int round = 0; round < 3; ++round) {
+      const size_t arrived = host.ObservationIds().size();
+      service.post_commit_observation_for_test("かな", Field("仮名", "かな"));
+      ASSERT_TRUE(WaitUntil([&] { return host.ObservationIds().size() > arrived; }));
+    }
   }
 
   // Runs every candidates-ready notification on the UI thread, as the message
@@ -775,6 +834,183 @@ TEST_P(SpaceDuringTheLiveAnswerTest, EscEndsTheWait) {
   ASSERT_TRUE(WaitUntil([&] { return h->service.calculator_rewriter_enabled_for_test(); }));
   EXPECT_TRUE(WaitEnds());
   EXPECT_EQ(host.window_queries.load(), 1);
+  // DEV-2684: nor does it stay behind for a later window.
+  EXPECT_TRUE(h->service.cached_candidates_for_test().empty());
+}
+
+// DEV-2684: Esc cancels the window query on every path, and only that query: an
+// observation that waits behind it still reaches the Host.
+TEST_P(SpaceDuringTheLiveAnswerTest, EscCancelsTheWindowQueryAndKeepsAnObservation) {
+  h->service.post_commit_observation_for_test("かな", Field("仮名", "かな"));
+  const auto queued = h->service.last_queued_commit_observation_for_test();
+  ASSERT_TRUE(queued);
+  EXPECT_TRUE(h->Press(VK_ESCAPE));
+  // Released first: a Cancel whose own connection times out goes over the one
+  // that the held answer blocks.
+  host.ReleaseWindow();
+  EXPECT_TRUE(
+      WaitUntil([&] { return host.last_cancelled_id.load() == host.window_request_id.load(); }));
+  EXPECT_TRUE(WaitUntil([&] { return !host.ObservationIds().empty(); }));
+  EXPECT_EQ(host.ObservationIds(), std::vector<std::string>{queued->observation_id});
+}
+
+// DEV-2684: the answer may also come in while Esc updates the text, before the
+// query is cancelled (the core path cancels first).
+TEST_P(SpaceDuringTheLiveAnswerTest, EscDropsAnAnswerThatArrivesDuringIt) {
+  bool delivered = false;
+  h->context.on_edit_session = [&] {
+    if (delivered || !h->service.cached_candidates_for_test().empty()) return;
+    host.ReleaseWindow();
+    delivered = WaitUntil([&] {
+      return !h->service.cached_candidates_for_test().empty() || host.cancels.load() > 0;
+    });
+  };
+  EXPECT_TRUE(h->Press(VK_ESCAPE));
+  h->context.on_edit_session = nullptr;
+  EXPECT_TRUE(delivered);
+  EXPECT_TRUE(h->service.cached_candidates_for_test().empty());
+  EXPECT_TRUE(WaitEnds());
+}
+
+// DEV-2684: a local window that opened without the Host leaves the query for the
+// next Host. Esc takes that query back, and so does Abort, which is Esc for an
+// app that draws the list (tsf-deep-integration-spec §2.3).
+TEST_P(SpaceDuringTheLiveAnswerTest, ClosingTheLocalWindowLeavesNoQueryForTheNextHost) {
+  host.window_answer.store(WindowAnswer::None);
+  for (const bool abort : {false, true}) {
+    SCOPED_TRACE(abort ? "Abort" : "Esc");
+    host.ReleaseWindow();
+    host.server.Stop();
+    ASSERT_TRUE(WaitUntil([&] { return h->service.ipc_host_unavailable_for_test(); }));
+    if (abort) h->TypeNihongo();
+    ASSERT_TRUE(h->Press(VK_SPACE));
+    ASSERT_TRUE(Contains(h->WaitForAnyWindow(), "にほんご"));
+    if (abort) {
+      const auto behavior = h->service.candidate_list_behavior_for_test();
+      ASSERT_TRUE(behavior);
+      EXPECT_EQ(behavior->Abort(), S_OK);
+    } else {
+      EXPECT_TRUE(h->Press(VK_ESCAPE));
+    }
+    EXPECT_TRUE(h->service.preedit_kana_.empty());
+
+    const int window_queries = host.window_queries.load();
+    const int live_queries = host.live_queries.load();
+    ASSERT_TRUE(host.Start(pipe_name));
+    ASSERT_TRUE(h->WaitForHost());
+    ASSERT_NO_FATAL_FAILURE(h->WaitForIdleWorker(host));
+    EXPECT_EQ(host.window_queries.load(), window_queries);
+    EXPECT_EQ(host.live_queries.load(), live_queries);
+  }
+}
+
+// DEV-2684: how far the prediction for the reading got when the input is
+// cancelled outside the core path.
+enum class PredictionStage { Unsent, InFlight, Delivered };
+
+class PredictionOfCancelledInputTest : public testing::TestWithParam<PredictionStage> {
+ protected:
+  void SetUp() override {
+    host.symbol_rewriter = true;
+    ASSERT_TRUE(host.Start(pipe_name));
+    h = std::make_unique<SpaceWindowHarness>(pipe_name, HarnessOptions{.prediction = true});
+    ASSERT_TRUE(h->WaitForHost());
+  }
+  void TearDown() override {
+    host.ReleaseLive();
+    host.ReleaseWindow();
+    host.ReleasePrediction();
+    h.reset();
+    host.server.Stop();
+  }
+  void WaitForStage() {
+    if (GetParam() == PredictionStage::InFlight)
+      ASSERT_TRUE(WaitUntil([&] { return host.whole_prediction_queries.load() == 1; }));
+    if (GetParam() == PredictionStage::Delivered)
+      ASSERT_TRUE(WaitUntil([&] { return h->service.has_prediction_result_for_test(); }));
+  }
+  // The composition is gone; `sent` is how often its prediction was asked for.
+  void ExpectNoPrediction(int sent) {
+    EXPECT_TRUE(h->service.preedit_kana_.empty());
+    EXPECT_EQ(h->service.pending_prediction_generation_for_test(), 0u);
+    ASSERT_NO_FATAL_FAILURE(h->WaitForIdleWorker(host));
+    EXPECT_FALSE(h->service.has_prediction_result_for_test());
+    h->service.process_candidates_ready_for_test();
+    EXPECT_EQ(host.whole_prediction_queries.load(), sent);
+    EXPECT_EQ(h->service.shown_prediction_count_for_test(), 0u);
+    EXPECT_FALSE(h->service.prediction_window_visible_for_test());
+  }
+
+  const std::string pipe_name = PipeName("cancelled-prediction");
+  FakeHost host;
+  std::unique_ptr<SpaceWindowHarness> h;
+};
+
+INSTANTIATE_TEST_SUITE_P(Stages, PredictionOfCancelledInputTest,
+                         testing::Values(PredictionStage::Unsent, PredictionStage::InFlight,
+                                         PredictionStage::Delivered),
+                         [](const testing::TestParamInfo<PredictionStage>& info) {
+                           switch (info.param) {
+                             case PredictionStage::Unsent:
+                               return "Unsent";
+                             case PredictionStage::InFlight:
+                               return "InFlight";
+                             default:
+                               return "Delivered";
+                           }
+                         });
+
+TEST_P(PredictionOfCancelledInputTest, EscWhileTheWindowIsAwaitedDropsIt) {
+  const bool unsent = GetParam() == PredictionStage::Unsent;
+  host.HoldWindow();
+  // The held per-key answer keeps the worker from getting to the prediction.
+  if (unsent) host.HoldLive("にほんご");
+  if (GetParam() == PredictionStage::InFlight) host.HoldPrediction();
+  h->TypeNihongo();
+  if (unsent) {
+    ASSERT_TRUE(WaitUntil([&] { return host.held_live_queries.load() == 1; }));
+    ASSERT_NE(h->service.pending_prediction_generation_for_test(), 0u);
+  }
+  ASSERT_NO_FATAL_FAILURE(WaitForStage());
+  ASSERT_TRUE(h->Press(VK_SPACE));
+  ASSERT_FALSE(h->service.core_input_active_for_test());
+  EXPECT_TRUE(h->Press(VK_ESCAPE));
+  host.ReleaseLive();
+  host.ReleaseWindow();
+  host.ReleasePrediction();
+  ExpectNoPrediction(unsent ? 0 : 1);
+}
+
+// The local window opens without the Host, and the prediction goes to the next
+// Host behind it.
+TEST_P(PredictionOfCancelledInputTest, ClosingTheLocalWindowDropsIt) {
+  for (const bool abort : {false, true}) {
+    SCOPED_TRACE(abort ? "Abort" : "Esc");
+    host.server.Stop();
+    ASSERT_TRUE(WaitUntil([&] { return h->service.ipc_host_unavailable_for_test(); }));
+    host.whole_prediction_queries.store(0);
+    h->TypeNihongo();
+    ASSERT_TRUE(h->Press(VK_SPACE));
+    ASSERT_TRUE(Contains(h->WaitForAnyWindow(), "にほんご"));
+    ASSERT_FALSE(h->service.core_input_active_for_test());
+    ASSERT_NE(h->service.pending_prediction_generation_for_test(), 0u);
+    const bool unsent = GetParam() == PredictionStage::Unsent;
+    if (GetParam() == PredictionStage::InFlight) host.HoldPrediction();
+    if (!unsent) {
+      ASSERT_TRUE(host.Start(pipe_name));
+      ASSERT_NO_FATAL_FAILURE(WaitForStage());
+    }
+    if (abort) {
+      const auto behavior = h->service.candidate_list_behavior_for_test();
+      ASSERT_TRUE(behavior);
+      EXPECT_EQ(behavior->Abort(), S_OK);
+    } else {
+      EXPECT_TRUE(h->Press(VK_ESCAPE));
+    }
+    host.ReleasePrediction();
+    if (unsent) ASSERT_TRUE(host.Start(pipe_name));
+    ExpectNoPrediction(unsent ? 0 : 1);
+  }
 }
 
 // DEV-2628: Space on a reading of punctuation alone sends no query and opens the

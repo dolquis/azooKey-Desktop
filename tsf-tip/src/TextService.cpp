@@ -5106,7 +5106,14 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM l
         const HRESULT update_hr = request_preedit_update_or_restore_on_oom(rollback_state);
         if (FAILED(update_hr)) return update_hr;
         ResetTypoTracking();
-        if (local_settings_.LiveConversionSnapshot()) CancelPendingQueriesForLifecycle();
+        // First: a worker freed by the cancel would go on to an unsent prediction.
+        ClearPrediction();
+        CancelPendingQueriesForLifecycle();
+        {
+          // The answer may have come in during the update above (DEV-2684).
+          std::lock_guard<std::mutex> lk(candidates_mtx_);
+          candidates_.clear();
+        }
         // A window opened from the live surface leaves live_display_* set even
         // after live conversion was switched off, so always clear it.
         live_display_reading_.clear();
@@ -13008,7 +13015,14 @@ HRESULT TextService::AbortTipCandidateList(ITfContext* context) {
   }
   if (batch) return S_OK;
   ResetTypoTracking();
-  if (local_settings_.LiveConversionSnapshot()) CancelPendingQueriesForLifecycle();
+  // First: a worker freed by the cancel would go on to an unsent prediction.
+  ClearPrediction();
+  CancelPendingQueriesForLifecycle();
+  {
+    // The answer may have come in during the update above (DEV-2684).
+    std::lock_guard<std::mutex> lk(candidates_mtx_);
+    candidates_.clear();
+  }
   clear_live_display();
   return S_OK;
 }

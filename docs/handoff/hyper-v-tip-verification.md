@@ -53,11 +53,58 @@ preedit が出ない状態で得た観測は候補ウィンドウの位置を示
 - **OS**: 配布対象に合わせた Windows 11 の最新 GA ビルド。検証記録に `winver` のビルド番号を残す。
 - **世代とリソース**: 第 2 世代、4 vCPU、メモリ 8 GB を起点にする。GGUF を検証する場合はモデルサイズ分を加算する。
 - **統合サービス**: PowerShell Direct（`vmicvmsession`）は既定で有効。Guest Service Interface は既定無効だが、`vm-verify-session.ps1 -Prepare` が検証 zip を `Copy-VMFile` で転送するため有効化する。無効のままでは `-Prepare` が非ゼロ終了する。表示名はローカライズされるので、有効化はコンポーネント ID（`6C09BB55-D683-4DA0-8931-C9BF705F6480`）で選ぶ。
-- **アカウント**: ローカル管理者を 1 つ用意する。ゲスト内自動化（`vm-verify-session.ps1 -Run` と compat runner）を使う VM に限り、自動サインインを設定し、画面ロックとスクリーンセーバーを無効にする（SendInput と UI Automation は対話セッションがロックされていると失敗する）。
+- **アカウント**: ローカル管理者を 1 つ用意する（作り方と、使える checkpoint の見分け方は下記「検証用ローカルアカウント」）。ゲスト内自動化（`vm-verify-session.ps1 -Run` と compat runner）を使う VM に限り、自動サインインを設定し、画面ロックとスクリーンセーバーを無効にする（SendInput と UI Automation は対話セッションがロックされていると失敗する）。
 - **ランタイム**: `vc_redist.x64.exe`（VC++ 2015-2022 Redistributable x64）を導入したベースラインを作る。
 - **checkpoint 運用**: 「クリーン + Redistributable + 上記設定」のベースライン checkpoint を 1 つ維持し、各検証はその上に検証用 checkpoint を取ってから始める。検証後は復元して残骸を持ち越さない。MSI 配布形態を検証する VM では、これとは別に Redistributable 未導入のクリーン checkpoint を維持する（[`human-gate-batch-runbook.md`](./human-gate-batch-runbook.md)「レーン 1」）。ベースラインから始めると、MSI の app-local ランタイム同梱を確かめられない。
 - **セッション種別**: ファイル転送は拡張セッション、IME 検証と打鍵は基本セッション（上記「安全装置」に従う）。C-005 に限る例外は上記「拡張セッションの限定例外（C-005）」が定める。
 - **保険**: Microsoft IME を削除しない。
+
+### 検証用ローカルアカウント
+
+ゲスト内自動化に使うアカウントは、Microsoft アカウントではなくローカル管理者 `azkverify` とする。
+Microsoft アカウントは PIN でのサインインだけでは PowerShell Direct の認証に通らず、
+「Windows Hello サインインのみを許可する」が有効な VM ではサインイン画面にパスワードの選択肢も出ない。
+
+作成は人が行う。
+
+1. ゲストの「ターミナル (管理者)」で作る。パスワードはこの VM だけで使うものを新しく決める。
+   入力の再確認は無い。
+
+   ```powershell
+   New-LocalUser -Name azkverify -PasswordNeverExpires
+   Add-LocalGroupMember -Group Administrators -Member azkverify
+   ```
+
+2. サインアウトし、VMConnect の基本セッションで `azkverify` としてサインインする。
+3. ホストの SecretManagement に、資格情報を保管する。既にある Secret は上書きしない。
+
+   ```powershell
+   Set-Secret -Vault <vault 名> -Name <名前> -Secret (Get-Credential azkverify)
+   ```
+
+4. 初回のサインインで開いたスタートや検索の画面を Esc で閉じ、デスクトップを前面にする。
+   残っていると対象アプリがフォーカスを取れず、compat の全ケースが `editor-focus-failed` の
+   failing-skip になる。
+5. サインインしたまま、TIP を登録する前に checkpoint を取る。名前に `azkverify` を含める。
+   起動中の checkpoint はサインイン済みの状態を保つので、戻した後のサインインを省ける。
+
+パスワードは英数字だけにする。基本セッションは物理キーの位置で入力を送るため、
+ホストが US 配列でゲストが JIS 配列のような組み合わせでは、記号が別の文字になる。
+
+**アカウントの有無は checkpoint ごとに違う。** checkpoint の復元はゲストのユーザーも巻き戻すので、
+作成前に取った checkpoint へ戻すと `azkverify` は存在せず、保管した資格情報は使えない。
+
+- 使えるのは、手順 5 の checkpoint とその子孫だけである。戻す前に親子関係を確かめる。
+
+  ```powershell
+  Get-VMSnapshot -VMName "<VM名>" | Select-Object Name, ParentSnapshotName, CreationTime
+  ```
+
+- 新しい検証は、手順 5 の checkpoint へ戻してから `vm-verify-session.ps1 -Prepare` を実行する。
+  `-Prepare` より後にアカウントを作った場合、`-Restore` の既定の復元先にはアカウントが無い。
+  `-CheckpointName` で手順 5 の checkpoint を指定する。
+- 「資格情報が無効です」が続くときは、戻した checkpoint にアカウントがあるかを先に確かめる。
+  認証の失敗を重ねるとアカウントがロックされることがあるので、同じ資格情報で繰り返し試さない。
 
 ## 検証フロー（3 層）
 
@@ -263,9 +310,11 @@ powershell -ExecutionPolicy Bypass -File .\verify-bootstrap.ps1 `
   いずれかを満たさない場合は理由を出して非ゼロ終了する。
 - ゲストのユーザーが Microsoft アカウントの場合、資格情報のユーザー名は `MicrosoftAccount\<メールアドレス>`、
   パスワードはそのアカウントのパスワードである（サインインに使う PIN では認証できない）。
+  PIN でしかサインインしていない間は、パスワードが正しくても「資格情報が無効です」になる。
   ローカルアカウントなら `<コンピューター名>\<ユーザー名>` か `.\<ユーザー名>` を使う。
 - checkpoint へ戻した直後は、資格情報が正しくても PowerShell Direct が十数秒
   「資格情報が無効です」を返すことがある。少し待ってから接続し直す。
+  続く場合は、上記「検証用ローカルアカウント」に従い、その checkpoint にアカウントがあるかを確かめる。
 - checkpoint へ戻した結果、コンソールが未サインインやロック画面になることがある。
   サインインは人が VMConnect で行う。
 - PowerShell Direct のセッションで zip を展開し、`verify-bootstrap.ps1 -Json -CheckpointConfirmed`

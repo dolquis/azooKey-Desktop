@@ -804,6 +804,16 @@ class TextService final : public ITfTextInputProcessorEx,
                                         const ipc::CandidateField& chosen) {
     PostCommitObservation(reading, chosen, {}, secure_input_.load(), true);
   }
+  // As if the first row of a window drawn at `shown_at_ms` was committed.
+  void post_exposed_commit_observation_for_test(const std::string& reading,
+                                                const ipc::CandidateField& chosen,
+                                                const std::string& exposure_id,
+                                                uint64_t shown_at_ms) {
+    auto origin = std::make_shared<const CandidateExposureOrigin>(
+        CandidateExposureOrigin{exposure_id, exposure_generation_.load()});
+    PostCommitObservation(reading, chosen, {}, secure_input_.load(), true,
+                          CommitExposure{std::move(origin), shown_at_ms, {0}});
+  }
   void show_candidate_window_from_cache_for_test();
   bool has_active_context_for_test() const { return active_context_ != nullptr; }
   std::string pending_reconversion_surface_for_test() {

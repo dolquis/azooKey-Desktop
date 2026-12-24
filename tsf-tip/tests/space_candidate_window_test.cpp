@@ -25,15 +25,19 @@
 
 namespace {
 
+using azookey::ipc::BuildCommitObservationResponse;
 using azookey::ipc::BuildHandshakeResponse;
 using azookey::ipc::BuildQueryCandidatesResponse;
 using azookey::ipc::BuildQueryLiveConversionResponse;
 using azookey::ipc::BuildQueryPredictionsResponse;
 using azookey::ipc::CandidateField;
+using azookey::ipc::CommitObservationResponse;
 using azookey::ipc::Envelope;
 using azookey::ipc::HandshakeResponse;
 using azookey::ipc::MessageType;
 using azookey::ipc::NamedPipeServer;
+using azookey::ipc::ParseCancel;
+using azookey::ipc::ParseCommitObservationRequest;
 using azookey::ipc::ParseQueryCandidatesRequest;
 using azookey::ipc::QueryCandidatesResponse;
 using azookey::ipc::QueryLiveConversionResponse;
@@ -56,8 +60,11 @@ class SessionContext final : public ITfContext {
   }
   STDMETHODIMP_(ULONG) AddRef() override { return 2; }
   STDMETHODIMP_(ULONG) Release() override { return 1; }
+  // Runs on every edit session request, before it is answered.
+  std::function<void()> on_edit_session;
   STDMETHODIMP RequestEditSession(TfClientId, ITfEditSession*, DWORD, HRESULT* result) override {
     if (!result) return E_POINTER;
+    if (on_edit_session) on_edit_session();
     *result = S_OK;
     return S_OK;
   }
@@ -197,6 +204,7 @@ struct FakeHost {
             // Each per-key answer carries the reading it was asked for.
             result.candidates = {Field("日本語", payload->reading)};
           } else {
+            window_request_id.store(request.request_id);
             ++window_queries;
             {
               std::unique_lock lock(hold_mutex_);
@@ -230,8 +238,20 @@ struct FakeHost {
           return response;
         }
         case MessageType::Cancel:
+          if (const auto cancel = ParseCancel(request.payload_json))
+            last_cancelled_id.store(cancel->target_request_id);
           ++cancels;
           return std::nullopt;
+        case MessageType::CommitObservation: {
+          if (const auto payload = ParseCommitObservationRequest(request.payload_json)) {
+            std::lock_guard lock(hold_mutex_);
+            observation_ids_.push_back(payload->observation_id);
+          }
+          CommitObservationResponse ack;
+          ack.ok = true;
+          response.payload_json = BuildCommitObservationResponse(ack);
+          return response;
+        }
         default:
           return std::nullopt;
       }
@@ -245,6 +265,8 @@ struct FakeHost {
   std::atomic<int> prediction_queries{0};
   std::atomic<int> held_live_queries{0};
   std::atomic<int> cancels{0};
+  std::atomic<uint64_t> window_request_id{0};
+  std::atomic<uint64_t> last_cancelled_id{0};
   std::atomic<WindowAnswer> window_answer{WindowAnswer::List};
   std::atomic<bool> calculator_rewriter{false};
   // Set before Start: what the handshake turns on in the TIP.
@@ -273,9 +295,14 @@ struct FakeHost {
     HoldLive({});
     hold_cv_.notify_all();
   }
+  std::vector<std::string> ObservationIds() {
+    std::lock_guard lock(hold_mutex_);
+    return observation_ids_;
+  }
 
  private:
   std::mutex hold_mutex_;
+  std::vector<std::string> observation_ids_;
   std::condition_variable hold_cv_;
   bool hold_window_{false};
   std::string held_live_reading_;
@@ -775,6 +802,75 @@ TEST_P(SpaceDuringTheLiveAnswerTest, EscEndsTheWait) {
   ASSERT_TRUE(WaitUntil([&] { return h->service.calculator_rewriter_enabled_for_test(); }));
   EXPECT_TRUE(WaitEnds());
   EXPECT_EQ(host.window_queries.load(), 1);
+  // DEV-2684: nor does it stay behind for a later window.
+  EXPECT_TRUE(h->service.cached_candidates_for_test().empty());
+}
+
+// DEV-2684: Esc cancels the window query on every path, and only that query: an
+// observation that waits behind it still reaches the Host.
+TEST_P(SpaceDuringTheLiveAnswerTest, EscCancelsTheWindowQueryAndKeepsAnObservation) {
+  h->service.post_commit_observation_for_test("かな", Field("仮名", "かな"));
+  const auto queued = h->service.last_queued_commit_observation_for_test();
+  ASSERT_TRUE(queued);
+  EXPECT_TRUE(h->Press(VK_ESCAPE));
+  // Released first: a Cancel whose own connection times out goes over the one
+  // that the held answer blocks.
+  host.ReleaseWindow();
+  EXPECT_TRUE(
+      WaitUntil([&] { return host.last_cancelled_id.load() == host.window_request_id.load(); }));
+  EXPECT_TRUE(WaitUntil([&] { return !host.ObservationIds().empty(); }));
+  EXPECT_EQ(host.ObservationIds(), std::vector<std::string>{queued->observation_id});
+}
+
+// DEV-2684: the answer may also come in while Esc updates the text, before the
+// query is cancelled (the core path cancels first).
+TEST_P(SpaceDuringTheLiveAnswerTest, EscDropsAnAnswerThatArrivesDuringIt) {
+  bool delivered = false;
+  h->context.on_edit_session = [&] {
+    if (delivered || !h->service.cached_candidates_for_test().empty()) return;
+    host.ReleaseWindow();
+    delivered = WaitUntil([&] {
+      return !h->service.cached_candidates_for_test().empty() || host.cancels.load() > 0;
+    });
+  };
+  EXPECT_TRUE(h->Press(VK_ESCAPE));
+  h->context.on_edit_session = nullptr;
+  EXPECT_TRUE(delivered);
+  EXPECT_TRUE(h->service.cached_candidates_for_test().empty());
+  EXPECT_TRUE(WaitEnds());
+}
+
+// DEV-2684: a local window that opened without the Host leaves the query for the
+// next Host. Esc takes that query back, and so does Abort, which is Esc for an
+// app that draws the list (tsf-deep-integration-spec §2.3).
+TEST_P(SpaceDuringTheLiveAnswerTest, ClosingTheLocalWindowLeavesNoQueryForTheNextHost) {
+  for (const bool abort : {false, true}) {
+    SCOPED_TRACE(abort ? "Abort" : "Esc");
+    host.ReleaseWindow();
+    host.server.Stop();
+    ASSERT_TRUE(WaitUntil([&] { return h->service.ipc_host_unavailable_for_test(); }));
+    if (abort) h->TypeNihongo();
+    ASSERT_TRUE(h->Press(VK_SPACE));
+    ASSERT_TRUE(Contains(h->WaitForAnyWindow(), "にほんご"));
+    if (abort) {
+      const auto behavior = h->service.candidate_list_behavior_for_test();
+      ASSERT_TRUE(behavior);
+      EXPECT_EQ(behavior->Abort(), S_OK);
+    } else {
+      EXPECT_TRUE(h->Press(VK_ESCAPE));
+    }
+    EXPECT_TRUE(h->service.preedit_kana_.empty());
+
+    const int window_queries = host.window_queries.load();
+    const int live_queries = host.live_queries.load();
+    const size_t observations = host.ObservationIds().size();
+    ASSERT_TRUE(host.Start(pipe_name));
+    ASSERT_TRUE(h->WaitForHost());
+    h->service.post_commit_observation_for_test("かな", Field("仮名", "かな"));
+    ASSERT_TRUE(WaitUntil([&] { return host.ObservationIds().size() > observations; }));
+    EXPECT_EQ(host.window_queries.load(), window_queries);
+    EXPECT_EQ(host.live_queries.load(), live_queries);
+  }
 }
 
 // DEV-2628: Space on a reading of punctuation alone sends no query and opens the

@@ -2,8 +2,10 @@
 
 For every surface whose count dictbuild.adjust_noun_costs needs, the table holds how often the magazine
 n-grams count it in 1970 or later, looked up after the preprocessing those n-grams were built
-with (lattice-conversion-spec section 8.6). Neither upstream file is part of the repository; the
-URLs and SHA256 values are in dictbuild/sources/ndl_magazine_frequency.metadata.json.
+with (lattice-conversion-spec section 8.6). The preprocessing gives several surfaces one n-gram
+key. Of those, the ones that are their own normalized form have the count of the key, or one of them
+where none is, and the others have 0. Neither upstream file is part of the repository; the URLs and
+SHA256 values are in dictbuild/sources/ndl_magazine_frequency.metadata.json.
 """
 
 from __future__ import annotations
@@ -16,7 +18,7 @@ import re
 import sys
 import unicodedata
 import zipfile
-from typing import BinaryIO, Iterable
+from typing import BinaryIO
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # also under python -I
 
@@ -109,32 +111,63 @@ def count_since(stream: BinaryIO | gzip.GzipFile, targets: set[bytes],
     return counts
 
 
-def ranked_surfaces(lexicons: list[Path]) -> list[str]:
-    """The imported SudachiDict surfaces whose counts dictbuild.adjust_noun_costs needs."""
+def ranked_surfaces(lexicons: list[Path]) -> dict[str, tuple[bool, int]]:
+    """The imported SudachiDict surfaces whose counts dictbuild.adjust_noun_costs needs, sorted.
+
+    Each comes with what counted_surfaces goes by, both over all of its entries of any part of
+    speech: whether one of them is its own normalized form, and the lowest of their costs.
+    """
     variants = frozenset().union(*(extract_sudachi.variant_characters(extract_sudachi.read_lexicon(p))
                                    for p in lexicons))
+    own: set[str] = set()
+    cheapest: dict[str, int] = {}
+
     def words():
         for lexicon in lexicons:
             for row in extract_sudachi.convert_connections(extract_sudachi.read_lexicon(lexicon),
                                                            variants=variants):
                 columns = dict(zip(dictbuild.CONNECTION_COLUMNS, row))
+                surface, cost = columns["surface"], int(columns["cost"])
+                if surface == columns["normalized_form"]:
+                    own.add(surface)
+                cheapest[surface] = min(cost, cheapest.get(surface, cost))
                 yield dictbuild.normalize(columns["reading"]), columns["surface"], columns["conn_pos"]
 
-    return sorted(set().union(*dictbuild.noun_groups(words()).values()))
+    listed = sorted(set().union(*dictbuild.noun_groups(words()).values()))
+    return {surface: (surface in own, cheapest[surface]) for surface in listed}
 
 
-def table_text(surfaces: Iterable[str], table: dict[str, str], counts: dict[bytes, int]) -> str:
+def counted_surfaces(surfaces: dict[str, tuple[bool, int]], table: dict[str, str]) -> dict[str, str]:
+    """The surfaces of `surfaces` that have the count of their n-gram key, each with that key.
+
+    They are all those that are their own normalized form. Where no surface of a key is, one of
+    them: the first of the surface that is the key itself, the lowest cost, the lowest code points.
+    """
+    keys = {surface: preprocess(surface, table) for surface in surfaces}
+    counted = {surface: keys[surface] for surface, (own, _) in surfaces.items() if own}
+    covered = set(counted.values())
+    for surface in sorted(surfaces, key=lambda s: (s != keys[s], surfaces[s][1], s)):
+        if keys[surface] not in covered:
+            covered.add(keys[surface])
+            counted[surface] = keys[surface]
+    return counted
+
+
+def table_text(surfaces: dict[str, tuple[bool, int]], table: dict[str, str], counts: dict[bytes, int]) -> str:
+    """The frequency TSV of `surfaces`: 0 for one that counted_surfaces leaves out."""
     lines = [
         f"# Occurrence counts of {FIRST_YEAR} or later from NDL Ngram Data (magazines), National Diet Library,",
         "# Public Domain Mark 1.0: freely reusable. Edited by the azooKey-Desktop project: only the",
         f"# kanji common nouns of SudachiDict {build_bundled.SUDACHI_REVISION} that share a reading "
         "are listed, with their counts summed",
-        "# over those years.",
+        "# over those years. Of the listed surfaces that the n-grams count under one key, those that",
+        "# are their own normalized form (or one of them, where none is) have that count, the others 0.",
         "# SPDX-License-Identifier: LicenseRef-PDM-1.0",
         "# Attribution: see THIRD_PARTY_LICENSES. Regenerate with dictbuild/extract_ndl_frequency.py.",
         "\t".join(dictbuild.FREQUENCY_COLUMNS),
     ]
-    lines.extend(f"{surface}\t{counts.get(preprocess(surface, table).encode('utf-8'), 0)}"
+    holds = counted_surfaces(surfaces, table)
+    lines.extend(f"{surface}\t{counts.get(holds[surface].encode('utf-8'), 0) if surface in holds else 0}"
                  for surface in surfaces)
     return "\n".join(lines) + "\n"
 

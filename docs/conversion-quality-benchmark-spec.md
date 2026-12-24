@@ -85,6 +85,7 @@ bench/data/
 ├── model_comparison_supplement_eval.jsonl # モデル比較で kana_kanji_eval に足す入力（品質ゲート・baseline 外）
 ├── conversion_coverage_eval.jsonl         # §16 の主群・副群・対例を見る通常変換（品質ゲート・baseline 外）
 ├── conversion_coverage_holdout.jsonl      # 同じ形式の保留例（§16.3）
+├── noun_frequency_holdout.jsonl           # 名詞の出現回数の表の採否に使う保留例（lattice-conversion-spec §10.3）
 ├── typo_contrast_eval.jsonl               # §16 の打ち間違い系の対例（品質ゲート・baseline 外）
 ├── typo_contrast_holdout.jsonl            # 同じ形式の保留例（§16.3）
 ├── interaction_eval.jsonl                 # 操作試験の文（§16.5）

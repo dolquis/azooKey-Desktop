@@ -2,7 +2,7 @@
   "table": {
     "file": "ndl_magazine_frequency.tsv",
     "rows": 49843,
-    "sha256": "5e83f2c6b6854a0ac42600eeb2ab209ef8576ac4536413eb0e2cb27514eb7d24",
+    "sha256": "098fd27b841c97d500209c5746d765bdd399ec0ac12d86b3b7ac78e67b50b178",
     "first_year": 1970,
     "sudachidict_revision": "20260723",
     "script": "dictbuild/extract_ndl_frequency.py",

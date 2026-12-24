@@ -399,11 +399,11 @@ void AutoWordStore::Reset() {
   table_.Swap(empty);
 }
 
-bool AutoWordStore::Load() {
+bool AutoWordStore::Load(TransientReadRetry* retry) {
   std::lock_guard<std::mutex> lock(mutex_);
   Table loaded;
   std::string text;
-  const auto source = ReadProtectedText(path_, *crypto_, text);
+  const auto source = ReadProtectedText(path_, *crypto_, text, retry);
   bool blocked = source == ProtectedFileSource::Error;
   if (source != ProtectedFileSource::Missing && source != ProtectedFileSource::Error) {
     ParseText(text, loaded);

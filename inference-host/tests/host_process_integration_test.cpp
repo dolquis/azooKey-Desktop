@@ -9,12 +9,14 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -728,6 +730,106 @@ TEST_F(HostProcessTest, ConcurrentIpcAndOfflineUserDictAddsPreserveAllEntries) {
   EXPECT_EQ(dictionary.Size(), expected_size);
   EXPECT_EQ(expected_size + static_cast<size_t>(ipc_rejected), 2U * kPairs);
   EXPECT_TRUE(StopHost(CTRL_BREAK_EVENT));
+}
+
+struct StartLoad {
+  const char* name;
+  const char* file;  // On disk, in the data directory.
+  const char* event;
+};
+
+// As for StartupBackendSelectionCase, the default printer would show pointers.
+void PrintTo(const StartLoad& load, std::ostream* output) { *output << load.name; }
+
+class ScopedEnvironmentValue {
+ public:
+  // The Hosts started later inherit the change.
+  ScopedEnvironmentValue(const char* name, const char* value) : name_(name) {
+    char* prior = nullptr;
+    size_t length = 0;
+    if (_dupenv_s(&prior, &length, name) == 0 && prior) original_ = prior;
+    std::free(prior);
+    applied_ = _putenv_s(name, value) == 0;
+  }
+  // An empty original removes the variable.
+  ~ScopedEnvironmentValue() { _putenv_s(name_, original_.c_str()); }
+  ScopedEnvironmentValue(const ScopedEnvironmentValue&) = delete;
+  ScopedEnvironmentValue& operator=(const ScopedEnvironmentValue&) = delete;
+
+  bool applied() const { return applied_; }
+
+ private:
+  const char* name_;
+  std::string original_;
+  bool applied_ = false;
+};
+
+class HostStartLoadTest : public HostProcessTest, public ::testing::WithParamInterface<StartLoad> {
+ protected:
+  void SetUp() override {
+    ASSERT_NO_FATAL_FAILURE(HostProcessTest::SetUp());
+    ASSERT_TRUE(log_.applied() && log_level_.applied());
+  }
+
+  // The time of day of a log line, whose "ts" is "YYYY-MM-DDTHH:MM:SS.mmm...".
+  static std::chrono::milliseconds TimeOfDay(const std::string& line) {
+    constexpr std::string_view kKey = "\"ts\":\"";
+    const auto at = line.find(kKey) + kKey.size() + std::string_view("YYYY-MM-DDT").size();
+    const auto number = [&](size_t offset, size_t length) {
+      return std::stoi(line.substr(at + offset, length));
+    };
+    return std::chrono::hours(number(0, 2)) + std::chrono::minutes(number(3, 2)) +
+           std::chrono::seconds(number(6, 2)) + std::chrono::milliseconds(number(9, 3));
+  }
+
+  // From the log line before `event` to that of `event`.
+  std::optional<std::chrono::milliseconds> TimeBefore(const std::string& event) const {
+    for (const auto& entry : std::filesystem::directory_iterator(directory_.root / "logs")) {
+      std::ifstream log(entry.path());
+      std::string previous;
+      for (std::string line; std::getline(log, line); previous = line) {
+        if (line.find("\"event\":\"" + event + "\"") == std::string::npos) continue;
+        if (previous.empty()) return std::nullopt;
+        const auto elapsed = TimeOfDay(line) - TimeOfDay(previous);
+        // The day changed in between.
+        return elapsed < std::chrono::milliseconds::zero() ? elapsed + std::chrono::hours(24)
+                                                           : elapsed;
+      }
+    }
+    return std::nullopt;
+  }
+
+  // The structured log is off by default. --data-root puts it under directory_.
+  ScopedEnvironmentValue log_{"AZOOKEY_LOG", "1"};
+  ScopedEnvironmentValue log_level_{"AZOOKEY_LOG_LEVEL", "info"};
+};
+
+INSTANTIATE_TEST_SUITE_P(
+    Stores, HostStartLoadTest,
+    ::testing::Values(StartLoad{"Learning", "learning.v2.tsv.enc", "learning_load"},
+                      StartLoad{"UserDictionary", "user_dict.json.enc", "user_dictionary_load"},
+                      StartLoad{"Typo", "typo_learning.v2.db.enc", "typo_store_load"},
+                      StartLoad{"AutoWord", "auto_words.tsv.enc", "auto_word_store_load"},
+                      StartLoad{"English", "english_learning.v2.tsv.enc", "english_learning_load"}),
+    [](const auto& param) { return param.param.name; });
+
+// Every load of a start waits for a held file (learning-data-management-spec
+// section 11.1). Only the lower bound of the wait is checked, so a slow machine
+// cannot fail this.
+TEST_P(HostStartLoadTest, WaitsForAHeldFile) {
+  const auto path = directory_.root / "data" / GetParam().file;
+  std::ofstream(path, std::ios::binary) << "held";
+  const std::unique_ptr<void, decltype(&CloseHandle)> holder(
+      CreateFileW(path.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
+                  nullptr),
+      &CloseHandle);
+  ASSERT_NE(holder.get(), INVALID_HANDLE_VALUE);
+
+  ASSERT_TRUE(StartHost()) << "Host failed to listen (exit=" << host_.ExitCode() << ")";
+
+  const auto waited = TimeBefore(GetParam().event);
+  ASSERT_TRUE(waited.has_value());
+  EXPECT_GE(waited->count(), 450);
 }
 
 TEST_F(HostProcessTest, CtrlCFlushesPendingLearning) {

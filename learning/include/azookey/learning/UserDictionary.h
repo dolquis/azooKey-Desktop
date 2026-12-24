@@ -54,7 +54,9 @@ class UserDictionary {
   // ciphertext is left in place and blocks Save. A root object of version 3
   // or later loads (its entries, if they can be read) and returns true, but
   // is neither quarantined nor migrated, and blocks Save (too_new).
-  bool Load();
+  // `retry` is for a Host start only (TransientReadRetry); ReloadIfChanged runs
+  // under the file lock and never waits.
+  bool Load(TransientReadRetry* retry = nullptr);
 
   // Load without quarantining or otherwise changing a malformed source file.
   bool LoadReadOnly();
@@ -132,7 +134,7 @@ class UserDictionary {
 
   enum class ParseResult { NotDictionary, Loaded, TooNew };
 
-  bool LoadImpl(bool quarantine_corrupt_file);
+  bool LoadImpl(bool quarantine_corrupt_file, TransientReadRetry* retry);
   // Replaces the entries, the root's unknown members and too_new_ with what
   // `text` holds, unless it is NotDictionary (then nothing changes).
   ParseResult ParseInto(std::string_view text);

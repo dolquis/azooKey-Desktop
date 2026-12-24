@@ -105,9 +105,9 @@ bool UserWord::operator==(const UserWord& other) const {
 UserDictionary::UserDictionary(std::filesystem::path path, const ByteCrypto* crypto)
     : path_(std::move(path)), crypto_(crypto ? crypto : &DpapiCrypto()) {}
 
-bool UserDictionary::Load() { return LoadImpl(true); }
+bool UserDictionary::Load(TransientReadRetry* retry) { return LoadImpl(true, retry); }
 
-bool UserDictionary::LoadReadOnly() { return LoadImpl(false); }
+bool UserDictionary::LoadReadOnly() { return LoadImpl(false, nullptr); }
 
 // DEV-1572: a writer replaces the encrypted file through a new temporary file,
 // so a file written since this instance last read or wrote it differs in its
@@ -198,7 +198,7 @@ UserDictionary::ParseResult UserDictionary::ParseInto(std::string_view text) {
   return too_new ? ParseResult::TooNew : ParseResult::Loaded;
 }
 
-bool UserDictionary::LoadImpl(bool quarantine_corrupt_file) {
+bool UserDictionary::LoadImpl(bool quarantine_corrupt_file, TransientReadRetry* retry) {
   ++revision_;
   by_ruby_.clear();
   root_extra_.clear();
@@ -208,7 +208,7 @@ bool UserDictionary::LoadImpl(bool quarantine_corrupt_file) {
   // Taken before the read: a file replaced in between then fails to match.
   const auto stamp = ReadStorageStamp();
   std::string text;
-  const auto source = ReadProtectedText(path_, *crypto_, text);
+  const auto source = ReadProtectedText(path_, *crypto_, text, retry);
   const auto remember_encrypted_file = [&] {
     if (source == ProtectedFileSource::Encrypted && stamp)
       disk_state_ = DiskState{*stamp, revision_};

@@ -28,6 +28,12 @@ target_link_libraries(dpapi_crypto_tests
 )
 azookey_discover_tests(dpapi_crypto_tests)
 
+add_executable(store_load_retry_tests store_load_retry_test.cpp)
+target_link_libraries(store_load_retry_tests
+  PRIVATE azookey_learning GTest::gtest_main azookey_project_options azookey_project_warnings
+)
+azookey_discover_tests(store_load_retry_tests)
+
 add_executable(user_dictionary_tests user_dictionary_test.cpp)
 target_link_libraries(user_dictionary_tests
   PRIVATE azookey_learning GTest::gtest_main azookey_project_options azookey_project_warnings

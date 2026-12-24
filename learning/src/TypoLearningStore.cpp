@@ -347,7 +347,13 @@ FileState LoadV1Store(const std::filesystem::path& path, const ByteCrypto& crypt
   const auto state = ReadState(path, crypto, text, true, retry);
   SecureErase(text);
   if (state != FileState::Present) return state;
-  return store.Load(retry) ? FileState::Present : FileState::Unreadable;
+  // Load takes a file that went away since for a store never written. After it
+  // read one, plaintext included, the encrypted file is there.
+  bool encrypted = false;
+  if (!store.Load(retry) || !PathExists(EncryptedPathFor(path), encrypted) || !encrypted) {
+    return FileState::Unreadable;
+  }
+  return FileState::Present;
 }
 
 // Rows the v1 parser cannot read stay in the backup; the readable ones move.

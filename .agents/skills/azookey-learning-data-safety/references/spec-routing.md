@@ -4,7 +4,7 @@
 
 | 変更領域 | 最初に読む仕様 | 主な実装 | 優先テスト |
 |---|---|---|---|
-| 学習データの保存、読込、破損復旧 | `docs/learning-data-management-spec.md`, `docs/user-learning-enhancement-spec.md` | `learning/src/LearningStore.cpp` | `learning_tests` |
+| 学習データの保存、読込、破損復旧 | `docs/learning-data-management-spec.md`, `docs/user-learning-enhancement-spec.md` | `learning/src/LearningStore.cpp` | `learning_tests`, `store_load_retry_tests` |
 | atomic write と file lock | `docs/learning-data-management-spec.md` §13・§14 | `learning/src/AtomicFile.h`, `learning/include/azookey/learning/FileLock.h` | `atomic_file_tests` |
 | ユーザー辞書、import/export、CLI | `docs/learning-data-management-spec.md` §13・§14 | `learning/src/UserDictionary.cpp`, `learning/src/UserDictionaryTextImport.cpp`, `inference-host/src/UserDictCli.cpp` | `user_dictionary_tests`, `user_dictionary_text_import_tests`, `host_userdict_cli_tests` |
 | ユーザー辞書の品詞と活用の展開（`user_dict.json` version 2、品詞 ID、展開形） | `docs/user-dictionary-pos-spec.md` §2〜§4 | `learning/src/UserDictionaryPos.cpp`、`learning/src/UserDictionary.cpp` | `user_dictionary_tests`（`UserDictionaryPosTest`） |

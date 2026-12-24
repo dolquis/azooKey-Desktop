@@ -752,6 +752,9 @@ host CLI の `--typo-store` で上書きできる。§5-1）と同じディレ�
   `typo_corrections.tsv.enc` も平文の `typo_corrections.tsv` も無く、M34 の平文の退避 `typo_corrections.tsv.bak`
   だけがあるとき（`ReadProtectedText` は `Error` を返す）は、本節では「無い」と扱う。v1 を退避へ移した後に、
   M34 の平文の退避だけが残るためである。
+- `typo_corrections.tsv.enc` か平文の `typo_corrections.tsv` を見つけた後（または、有無の確認を拒否された後）、
+  読み込みが済む前に消えた v1 のストアは、`.bak` の有無によらず「読めない」とする。別の Host が移行を終えた
+  ときなどに、v1 を「無い」や空とみなして、空の v2 で置き換えないためである。
 - 「読めない」ファイルは、動かさず、上書きせず、消さない（全削除で消すときを除く）。
 
 #### 保存の形

@@ -8,6 +8,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <optional>
 #include <random>
@@ -66,6 +67,7 @@ class SwitchableCrypto final : public ByteCrypto {
   }
   bool Decrypt(const std::vector<uint8_t>& cipher, std::vector<uint8_t>& plain) const override {
     if (!inner_.Decrypt(cipher, plain)) return false;
+    if (after_next_decrypt) std::exchange(after_next_decrypt, nullptr)();
     // Refuses only a database (the v2 store), so v1 files still read.
     static constexpr char kDatabaseHeader[] = "SQLite format 3";
     return !(fail_database_decrypt && plain.size() >= sizeof(kDatabaseHeader) &&
@@ -73,6 +75,8 @@ class SwitchableCrypto final : public ByteCrypto {
   }
   bool fail_encrypt{false};
   bool fail_database_decrypt{false};
+  // Runs once, after the next file is read and decrypted.
+  mutable std::function<void()> after_next_decrypt;
 
  private:
   azookey::learning::test::TestByteCrypto inner_;
@@ -383,6 +387,26 @@ TEST_F(TypoLearningStoreTest, UnreadableBackupBlocks) {
   EXPECT_EQ(result.mode, TypoLearningMode::Blocked);
   EXPECT_EQ(result.issue, TypoLearningLoadIssue::V1BackupUnreadable);
   EXPECT_FALSE(Exists(EncryptedPathFor(paths_.v2_store)));
+}
+
+// The load reads the v1 store twice. When another Host finishes the migration in
+// between, the second read finds no file; that is not an empty v1 store.
+TEST_F(TypoLearningStoreTest, V1StoreMovedBetweenTheTwoReadsDoesNotReplaceTheOtherHostsV2) {
+  WriteEncrypted(v1_, std::string(kHeader) + "こんちには\tこんにちは\t3 1700000000\n");
+  crypto_.after_next_decrypt = [this] {
+    EXPECT_EQ(MakeStore()->Load(kNow).mode, TypoLearningMode::V2);
+    EXPECT_FALSE(Exists(EncryptedPathFor(v1_)));
+  };
+
+  auto store = MakeStore();
+  const auto result = store->Load(kNow);
+
+  EXPECT_EQ(result.mode, TypoLearningMode::Blocked);
+  EXPECT_EQ(result.issue, TypoLearningLoadIssue::V1StoreUnreadable);
+  EXPECT_FALSE(store->Save(kNow));
+  auto next = MakeStore();
+  EXPECT_EQ(next->Load(kNow).mode, TypoLearningMode::V2);
+  EXPECT_EQ(next->ReadingPairs().size(), 1u);
 }
 
 TEST_F(TypoLearningStoreTest, FailedMigrationFromTheV1StoreReadsV1AsItIs) {

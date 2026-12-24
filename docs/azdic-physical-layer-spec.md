@@ -578,7 +578,26 @@ class IDictionaryLayer {
 足切りで絞り込む。§15.2 の trie 実装は切り替えない。上流の版を更新するときは
 アーティファクトサイズを測り直し、同梱合計が予算内に収まることを確認する。
 
-trie 単体の検索レイテンシとロード時間は `bench/` 配下のマイクロベンチで測る。
+trie 単体の検索レイテンシ、ロード時間、常駐 RSS の増分は、Release でビルドした `azookey_dictionary_bench` で測る。
+
+```powershell
+azookey_dictionary_bench.exe --dict-dir <同梱辞書のディレクトリ>
+```
+
+- **ロード**: Host と同じく `content_hash` を検証せずに、層ごとに 50 回読み込む（`load`）。
+  OS のファイルキャッシュには載っている状態である。
+- **検索**: キーは `bench/data/kana_kanji_eval.jsonl` の読みから、重複を除いて切り出す。読みの各文字を始点に、
+  `CommonPrefixSearch` は残り全部（最大 16 文字）、`PredictiveSearch` はちょうど 4 文字を渡す。
+  時間を取らない 1 周の後に 20 周を測る。一致の無いキーはすぐに終わるので、予算とは、一致のあったキーだけの p95
+  （`common_prefix_with_result`、`predictive_with_result`）も比べる。
+- **常駐 RSS の増分**: プロセス全体の値ではなく、`.azdic` を割り当てた領域のうちワーキングセットに載っている量を、
+  層とセクションごとに数える（`resident_mb`。Windows だけで出る）。ロードの直後、検索の後、検索した語のエントリを読んだ後の
+  3 時点で出し、予算とは最後の時点の `total` を比べる。`mapped_mb` は、全ページが載ったときの上限である。
+  `CONN` は `docs/lattice-conversion-spec.md` §9 の枠で数えるので、ここには含めない。ウイルス対策ソフトの走査は、触っていない
+  ページまで載せることがある。`resident_mb` が `mapped_mb` に近いときは、測り直して確かめる。
+
+実測は [`decisions/2026-12-25-azdic-budget-measurement.md`](decisions/2026-12-25-azdic-budget-measurement.md) に記録する。
+
 `docs/conversion-quality-benchmark-spec.md` §6.3 の `latency_*` / `memory_peak_mb` は
 変換全体の指標であり、辞書層の寄与はその差分として観測する。M52 ベンチの指標定義に
 辞書層専用の項目は足さない。

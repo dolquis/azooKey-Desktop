@@ -78,7 +78,7 @@ target_link_libraries(azookey_ambiguous_reading_bench
   PRIVATE azookey_benchmark_result azookey_host azookey_project_options azookey_project_warnings
 )
 # DEV-2098: lattice building and N-best search (lattice-conversion-spec section 9).
-add_executable(azookey_lattice_bench lattice_bench.cpp)
+add_executable(azookey_lattice_bench lattice_bench.cpp MappedMemory.cpp)
 target_include_directories(azookey_lattice_bench PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}/../inference-host/include"
 )
@@ -89,6 +89,16 @@ target_compile_definitions(azookey_lattice_bench PRIVATE
   AZOOKEY_LATTICE_BENCH_EVAL="${CMAKE_CURRENT_SOURCE_DIR}/data/kana_kanji_eval.jsonl")
 if(WIN32)
   target_link_libraries(azookey_lattice_bench PRIVATE psapi)
+endif()
+# DEV-2598: the static layers alone, against the budget of azdic-physical-layer-spec section 15.9.
+add_executable(azookey_dictionary_bench dictionary_bench.cpp MappedMemory.cpp)
+target_link_libraries(azookey_dictionary_bench
+  PRIVATE azookey_benchmark_result azookey_core azookey_project_options azookey_project_warnings
+)
+target_compile_definitions(azookey_dictionary_bench PRIVATE
+  AZOOKEY_DICTIONARY_BENCH_EVAL="${CMAKE_CURRENT_SOURCE_DIR}/data/kana_kanji_eval.jsonl")
+if(WIN32)
+  target_link_libraries(azookey_dictionary_bench PRIVATE psapi)
 endif()
 # DEV-2429: what keeping the typo store's caches costs a query and a commit at its retention limits. Run by hand, not a CTest.
 add_executable(azookey_typo_store_bench typo_store_bench.cpp)
@@ -172,6 +182,7 @@ if(AZOOKEY_BUILD_TESTS)
     azookey_reverse_lookup_bench
     azookey_mixed_english_eval
     azookey_lattice_bench
+    azookey_dictionary_bench
   )
   # The dictbuild fixture is generated at build time, so the smoke needs no
   # CTest fixture that a coverage shard would pull in from another shard.
@@ -192,6 +203,16 @@ if(AZOOKEY_BUILD_TESTS)
   set_tests_properties(azookey_lattice_bench_smoke PROPERTIES
     TIMEOUT 30
     PASS_REGULAR_EXPRESSION "lattice_build_search length=32 n=[1-9][0-9]* a=[1-9][0-9]* count=4 p50_ms=.* complete=4")
+  # No time gate either (budgets in azdic-physical-layer-spec section 15.9).
+  add_dependencies(azookey_dictionary_bench dictionary_fixtures)
+  add_test(NAME azookey_dictionary_bench_smoke
+           COMMAND azookey_dictionary_bench
+                   --dict-dir "${CMAKE_BINARY_DIR}/dictbuild/fixtures/lattice"
+                   --iterations 1 --load-runs 2)
+  set_tests_properties(azookey_dictionary_bench_smoke PROPERTIES
+    TIMEOUT 30
+    PASS_REGULAR_EXPRESSION
+      "memory after=read_entries layer=sudachi_lexicon section=TRIE mapped_mb=")
   add_test(NAME azookey_bench_smoke COMMAND azookey_bench --max-p95-ms 50)
   set_tests_properties(azookey_bench_smoke PROPERTIES TIMEOUT 10)
   add_test(NAME azookey_trace_viewer_smoke

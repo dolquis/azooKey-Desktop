@@ -1547,6 +1547,7 @@ TEST_F(TypoLearningStoreTest, ASaveReportsExactlyTheRowsTheLimitsTakeOut) {
     bool trims_events;
     bool trims_patterns;
   };
+  bool reported_an_app = false;
   for (const auto& c :
        {Case{1000, 10000, 10000, false, false}, Case{25, 10000, 10000, true, false},
         Case{1000, 17, 10000, true, false}, Case{1000, 10000, 5, true, true},
@@ -1612,12 +1613,14 @@ TEST_F(TypoLearningStoreTest, ASaveReportsExactlyTheRowsTheLimitsTakeOut) {
     std::sort(reported.begin(), reported.end());
     EXPECT_EQ(reported, gone("SELECT id, pattern_id, app_name FROM typo_events "
                              "WHERE event_type = 'typo_accept' AND app_name IS NOT NULL"));
-    EXPECT_EQ(!reported.empty(), c.trims_events);
+    reported_an_app |= !reported.empty();
     reported.clear();
     for (const auto id : removals->pattern_ids) reported.push_back({std::to_string(id)});
     std::sort(reported.begin(), reported.end());
     EXPECT_EQ(reported, gone("SELECT id, id FROM typo_patterns"));
   }
+  // Not in every case: a single event taken out may be a reject or have no app.
+  EXPECT_TRUE(reported_an_app);
 }
 
 // The limits apply in memory before the write, so a save that cannot write reports what they took

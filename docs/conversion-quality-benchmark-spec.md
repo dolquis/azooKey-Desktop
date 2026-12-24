@@ -85,6 +85,7 @@ bench/data/
 ├── model_comparison_supplement_eval.jsonl # モデル比較で kana_kanji_eval に足す入力（品質ゲート・baseline 外）
 ├── conversion_coverage_eval.jsonl         # §16 の主群・副群・対例を見る通常変換（品質ゲート・baseline 外）
 ├── conversion_coverage_holdout.jsonl      # 同じ形式の保留例（§16.3）
+├── noun_frequency_holdout.jsonl           # 名詞の出現回数の表の採否に使う保留例（lattice-conversion-spec §10.3）
 ├── typo_contrast_eval.jsonl               # §16 の打ち間違い系の対例（品質ゲート・baseline 外）
 ├── typo_contrast_holdout.jsonl            # 同じ形式の保留例（§16.3）
 ├── interaction_eval.jsonl                 # 操作試験の文（§16.5）
@@ -1319,8 +1320,8 @@ top1 の不一致は軸 1 の指標として扱い、操作の数とは呼ばな
   （§16.2）、比較の記録（§16.7）に列挙する。
 - 調整用: 係数・閾値・候補数などの値を選ぶのに使ってよいケース。§4.1 の評価データのうち、保留例のファイルを
   除くものが当たる。
-- 保留例: 値を選ぶのに使わないケース。調整用とは別のファイル（評価データのファイル名の `_eval` を `_holdout` に
-  替えた名前）に置き、
+- 保留例: 値を選ぶのに使わないケース。調整用とは別のファイル（名前は `_holdout` で終える。対になる評価データが
+  あるときは、その名前の `_eval` を `_holdout` に替える）に置き、
   §4.4 の `mixed_english_holdout.jsonl` と同じく、ゲートと baseline には入れない。保留例のファイルを足す PR が
   §4.1 の一覧に加える。
 

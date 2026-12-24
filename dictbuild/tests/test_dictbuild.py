@@ -689,14 +689,52 @@ class NdlFrequencyExtractTests(unittest.TestCase):
             with self.subTest(line=line), self.assertRaisesRegex(ValueError, "unexpected n-gram line"):
                 extract_ndl_frequency.count_since(io.BytesIO(line.encode("utf-8")), {"天気".encode("utf-8")})
 
-    def test_surfaces_with_one_key_get_one_count(self):
-        surfaces = ["関聯", "関連", "寒暖"]
+    def test_writes_0_for_a_surface_that_does_not_have_the_count_of_its_key(self):
+        # (an entry is its own normalized form, lowest cost): what ranked_surfaces gives.
+        surfaces = {"寒暖": (True, 4000), "関聯": (False, 4000), "関連": (True, 9000)}
         counts = {"関連".encode("utf-8"): 90, "寒暖".encode("utf-8"): 990}
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "out_frequency.tsv"
             path.write_text(extract_ndl_frequency.table_text(surfaces, self.TABLE, counts),
                             encoding="utf-8", newline="\n")
-            self.assertEqual(dictbuild.read_frequencies(path), {"関聯": 90, "関連": 90, "寒暖": 990})
+            self.assertEqual(dictbuild.read_frequencies(path), {"寒暖": 990, "関聯": 0, "関連": 90})
+
+    def test_picks_which_surfaces_of_a_key_have_its_count(self):
+        for name, surfaces, chosen in (
+                ("every surface that is its own normalized form",
+                 {"関聯": (True, 100), "関連": (True, 9000)}, {"関聯", "関連"}),
+                ("its own normalized form over the key and a lower cost",
+                 {"関聯": (True, 9000), "関連": (False, 100)}, {"関聯"}),
+                ("the surface that is the key over a lower cost",
+                 {"関聯": (False, 100), "関連": (False, 9000)}, {"関連"}),
+                ("the lower cost where no surface is the key",
+                 {"聯集": (False, 200), "連輯": (False, 100)}, {"連輯"}),
+                ("the lowest code points at the same cost",
+                 {"聯集": (False, 100), "連輯": (False, 100)}, {"聯集"})):
+            key = extract_ndl_frequency.preprocess(next(iter(surfaces)), self.TABLE)
+            for order in (list(surfaces), list(reversed(surfaces))):
+                with self.subTest(name=name, order=order):
+                    ranked = {surface: surfaces[surface] for surface in order}
+                    self.assertEqual(extract_ndl_frequency.counted_surfaces(ranked, self.TABLE),
+                                     dict.fromkeys(chosen, key))
+
+    def test_ranks_a_surface_by_all_of_its_entries(self):
+        noun = "名詞,普通名詞,一般"
+        proper = "名詞,固有名詞,一般"
+        # What decides a surface comes first, so that reading only its last row gets it wrong.
+        rows = [sudachi_row("天気", "30", "2500", "天気", proper, "テンキ"),
+                sudachi_row("天気", "20", "4000", "天気", noun, "テンキ"),
+                sudachi_row("転記", "20", "4000", "転記", noun, "テンキ"),
+                sudachi_row("転記", "20", "4500", "転記", noun, "テンキ")]
+        rows[1][12] = "天候"  # Only the proper noun entry of 天気 is its own normalized form.
+        for row in rows[2:]:
+            row[12] = "天気"  # No entry of 転記 is its own normalized form.
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "lex.csv"
+            with path.open("w", encoding="utf-8", newline="") as stream:
+                csv.writer(stream).writerows(rows)
+            self.assertEqual(extract_ndl_frequency.ranked_surfaces([path]),
+                             {"天気": (True, 2500), "転記": (False, 4000)})
 
     def test_lists_only_the_nouns_that_share_a_reading(self):
         noun = "名詞,普通名詞,一般"
@@ -708,7 +746,7 @@ class NdlFrequencyExtractTests(unittest.TestCase):
             path = Path(temporary) / "lex.csv"
             with path.open("w", encoding="utf-8", newline="") as stream:
                 csv.writer(stream).writerows(rows)
-            self.assertEqual(extract_ndl_frequency.ranked_surfaces([path]), ["天気", "転記"])
+            self.assertEqual(list(extract_ndl_frequency.ranked_surfaces([path])), ["天気", "転記"])
 
     def test_the_committed_table_is_the_one_its_metadata_describes(self):
         path = build_bundled.NOUN_FREQUENCIES
@@ -719,6 +757,15 @@ class NdlFrequencyExtractTests(unittest.TestCase):
         self.assertEqual(table["sudachidict_revision"], build_bundled.SUDACHI_REVISION)
         self.assertEqual(table["first_year"], extract_ndl_frequency.FIRST_YEAR)
         self.assertTrue(all(dictbuild.KANJI_SURFACE.fullmatch(surface) for surface in counts))
+        # Each pair is one n-gram key, and only the first of the pair has its count. 学校 and 関係
+        # are their own normalized form. 囲 and 圍 are both normalized to 囲い, so neither is, and
+        # 囲 has the count as the surface that is the key.
+        for standard, old in (("学校", "學校"), ("関係", "關係"), ("囲", "圍")):
+            self.assertGreater(counts[standard], 0)
+            self.assertEqual(counts[old], 0)
+        # 竈 is one key with 釜, and each is its own normalized form: both have the count.
+        self.assertGreater(counts["釜"], 0)
+        self.assertEqual(counts["竈"], counts["釜"])
 
 
 def neologd_row(surface: str, cost: str, pos: str, reading: str) -> list[str]:

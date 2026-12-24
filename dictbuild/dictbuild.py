@@ -207,7 +207,11 @@ def read_connections(path: Path) -> list[Connection]:
 
 
 def read_frequencies(path: Path) -> dict[str, int]:
-    """Reads a frequency TSV: how often each surface occurs in the reference corpus."""
+    """Reads a frequency TSV: the count that adjust_noun_costs ranks each surface by.
+
+    It is not always how often the surface occurs: the committed table has 0 for some of the
+    surfaces that share an n-gram key (lattice-conversion-spec section 8.6).
+    """
     lines = path.read_text(encoding="utf-8").splitlines()
     comments = "\n".join(line for line in lines if line.startswith("#"))
     if "THIRD_PARTY_LICENSES" not in comments or "SPDX-License-Identifier:" not in comments:

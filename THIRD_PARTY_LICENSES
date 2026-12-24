@@ -191,8 +191,8 @@ SPDX-License-Identifier: MIT
 - Regeneration: `python dictbuild/extract_ndl_frequency.py --ngrams <n-gram の .gz> --analyzer <ngram_analyzer.json>
   --cache <dir>`。前処理の置き換え表 `ngram_analyzer.json` は ndl-lab/ndlngramviewer_v1（CC-BY-4.0）のもので、
   リポジトリにも配布物にも入れない
-- Notes: azooKey-Desktop プロジェクトが加工したもの（対象の表層の抽出と年ごとの回数の合計）であり、国立国会図書館が
-  作成・公表した表ではない
+- Notes: azooKey-Desktop プロジェクトが加工したもの（対象の表層の抽出、年ごとの回数の合計、前処理で同じキーになる
+  表層のうち一部の回数を 0 にする加工）であり、国立国会図書館が作成・公表した表ではない
 
 ### 英単語辞書（`data/english-words.tsv`）
 

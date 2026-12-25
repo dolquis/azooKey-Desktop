@@ -79,7 +79,7 @@ description: tsf-tip/ 配下のC++、COM/TSFインターフェース、EditSessi
    - Chromium は、TIP の `SetSelection` をページへ反映しないのに `GetSelection` では TIP の値を返し、
      composition の無い書き込みをページのキャレットへ入れる。読み戻しで成功と判断しない。
      TIP が選んだ範囲の置き換えは `docs/proofread-view-spec.md` §2.6 の 2 つの EditSession に従う。
-   - `StartComposition` の sink に null を渡さない（Edge とメモ帳で失敗する）。
+   - `StartComposition` の sink に null を渡さない（Edge では `E_INVALIDARG` になる）。
    - 打鍵ごとのキー状態を扱うテストは`tsf-tip/tests/KeyboardStateGuard.h`を使う。
 8. UI-less描画、TIP登録、実アプリ入力などunit testで代替できない検証は人間ゲートとして明記する。
 

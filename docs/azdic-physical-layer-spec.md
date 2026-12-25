@@ -568,7 +568,7 @@ class IDictionaryLayer {
 | 項目 | 予算 |
 |---|---|
 | 同梱 `.azdic` 合計（インストーラ圧縮前） | 120 MB 以下 |
-| 常駐 RSS 増分（mmap 前提、trie イメージのページインのみ） | 40 MB 以下 |
+| 常駐 RSS 増分（mmap 前提、索引 = `TRIE` と `KEYS` のページインのみ） | 40 MB 以下 |
 | 層 1 つのロード（mmap + ヘッダ検証） | 20 ms 以下 |
 | `CommonPrefixSearch` の p95（読み 16 文字以内、warm） | 0.2 ms 以下 |
 | `PredictiveSearch` の p95（読み 4 文字、`max_results` = 32、warm） | 0.5 ms 以下 |
@@ -577,6 +577,9 @@ class IDictionaryLayer {
 （core 版）は全語彙を入れると `sudachi_lexicon` 単体で予算を超えるため、§15.12 の
 足切りで絞り込む。§15.2 の trie 実装は切り替えない。上流の版を更新するときは
 アーティファクトサイズを測り直し、同梱合計が予算内に収まることを確認する。
+
+常駐 RSS の予算は、検索のたびに読む索引だけを対象にする。エントリの本体（`EIDX`、`ENTS`、`STRS`、`SIDX`）は、
+引いた語の分だけ後から載るので、予算に含めない。
 
 trie 単体の検索レイテンシ、ロード時間、常駐 RSS の増分は、Release でビルドした `azookey_dictionary_bench` で測る。
 
@@ -592,7 +595,8 @@ azookey_dictionary_bench.exe --dict-dir <同梱辞書のディレクトリ>
   （`common_prefix_with_result`、`predictive_with_result`）も比べる。
 - **常駐 RSS の増分**: プロセス全体の値ではなく、`.azdic` を割り当てた領域のうちワーキングセットに載っている量を、
   層とセクションごとに数える（`resident_mb`。Windows だけで出る）。ロードの直後、検索の後、検索した語のエントリを読んだ後の
-  3 時点で出し、予算とは最後の時点の `total` を比べる。`mapped_mb` は、全ページが載ったときの上限である。
+  3 時点で出す。予算とは、最後の時点の `TRIE` と `KEYS` の和を比べる。`total` はエントリの本体を含むので、予算と
+  比べずに増え方を見る。`mapped_mb` は、全ページが載ったときの上限である。
   `CONN` は `docs/lattice-conversion-spec.md` §9 の枠で数えるので、ここには含めない。ウイルス対策ソフトの走査は、触っていない
   ページまで載せることがある。`resident_mb` が `mapped_mb` に近いときは、測り直して確かめる。
 

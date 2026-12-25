@@ -187,7 +187,7 @@ if(AZOOKEY_BUILD_TESTS)
     azookey_dictionary_bench
   )
   # The dictbuild fixture is generated at build time, so the smoke needs no
-  # CTest fixture that a coverage shard would pull in from another shard.
+  # CTest fixture.
   add_dependencies(azookey_reverse_lookup_bench dictionary_fixtures)
   add_test(NAME azookey_reverse_lookup_bench_smoke
            COMMAND azookey_reverse_lookup_bench

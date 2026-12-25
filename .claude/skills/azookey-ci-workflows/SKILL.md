@@ -1,6 +1,6 @@
 ---
 name: azookey-ci-workflows
-description: azooKey Desktop の .github/workflows（Build、Docs lint、Sanitizers、Benchmark history、Compatibility tests、Release、SBOM、Secret scan）、CMakePresets.json、.pre-commit-config.yaml、dependabot、CODEOWNERS、justfile、scripts/ の Python チェッカーと cloud-setup.sh、main の branch ruleset を変更、レビュー、デバッグするときに使う。「CI が落ちた」「ジョブを足す」「preset を増やす」「チェックを必須にする」のような依頼でも、workflow や preset に触れるなら必ずこのスキルを使う。
+description: azooKey Desktop の .github/workflows（Build、Windows coverage、Docs lint、Sanitizers、Benchmark history、Compatibility tests、Release、SBOM、Secret scan）、CMakePresets.json、.pre-commit-config.yaml、dependabot、CODEOWNERS、justfile、scripts/ の Python チェッカーと cloud-setup.sh、main の branch ruleset を変更、レビュー、デバッグするときに使う。「CI が落ちた」「ジョブを足す」「preset を増やす」「チェックを必須にする」のような依頼でも、workflow や preset に触れるなら必ずこのスキルを使う。
 ---
 
 # azooKey CI とワークフロー
@@ -19,7 +19,7 @@ PR の唯一の機械的ゲートなので、弱めるときは理由を PR 本�
    `docs/build-ci-spec.md` §4.9 で確認する。名前を変えると必須チェックが外れる。
    required check は `Secret scan`、`CI gate`、`docs-lint`、`docs-impact` の 4 つで、`windows.yml` に判定対象のジョブを
    足すときは `ci-gate` の `needs` にも加える。加えないとそのジョブの失敗が素通りする。
-   advisory ジョブ（`cpp-tidy`、`windows-coverage`）は `needs` に入れない。
+   advisory ジョブ（`cpp-tidy`）は `needs` に入れない。
 4. ローカルで実行できる検査を先に回す。`pre-commit run --all-files`、`python3 scripts/tests/` の
    各テスト、`python3 scripts/docs-lint.py --baseline .docs-lint-baseline.json`、
    `python3 scripts/check_test_inventory.py`、`python3 scripts/check_skill_references.py`、
@@ -48,7 +48,8 @@ PR の唯一の機械的ゲートなので、弱めるときは理由を PR 本�
 - CMake preset を増やすときは `CMakePresets.json`、`justfile`、README の手順、§4.2 を同期する。
   文書中の preset 名は `scripts/check_doc_contracts.py` が `CMakePresets.json` と突合する。
 - sccache を使うジョブは、sccache が起動できなくてもコンパイラキャッシュ無しでビルドを続ける
-  （`sccache-setup` / `sccache-start` の outcome で分岐する）。新しい build ジョブも同じ形にそろえる。
+  （共通 action `.github/actions/setup-sccache` の `launcher` / `available` output を使う）。
+  新しい build ジョブも、導入手順を写さずこの action を使う。
 
 ## 完了条件
 

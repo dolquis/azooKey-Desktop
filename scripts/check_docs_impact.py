@@ -86,6 +86,8 @@ CONTRACT_PATHS = (
     "CMakePresets.json",
     # CI jobs, their triggers and required checks.
     ".github/workflows/*",
+    # Composite actions hold steps that the workflows share.
+    ".github/actions/*/*",
 )
 # Deliberately not listed: inference-host/src/Dispatcher.cpp. It holds handler
 # bodies and changes with most Host work; a new message type already shows up

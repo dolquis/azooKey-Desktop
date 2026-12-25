@@ -833,7 +833,7 @@ ARM64 行を相乗りさせると次の 2 点で**ビルド成功後にジョブ
 Codex review 指摘）:
 
 - **artifact 名の衝突**: 既存の upload ステップは `windows-${{ matrix.config }}-logs` /
-  `windows-release-pdb` と **config のみ**で命名する。x64 Release と ARM64 Release は
+  `windows-release-binary-hardening` と **config のみ**で命名する。x64 Release と ARM64 Release は
   どちらも `config == Release` のため、`actions/upload-artifact@v4` の「matrix 内で
   artifact 名は一意」制約に違反しアップロードが失敗する。
 - **最終 fail ゲートの誤判定**: 既存の最終ステップは `steps.run_tests.outputs.tests_ec`

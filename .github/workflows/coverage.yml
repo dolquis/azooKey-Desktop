@@ -1,0 +1,134 @@
+name: Windows coverage
+
+# Informational: no required check waits for it. Pull requests run it only when
+# they change the measurement itself. windows.yml runs the same tests on every
+# pull request without instrumentation.
+on:
+  schedule:
+    - cron: "23 4 * * *"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - ".github/workflows/coverage.yml"
+      - ".github/actions/setup-sccache/**"
+      - "scripts/windows-coverage.py"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  windows-coverage:
+    name: Windows coverage (informational)
+    runs-on: windows-2022
+    timeout-minutes: 90
+    env:
+      SCCACHE_GHA_ENABLED: "true"
+      SCCACHE_IGNORE_SERVER_IO_ERROR: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: false
+
+      - name: Set up MSVC environment
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+
+      - name: Set up sccache
+        id: sccache
+        uses: ./.github/actions/setup-sccache
+
+      # Same configuration as the Windows Debug job, so the caches are shared.
+      - name: Cache GoogleTest source
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: build/windows-debug/_deps
+          key: googletest-v1.18.0-${{ runner.os }}-Debug
+
+      - name: Install pinned OpenCppCoverage
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = '0.9.9.0'
+          $installer = Join-Path $env:RUNNER_TEMP "OpenCppCoverageSetup-x64-$version.exe"
+          $url = "https://github.com/OpenCppCoverage/OpenCppCoverage/releases/download/release-$version/OpenCppCoverageSetup-x64-$version.exe"
+          & curl.exe --fail --location --silent --show-error $url --output $installer
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $expected = '2295A733DA39412C61E4F478677519DD0BB1893D88313CE56B468C9E50517888'
+          $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $installer).Hash
+          if ($actual -ne $expected) { throw "OpenCppCoverage installer SHA256 mismatch" }
+          $toolDir = Join-Path $env:RUNNER_TEMP 'OpenCppCoverage'
+          $process = Start-Process -FilePath $installer -ArgumentList @(
+            '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', "/DIR=$toolDir"
+          ) -Wait -PassThru -WindowStyle Hidden
+          if ($process.ExitCode -ne 0) { throw "OpenCppCoverage installer failed: $($process.ExitCode)" }
+          $coverageExe = Join-Path $toolDir 'OpenCppCoverage.exe'
+          if (-not (Test-Path -LiteralPath $coverageExe -PathType Leaf)) {
+            throw 'OpenCppCoverage.exe was not installed'
+          }
+
+      - name: Configure
+        shell: pwsh
+        run: |
+          cmake -DAZOOKEY_USE_COMPILER_CACHE=${{ steps.sccache.outputs.launcher }} --preset windows-debug -DAZOOKEY_FETCH_GOOGLETEST=ON -DAZOOKEY_FETCH_WIL=ON
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build
+        shell: pwsh
+        run: |
+          cmake --build --preset windows-debug
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Report sccache stats
+        if: always() && steps.sccache.outputs.available == 'true'
+        continue-on-error: true
+        shell: pwsh
+        run: sccache --show-stats
+
+      - name: Run tests with OpenCppCoverage
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $reportDir = Join-Path $env:GITHUB_WORKSPACE 'build/windows-debug/coverage'
+          New-Item -ItemType Directory -Path $reportDir -Force | Out-Null
+          # Instrumentation-only exclusions; the Windows Debug job runs these tests.
+          ctest --preset windows-debug --show-only=json-v1 --exclude-regex '^(CrashReportingTest[.]|DiagnosticsTest[.]CollectionBounds)' |
+            Set-Content -LiteralPath (Join-Path $reportDir 'ctest.json') -Encoding utf8
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $python = (Get-Command python.exe).Source
+          $arguments = @(
+            '--cover_children',
+            "--modules=$env:GITHUB_WORKSPACE",
+            "--sources=$env:GITHUB_WORKSPACE",
+            '--excluded_sources=*\tests\*',
+            '--excluded_sources=*\third_party\*',
+            '--excluded_sources=*\build\*',
+            "--export_type=html:$(Join-Path $reportDir 'html')",
+            "--export_type=cobertura:$(Join-Path $env:RUNNER_TEMP 'opencppcoverage.xml')",
+            '--', $python, 'scripts/windows-coverage.py', 'run', '--preset', 'windows-debug',
+            '--ctest-json', (Join-Path $reportDir 'ctest.json'),
+            '--output-dir', (Join-Path $reportDir 'tests')
+          )
+          & (Join-Path $env:RUNNER_TEMP 'OpenCppCoverage/OpenCppCoverage.exe') @arguments
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Summarize coverage by source line
+        shell: pwsh
+        run: |
+          python scripts/windows-coverage.py report --source-root $env:GITHUB_WORKSPACE `
+            --tests-dir build/windows-debug/coverage/tests `
+            --cobertura (Join-Path $env:RUNNER_TEMP 'opencppcoverage.xml') `
+            --output build/windows-debug/coverage/coverage.xml `
+            --summary $env:GITHUB_STEP_SUMMARY --require-file NamedPipeTransport.cpp
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload Windows coverage report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-opencppcoverage
+          path: build/windows-debug/coverage
+          if-no-files-found: ignore
+          retention-days: 14

@@ -255,7 +255,8 @@ clang-cl での内訳は傾向を示すものであり、MSVC での短縮幅の
 | check-jsonschema / pre-commit | `.github/workflows/windows.yml`。check-jsonschema は `.pre-commit-config.yaml` の導入手順のコメントにもある | 版 |
 | actionlint / yamlfmt / taplo | `.github/workflows/windows.yml` の `ACTIONLINT_VERSION` / `YAMLFMT_VERSION` / `TAPLO_VERSION` | 版 |
 | gitleaks | `.github/workflows/secret-scan.yml` | 版 |
-| BinSkim / OpenCppCoverage | `.github/workflows/windows.yml` の各導入 step | 版と SHA256 |
+| BinSkim | `scripts/check-binary-hardening.ps1`（`windows.yml` のキャッシュキーにも版がある） | 版と SHA256 |
+| OpenCppCoverage | `.github/workflows/coverage.yml` の導入 step | 版と SHA256 |
 | clang-format | `.github/workflows/windows.yml` の changed-lines gate が導入する package 名 | メジャー版 |
 
 ModernBERT-Ja-70M の更新は `modernbert-ja-scoring-spec.md` §6.4 の再現性と検証の手順に従う。
@@ -444,18 +445,24 @@ OFF のまま）。
   `linux-llvm-coverage` artifact として残す。初期段階では数値を可視化する
   だけで、目標値を下回ってもジョブを失敗させない。一方、profile が生成されない、
   またはレポート生成に失敗するなど計測基盤が壊れた場合はジョブを失敗させる。
-- Windows coverage ジョブ — 版を固定し SHA256 を検証した OpenCppCoverage の installer を使い、
-  Windows Debug の CTest 子プロセスを 2 台の runner に分割して計測する。
-  除外適用後の一覧を名前順に交互配分し、manifest と JUnit で各 shard の実行集合と
-  全 shard の重複・欠落がないことを検証する。各 shard の native coverage を統合してから
-  HTML と Cobertura を生成する。tests / `third_party` / `build` を
-  集計から除き、HTML と Cobertura を `windows-opencppcoverage` artifact として
-  残す。`NamedPipeTransport.cpp` を含む Windows 専用コードも対象とし、
+- Windows coverage ジョブ（`coverage.yml`）— 毎日 1 回と手動で `main` を計測する。PR では、
+  計測の手順（この workflow、sccache の共通 action、`scripts/windows-coverage.py`）を
+  変更したときだけ動かす。同じテストは計測なしの Windows Debug ジョブが PR ごとに実行する。
+  版を固定し SHA256 を検証した OpenCppCoverage の下で `scripts/windows-coverage.py run` を動かす。
+  OpenCppCoverage はプロセスごとにシンボルを読み直すため、GoogleTest は CTest のように
+  1 ケースごとではなく、実行ファイルごとに 1 プロセスで全ケースを走らせる。実行したケースの集合が
+  CTest の登録と一致し、すべて成功または自己 skip したことを GoogleTest の XML で確かめる。
+  環境変数や fixture を使うテストと GoogleTest 以外のテストは CTest で走らせ、JUnit で確かめる。
+  行カバレッジは、同じソース行を複数の実行ファイルが含んでも 1 行として数える
+  （`scripts/windows-coverage.py report`）。OpenCppCoverage の Cobertura の合計は実行ファイルごとに
+  重ねて数えるので使わない。tests / `third_party` / `build` を
+  集計から除き、HTML（率は実行ファイル別）と、行を 1 回ずつ数えた Cobertura を
+  `windows-opencppcoverage` artifact として残す。`NamedPipeTransport.cpp` を含む Windows 専用コードも対象とし、
   デバッガ下で挙動が変わるクラッシュ注入テストと、計測時に時間制限を超える
   大量ログ境界テストは計測 CTest から除く。通常の Windows Debug ジョブでは実行する。
   Linux の portable subset とは別系列で可視化する。数値閾値は設けない。
-  計測・レポート生成の失敗はジョブと `advisory-summary` に表示する。
-  `ci-gate` はこのジョブの完了を待たず、結果を合否判定に含めない
+  テスト・計測・レポート生成の失敗はこの workflow の失敗になる。
+  必須チェックには含めない
 - bench smoke — `azookey_bench` を CTest から exit=0 で実行（§4.5）
 - M63 の分割器の品質ゲート — CTest `azookey_mixed_english_quality_gate` が
   `bench/data/mixed_english_eval.jsonl` と同梱の英単語辞書で、`docs/mixed-english-auto-conversion-spec.md`
@@ -463,18 +470,20 @@ OFF のまま）。
   `data/english-words.tsv` を更新したら `python3 scripts/generate_mixed_english_eval.py` で評価セットを
   作り直す
 - `AZOOKEY_BUILD_TESTS=OFF` ビルドが壊れていないことの確認ジョブ — Linux の
-  移植対象に加え、Windows では `diagnostics` / `compat-test` / `settings-app` / `tsf-tip` を
-  含む非テスト target を `windows-no-tests` preset で継続検証する
+  移植対象に加え、Windows では `diagnostics` / `compat-test` / `tsf-tip` を
+  含む非テスト target を `windows-no-tests` preset で継続検証する。設定アプリは
+  `AZOOKEY_BUILD_TESTS=OFF` で構成する `windows-arm64-crossbuild` がビルドする
 - dependency review — PR で追加・更新された依存だけを対象にし、既知の脆弱性が
   High または Critical の場合は必須チェックを失敗させる。結果は job summary に残し、
   PR コメントは投稿しないため `pull-requests: write` 権限を付与しない。GitHub の
   Dependency Graph と repository variable `DEPENDENCY_REVIEW_ENABLED=true` の有効化は
   Human Gate とする。未完了の間は job summary に前提不足を警告し、全 PR を失敗させない。
   有効化後は High / Critical の検出を必須ゲートとして扱う
-- BinSkim binary hardening analysis — Windows Release の
-  `azookey_tsf_tip.dll`、`azookey_inference_host.exe`、`azookey_settings.exe` を
+- BinSkim binary hardening analysis — `scripts/check-binary-hardening.ps1` が、Windows Release の
+  `azookey_tsf_tip.dll`、`azookey_inference_host.exe`、`azookey_ime_switch.exe`（`windows-build`）と
+  `azookey_settings.exe`（`windows-llama-build`）を
   固定版 BinSkim で検査し、Pass を含む SARIF、`dumpbin /loadconfig`、要約を artifact と
-  job summary に残す。TIP / Host は BinSkim `BA2008` の CFG Pass と
+  job summary に残す。TIP / Host / IME 切り替えは BinSkim `BA2008` の CFG Pass と
   `Dependent Load Flag 0B00` を確認する。BinSkim には `DependentLoadFlags` のルールが
   ないため、後者は `dumpbin` で機械判定する。署名は CI packaging 後に行うため
   `BA2022.SignSecurely` だけを設定ファイルで無効化し、他のルールは既定のまま維持する
@@ -484,7 +493,7 @@ OFF のまま）。
   x64 Release の BinSkim advisory とは独立して扱う。
 - GitHub Actions supply-chain pin — 外部 Action の `uses:` はフル 40 桁 commit SHA へ
   固定し、対応するリリースタグを行末コメントに残す。Dependabot の
-  `github-actions` ecosystem を週次実行し、更新をまとめた PR で SHA を追従する
+  `github-actions` ecosystem を `.github/workflows/` と `.github/actions/` に対して週次実行し、Action ごとの PR で SHA を追従する
 - settings JSON Schema — 版を固定した `check-jsonschema` で
   `settings/mvp-settings.schema.json` と `settings/model-catalog.schema.json` の meta-schema 妥当性と、
   `settings/default-settings.sample.json` と `settings/default-model-catalog.json` の schema 適合性を確認する
@@ -499,7 +508,7 @@ OFF のまま）。
   版の指定がないローカル実行では、導入済みの最新版を使う。
 - クラッシュ収集の期限付き probe は `RUN_SERIAL` で登録し、並列 CTest の負荷と分離する。
 
-専門ジョブ（`settings-schema`、`powershell-quality`、`cpp-tidy`、`windows-coverage` など）は、先行する
+専門ジョブ（`settings-schema`、`powershell-quality`、`cpp-tidy`、`windows-vulkan-compile` など）は、先行する
 `changes` ジョブが検査対象の入力の変更を検出した場合だけ起動する。各ジョブの起動条件は
 `docs/test-inventory.md` の「実行系統」列、入力の分類は `windows.yml` の `changes` ジョブの分類コメントが持つ。
 Markdown・`docs/`・`plans/` だけの変更ではこれらを起動しない。
@@ -526,7 +535,7 @@ BinSkim も既存所見を可視化する段階では **advisory**（`continue-o
 
 ### 4.4 artifact 整理
 
-configure / build / test の各ログ、Release ビルドの `.pdb`、Release binary hardening の
+configure / build / test の各ログ、Release の設定アプリの `.pdb`（`windows-llama-build`）、Release binary hardening の
 SARIF・`dumpbin` 出力・要約、Linux coverage の HTML・LCOV・JSON summary、
 Windows coverage の HTML・Cobertura を
 artifact として保存する。PR diagnostic コメントは
@@ -739,7 +748,8 @@ VM 上の人間ゲートセッションに限り、対象アプリと解除手�
 
 ### 4.7 コンパイラキャッシュ（sccache）
 
-CI のコンパイルジョブは `mozilla-actions/sccache-action` で sccache を導入し（導入するジョブは各 workflow の
+CI のコンパイルジョブは共通 action `.github/actions/setup-sccache`（中で `mozilla-actions/sccache-action` を
+使う）で sccache を導入し（導入するジョブは各 workflow の
 step が正典。`AZOOKEY_USE_COMPILER_CACHE=OFF` の preset を使う sanitizer と Linux coverage は使わない）、GitHub
 Actions のキャッシュサービス（`SCCACHE_GHA_ENABLED`）でオブジェクトを run 間再利用
 する。ルート `CMakeLists.txt` が sccache を PATH 上で自動検出して compiler launcher
@@ -751,7 +761,7 @@ Actions のキャッシュサービス（`SCCACHE_GHA_ENABLED`）でオブジェ
 
 `windows-llama-build` と `windows-vulkan-compile` はビルドを 2 並列で実行する。
 Windows coverage はキャッシュを使用しても最終リンクで PDB を生成し、
-OpenCppCoverage の計測対象と除外条件を維持する。計測 CTest は各 shard 内で直列に実行する。
+OpenCppCoverage の計測対象と除外条件を維持する。計測するテストは直列に実行する。
 Release workflow は `SCCACHE_GHA_VERSION=release-v1` でキャッシュを分離する。
 設定アプリの MSBuild はこの compiler cache の対象外とする。
 
@@ -860,9 +870,8 @@ GPG / SSH 署名の設定が必要になるためである。GitHub の web merg
 `success` と `skipped` だけなら pass する。`windows.yml` にジョブを追加するときは
 判定対象なら `ci-gate` の `needs` にも加える。加えなければそのジョブの失敗が required check を素通りする。
 
-例外は advisory ジョブの `cpp-tidy`（§4.3 / §11.5）と
-`windows-coverage`（§4.3 / §10）で、`ci-gate` の `needs` に含めず、完了も待たない。
-両ジョブの結果は `if: always()` の `advisory-summary` がログと job summary に表示する。
+例外は advisory ジョブの `cpp-tidy`（§4.3 / §11.5）で、`ci-gate` の `needs` に含めず、完了も待たない。
+結果は `if: always()` の `advisory-summary` がログと job summary に表示する。
 解析・依存導入・configure の失敗は元ジョブに残し、必須チェックの合否には含めない。
 `advisory-summary` 自体も `ci-gate` の判定対象にしない。
 
@@ -921,7 +930,7 @@ WIL は header-only のため、vcpkg ではなく submodule または `FetchCon
 Portable C++ 行カバレッジは Linux coverage ジョブの `summary.txt` と `summary.json` で
 継続観測する。
 80% は目標値であり、初期段階では PR の合否条件にしない。
-Windows 専用コードを含む値は OpenCppCoverage の Cobertura と HTML で別系列として
+Windows 専用コードを含む値は Windows coverage ジョブの job summary と Cobertura（§4.3）で別系列として
 観測し、portable subset の履歴へ混在させない。Windows 系列に 80% の目標値は
 適用せず、閾値ゲート化は別途判断する。
 

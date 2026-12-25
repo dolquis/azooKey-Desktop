@@ -56,6 +56,7 @@ preedit が出ない状態で得た観測は候補ウィンドウの位置を示
 - **アカウント**: ローカル管理者を 1 つ用意する（作り方と、使える checkpoint の見分け方は下記「検証用ローカルアカウント」）。ゲスト内自動化（`vm-verify-session.ps1 -Run` と compat runner）を使う VM に限り、自動サインインを設定し、画面ロックとスクリーンセーバーを無効にする（SendInput と UI Automation は対話セッションがロックされていると失敗する）。
 - **ランタイム**: `vc_redist.x64.exe`（VC++ 2015-2022 Redistributable x64）を導入したベースラインを作る。
 - **checkpoint 運用**: 「クリーン + Redistributable + 上記設定」のベースライン checkpoint を 1 つ維持し、各検証はその上に検証用 checkpoint を取ってから始める。検証後は復元して残骸を持ち越さない。MSI 配布形態を検証する VM では、これとは別に Redistributable 未導入のクリーン checkpoint を維持する（[`human-gate-batch-runbook.md`](./human-gate-batch-runbook.md)「レーン 1」）。ベースラインから始めると、MSI の app-local ランタイム同梱を確かめられない。
+- **checkpoint の整理**: 検証の区切りごとに、次の開始点と、人の確認を待つ課題が参照する checkpoint だけを残す。手順は下記「記録と後始末」に従う。
 - **セッション種別**: ファイル転送は拡張セッション、IME 検証と打鍵は基本セッション（上記「安全装置」に従う）。C-005 に限る例外は上記「拡張セッションの限定例外（C-005）」が定める。
 - **保険**: Microsoft IME を削除しない。
 
@@ -128,7 +129,7 @@ Microsoft アカウントは PIN でのサインインだけでは PowerShell Di
 | 任せられる（エージェント） | 人間に残す |
 |---|---|
 | 検証 zip の生成と鮮度確認 | 委任の対象とする検証 VM の指定と、ゲスト資格情報の用意（[`hyper-v-vm-verification-plan.md`](./hyper-v-vm-verification-plan.md) §6） |
-| checkpoint の取得、存在確認、復元 | 候補ウィンドウの見え方、DPI、体感などの視覚判断 |
+| checkpoint の取得、存在確認、復元、人が承認した対象の削除 | 候補ウィンドウの見え方、DPI、体感などの視覚判断 |
 | zip 転送、ログと `report.json` の回収 | チェックリストの確定と合否判定 |
 | 検証 VM 内での開発登録（下記の条件を満たす場合） | 検証 VM の外での TIP 登録と、下記の範囲外の操作 |
 | バッチの開始と再開、検証 VM 内の User 環境変数の設定（下記の範囲） | 確認待ちの run に `-Run` や再開を行わせるときの run ID の受け渡し |
@@ -146,10 +147,11 @@ VM 内の machine-wide 登録は checkpoint の復元で巻き戻せるためで
 - 復元（`-Restore`）は層 3 の人間ゲートが終わってから行い、登録を次の検証へ持ち越さない（本書「検証フロー（3 層）」、[`hyper-v-vm-verification-plan.md`](./hyper-v-vm-verification-plan.md) §6）。層 1 の完了時点では復元しない。人間が確認する登録状態が消えるためである。エージェントが復元するのは、人間が層 3 の完了を伝えた後に限る。バッチの復元にも同じ条件を適用する。
 - バッチの run が人の確認待ち（`awaiting_human`、[`../vm-batch-runner-design.md`](../vm-batch-runner-design.md) §5.2）の間、エージェントが `-Run` と再開を実行するのは、人間が run ID を渡したときに限る。
 
-委任の範囲は、開発登録の経路、バッチの開始と再開、検証 VM 内の TIP ログ用の User 環境変数の設定、MSI の導入を挟まない MSI レーンの前後の操作に限る。
+委任の範囲は、開発登録の経路、バッチの開始と再開、検証 VM 内の TIP ログ用の User 環境変数の設定、MSI の導入を挟まない MSI レーンの前後の操作、人が承認した checkpoint の削除に限る。
 
 - 範囲内: 検証 zip を対象とする `vm-verify-session.ps1` の `-Prepare` / `-Run` / `-Restore`、ゲスト内での `verify-bootstrap.ps1`（これが行う VC++ Redistributable の導入を含む）、`register-dev.ps1`、`unregister-dev.ps1` の実行。MSI を渡す `vm-verify-session.ps1` の `-Prepare`（checkpoint の取得と MSI の転送）、`-Collect`（ログの回収）、`-Restore` の実行。MSI の `-Restore` も、人間がレーン 1 の完了を伝えた後に限る。
 - 範囲内: バッチ（[`../vm-batch-runner-design.md`](../vm-batch-runner-design.md) が定めるバッチランナー）の開始と再開。検証 VM 内の User 環境変数 `AZOOKEY_LOG` と `AZOOKEY_LOG_LEVEL`（同書 §4.2 の TIP ログの設定）の設定。machine 全体の環境変数と、VM の外の環境変数は含めない。
+- 範囲内: 人が対象を名指しで承認した checkpoint の削除。手順は下記「記録と後始末」に従う。承認の無い checkpoint は消さない。
 - 範囲外: VM 内であっても、azooKey の MSI / MSIX の導入（`msiexec`）とアンインストール、署名、証明書ストアの変更。これらは人間が実行する。
 
 エージェントの実行結果は先行検証であり、人間ゲートの合格にはならない。
@@ -415,6 +417,19 @@ TIP のログを取るときは、User 環境変数として設定する。設�
     ```
     `unregister-dev.ps1` は HKCU の host 自動起動解除 + `regsvr32 /u`（`DllUnregisterServer`）+ HKLM CLSID / `CTF\TIP`（native / WOW6432Node 両方）の残骸削除を行う。
 
+- **checkpoint の整理**: 検証の区切りで、次の順に行う。
+  1. `Get-VMSnapshot` の一覧と親子関係を、課題のコメントと検証の記録に照らし、残すものを決める。
+     残すのは、MSI 用のクリーンな状態、サインイン済みで TIP 未登録の基準、続ける版の登録済みの状態、
+     人の確認を待つ課題が名指しする状態である。
+  2. 作業中の状態を退避した checkpoint は、中に固有のファイルが無いかを確かめてから消す。
+     Microsoft アカウントでサインインした状態には、OneDrive の個人のファイルが同期されていることがある。
+     その状態で起動すると同期も動くので、`Disconnect-VMNetworkAdapter` で通信を切ってから起動する。
+     中を確かめられないとき、個人のファイルがあるときは、消す前に人へ確認する。
+  3. `Remove-VMSnapshot` で 1 つずつ名指しで消す。子孫ごと消すオプションは使わない。
+     子孫がある checkpoint を消すと差分は子へ統合され、その時点へ戻る手段だけが無くなる。
+     枝の末端の checkpoint を消すと、その差分も失われ、元に戻せない。
+  4. 残した checkpoint の一覧を確かめ、消した名前を参照する記録を直す。
+
 ## トラブルシュート
 
 | 症状 | 原因・対処 |
@@ -424,6 +439,8 @@ TIP のログを取るときは、User 環境変数として設定する。設�
 | `logs/` が作成されない、または診断 ZIP にログがない | `azookey_diag.exe --json` で D-013 を確認する。`error` の場合は `azookey_diag.exe --repair` で `%LOCALAPPDATA%\azooKey\logs\` を作成し、再診断結果を確認する。 |
 | 入力が変・日本語に切替わらない | 拡張セッションのままになっている可能性 → 基本セッションへ（手順 4）。 |
 | PowerShell Direct から実行した CLI が `failed to connect to running host` を返す | PowerShell Direct のセッションは Session 0 にあり、対話セッションで動く Host の per-user pipe に接続できない。Host 経由の操作は、コンソールユーザーのスケジュールタスク（LogonType Interactive）から実行する。 |
+| UI Automation で Edge のウィンドウとツールバーは見えるが、ページの中の要素が見つからない | ゲストの画面が消灯していると、Edge がページの中身を UI Automation に出さないことがある。対話セッションでマウスを少し動かす入力を送って画面を起こし、やり直す。 |
+| 同じ版の TIP なのに、試した結果が回ごとに変わる | 時間切れで止まった前の回のプロセス（試験用アプリ、測定スクリプト）が残り、同じファイルや対象を触っている可能性がある。自分が起動したプロセスの残りを確かめてから測り直す。 |
 | 異常系で対象アプリが固まる | CommitObservation の応答待ちは期限付きであり（`tsf-tip/src/TextService.cpp` の `WaitForIpcResponseOrStop`）、再送は `kMaxCommitObservationSendAttempts` で打ち切る。Host の強制終了や無応答で対象アプリが固まった場合は、[`windows-diagnostics-playbook.md`](./windows-diagnostics-playbook.md)「Hang の再現と採取」で dump を採取し、対象の課題へ記録する。 |
 
 ## 付録: Debug ビルド + デバッガ方式（VM に開発環境がある場合）

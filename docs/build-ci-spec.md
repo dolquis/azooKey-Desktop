@@ -535,7 +535,7 @@ BinSkim も既存所見を可視化する段階では **advisory**（`continue-o
 
 ### 4.4 artifact 整理
 
-configure / build / test の各ログ、Release ビルドの `.pdb`、Release binary hardening の
+configure / build / test の各ログ、Release の設定アプリの `.pdb`（`windows-llama-build`）、Release binary hardening の
 SARIF・`dumpbin` 出力・要約、Linux coverage の HTML・LCOV・JSON summary、
 Windows coverage の HTML・Cobertura を
 artifact として保存する。PR diagnostic コメントは

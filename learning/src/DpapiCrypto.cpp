@@ -1,16 +1,20 @@
 #include "azookey/learning/DpapiCrypto.h"
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <fstream>
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <system_error>
+#include <utility>
 
 #include "azookey/learning/AtomicFile.h"
 #include "azookey/learning/FileLock.h"
+#include "azookey/learning/Sha256.h"
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -246,17 +250,20 @@ class MigrationSource {
 #endif
 };
 
+// `written`, when given, gets the SHA-256 of the ciphertext once it is in place.
 bool EncryptAndWrite(const std::filesystem::path& encrypted_path, std::string_view text,
                      const ByteCrypto& crypto,
-                     std::chrono::milliseconds retry_budget = kTransientFileRetryBudget) {
+                     std::chrono::milliseconds retry_budget = kTransientFileRetryBudget,
+                     std::optional<std::array<uint8_t, 32>>* written = nullptr) {
   std::vector<uint8_t> plain(text.begin(), text.end());
   std::vector<uint8_t> cipher;
   const bool encrypted = crypto.Encrypt(plain, cipher);
   SecureErase(plain);
   if (!encrypted || cipher.empty()) return detail::ReportPersistenceFailure("encrypt");
-  return WriteTextFileAtomically(
-      encrypted_path, std::string(reinterpret_cast<const char*>(cipher.data()), cipher.size()),
-      retry_budget);
+  const std::string bytes(reinterpret_cast<const char*>(cipher.data()), cipher.size());
+  if (!WriteTextFileAtomically(encrypted_path, bytes, retry_budget)) return false;
+  if (written) *written = Sha256(bytes);
+  return true;
 }
 
 // Lock failures are persistence errors here, unlike callers that probe a lock.
@@ -429,8 +436,11 @@ bool MigratePlaintextFile(const std::filesystem::path& plain_path, std::string_v
 namespace {
 // The checks a write must pass, run under the caller's lock. Finishes an
 // interrupted migration by removing plaintext that matches its .bak.
-bool PrepareProtectedWrite(const std::filesystem::path& plain_path,
-                           const std::filesystem::path& encrypted_path, const ByteCrypto& crypto) {
+// Ciphertext whose SHA-256 is `own_ciphertext` needs no decryption.
+bool PrepareProtectedWrite(
+    const std::filesystem::path& plain_path, const std::filesystem::path& encrypted_path,
+    const ByteCrypto& crypto,
+    const std::optional<std::array<uint8_t, 32>>& own_ciphertext = std::nullopt) {
   bool plain_exists = false;
   bool encrypted_exists = false;
   auto backup = plain_path;
@@ -442,9 +452,11 @@ bool PrepareProtectedWrite(const std::filesystem::path& plain_path,
   if (backup_exists && !encrypted_exists) return detail::ReportPersistenceFailure("orphan-backup");
   if (encrypted_exists) {
     std::string previous;
-    const bool can_decrypt = DecryptFile(encrypted_path, crypto, previous);
+    const bool own = own_ciphertext && ReadBytes(encrypted_path, previous) &&
+                     Sha256(previous) == *own_ciphertext;
+    const bool can_overwrite = own || DecryptFile(encrypted_path, crypto, previous);
     SecureErase(previous);
-    if (!can_decrypt) return false;
+    if (!can_overwrite) return false;
   }
   if (plain_exists) {
     if (!encrypted_exists || !backup_exists)
@@ -469,6 +481,18 @@ bool WriteProtectedText(const std::filesystem::path& plain_path, std::string_vie
   if (!lock) return false;
   if (!PrepareProtectedWrite(plain_path, encrypted_path, crypto)) return false;
   return EncryptAndWrite(encrypted_path, text, crypto, retry_budget);
+}
+
+bool RewriteProtectedText(const std::filesystem::path& plain_path, std::string_view text,
+                          const ByteCrypto& crypto, ProtectedWriteRecord& last) {
+  const auto encrypted_path = EncryptedPathFor(plain_path);
+  auto lock = LockProtectedFile(encrypted_path);
+  if (!lock) return false;
+  // Forgotten until the write succeeds, so that a failed one is followed by the full check.
+  const auto own_ciphertext = std::exchange(last.ciphertext_sha256, std::nullopt);
+  return PrepareProtectedWrite(plain_path, encrypted_path, crypto, own_ciphertext) &&
+         EncryptAndWrite(encrypted_path, text, crypto, kTransientFileRetryBudget,
+                         &last.ciphertext_sha256);
 }
 
 bool SettleProtectedFile(const std::filesystem::path& plain_path, const ByteCrypto& crypto) {

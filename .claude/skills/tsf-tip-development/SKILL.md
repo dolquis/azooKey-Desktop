@@ -54,7 +54,9 @@ allowed-tools: Read, Edit, Grep, Glob, WebFetch
   `docs/handoff/hyper-v-tip-verification.md`「エージェントへの委任」の条件と範囲でエージェントが実行してよい。
   なお HKCU を使うのは inference-host の自動起動(`Run` キー)のみで、TIP の
   COM / プロファイル登録は HKLM 側である。
-- 実アプリでの入力検証：Windows-MCP の UI Automation
+- 実アプリでの入力検証：`docs/handoff/hyper-v-tip-verification.md` と
+  `docs/handoff/dev-machine-verification.md` に従う。windows-mcp の `Type` は IME を通らないので、
+  読みの打鍵に使わない（後者の §4.1）。
 
 ## 変更手順
 
@@ -75,6 +77,10 @@ allowed-tools: Read, Edit, Grep, Glob, WebFetch
    - アプリ側の編集の検知（`OnEndEdit`）: `docs/tsf-deep-integration-spec.md`。TIP自身のEditSession後の通知と区別する。
    - ライブ変換の応答待ちの表示と持ち越し: `docs/legacy-parity-spec.md` §2.3.1。
    - 再変換の候補窓のクリックは非同期のEditSessionで置換する。
+   - Chromium は、TIP の `SetSelection` をページへ反映しないのに `GetSelection` では TIP の値を返し、
+     composition の無い書き込みをページのキャレットへ入れる。読み戻しで成功と判断しない。
+     TIP が選んだ範囲の置き換えは `docs/proofread-view-spec.md` §2.6 の 2 つの EditSession に従う。
+   - `StartComposition` の sink に null を渡さない（Edge とメモ帳で失敗する）。
    - 打鍵ごとのキー状態を扱うテストは`tsf-tip/tests/KeyboardStateGuard.h`を使う。
 8. UI-less描画、TIP登録、実アプリ入力などunit testで代替できない検証は人間ゲートとして明記する。
 

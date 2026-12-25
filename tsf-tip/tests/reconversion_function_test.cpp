@@ -2,6 +2,7 @@
 #include <ctffunc.h>
 #include <gtest/gtest.h>
 #include <msctf.h>
+#include <wrl/client.h>
 
 #include <algorithm>
 #include <atomic>
@@ -31,7 +32,7 @@ using azookey::tsf::test::KeyboardStateGuard;
 
 class TestContext final : public ITfContext, public ITfContextComposition {
  public:
-  TestContext() = default;
+  explicit TestContext(bool heap = false) : heap_(heap) {}
   TestContext(const TestContext&) = delete;
   TestContext& operator=(const TestContext&) = delete;
   ~TestContext() {
@@ -52,7 +53,11 @@ class TestContext final : public ITfContext, public ITfContextComposition {
     return S_OK;
   }
   STDMETHODIMP_(ULONG) AddRef() override { return ++refs_; }
-  STDMETHODIMP_(ULONG) Release() override { return --refs_; }
+  STDMETHODIMP_(ULONG) Release() override {
+    const ULONG refs = --refs_;
+    if (!refs && heap_) delete this;
+    return refs;
+  }
   STDMETHODIMP RequestEditSession(TfClientId, ITfEditSession* edit, DWORD flags,
                                   HRESULT* result) override {
     if (!result) return E_POINTER;
@@ -176,6 +181,7 @@ class TestContext final : public ITfContext, public ITfContextComposition {
   ITfCompositionSink* composition_sink{nullptr};
 
  private:
+  bool heap_;
   ULONG refs_{1};
 };
 
@@ -2162,19 +2168,27 @@ TEST(ProofreadReconversionTest, SuggestionsStayOutOfTheCacheAndLaterReconversion
 // DEV-2749: a replacement of the range the TIP itself selected, in Chromium.
 struct TipSelectedReplacement {
   TipSelectedReplacement() {
-    context.selectable = true;
-    context.composable = true;
-    context.page_caret = text->size();
+    context.Attach(new TestContext(true));
+    context->selectable = true;
+    context->composable = true;
+    context->page_caret = text->size();
+    range = Range(3, 5);
+    selection = Range(3, 5);
+  }
+  Microsoft::WRL::ComPtr<TestRange> Range(size_t start, size_t end) {
+    Microsoft::WRL::ComPtr<TestRange> out;
+    out.Attach(new TestRange(context.Get(), text, start, end, true));
+    return out;
   }
   HRESULT Request(ITfRange* tip_selection) {
     return azookey::tsf::RequestCandidateReplacement(
-        &range, 1, L"明日", L"明晩", [this] { return wanted; },
+        range.Get(), 1, L"明日", L"明晩", [this] { return wanted; },
         [this](HRESULT hr, TfEditCookie) { outcomes.push_back(hr); }, tip_selection);
   }
-  TestContext context;
+  Microsoft::WRL::ComPtr<TestContext> context;
   std::shared_ptr<std::wstring> text = std::make_shared<std::wstring>(L"今日は明日の天気");
-  TestRange range{&context, text, 3, 5};
-  TestRange selection{&context, text, 3, 5};
+  Microsoft::WRL::ComPtr<TestRange> range;
+  Microsoft::WRL::ComPtr<TestRange> selection;
   bool wanted{true};
   std::vector<HRESULT> outcomes;
 };
@@ -2183,45 +2197,44 @@ TEST(CandidateReplacementTest, TipSelectionIsReplacedInItsOwnLockAndTheCaretFoll
   for (const bool second_queued : {false, true}) {
     SCOPED_TRACE(second_queued);
     TipSelectedReplacement test;
-    test.context.after_lock = [&] { test.context.refuse_sync = second_queued; };
-    EXPECT_EQ(test.Request(&test.selection), second_queued ? TF_S_ASYNC : S_OK);
+    test.context->after_lock = [&] { test.context->refuse_sync = second_queued; };
+    EXPECT_EQ(test.Request(test.selection.Get()), second_queued ? TF_S_ASYNC : S_OK);
     if (second_queued) {
       EXPECT_TRUE(test.outcomes.empty());
       EXPECT_EQ(*test.text, L"今日は明日の天気");
-      test.context.RunDeferred();
+      test.context->RunDeferred();
     }
     EXPECT_EQ(test.outcomes, std::vector<HRESULT>{S_OK});
     EXPECT_EQ(*test.text, L"今日は明晩の天気");
-    EXPECT_EQ(test.context.compositions_started, 1);
-    EXPECT_EQ(test.context.composition, nullptr);
-    ASSERT_NE(test.context.placed, nullptr);
-    EXPECT_EQ(static_cast<TestRange*>(test.context.placed)->start(), 5u);
-    EXPECT_EQ(static_cast<TestRange*>(test.context.placed)->end(), 5u);
+    EXPECT_EQ(test.context->compositions_started, 1);
+    EXPECT_EQ(test.context->composition, nullptr);
+    ASSERT_NE(test.context->placed, nullptr);
+    EXPECT_EQ(static_cast<TestRange*>(test.context->placed)->start(), 5u);
+    EXPECT_EQ(static_cast<TestRange*>(test.context->placed)->end(), 5u);
   }
 }
 
 TEST(CandidateReplacementTest, OtherSelectionsAreReplacedWithoutAComposition) {
   TipSelectedReplacement test;
-  test.context.page_caret.reset();
-  TestRange other(&test.context, test.text, 3, 6);
-  EXPECT_EQ(test.Request(&other), S_OK);
+  test.context->page_caret.reset();
+  EXPECT_EQ(test.Request(test.Range(3, 6).Get()), S_OK);
   EXPECT_EQ(test.outcomes, std::vector<HRESULT>{S_OK});
   EXPECT_EQ(*test.text, L"今日は明晩の天気");
-  EXPECT_EQ(test.context.compositions_started, 0);
+  EXPECT_EQ(test.context->compositions_started, 0);
 }
 
 // Word queues a click's session (DEV-1926) and replaces a range in place.
 TEST(CandidateReplacementTest, QueuedReplacementTakesOneSessionWithoutAComposition) {
   TipSelectedReplacement test;
-  test.context.page_caret.reset();
-  test.context.refuse_sync = true;
-  EXPECT_EQ(test.Request(&test.selection), TF_S_ASYNC);
-  ASSERT_EQ(test.context.deferred.size(), 1u);
-  test.context.RunDeferred();
+  test.context->page_caret.reset();
+  test.context->refuse_sync = true;
+  EXPECT_EQ(test.Request(test.selection.Get()), TF_S_ASYNC);
+  ASSERT_EQ(test.context->deferred.size(), 1u);
+  test.context->RunDeferred();
   EXPECT_EQ(test.outcomes, std::vector<HRESULT>{S_OK});
   EXPECT_EQ(*test.text, L"今日は明晩の天気");
-  EXPECT_EQ(test.context.compositions_started, 0);
-  EXPECT_TRUE(test.context.deferred.empty());
+  EXPECT_EQ(test.context->compositions_started, 0);
+  EXPECT_TRUE(test.context->deferred.empty());
 }
 
 TEST(CandidateReplacementTest, UnfinishedReplacementKeepsTheTextAndLeavesNoComposition) {
@@ -2232,29 +2245,30 @@ TEST(CandidateReplacementTest, UnfinishedReplacementKeepsTheTextAndLeavesNoCompo
     TipSelectedReplacement test;
     std::wstring expected = *test.text;
     if (reason == Case::Refused) {
-      test.context.refuse_composition = true;
+      test.context->refuse_composition = true;
     } else {
-      test.context.after_lock = [&] {
-        ASSERT_NE(test.context.composition, nullptr);
+      test.context->after_lock = [&] {
+        ASSERT_NE(test.context->composition, nullptr);
         if (reason == Case::Terminated) {
-          (void)test.context.composition_sink->OnCompositionTerminated(1, test.context.composition);
-          test.context.composition = nullptr;
+          (void)test.context->composition_sink->OnCompositionTerminated(1,
+                                                                        test.context->composition);
+          test.context->composition = nullptr;
         } else if (reason == Case::Unwanted) {
           test.wanted = false;
         } else if (reason == Case::Changed) {
           expected[3] = (*test.text)[3] = L'昨';
         } else {
-          test.context.refused_requests = 1;
+          test.context->refused_requests = 1;
         }
       };
     }
-    const HRESULT hr = test.Request(&test.selection);
+    const HRESULT hr = test.Request(test.selection.Get());
     EXPECT_EQ(*test.text, expected);
-    EXPECT_EQ(test.context.composition, nullptr);
+    EXPECT_EQ(test.context->composition, nullptr);
     if (reason == Case::NoSecondLock) {
       EXPECT_EQ(hr, TF_E_LOCKED);
       EXPECT_TRUE(test.outcomes.empty());
-      EXPECT_TRUE(test.context.flags_seen.back() & TF_ES_ASYNC);
+      EXPECT_TRUE(test.context->flags_seen.back() & TF_ES_ASYNC);
     } else {
       EXPECT_EQ(hr, S_OK);
       ASSERT_EQ(test.outcomes.size(), 1u);
@@ -2262,8 +2276,8 @@ TEST(CandidateReplacementTest, UnfinishedReplacementKeepsTheTextAndLeavesNoCompo
     }
     // Chromium would drop the text after the selection from an ended composition.
     if (reason != Case::Refused && reason != Case::Terminated) {
-      ASSERT_NE(test.context.placed, nullptr);
-      EXPECT_EQ(static_cast<TestRange*>(test.context.placed)->start(), 5u);
+      ASSERT_NE(test.context->placed, nullptr);
+      EXPECT_EQ(static_cast<TestRange*>(test.context->placed)->start(), 5u);
     }
   }
 }

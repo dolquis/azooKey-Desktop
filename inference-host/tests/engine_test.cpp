@@ -4520,6 +4520,55 @@ TEST(EngineTypoCorrectionTest, FailedResetKeepsThePublishedReadingPair) {
   ExpectTypoDeletionAllowsLookup(TypoDeletion::Reset, true);
 }
 
+// DEV-2631: a lookup that starts while an ordinary save is being written may wait for it, and
+// still offers the pair being saved, whether or not the write succeeds.
+TEST(EngineTypoCorrectionTest, ALookupDuringASaveOffersThePairBeingSaved) {
+  using namespace std::chrono_literals;
+  for (const bool fail_save : {false, true}) {
+    SCOPED_TRACE(fail_save ? "the save fails" : "the save succeeds");
+    ScopedTempDirectory temp;
+    BlockingLearningSaveCrypto crypto;
+    azookey::learning::LearningStore store(temp.File("learning.tsv"),
+                                           &azookey::learning::test::Crypto());
+    const auto typo_path = temp.File("typo.tsv");
+    azookey::learning::TypoLearningStore typo(typo_path, &crypto);
+    ASSERT_EQ(typo.Load(kNowBase).mode, azookey::learning::TypoLearningMode::V2);
+    azookey::host::EngineConfig cfg;
+    cfg.typo_correction_mode = "suggest";
+    cfg.typo_min_count = 1;
+    cfg.learning_flush_every_n = 100;
+    cfg.learning_flush_interval_sec = 3600;
+    auto engine = MakeEngineWithConverter(MakeConverterWithDictionary({{"ありがとう", "有難う"}}),
+                                          store, cfg);
+    engine->SetTypoStore(&typo);
+    // The burst start saves the first observation, and the second waits for the flush.
+    ASSERT_TRUE(engine->ObserveTypo("こんちには", "こんにちは", kNowBase));
+    ASSERT_TRUE(engine->ObserveTypo("ありがおう", "ありがとう", kNowBase));
+    ASSERT_EQ(SavedTypoPairs(typo_path, crypto), 1u);
+
+    crypto.Arm(fail_save);
+    auto save = std::async(std::launch::async, [&] { return engine->FlushLearningStore(); });
+    if (!crypto.WaitUntilEntered(5s)) {
+      crypto.Release();
+      save.wait();
+      FAIL() << "The save did not reach the persistence barrier";
+    }
+    auto lookup = std::async(std::launch::async, [&] {
+      const auto result = engine->QueryCandidatesEx("ありがおう", "", kNowBase, nullptr);
+      return HasCandidateMarked(result.candidates, "typo-correction");
+    });
+    // Time for the lookup to reach the store. Whether it waits there is not part of the contract.
+    (void)lookup.wait_for(100ms);
+    crypto.Release();
+
+    EXPECT_TRUE(lookup.get());
+    EXPECT_EQ(save.get(), !fail_save);
+    EXPECT_EQ(SavedTypoPairs(typo_path, crypto), fail_save ? 1u : 2u);
+    EXPECT_TRUE(engine->FlushLearningStore());
+    EXPECT_EQ(SavedTypoPairs(typo_path, crypto), 2u);
+  }
+}
+
 // Section 12.12.2: suspension refuses new learning and allows flush and deletion.
 TEST(EngineTypoCorrectionTest, SuspensionRefusesLearningButAllowsFlushAndDeletion) {
   ScopedTempDirectory temp;

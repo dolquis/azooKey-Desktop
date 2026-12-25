@@ -91,26 +91,26 @@ Computer Use の制約:
 
 windows-mcp は [`../../.mcp.json`](../../.mcp.json) に定義した MCP サーバーである（導入は [`agent-tooling-setup.md`](./agent-tooling-setup.md)「ホスト側の前提」）。
 条件と合否への使い方は上と同じである。
-JIS の物理キーの確認と、下の表で未実測の送り方に頼る項目は、人が判定する。
-以下は windows-mcp 0.8.5 の実装に基づく。
+JIS の物理キーの確認は、人が判定する。
+以下は windows-mcp 0.8.5 の実装と、メモ帳 11.2609.11.0（Windows 11 build 26300）での 2026-12-25 の実測（DEV-2427）に基づく。
 
 Computer Use の制約の表のうち tier の制限は windows-mcp には無く、キーは最前面のウィンドウへ届く。
 このため、送る直前ごとに次を確かめる。
 
 1. `Snapshot` の Focused Window が、打鍵の対象のウィンドウであること。
-2. 対象を前面に保ったまま `azookey_diag.exe --preflight --json` を実行し、`ime_open` と `host.status` が `ok` であること（[`../diagnostics-compat-spec.md`](../diagnostics-compat-spec.md) §12.3）。
+2. 対象を前面に保ったまま `azookey_diag.exe --preflight --json` を実行し、`host.status` が `ok` であること（[`../diagnostics-compat-spec.md`](../diagnostics-compat-spec.md) §12.3）。`ime_open` と全体の `status` は条件にしない。実測したメモ帳では、ひらがなで入力できる状態でも、どちらも `ng` だった。
 3. `Snapshot` のタスクバーの「トレイ入力インジケーター」の名前に、選択中の入力方式名が azooKey と出ていること。`--preflight` の `tip_active` は CLI では常に `unknown` なので、この名前で補う。
-4. 入力モード（ひらがな / 英数）は、インジケーターの名前に出ない。`ime_open` も表示中のモードと一致しないことがある（同 §12.3）。モードは人が表示で確かめる。
+4. 同じ名前の入力モードが、試すモードであること。名前は「トレイ入力インジケーター azooKey: ひらがな」の形で、英数キーで「半角英数」、半角/全角キーで「直接入力」に変わる。
 
 キーの送り方:
 
 | ツール | 送られ方 | IME を通るか |
 |---|---|---|
-| `Type` | 指定の座標をクリックしてから、各文字を Unicode 文字の注入（`VK_PACKET`）で送る。制御文字を含まない 20 文字以上はクリップボード経由の貼り付けに切り替わる | 未実測 |
-| `Shortcut` の修飾なしの 1 文字（`n` など） | `Type` と同じく `VK_PACKET` で送る | 未実測 |
-| `Shortcut` の名前付きキー（`space`、`enter`、`kanji`、`convert` など）と修飾キー付きの文字 | 仮想キーで送る | 未実測 |
+| `Type` | 指定の座標をクリックしてから、各文字を Unicode 文字の注入（`VK_PACKET`）で送る。制御文字を含まない 20 文字以上はクリップボード経由の貼り付けに切り替わる | 通らない。`nihongo` は英字のまま入り、TIP のログに打鍵の記録（`key_path`）が出ない |
+| `Shortcut` の修飾なしの 1 文字（`n` など） | `Type` と同じく `VK_PACKET` で送る | 通らない。結果は `Type` と同じ |
+| `Shortcut` の名前付きキー（`space`、`enter`、`kanji`、`convert` など）と修飾キー付きの文字 | 仮想キーで送る | 通る。`space` で変換、`enter` で確定、`shift+n` で「ん」の composition になる。`kanji` と `convert` は未実測 |
 
-実測は DEV-2427（Human Gate）で行う。その実測のほかは、実測が済むまで composition を作る打鍵に windows-mcp を使わない。
+ローマ字を 1 文字ずつ送る打鍵は `Type` でも `Shortcut` でも IME を通らないので、読みの入力に windows-mcp を使わない。使えるのは、別の手段で作った composition に名前付きキーを送る操作と、`Snapshot`・`WaitFor` による観測である。
 貼り付けに切り替わる長さの文字列は送らない。クリップボードの内容を貼り付ける作りで、キーの打鍵にならない。
 
 観測の範囲:
@@ -120,7 +120,7 @@ Computer Use の制約の表のうち tier の制限は windows-mcp には無く
 | `Snapshot` | 最前面と開いているウィンドウの名前、UI Automation の要素とその値、タスクバーの入力インジケーターの名前 | 候補ウィンドウの中身と選択位置（UI Automation の Provider を持たない。[`../native-ui-spec.md`](../native-ui-spec.md) §5.2） |
 | `WaitFor` | UI Automation の木に現れる文字列、最前面のウィンドウ、フォーカス | 同上 |
 
-対象アプリの本文に未確定の文字列が現れるかは、アプリの実装による。`Screenshot` の画像には候補ウィンドウが写るが、機械で照合できる観測としては扱わない。
+対象アプリの本文に未確定の文字列が現れるかは、アプリの実装による。メモ帳では現れ、`Snapshot` の値と `WaitFor` の `text_exists` のどちらでも、未確定の文字列と変換中の文字列を読めた。`Screenshot` の画像には候補ウィンドウが写るが、機械で照合できる観測としては扱わない。
 
 観測を照合する手段:
 

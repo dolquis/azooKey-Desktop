@@ -2,17 +2,20 @@
 #include <ctffunc.h>
 #include <gtest/gtest.h>
 #include <msctf.h>
+#include <wrl/client.h>
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "KeyboardStateGuard.h"
@@ -27,9 +30,9 @@ namespace {
 
 using azookey::tsf::test::KeyboardStateGuard;
 
-class TestContext final : public ITfContext {
+class TestContext final : public ITfContext, public ITfContextComposition {
  public:
-  TestContext() = default;
+  explicit TestContext(bool heap = false) : heap_(heap) {}
   TestContext(const TestContext&) = delete;
   TestContext& operator=(const TestContext&) = delete;
   ~TestContext() {
@@ -39,17 +42,31 @@ class TestContext final : public ITfContext {
   STDMETHODIMP QueryInterface(REFIID iid, void** out) override {
     if (!out) return E_POINTER;
     *out = nullptr;
-    if (iid != IID_IUnknown && iid != IID_ITfContext) return E_NOINTERFACE;
-    *out = static_cast<ITfContext*>(this);
+    if (iid == IID_ITfContextComposition && composable) {
+      *out = static_cast<ITfContextComposition*>(this);
+    } else if (iid == IID_IUnknown || iid == IID_ITfContext) {
+      *out = static_cast<ITfContext*>(this);
+    } else {
+      return E_NOINTERFACE;
+    }
     AddRef();
     return S_OK;
   }
   STDMETHODIMP_(ULONG) AddRef() override { return ++refs_; }
-  STDMETHODIMP_(ULONG) Release() override { return --refs_; }
+  STDMETHODIMP_(ULONG) Release() override {
+    const ULONG refs = --refs_;
+    if (!refs && heap_) delete this;
+    return refs;
+  }
   STDMETHODIMP RequestEditSession(TfClientId, ITfEditSession* edit, DWORD flags,
                                   HRESULT* result) override {
     if (!result) return E_POINTER;
     flags_seen.push_back(flags);
+    if (refused_requests > 0) {
+      --refused_requests;
+      *result = TF_E_LOCKED;
+      return S_OK;
+    }
     // Word outside its own calls: no synchronous lock, the rest queued (DEV-1652).
     if (refuse_sync && (flags & TF_ES_SYNC)) {
       *result = TF_E_SYNCHRONOUS;
@@ -61,7 +78,7 @@ class TestContext final : public ITfContext {
       *result = TF_S_ASYNC;
       return S_OK;
     }
-    *result = permit ? edit->DoEditSession(1) : TF_E_LOCKED;
+    *result = permit ? Grant(edit) : TF_E_LOCKED;
     return S_OK;
   }
   // Runs (or, with `run` false, drops) the queued sessions, as the application
@@ -70,10 +87,28 @@ class TestContext final : public ITfContext {
     auto queued = std::move(deferred);
     deferred.clear();
     for (auto* edit : queued) {
-      if (run) (void)edit->DoEditSession(1);
+      if (run) (void)Grant(edit);
       edit->Release();
     }
   }
+  HRESULT Grant(ITfEditSession* edit) {
+    ++lock;
+    const HRESULT hr = edit->DoEditSession(1);
+    if (auto then = std::exchange(after_lock, nullptr)) then();
+    return hr;
+  }
+  STDMETHODIMP StartComposition(TfEditCookie, ITfRange* range, ITfCompositionSink* sink,
+                                ITfComposition** out) override;
+  STDMETHODIMP EnumCompositions(IEnumITfCompositionView**) override { return E_NOTIMPL; }
+  STDMETHODIMP FindComposition(TfEditCookie, ITfRange*, IEnumITfCompositionView**) override {
+    return E_NOTIMPL;
+  }
+  STDMETHODIMP TakeOwnership(TfEditCookie, ITfCompositionView*, ITfCompositionSink*,
+                             ITfComposition**) override {
+    return E_NOTIMPL;
+  }
+  // Whether text written now replaces its range.
+  bool WritesInPlace() const { return !page_caret || (composition && composition_lock != lock); }
   STDMETHODIMP InWriteSession(TfClientId, BOOL* out) override {
     if (!out) return E_POINTER;
     *out = FALSE;
@@ -130,8 +165,23 @@ class TestContext final : public ITfContext {
   ITfRange* placed{nullptr};
   ITfContextView* view{nullptr};
   std::vector<DWORD> flags_seen;
+  bool composable{false};
+  bool refuse_composition{false};
+  int refused_requests{0};
+  // Runs once, when the next lock has been released.
+  std::function<void()> after_lock;
+  // Set, the application is Chromium (DEV-2749): a selection the TIP places
+  // never reaches the page, so text goes in at the page's own caret unless a
+  // composition stood before the lock.
+  std::optional<size_t> page_caret;
+  int lock{0};
+  int compositions_started{0};
+  int composition_lock{0};
+  ITfComposition* composition{nullptr};
+  ITfCompositionSink* composition_sink{nullptr};
 
  private:
+  bool heap_;
   ULONG refs_{1};
 };
 
@@ -216,6 +266,10 @@ class TestRange final : public ITfRange {
   STDMETHODIMP SetText(TfEditCookie, DWORD, const WCHAR* value, LONG length) override {
     if (!value || length < 0) return E_INVALIDARG;
     ++*set_text_calls_;
+    if (!context_->WritesInPlace()) {
+      text_->insert(*context_->page_caret, value, length);
+      return S_OK;
+    }
     text_->replace(start_, end_ - start_, value, length);
     end_ = start_ + length;
     return S_OK;
@@ -289,6 +343,8 @@ class TestRange final : public ITfRange {
   }
 
   int set_text_calls() const { return *set_text_calls_; }
+  size_t start() const { return start_; }
+  size_t end() const { return end_; }
 
  private:
   TestContext* context_;
@@ -300,6 +356,61 @@ class TestRange final : public ITfRange {
   std::shared_ptr<int> set_text_calls_;
   ULONG refs_{1};
 };
+
+class TestComposition final : public ITfComposition {
+ public:
+  TestComposition(TestContext* context, ITfRange* range, ITfCompositionSink* sink)
+      : context_(context), sink_(sink) {
+    (void)range->Clone(&range_);
+    sink_->AddRef();
+    context_->composition = this;
+    context_->composition_sink = sink_;
+  }
+  ~TestComposition() {
+    range_->Release();
+    sink_->Release();
+  }
+  STDMETHODIMP QueryInterface(REFIID iid, void** out) override {
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    if (iid != IID_IUnknown && iid != IID_ITfComposition) return E_NOINTERFACE;
+    *out = static_cast<ITfComposition*>(this);
+    AddRef();
+    return S_OK;
+  }
+  STDMETHODIMP_(ULONG) AddRef() override { return ++refs_; }
+  STDMETHODIMP_(ULONG) Release() override {
+    const ULONG refs = --refs_;
+    if (!refs) delete this;
+    return refs;
+  }
+  STDMETHODIMP GetRange(ITfRange** out) override { return range_->Clone(out); }
+  STDMETHODIMP ShiftStart(TfEditCookie, ITfRange*) override { return E_NOTIMPL; }
+  STDMETHODIMP ShiftEnd(TfEditCookie, ITfRange*) override { return E_NOTIMPL; }
+  STDMETHODIMP EndComposition(TfEditCookie) override {
+    if (context_->composition != this) return E_UNEXPECTED;
+    context_->composition = nullptr;
+    return S_OK;
+  }
+
+ private:
+  TestContext* context_;
+  ITfRange* range_{nullptr};
+  ITfCompositionSink* sink_;
+  ULONG refs_{1};
+};
+
+STDMETHODIMP TestContext::StartComposition(TfEditCookie, ITfRange* range, ITfCompositionSink* sink,
+                                           ITfComposition** out) {
+  // TSF refuses a composition without a sink.
+  if (!range || !sink || !out) return E_INVALIDARG;
+  *out = nullptr;
+  if (refuse_composition) return S_OK;
+  ++compositions_started;
+  composition_lock = lock;
+  *out = new TestComposition(this, range, sink);
+  return S_OK;
+}
 
 class ChangedSelectionRecord final : public ITfEditRecord {
  public:
@@ -1636,6 +1747,7 @@ class ProofreadReconversion {
       : text(std::make_shared<std::wstring>(std::move(document))),
         window(&context, text, 0, text->size()) {
     context.selectable = true;
+    context.composable = true;
     service.set_foreground_app_for_test({"notepad.exe", "Notepad", true});
     service.set_text_edit_context_for_test(&context);
     service.begin_proofread_session_for_test(&context, &window, *text);
@@ -1933,6 +2045,41 @@ TEST(ProofreadReconversionTest, ChosenHostCandidateStillSendsTheReconvertCorrect
   EXPECT_EQ(*corrections[0].selected_surface, "明晩");
 }
 
+// DEV-2749: Chromium keeps its page's caret where it was when the TIP selects.
+TEST(ProofreadReconversionTest, ChosenCandidateReplacesTheRangeWhereverThePagesCaretIs) {
+  for (const size_t page_caret : {size_t{0}, size_t{4}, size_t{8}}) {
+    for (const bool click : {false, true}) {
+      // After Escape, the application still reports the range the select placed.
+      for (const bool reopen : {false, true}) {
+        SCOPED_TRACE(::testing::Message()
+                     << page_caret << (click ? " click" : " digit") << (reopen ? " reopened" : ""));
+        ProofreadReconversion test;
+        test.context.page_caret = page_caret;
+        test.service.set_reconversion_cache_for_test(&test.context, L"明日", {L"あした", L"明晩"});
+        EXPECT_EQ(test.Select(), SelectResult::Ok);
+        test.service.run_pending_proofread_reconversion_for_test();
+        ASSERT_TRUE(test.service.has_reconversion_ui_for_test());
+        KeyboardStateGuard keyboard_state;
+        BOOL eaten = FALSE;
+        if (reopen) {
+          ASSERT_EQ(test.service.OnKeyDown(&test.context, VK_ESCAPE, 0, &eaten), S_OK);
+          ASSERT_FALSE(test.service.has_reconversion_ui_for_test());
+          ASSERT_EQ(test.service.OnKeyDown(&test.context, VK_CONVERT, 0, &eaten), S_OK);
+          ASSERT_TRUE(test.service.has_reconversion_ui_for_test());
+        }
+        if (click) {
+          test.service.click_candidate_for_test(1);
+        } else {
+          ASSERT_EQ(test.service.OnKeyDown(&test.context, '2', 0, &eaten), S_OK);
+        }
+        EXPECT_EQ(*test.text, L"今日は明晩の天気");
+        EXPECT_EQ(test.context.composition, nullptr);
+        EXPECT_FALSE(test.service.has_reconversion_ui_for_test());
+      }
+    }
+  }
+}
+
 TEST(ProofreadReconversionTest, WithoutHostCandidatesOnlySuggestionsOpen) {
   {
     ProofreadReconversion test;
@@ -2017,6 +2164,123 @@ TEST(ProofreadReconversionTest, SuggestionsStayOutOfTheCacheAndLaterReconversion
 }
 
 }  // namespace
+
+// DEV-2749: a replacement of the range the TIP itself selected, in Chromium.
+struct TipSelectedReplacement {
+  TipSelectedReplacement() {
+    context.Attach(new TestContext(true));
+    context->selectable = true;
+    context->composable = true;
+    context->page_caret = text->size();
+    range = Range(3, 5);
+    selection = Range(3, 5);
+  }
+  Microsoft::WRL::ComPtr<TestRange> Range(size_t start, size_t end) {
+    Microsoft::WRL::ComPtr<TestRange> out;
+    out.Attach(new TestRange(context.Get(), text, start, end, true));
+    return out;
+  }
+  HRESULT Request(ITfRange* tip_selection) {
+    return azookey::tsf::RequestCandidateReplacement(
+        range.Get(), 1, L"明日", L"明晩", [this] { return wanted; },
+        [this](HRESULT hr, TfEditCookie) { outcomes.push_back(hr); }, tip_selection);
+  }
+  Microsoft::WRL::ComPtr<TestContext> context;
+  std::shared_ptr<std::wstring> text = std::make_shared<std::wstring>(L"今日は明日の天気");
+  Microsoft::WRL::ComPtr<TestRange> range;
+  Microsoft::WRL::ComPtr<TestRange> selection;
+  bool wanted{true};
+  std::vector<HRESULT> outcomes;
+};
+
+TEST(CandidateReplacementTest, TipSelectionIsReplacedInItsOwnLockAndTheCaretFollows) {
+  for (const bool second_queued : {false, true}) {
+    SCOPED_TRACE(second_queued);
+    TipSelectedReplacement test;
+    test.context->after_lock = [&] { test.context->refuse_sync = second_queued; };
+    EXPECT_EQ(test.Request(test.selection.Get()), second_queued ? TF_S_ASYNC : S_OK);
+    if (second_queued) {
+      EXPECT_TRUE(test.outcomes.empty());
+      EXPECT_EQ(*test.text, L"今日は明日の天気");
+      test.context->RunDeferred();
+    }
+    EXPECT_EQ(test.outcomes, std::vector<HRESULT>{S_OK});
+    EXPECT_EQ(*test.text, L"今日は明晩の天気");
+    EXPECT_EQ(test.context->compositions_started, 1);
+    EXPECT_EQ(test.context->composition, nullptr);
+    ASSERT_NE(test.context->placed, nullptr);
+    EXPECT_EQ(static_cast<TestRange*>(test.context->placed)->start(), 5u);
+    EXPECT_EQ(static_cast<TestRange*>(test.context->placed)->end(), 5u);
+  }
+}
+
+TEST(CandidateReplacementTest, OtherSelectionsAreReplacedWithoutAComposition) {
+  TipSelectedReplacement test;
+  test.context->page_caret.reset();
+  EXPECT_EQ(test.Request(test.Range(3, 6).Get()), S_OK);
+  EXPECT_EQ(test.outcomes, std::vector<HRESULT>{S_OK});
+  EXPECT_EQ(*test.text, L"今日は明晩の天気");
+  EXPECT_EQ(test.context->compositions_started, 0);
+}
+
+// Word queues a click's session (DEV-1926) and replaces a range in place.
+TEST(CandidateReplacementTest, QueuedReplacementTakesOneSessionWithoutAComposition) {
+  TipSelectedReplacement test;
+  test.context->page_caret.reset();
+  test.context->refuse_sync = true;
+  EXPECT_EQ(test.Request(test.selection.Get()), TF_S_ASYNC);
+  ASSERT_EQ(test.context->deferred.size(), 1u);
+  test.context->RunDeferred();
+  EXPECT_EQ(test.outcomes, std::vector<HRESULT>{S_OK});
+  EXPECT_EQ(*test.text, L"今日は明晩の天気");
+  EXPECT_EQ(test.context->compositions_started, 0);
+  EXPECT_TRUE(test.context->deferred.empty());
+}
+
+TEST(CandidateReplacementTest, UnfinishedReplacementKeepsTheTextAndLeavesNoComposition) {
+  enum class Case { Refused, Terminated, Unwanted, Changed, NoSecondLock };
+  for (const auto reason :
+       {Case::Refused, Case::Terminated, Case::Unwanted, Case::Changed, Case::NoSecondLock}) {
+    SCOPED_TRACE(static_cast<int>(reason));
+    TipSelectedReplacement test;
+    std::wstring expected = *test.text;
+    if (reason == Case::Refused) {
+      test.context->refuse_composition = true;
+    } else {
+      test.context->after_lock = [&] {
+        ASSERT_NE(test.context->composition, nullptr);
+        if (reason == Case::Terminated) {
+          (void)test.context->composition_sink->OnCompositionTerminated(1,
+                                                                        test.context->composition);
+          test.context->composition = nullptr;
+        } else if (reason == Case::Unwanted) {
+          test.wanted = false;
+        } else if (reason == Case::Changed) {
+          expected[3] = (*test.text)[3] = L'昨';
+        } else {
+          test.context->refused_requests = 1;
+        }
+      };
+    }
+    const HRESULT hr = test.Request(test.selection.Get());
+    EXPECT_EQ(*test.text, expected);
+    EXPECT_EQ(test.context->composition, nullptr);
+    if (reason == Case::NoSecondLock) {
+      EXPECT_EQ(hr, TF_E_LOCKED);
+      EXPECT_TRUE(test.outcomes.empty());
+      EXPECT_TRUE(test.context->flags_seen.back() & TF_ES_ASYNC);
+    } else {
+      EXPECT_EQ(hr, S_OK);
+      ASSERT_EQ(test.outcomes.size(), 1u);
+      EXPECT_TRUE(FAILED(test.outcomes[0]));
+    }
+    // Chromium would drop the text after the selection from an ended composition.
+    if (reason != Case::Refused && reason != Case::Terminated) {
+      ASSERT_NE(test.context->placed, nullptr);
+      EXPECT_EQ(static_cast<TestRange*>(test.context->placed)->start(), 5u);
+    }
+  }
+}
 
 // DEV-1845 (legacy-parity-spec §1.4): over the reconversion's candidate list,
 // undo and redo are eaten and do nothing; the list and the text stay.

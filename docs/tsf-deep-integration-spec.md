@@ -113,6 +113,8 @@ IPC は `ReverseConvert` を使う。payload の正典は `ipc/include/azookey/i
   クリックはアプリのコールバックの外に届き、同期ロックを拒むアプリ（Word）では後から実行されるため、
   その間の次の確定は受け付けず、実行時に選択・context・候補 UI が変わっていれば置換しない
 - 置換に失敗したら候補 UI を開いたままにし、強調を Enter が確定する候補（TIP の選択位置）へ戻す
+- 校正ビューの `select` で TIP が選択した範囲の置換は、composition を使う別の手順による
+  （[`proofread-view-spec.md`](proofread-view-spec.md) §2.6）
 
 ### 1.3 FunctionProvider 公開
 

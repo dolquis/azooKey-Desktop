@@ -584,7 +584,7 @@ struct StartupBackendSelectionCase {
 };
 
 // GoogleTest's default struct printer includes pointer addresses and padding,
-// which makes independently discovered coverage shard inventories differ.
+// which makes the discovered CTest names differ between builds.
 void PrintTo(const StartupBackendSelectionCase& scenario, std::ostream* output) {
   *output << scenario.name;
 }

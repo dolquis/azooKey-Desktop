@@ -400,7 +400,7 @@ CI のジョブ一覧は [`test-inventory.md`](./test-inventory.md) の「CTest 
 `.github/workflows/windows.yml` の `windows-build` ジョブの configure / build / CTest を手元で
 再現するときは、README の手順と次の点が異なる。WIL を submodule ではなく
 `-DAZOOKEY_FETCH_WIL=ON` で取得し、既定 target をビルドしてから `ctest` を直接実行する
-（`azookey_check` は使わない）。Release では `--target azookey_settings` も追加でビルドする。
+（`azookey_check` は使わない）。
 
 ```powershell
 cmake --preset windows-debug -DAZOOKEY_FETCH_GOOGLETEST=ON -DAZOOKEY_FETCH_WIL=ON

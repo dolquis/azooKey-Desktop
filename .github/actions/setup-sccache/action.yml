@@ -1,0 +1,38 @@
+name: Set up sccache
+description: >-
+  Install and start sccache. A failure never fails the job: it warns, and the
+  caller builds without a compiler cache.
+
+# The job keeps SCCACHE_GHA_ENABLED and the other SCCACHE_* variables in its own
+# env, because the compiler launcher also reads them in later steps.
+outputs:
+  launcher:
+    description: ON or OFF, for -DAZOOKEY_USE_COMPILER_CACHE
+    value: ${{ steps.start.outcome == 'success' && 'ON' || 'OFF' }}
+  available:
+    description: "'true' when the server started, so that its stats can be read"
+    value: ${{ steps.start.outcome == 'success' }}
+
+runs:
+  using: composite
+  steps:
+    # v0.0.10 wires the current (v2) Actions cache service. Older tags (e.g.
+    # v0.0.6) only export the legacy ACTIONS_CACHE_URL (v1), which GitHub
+    # retired on 2025-04-15 — that returns HTTP 400 and fails sccache startup.
+    - name: Install sccache
+      id: install
+      continue-on-error: true
+      uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      with:
+        # Disable unguarded post-action stats; report only after successful startup.
+        disable_annotations: 'true'
+    - name: Start sccache server
+      id: start
+      if: steps.install.outcome == 'success'
+      continue-on-error: true
+      shell: bash
+      run: sccache --start-server
+    - name: Fall back to uncached compilation
+      if: steps.start.outcome != 'success'
+      shell: bash
+      run: echo "::warning::sccache setup or server startup failed; building without compiler cache."

@@ -78,6 +78,7 @@ class ContractPathTest(unittest.TestCase):
             "settings/default-settings.sample.json",
             "CMakePresets.json",
             ".github/workflows/docs.yml",
+            ".github/actions/setup-sccache/action.yml",
         ):
             with self.subTest(path=path):
                 self.assertEqual(MODULE.matching([path], MODULE.CONTRACT_PATHS), [path])

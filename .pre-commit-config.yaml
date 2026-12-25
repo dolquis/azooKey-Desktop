@@ -83,7 +83,7 @@ repos:
         args: [-no_global_conf]
         language: system
         types: [text]
-        files: '^(\.yamlfmt|\.github/(FUNDING|dependabot)\.ya?ml|\.github/workflows/.*\.ya?ml|\.pre-commit-config\.yaml)$'
+        files: '^(\.yamlfmt|\.github/(FUNDING|dependabot)\.ya?ml|\.github/(actions|workflows)/.*\.ya?ml|\.pre-commit-config\.yaml)$'
 
       - id: taplo
         name: taplo fmt (TOML)

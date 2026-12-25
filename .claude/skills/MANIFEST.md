@@ -61,7 +61,7 @@
 | `azookey-core-conversion` | `core/src/**`、`core/include/**`、`correction/src/**`、`correction/include/**`、`dictbuild/*` |
 | `azookey-observability-diagnostics` | `diagnostics/*`、`diagnostics/etw/**` |
 | `azookey-settings-app-ui` | `settings-app/*`、`settings-app/Strings/**` |
-| `azookey-ci-workflows` | `.github/workflows/**`、`CMakePresets.json`、`.pre-commit-config.yaml`、`justfile` |
+| `azookey-ci-workflows` | `.github/workflows/**`、`.github/actions/**`、`CMakePresets.json`、`.pre-commit-config.yaml`、`justfile` |
 | `azookey-linear-issue-ops` | — |
 | `azookey-quality-harness` | `bench/*`、`compat-test/runner/**`、`compat-test/cases/**`、`compat-test/targets/**` |
 

@@ -2185,6 +2185,7 @@ HRESULT TextService::UnadviseTextServiceSinks() {
   UnregisterProofreadPreservedKey();
   UnregisterDebugPreservedKey();
   EndProofreadSession();
+  proofread_selection_.Reset();
   if (thread_mgr_ && key_event_sink_advised_) {
     ITfKeystrokeMgr* key_mgr = nullptr;
     HRESULT hr =
@@ -5405,6 +5406,11 @@ STDMETHODIMP TextService::OnPopContext(ITfContext* pic) try {
   // The document may already be off its manager when OnUninitDocumentMgr runs.
   if (pic && proofread_context_ && SameComIdentity(pic, proofread_context_.Get()))
     EndProofreadSession();
+  if (pic && proofread_selection_) {
+    Microsoft::WRL::ComPtr<ITfContext> selected;
+    if (FAILED(proofread_selection_->GetContext(&selected)) || SameComIdentity(pic, selected.Get()))
+      proofread_selection_.Reset();
+  }
   if (pic && SameComIdentity(pic, reconversion_cache_context_)) {
     ClearReconversionState();
     reconversion_cache_context_->Release();
@@ -10503,6 +10509,7 @@ class ProofreadSelectSession final : public ITfEditSession {
     selection.style.ase = TF_AE_END;
     selection.style.fInterimChar = FALSE;
     if (FAILED(context_->SetSelection(cookie, 1, &selection))) return SelectResult::Failed;
+    owner_->proofread_selection_ = target;
     if (request_.reconvert)
       QueueReconversion(
           cookie, target.Get(),
@@ -13112,9 +13119,9 @@ HRESULT TextService::CompleteReconversionSelection(size_t index, bool click,
     return E_OUTOFMEMORY;
   }
   reconversion_select_pending_ = true;
-  const HRESULT hr =
-      RequestCandidateReplacement(range.Get(), client_id_, std::move(original),
-                                  std::move(replacement), std::move(still_wanted), std::move(done));
+  const HRESULT hr = RequestCandidateReplacement(range.Get(), client_id_, std::move(original),
+                                                 std::move(replacement), std::move(still_wanted),
+                                                 std::move(done), proofread_selection_.Get());
   if (hr == TF_S_ASYNC) {
     // Still pending unless the state was cleared meanwhile.
     if (reconversion_select_pending_) LogReconversion(stage, "queued", hr, index);

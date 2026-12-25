@@ -43,10 +43,18 @@ using CandidateReplacementGuard = std::function<bool()>;
 // and `done` gets E_ABORT; a range that no longer reads `original` gets
 // TF_E_NOCONVERSION. `done` runs inside the session. Returns S_OK when the
 // session ran now and TF_S_ASYNC while it is queued; on failure `done` never runs.
+//
+// `tip_selection`, when given, is the range the TIP last selected by itself.
+// Chromium does not pass such a selection on to the page and would insert the
+// text at the page's caret, so a `range` equal to it is replaced through a
+// composition: one session starts it and the next replaces the text and ends it
+// (proofread-view-spec §2.6). An application that starts none keeps its text.
+// When the first session is queued, it replaces the text by itself.
 HRESULT RequestCandidateReplacement(ITfRange* range, TfClientId client_id, std::wstring original,
                                     std::wstring replacement,
                                     CandidateReplacementGuard still_wanted,
-                                    CandidateReplacementCallback done);
+                                    CandidateReplacementCallback done,
+                                    ITfRange* tip_selection = nullptr);
 
 class ReconversionFunction final : public ITfFnReconversion {
  public:

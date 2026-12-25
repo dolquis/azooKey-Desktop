@@ -345,38 +345,175 @@ HRESULT ReplaceCandidate(ITfRange* range, TfClientId client_id, const std::wstri
   });
 }
 
+// Remembers that the application ended the composition by itself.
+class ReplacementCompositionSink final : public RefCounted<ITfCompositionSink> {
+ public:
+  STDMETHODIMP QueryInterface(REFIID iid, void** out) override {
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    if (iid != IID_IUnknown && iid != IID_ITfCompositionSink) return E_NOINTERFACE;
+    *out = static_cast<ITfCompositionSink*>(this);
+    AddRef();
+    return S_OK;
+  }
+  STDMETHODIMP OnCompositionTerminated(TfEditCookie, ITfComposition*) override {
+    terminated_ = true;
+    return S_OK;
+  }
+  bool terminated() const { return terminated_; }
+
+ private:
+  bool terminated_{false};
+};
+
+// What the sessions of one RequestCandidateReplacement share. A queued session
+// outlives the call, so it owns what it uses.
+struct CandidateReplacement {
+  Microsoft::WRL::ComPtr<ITfContext> context;
+  Microsoft::WRL::ComPtr<ITfRange> range;
+  Microsoft::WRL::ComPtr<ITfRange> tip_selection;
+  std::wstring original;
+  std::wstring replacement;
+  CandidateReplacementGuard still_wanted;
+  CandidateReplacementCallback done;
+  bool queued{false};
+  Microsoft::WRL::ComPtr<ReplacementCompositionSink> sink;
+  Microsoft::WRL::ComPtr<ITfComposition> composition;
+};
+
+// Ranges of different contexts do not compare, so they do not match either.
+bool RangesMatchInSession(ITfRange* range, ITfRange* other, TfEditCookie cookie) {
+  BOOL same_start = FALSE;
+  BOOL same_end = FALSE;
+  return SUCCEEDED(range->IsEqualStart(cookie, other, TF_ANCHOR_START, &same_start)) &&
+         same_start && SUCCEEDED(range->IsEqualEnd(cookie, other, TF_ANCHOR_END, &same_end)) &&
+         same_end;
+}
+
+// Replaces the text, or leaves state.composition over a range the TIP selected.
+// A queued session replaces at once: the application may grant the next one
+// under the same lock, where a composition would gain nothing.
+HRESULT ReplaceOrCompose(CandidateReplacement& state, TfEditCookie cookie) {
+  if (state.queued || state.replacement == state.original || !state.tip_selection ||
+      !RangesMatchInSession(state.range.Get(), state.tip_selection.Get(), cookie))
+    return ReplaceInSession(state.range.Get(), cookie, state.original, state.replacement);
+  std::wstring current;
+  HRESULT hr = ReadSurface(state.range.Get(), cookie, current);
+  if (FAILED(hr)) return hr;
+  if (current != state.original) return TF_E_NOCONVERSION;
+  state.sink.Attach(new (std::nothrow) ReplacementCompositionSink());
+  if (!state.sink) return E_OUTOFMEMORY;
+  Microsoft::WRL::ComPtr<ITfContextComposition> composer;
+  hr = state.context.As(&composer);
+  if (SUCCEEDED(hr))
+    hr =
+        composer->StartComposition(cookie, state.range.Get(), state.sink.Get(), &state.composition);
+  // S_OK without a composition is the application's refusal.
+  if (SUCCEEDED(hr) && !state.composition) hr = E_FAIL;
+  LogStage("replace_composition", FAILED(hr) ? "not_started" : "started", hr);
+  return hr;
+}
+
+// Ends state.composition, with the replacement in it when `replace`.
+HRESULT FinishComposition(CandidateReplacement& state, TfEditCookie cookie, bool replace) {
+  const auto composition = std::move(state.composition);
+  // Once the application ended it, a plain SetText could land elsewhere.
+  if (state.sink->terminated()) {
+    LogStage("replace_composition", "terminated");
+    return E_FAIL;
+  }
+  Microsoft::WRL::ComPtr<ITfRange> range;
+  HRESULT hr = composition->GetRange(&range);
+  if (SUCCEEDED(hr) && !range) hr = E_FAIL;
+  if (FAILED(hr)) {
+    LogStage("replace_composition", "no_range", hr);
+    (void)composition->EndComposition(cookie);
+    return hr;
+  }
+  hr = E_ABORT;
+  if (replace) {
+    // Whatever happens to the text, the composition ends below.
+    try {
+      hr = ReplaceInSession(range.Get(), cookie, state.original, state.replacement);
+    } catch (const std::bad_alloc&) {
+      hr = E_OUTOFMEMORY;
+    }
+  }
+  // Chromium keeps an ended composition's text up to the selection.
+  Microsoft::WRL::ComPtr<ITfRange> caret;
+  if (SUCCEEDED(range->Clone(&caret)) && caret &&
+      SUCCEEDED(caret->Collapse(cookie, TF_ANCHOR_END))) {
+    TF_SELECTION selection{};
+    selection.range = caret.Get();
+    selection.style.ase = TF_AE_END;
+    (void)state.context->SetSelection(cookie, 1, &selection);
+  }
+  const HRESULT end_hr = composition->EndComposition(cookie);
+  LogStage("replace_composition", FAILED(end_hr) ? "end_failed" : "ended", end_hr);
+  return hr;
+}
+
+// S_OK when the session ran now, TF_S_ASYNC while it is queued.
+HRESULT RequestReplacementSession(ITfContext* context, TfClientId client_id, DWORD flags,
+                                  std::function<void(TfEditCookie)> action) noexcept {
+  try {
+    auto ran = std::make_shared<bool>(false);
+    auto* edit = new FunctionEditSession([ran, action = std::move(action)](TfEditCookie cookie) {
+      *ran = true;
+      action(cookie);
+      return S_OK;
+    });
+    HRESULT session_hr = E_FAIL;
+    const HRESULT hr =
+        context->RequestEditSession(client_id, edit, flags | TF_ES_READWRITE, &session_hr);
+    edit->Release();
+    if (*ran) return S_OK;
+    if (SUCCEEDED(hr) && session_hr == TF_S_ASYNC) return TF_S_ASYNC;
+    return FAILED(hr) ? hr : (FAILED(session_hr) ? session_hr : E_FAIL);
+  } catch (...) {
+    LogComBoundaryException("RequestReplacementSession", E_OUTOFMEMORY);
+    return E_OUTOFMEMORY;
+  }
+}
+
 }  // namespace
 
 HRESULT RequestCandidateReplacement(ITfRange* range, TfClientId client_id, std::wstring original,
                                     std::wstring replacement,
                                     CandidateReplacementGuard still_wanted,
-                                    CandidateReplacementCallback done) {
+                                    CandidateReplacementCallback done, ITfRange* tip_selection) {
   if (!range || !still_wanted || !done) return E_INVALIDARG;
   try {
-    Microsoft::WRL::ComPtr<ITfContext> context;
-    HRESULT hr = range->GetContext(&context);
+    auto state = std::make_shared<CandidateReplacement>();
+    HRESULT hr = range->GetContext(&state->context);
     if (FAILED(hr)) return hr;
-    if (!context) return E_FAIL;
-    // A queued session outlives this call, so it owns what it uses.
-    auto ran = std::make_shared<bool>(false);
-    Microsoft::WRL::ComPtr<ITfRange> target(range);
-    auto* edit = new (std::nothrow) FunctionEditSession(
-        [target, ran, original = std::move(original), replacement = std::move(replacement),
-         still_wanted = std::move(still_wanted), done = std::move(done)](TfEditCookie cookie) {
-          *ran = true;
-          done(still_wanted() ? ReplaceInSession(target.Get(), cookie, original, replacement)
-                              : E_ABORT,
-               cookie);
-          return S_OK;
+    if (!state->context) return E_FAIL;
+    state->range = range;
+    state->tip_selection = tip_selection;
+    state->original = std::move(original);
+    state->replacement = std::move(replacement);
+    state->still_wanted = std::move(still_wanted);
+    state->done = std::move(done);
+    ITfContext* context = state->context.Get();
+    hr = RequestReplacementSession(context, client_id, TF_ES_ASYNCDONTCARE, [state](auto cookie) {
+      const HRESULT replace_hr = state->still_wanted() ? ReplaceOrCompose(*state, cookie) : E_ABORT;
+      if (!state->composition) state->done(replace_hr, cookie);
+    });
+    state->queued = hr == TF_S_ASYNC;
+    if (!state->composition) return hr;
+    // Requested after the first session returned, never inside it: Chromium
+    // applies a lock's edits when it ends, and only a composition that stood
+    // before the lock is replaced in place.
+    const HRESULT finish_hr =
+        RequestReplacementSession(context, client_id, TF_ES_ASYNCDONTCARE, [state](auto cookie) {
+          state->done(FinishComposition(*state, cookie, state->still_wanted()), cookie);
         });
-    if (!edit) return E_OUTOFMEMORY;
-    HRESULT session_hr = E_FAIL;
-    hr = context->RequestEditSession(client_id, edit, TF_ES_ASYNCDONTCARE | TF_ES_READWRITE,
-                                     &session_hr);
-    edit->Release();
-    if (*ran) return S_OK;
-    if (SUCCEEDED(hr) && session_hr == TF_S_ASYNC) return TF_S_ASYNC;
-    return FAILED(hr) ? hr : (FAILED(session_hr) ? session_hr : E_FAIL);
+    if (SUCCEEDED(finish_hr)) return finish_hr;
+    const HRESULT end_hr = RequestReplacementSession(
+        context, client_id, TF_ES_ASYNC,
+        [state](auto cookie) { (void)FinishComposition(*state, cookie, false); });
+    if (FAILED(end_hr)) LogStage("replace_composition", "not_ended", end_hr);
+    return finish_hr;
   } catch (const std::bad_alloc&) {
     LogComBoundaryException("RequestCandidateReplacement", E_OUTOFMEMORY);
     return E_OUTOFMEMORY;

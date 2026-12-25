@@ -1539,6 +1539,9 @@ class TextService final : public ITfTextInputProcessorEx,
     std::vector<std::wstring> suggestions;
   };
   std::optional<PendingProofreadReconversion> pending_proofread_reconversion_;
+  // The range a select placed last. It outlives the session: the application may
+  // keep reporting it as the selection, so a later reconversion finds it too.
+  Microsoft::WRL::ComPtr<ITfRange> proofread_selection_;
 #ifdef AZOOKEY_TSF_TESTING
   std::optional<ProofreadCapture> proofread_capture_for_test_;
   std::optional<ipc::proofread::SelectResult> last_proofread_select_result_for_test_;

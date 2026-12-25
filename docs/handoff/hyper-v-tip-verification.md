@@ -147,10 +147,11 @@ VM 内の machine-wide 登録は checkpoint の復元で巻き戻せるためで
 - 復元（`-Restore`）は層 3 の人間ゲートが終わってから行い、登録を次の検証へ持ち越さない（本書「検証フロー（3 層）」、[`hyper-v-vm-verification-plan.md`](./hyper-v-vm-verification-plan.md) §6）。層 1 の完了時点では復元しない。人間が確認する登録状態が消えるためである。エージェントが復元するのは、人間が層 3 の完了を伝えた後に限る。バッチの復元にも同じ条件を適用する。
 - バッチの run が人の確認待ち（`awaiting_human`、[`../vm-batch-runner-design.md`](../vm-batch-runner-design.md) §5.2）の間、エージェントが `-Run` と再開を実行するのは、人間が run ID を渡したときに限る。
 
-委任の範囲は、開発登録の経路、バッチの開始と再開、検証 VM 内の TIP ログ用の User 環境変数の設定、MSI の導入を挟まない MSI レーンの前後の操作に限る。
+委任の範囲は、開発登録の経路、バッチの開始と再開、検証 VM 内の TIP ログ用の User 環境変数の設定、MSI の導入を挟まない MSI レーンの前後の操作、人が承認した checkpoint の削除に限る。
 
 - 範囲内: 検証 zip を対象とする `vm-verify-session.ps1` の `-Prepare` / `-Run` / `-Restore`、ゲスト内での `verify-bootstrap.ps1`（これが行う VC++ Redistributable の導入を含む）、`register-dev.ps1`、`unregister-dev.ps1` の実行。MSI を渡す `vm-verify-session.ps1` の `-Prepare`（checkpoint の取得と MSI の転送）、`-Collect`（ログの回収）、`-Restore` の実行。MSI の `-Restore` も、人間がレーン 1 の完了を伝えた後に限る。
 - 範囲内: バッチ（[`../vm-batch-runner-design.md`](../vm-batch-runner-design.md) が定めるバッチランナー）の開始と再開。検証 VM 内の User 環境変数 `AZOOKEY_LOG` と `AZOOKEY_LOG_LEVEL`（同書 §4.2 の TIP ログの設定）の設定。machine 全体の環境変数と、VM の外の環境変数は含めない。
+- 範囲内: 人が対象を名指しで承認した checkpoint の削除。手順は下記「記録と後始末」に従う。承認の無い checkpoint は消さない。
 - 範囲外: VM 内であっても、azooKey の MSI / MSIX の導入（`msiexec`）とアンインストール、署名、証明書ストアの変更。これらは人間が実行する。
 
 エージェントの実行結果は先行検証であり、人間ゲートの合格にはならない。

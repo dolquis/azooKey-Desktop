@@ -8,6 +8,7 @@
 #
 # Tool sources: clang-format/LLVM, gitleaks/yamlfmt/taplo/actionlint via scoop,
 # check-jsonschema via pipx (`pipx install check-jsonschema==0.40.0`),
+# zizmor via uv (`uv tool install zizmor==1.33.1`),
 # PSScriptAnalyzer/Pester via PowerShell Gallery local modules.
 minimum_pre_commit_version: "3.0.0"
 repos:
@@ -33,6 +34,16 @@ repos:
         entry: actionlint
         language: system
         files: '^\.github/workflows/.*\.(yml|yaml)$'
+
+      # --offline skips the audits that query the GitHub API, so results do not
+      # depend on a token.
+      - id: zizmor
+        name: zizmor (GitHub Actions security)
+        entry: zizmor
+        args: [--offline, --min-severity=high, .github]
+        language: system
+        pass_filenames: false
+        files: '^\.github/(workflows|actions)/.*\.(yml|yaml)$|^\.github/dependabot\.yml$'
 
       - id: powershell-quality
         name: PowerShell lint/test (PSScriptAnalyzer + Pester)

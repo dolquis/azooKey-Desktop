@@ -389,6 +389,9 @@ function Get-DoctorCheckSet {
     Get-DoctorApplicationCheck -Id "tool.handle" -Name "Sysinternals Handle" `
       -CommandNames @("handle64.exe", "handle.exe") -Required $false `
       -Hint "Install the Sysinternals Suite and add it to PATH."
+    Get-DoctorApplicationCheck -Id "tool.ttd" -Name "Time Travel Debugging" `
+      -CommandNames @("ttd.exe") -Required $false `
+      -Hint "Install the TTD command line utility from https://aka.ms/ttd/download."
     Get-DoctorPathCheck -Id "file.mcp-config" -Name ".mcp.json" `
       -Path (Join-Path $RepoRoot ".mcp.json") -Required $false `
       -Hint "Restore the repository's .mcp.json agent configuration." -PathType Leaf

@@ -112,6 +112,7 @@ Describe "development environment doctor" {
         "tool.procmon"
         "tool.appverifier"
         "tool.handle"
+        "tool.ttd"
       )
 
       foreach ($id in $expectedIds) {

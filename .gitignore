@@ -49,6 +49,7 @@ DerivedData/
 *.mdmp
 *.etl
 *.pml
+*.run
 diagnostics/captures/
 
 # WinUI C++ generated and restored files

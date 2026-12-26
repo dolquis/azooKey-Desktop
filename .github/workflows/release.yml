@@ -19,13 +19,15 @@ on:
     tags: ['v*']
   workflow_dispatch: # 未署名 MSI ビルドまでを手動 dry-run する。
 permissions:
-  contents: write # Draft Release の作成・添付に必要
-  id-token: write # actions/attest が OIDC トークンで署名するのに必要
-  attestations: write # attestation をリポジトリへ書き込むのに必要
+  contents: read # 書き込み権限は必要な job だけに与える。
 jobs:
   release:
     name: Build unsigned MSI and draft release
     runs-on: windows-2022
+    permissions:
+      contents: write # Draft Release の作成・添付に必要
+      id-token: write # actions/attest が OIDC トークンで署名するのに必要
+      attestations: write # attestation をリポジトリへ書き込むのに必要
     # 静的辞書層の生成（Python 製ビルダ、数分）を含む。
     timeout-minutes: 60
     env:
@@ -40,9 +42,12 @@ jobs:
           # legacy/ 配下の macOS モデル submodule は Windows パッケージングに不要。
           # 既存 windows.yml と同じく無効化する（取得の遅延・脆弱性を避ける）。
           submodules: false
+          persist-credentials: false # 書き込み権限を持つトークンを作業ツリーに残さない。
       - name: Set up MSVC environment
         uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+      # 配布物はキャッシュを使わずにビルドする。
       - name: Set up sccache
+        if: github.ref_type != 'tag'
         id: sccache
         uses: ./.github/actions/setup-sccache
       - name: Resolve MSI version
@@ -77,7 +82,7 @@ jobs:
         shell: pwsh
         env:
           PRODUCT_VERSION: ${{ steps.msi-version.outputs.version }}
-        run: cmake -DAZOOKEY_USE_COMPILER_CACHE=${{ steps.sccache.outputs.launcher }} --preset windows-release -DAZOOKEY_FETCH_GOOGLETEST=ON -DAZOOKEY_FETCH_WIL=ON -DAZOOKEY_FETCH_LLAMA_CPP=ON "-DAZOOKEY_PRODUCT_VERSION=$env:PRODUCT_VERSION"
+        run: cmake -DAZOOKEY_USE_COMPILER_CACHE=${{ steps.sccache.outputs.launcher || 'OFF' }} --preset windows-release -DAZOOKEY_FETCH_GOOGLETEST=ON -DAZOOKEY_FETCH_WIL=ON -DAZOOKEY_FETCH_LLAMA_CPP=ON "-DAZOOKEY_PRODUCT_VERSION=$env:PRODUCT_VERSION"
       # The settings custom target has its own MSBuild output/intermediate paths.
       # One Ninja invocation schedules it alongside the native default targets.
       - name: Build native targets and self-contained settings app
@@ -297,6 +302,10 @@ jobs:
   vulkan-addon:
     name: Build unsigned Vulkan add-on MSI
     runs-on: windows-2022
+    permissions:
+      contents: read
+      id-token: write # actions/attest が OIDC トークンで署名するのに必要
+      attestations: write # attestation をリポジトリへ書き込むのに必要
     timeout-minutes: 90
     if: ${{ vars.RELEASE_ENABLED == 'true' }}
     env:
@@ -312,9 +321,12 @@ jobs:
           # legacy/ 配下の macOS モデル submodule は Windows パッケージングに不要。
           # 既存 windows.yml と同じく無効化する（取得の遅延・脆弱性を避ける）。
           submodules: false
+          persist-credentials: false # 書き込み権限を持つトークンを作業ツリーに残さない。
       - name: Set up MSVC environment
         uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+      # 配布物はキャッシュを使わずにビルドする。
       - name: Set up sccache
+        if: github.ref_type != 'tag'
         id: sccache
         uses: ./.github/actions/setup-sccache
       - name: Resolve MSI version
@@ -345,8 +357,11 @@ jobs:
             throw "MSI version must satisfy MAJOR <= 255, MINOR <= 255, PATCH <= 65535: $version"
           }
           "version=$version" >> $env:GITHUB_OUTPUT
+      # 配布物をビルドするタグ push では復元しないので、汚染されたキャッシュは届かない。
+      # zizmor は if を考慮しないため、所見を抑止する。
       - name: Cache Vulkan SDK installer
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.ref_type != 'tag'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # zizmor: ignore[cache-poisoning] v6.1.0
         with:
           path: ${{ runner.temp }}\vulkan-sdk
           key: vulkan-sdk-${{ env.VULKAN_SDK_VERSION }}-${{ env.VULKAN_SDK_SHA256 }}
@@ -396,7 +411,7 @@ jobs:
         shell: pwsh
         env:
           PRODUCT_VERSION: ${{ steps.msi-version.outputs.version }}
-        run: cmake -DAZOOKEY_USE_COMPILER_CACHE=${{ steps.sccache.outputs.launcher }} --preset windows-vulkan-release -DAZOOKEY_FETCH_WIL=ON -DAZOOKEY_BUILD_TESTS=OFF -DAZOOKEY_BUILD_BENCH=OFF -DAZOOKEY_FETCH_GOOGLETEST=OFF "-DAZOOKEY_PRODUCT_VERSION=$env:PRODUCT_VERSION"
+        run: cmake -DAZOOKEY_USE_COMPILER_CACHE=${{ steps.sccache.outputs.launcher || 'OFF' }} --preset windows-vulkan-release -DAZOOKEY_FETCH_WIL=ON -DAZOOKEY_BUILD_TESTS=OFF -DAZOOKEY_BUILD_BENCH=OFF -DAZOOKEY_FETCH_GOOGLETEST=OFF "-DAZOOKEY_PRODUCT_VERSION=$env:PRODUCT_VERSION"
       - name: Build inference host with ggml-vulkan
         run: cmake --build --preset windows-vulkan-release --target azookey_inference_host --parallel 2
       - name: Report sccache stats

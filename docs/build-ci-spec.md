@@ -259,7 +259,7 @@ clang-cl での内訳は傾向を示すものであり、MSVC での短縮幅の
 | WiX | `pkg/msi/azooKey.wixproj` と `pkg/msi-vulkan/azooKey.VulkanAddon.wixproj` の `Sdk` 属性 | 版 |
 | settings-app の NuGet | `settings-app/azookey_settings.vcxproj` の `PackageReference`、`settings-app/packages.lock.json` | 版と contentHash |
 | Pester / PSScriptAnalyzer | `.github/workflows/windows.yml`（Pester は `PESTER_VERSION`） | 版 |
-| check-jsonschema / pre-commit | `.github/workflows/windows.yml`。check-jsonschema は `.pre-commit-config.yaml` の導入手順のコメントにもある | 版 |
+| check-jsonschema / pre-commit / zizmor | `.github/workflows/windows.yml`。check-jsonschema と zizmor は `.pre-commit-config.yaml` の導入手順のコメントにもある | 版 |
 | actionlint / yamlfmt / taplo | `.github/workflows/windows.yml` の `ACTIONLINT_VERSION` / `YAMLFMT_VERSION` / `TAPLO_VERSION` | 版 |
 | gitleaks | `.github/workflows/secret-scan.yml` | 版 |
 | BinSkim | `scripts/check-binary-hardening.ps1`（`windows.yml` のキャッシュキーにも版がある） | 版と SHA256 |
@@ -347,7 +347,7 @@ GoogleTest と WIL は推論品質に影響しないため、比較は「CTest �
 revert 対象を一意に決められるようにするためで、複数依存の更新を 1 本にまとめない。
 
 例外として、製品のバイナリへ入らない CI とパッケージ作成のツール（Pester、PSScriptAnalyzer、
-check-jsonschema、pre-commit、actionlint、yamlfmt、taplo、gitleaks、BinSkim、OpenCppCoverage、WiX）は、
+check-jsonschema、pre-commit、zizmor、actionlint、yamlfmt、taplo、gitleaks、BinSkim、OpenCppCoverage、WiX）は、
 人間 lead の承認があれば 1 本の PR にまとめてよい。PR 本文にはツールごとの更新前後の版と確認結果を分けて書く。
 
 **1 つ以上の依存を更新する回は、pin 値・上流日付・モデル互換性の記録先を
@@ -403,6 +403,12 @@ OFF のまま）。
   同梱 `data/english-words.tsv` の形式と件数、`THIRD_PARTY_LICENSES` の全文集約を検証する。
   同じジョブで `scripts/tests/test_generate_mixed_english_eval.py` を実行し、
   評価セット生成の決定性と同梱 fixture の鮮度を検証する。
+- GitHub Actions のセキュリティ検査 — Build workflow の `quality` ジョブが、pre-commit の hook で
+  zizmor を `--offline` で実行し、重要度 High 以上の所見で失敗する。Medium 以下は止めない。
+  大半が確度 Low の `artipacked` で、書き込み権限を持たないジョブの checkout を指すためである。
+  所見を抑止するときは該当行に `# zizmor: ignore[<rule>]` を付け、理由をコメントに書く。
+- workflow の権限 — workflow 全体には `contents: read` だけを与え、書き込み権限は必要なジョブに限る。
+  Release workflow の checkout は `persist-credentials: false` とし、トークンを作業ツリーに残さない。
 - trending アセットの公開前 validator — Build workflow の `quality`（表示名 `Pre-commit`）
   ジョブで `python scripts/tests/test_validate_trending_asset.py` を実行する。
   runtime の入力形式・サイズ・Unicode 制約、元バイト列の SHA256 と checksum 出力の保持を検証する。
@@ -769,7 +775,9 @@ llama.cpp と SQLite には付けない。各ジョブ末尾で `sccache --show-
 `windows-llama-build` と `windows-vulkan-compile` はビルドを 2 並列で実行する。
 Windows coverage はキャッシュを使用しても最終リンクで PDB を生成し、
 OpenCppCoverage の計測対象と除外条件を維持する。計測するテストは直列に実行する。
-Release workflow は `SCCACHE_GHA_VERSION=release-v1` でキャッシュを分離する。
+Release workflow の手動 dry-run は `SCCACHE_GHA_VERSION=release-v1` でキャッシュを分離する。
+タグ push では sccache を導入せず、Vulkan SDK installer のキャッシュも復元しない。他の run が
+書いたファイルが配布物に入る経路を断つためである。
 設定アプリの MSBuild はこの compiler cache の対象外とする。
 
 設定アプリの NuGet パッケージは別に扱う。`windows.yml` で `azookey_settings` を
@@ -783,7 +791,7 @@ restore する。
 `quality` ジョブは actionlint / yamlfmt / taplo の固定版バイナリを、runner の OS image・
 architecture と各ツールのバージョンを含むキーでキャッシュする。
 完全一致するキャッシュが無い場合は固定版ソースから構築し、復元後もツールを実行してから
-pre-commit の既存 hook を検証する。pre-commit 自体は固定版を毎回導入する。
+pre-commit の既存 hook を検証する。pre-commit 自体と zizmor は固定版を毎回導入する。
 
 Windows の Ninja build では、ルート `CMakeLists.txt` が compiler launcher の先頭に
 `cmake -E env VSLANG=1033` を追加する。

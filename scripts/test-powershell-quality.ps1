@@ -24,6 +24,7 @@ $powerShellFiles = @(
   Join-Path $PSScriptRoot "check-app-local-runtime.ps1"
   Join-Path $PSScriptRoot "check-arm64-hardening.ps1"
   Join-Path $PSScriptRoot "check-binary-hardening.ps1"
+  Join-Path $PSScriptRoot "collect-release-symbols.ps1"
   Join-Path $PSScriptRoot "register-dev.ps1"
   Join-Path $PSScriptRoot "unregister-dev.ps1"
   Join-Path $PSScriptRoot "verify-bootstrap.ps1"

@@ -42,6 +42,7 @@ target_link_libraries(azookey_tsf_tip
     azookey_ipc
     azookey_learning
     azookey_binary_hardening
+    azookey_release_symbols
     azookey_project_options
     azookey_project_warnings
     WIL::WIL

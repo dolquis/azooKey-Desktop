@@ -113,6 +113,9 @@ cdb.exe -z $dump.FullName -c '!analyze -v; ~* kb; lm; q' |
   Out-File (Join-Path $captureRoot 'crash-analysis.txt')
 ```
 
+配布版の dump は、同じ版の Release に添付された `azooKey-symbols.zip` を展開し、`cdb.exe` に
+`-y <展開先>` を加えて解析する。別のビルドの PDB は署名が合わず、シンボルとして読み込まれない。
+
 解析では exception code、faulting thread、最初の azooKey frame、読み込まれた module の build を確認する。
 原因を確定できない場合は、推測で faulting module を決めず、再現条件と採取時点を記録する。
 

@@ -621,18 +621,34 @@ tag ref では attestation と draft 添付も実行されるため、dry-run �
    `Attest build provenance`、`Attest SBOM`、`Upload Release asset (draft)` の実行結果も確認する。
    失敗時は job 名、step 名、該当ログを検証メモに残す。
 2. 同じタグの Release が draft であることを確認する。添付ファイルは
-   `azooKey-<MAJOR.MINOR.PATCH>-x64.msi` と `azooKey.spdx.json` の 2 点とする。
+   `azooKey-<MAJOR.MINOR.PATCH>-x64.msi`、`azooKey.spdx.json`、`azooKey-symbols.zip`（§4.5）の 3 点とする。
+   Vulkan add-on の添付は `msix-packaging-spec` §1.6.3 に従う。
    `gh release view <tag> --repo dolquis/azooKey-Desktop --json tagName,isDraft,assets,url`
    でもタグ、draft 状態、asset 名とバイト数を読み取れる。
 3. run summary の `Release assets before upload` 表と、Release asset の名前・バイト数を照合する。
    ダウンロードした各 asset の SHA256 も同じ表と照合する。空ファイル、追加・欠落、
    別タグの MSI、サイズ・ハッシュの不一致は確認失敗として扱う。
-   添付は `softprops/action-gh-release` が同じ job のファイルを直接読む経路であり、
-   `actions/download-artifact` / `actions/upload-artifact` による受け渡しはこの workflow にはない。
+   この 3 点の添付は `softprops/action-gh-release` が同じ job のファイルを直接読む経路であり、
+   `actions/download-artifact` / `actions/upload-artifact` による受け渡しを挟まない。
 
 検証メモは Linear の該当課題へ、タグ名・commit SHA・run URL・draft Release URL、
 job と上記 step の結果、各 asset の名前・バイト数・SHA256 と照合結果、人間の判断を残す。
 branch dry-run の成功は、タグ時の attestation・draft 作成・asset 添付の確認を代替しない。
+
+### 4.5 シンボル（PDB）
+
+クラッシュダンプは、配布した実行体と同じビルドの PDB がなければ関数名と行番号へ解決できない。
+`release.yml` は `scripts/collect-release-symbols.ps1` で TIP、Host、IME 切り替え、設定アプリの PDB を
+`azooKey-symbols.zip` にまとめ、タグ push では Draft Release に添付する。Actions の artifact は保持期限で
+消えるため、配布物のシンボルの保管先にはしない。手動の dry-run では artifact に残す。
+Vulkan add-on の Host の PDB は `azooKey-vulkan-addon-symbols.zip` に分ける。
+
+- 同 script は、実行体が記録した PDB と実ファイルの署名の一致を確かめ、不一致、PDB の欠落、
+  実行体に残ったビルドディレクトリの絶対パスを拒否する。
+- PDB は MSI に入れない。SBOM と attestation の対象は MSI だけとする。
+- llama.cpp は行番号の情報を付けずにビルドするので、その内部のフレームは関数名までの解決になる。
+
+ダンプの解析手順は [`handoff/windows-diagnostics-playbook.md`](handoff/windows-diagnostics-playbook.md) が持つ。
 
 ## 5. WinGet マニフェスト（M32）
 
@@ -1277,7 +1293,7 @@ DPAPI で暗号化・復号する。`ReadProtectedText` は `.enc` を優先し�
 3. `git push --tags`
 4. `.github/workflows/release.yml` が自動実行
 5. Draft Release が作成される（MVP: 未署名 MSI 添付。配布方針は §0。MS Store 配布は Partner Center 経由で別手順 = DEV-416。スタンドアロン MSIX 署名は §2。延期は §0）
-6. SBOM（`azooKey.spdx.json`）が Release 資産に添付され、`gh attestation verify <msi> --repo dolquis/azooKey-Desktop` が成功することを確認（§4.4）
+6. SBOM（`azooKey.spdx.json`）が Release 資産に添付され、`gh attestation verify <msi> --repo dolquis/azooKey-Desktop` が成功することを確認（§4.4）。`azooKey-symbols.zip` が添付されていることも確認（§4.5）
 7. 動作確認（クリーン VM でインストール → 入力 → 確定 → アンインストール）
 8. Draft → Publish
 9. winget-pkgs に PR（`wingetcreate update`）

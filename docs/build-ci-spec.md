@@ -98,6 +98,12 @@ cmake --preset windows-release && cmake --build --preset windows-release && ctes
   MSVC の `/W4` は `/WX` を伴わず、新しい警告が出ても CI は失敗しない。
   新しいコードでは、外側のクラススコープにあるメンバーを隠す宣言（C4458）と
   縮小変換（C4244）を増やさない。
+- `azookey_release_symbols` — 配布する `azookey_tsf_tip.dll`、`azookey_inference_host.exe`、
+  `azookey_ime_switch.exe` だけが `PRIVATE` でリンクする。Release で `/DEBUG` と
+  `/PDBALTPATH:%_PDB%` を渡し、ビルドディレクトリを実行体に残さずに PDB を作る。`/DEBUG` は
+  `/OPT:REF` と `/OPT:ICF` の既定を無効にするため、両方を明示して配布コードを変えない。
+  行番号の情報は `azookey_project_options` が Release に付ける `/Z7` から得る。
+  保存先は `sideload-packaging-spec.md` §4.5 が定める。
 - `azookey_binary_hardening` — `azookey_tsf_tip.dll` と
   `azookey_inference_host.exe` だけが `PRIVATE` でリンクする。MSVC linker に
   `/GUARD:CF` `/DYNAMICBASE` `/NXCOMPAT` を渡し、x64 では加えて
@@ -535,7 +541,7 @@ BinSkim も既存所見を可視化する段階では **advisory**（`continue-o
 
 ### 4.4 artifact 整理
 
-configure / build / test の各ログ、Release の設定アプリの `.pdb`（`windows-llama-build`）、Release binary hardening の
+configure / build / test の各ログ、Release の配布 4 本の `.pdb`（`windows-llama-build`。`scripts/collect-release-symbols.ps1`）、Release binary hardening の
 SARIF・`dumpbin` 出力・要約、Linux coverage の HTML・LCOV・JSON summary、
 Windows coverage の HTML・Cobertura を
 artifact として保存する。PR diagnostic コメントは
@@ -755,8 +761,8 @@ Actions のキャッシュサービス（`SCCACHE_GHA_ENABLED`）でオブジェ
 する。ルート `CMakeLists.txt` が sccache を PATH 上で自動検出して compiler launcher
 に設定するため（`AZOOKEY_USE_COMPILER_CACHE` 既定 ON）、ワークフロー側の追加設定は
 不要。MSVC ではキャッシュ互換のため Debug / RelWithDebInfo のデバッグ情報を `/Z7`
-（Embedded）へ切り替える。この切り替えは Release を対象外とするため、Release の
-`.pdb` artifact（§4.4）は影響を受けない。各ジョブ末尾で `sccache --show-stats` で
+（Embedded）へ切り替える。Release では自前のコードだけに `/Z7` を付け（§2.2）、
+llama.cpp には付けない。各ジョブ末尾で `sccache --show-stats` で
 ヒット率を可視化する。
 
 `windows-llama-build` と `windows-vulkan-compile` はビルドを 2 並列で実行する。

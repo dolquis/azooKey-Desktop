@@ -17,7 +17,7 @@ endif()
 # Opt out with -DAZOOKEY_USE_COMPILER_CACHE=OFF. CI provisions sccache via
 # mozilla-actions/sccache-action; when sccache/ccache is absent (e.g. a plain
 # local build) this stays a no-op. The Embedded switch is gated to Debug/
-# RelWithDebInfo, so the Release PDB artifact is unaffected.
+# RelWithDebInfo; azookey_project_options gives Release its own /Z7.
 option(AZOOKEY_USE_COMPILER_CACHE
        "Use sccache/ccache as the compiler launcher when found on PATH" ON)
 if(AZOOKEY_USE_COMPILER_CACHE AND NOT DEFINED CMAKE_CXX_COMPILER_LAUNCHER)
@@ -276,6 +276,9 @@ target_compile_features(azookey_project_options INTERFACE cxx_std_20)
 target_compile_options(azookey_project_options INTERFACE
   $<$<CXX_COMPILER_ID:MSVC>:/utf-8 /permissive- /EHsc /Zc:__cplusplus /sdl /guard:cf /Qspectre>
   $<$<BOOL:${AZOOKEY_CLANG_CL}>:/utf-8 /EHsc /guard:cf>
+  # Line information for azookey_release_symbols. /Z7 keeps it in the object, which
+  # sccache can cache. llama.cpp is built without it and resolves to function names only.
+  $<$<AND:$<CONFIG:Release>,$<OR:$<CXX_COMPILER_ID:MSVC>,$<BOOL:${AZOOKEY_CLANG_CL}>>>:/Z7>
 )
 
 # Link-time mitigations are limited to the two native shipping binaries.
@@ -292,6 +295,15 @@ target_link_options(azookey_binary_hardening INTERFACE
   $<$<BOOL:${AZOOKEY_CLANG_CL}>:/GUARD:CF /DYNAMICBASE /NXCOMPAT /DEPENDENTLOADFLAG:0xB00>
   $<$<AND:$<BOOL:${AZOOKEY_CLANG_CL}>,$<EQUAL:${CMAKE_SIZEOF_VOID_P},8>>:/HIGHENTROPYVA>
 )
+
+# PDBs of the shipped Release binaries, so that a crash dump resolves (DEV-2758).
+# /DEBUG turns /OPT:REF and /OPT:ICF off by default; restore them so that the shipped
+# code does not change. /PDBALTPATH keeps the build directory out of the binary.
+add_library(azookey_release_symbols INTERFACE)
+if(MSVC)
+  target_link_options(azookey_release_symbols INTERFACE
+    "$<$<CONFIG:Release>:/DEBUG;/OPT:REF;/OPT:ICF;/INCREMENTAL:NO;/PDBALTPATH:%_PDB%>")
+endif()
 
 if(AZOOKEY_ENABLE_ASAN)
   if(MSVC)

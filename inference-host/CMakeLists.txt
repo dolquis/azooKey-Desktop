@@ -153,6 +153,7 @@ target_link_libraries(azookey_inference_host
   PRIVATE
     azookey_host
     azookey_binary_hardening
+    azookey_release_symbols
     azookey_project_options
     azookey_project_warnings
 )

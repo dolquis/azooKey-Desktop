@@ -1,0 +1,6 @@
+!Microsoft IME Dictionary Tool
+!Version:
+!Format:WORDLIST
+
+とうきょう	東京	地名その他	
+ぐぐる	ググる	ら行五段	コメント

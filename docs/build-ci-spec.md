@@ -51,6 +51,8 @@ cache 変数、`binaryDir`、継承関係など各 preset の値は `CMakePreset
 | `linux-coverage` | Linux の portable subset のカバレッジ計測（§4.3） |
 | `windows-asan` | Windows ASan 手動・定期実行（§4.6） |
 | `linux-asan-ubsan` | Linux ASan + UBSan 手動・定期実行（§4.6） |
+| `linux-tsan` | Linux ThreadSanitizer 手動・定期実行（§4.6） |
+| `windows-analyze` | 自前コードの MSVC `/analyze` 手動・定期実行（§4.6.3） |
 
 基本の configure preset（`windows-debug`、`windows-release`、`linux-debug`）の
 `cacheVariables` は `AZOOKEY_BUILD_TESTS=ON`, `AZOOKEY_BUILD_BENCH=ON` を既定とする。
@@ -704,7 +706,8 @@ SimpleConverter の静的辞書では当該データセットの top1 / top5 / e
 
 | プリセット | 対象 | 内容 |
 |---|---|---|
-| `linux-asan-ubsan` | Linux ビルド可能サブセット | Clang AddressSanitizer + UndefinedBehaviorSanitizer + `ipc_json_fuzzer` |
+| `linux-asan-ubsan` | Linux ビルド可能サブセット | Clang AddressSanitizer + UndefinedBehaviorSanitizer + libFuzzer |
+| `linux-tsan` | 同上（fuzzer は作らない） | Clang ThreadSanitizer |
 | `windows-asan` | Windows でビルドできる全コンポーネント（`tsf-tip` を含む） | MSVC AddressSanitizer |
 
 Linux preset の対象は §4.3 の Linux 補助ジョブと同じ `core` / `ipc` / `learning` /
@@ -717,10 +720,27 @@ Windows preset はこれに `tsf-tip` を加えた全体を対象とする（適
 incremental link を sanitizer 設定内で無効化する。
 GoogleTest は同じ ASan オプションでソースからビルドし、テスト検出前に ASan runtime
 DLL を各実行ファイルのディレクトリへ配置する。Linux preset は Clang を使い、leak
-detection と未定義動作検出を fail-fast で有効化する。CTest の後に `ipc/testdata/` を
-seed corpus として `ipc_json_fuzzer` を 60 秒実行し、クラッシュ検体を診断 artifact に
-含める。この実行は週次 schedule と手動 dispatch に限り、PR の required check にはしない。
+detection と未定義動作検出を fail-fast で有効化する。この実行は週次 schedule と手動 dispatch に
+限り、PR の required check にはしない。
 CI では build を 4 並列、CTest を 2 並列で実行し、compiler cache は無効にする。
+
+`linux-tsan` は `core` / `ipc` / `learning` / `inference-host` の CTest を ThreadSanitizer の下で実行し、
+データ競合を検出したテストを失敗させる。ThreadSanitizer は AddressSanitizer と併用できないため、
+CMake は `AZOOKEY_ENABLE_TSAN` と `AZOOKEY_ENABLE_ASAN` の同時指定を拒否する。実行が大きく遅くなるので、
+preset はケースごとの timeout を延ばす。見つかった競合は suppression で隠さず、直すか起票する。
+MSVC は ThreadSanitizer に対応しないため、`tsf-tip` と `_WIN32` の分岐は対象外である。
+
+`linux-asan-ubsan` は CTest の後に `scripts/run-fuzzers.sh` で次の fuzzer を同時に実行し、
+クラッシュ検体を診断 artifact に含める。
+
+| fuzzer | 対象 | seed corpus |
+|---|---|---|
+| `ipc_json_fuzzer` | IPC の JSON パーサ | `ipc/testdata/` |
+| `azdic_fuzzer` | 辞書バイナリ（`.azdic`）のロードと検索、ラティス辞書 | `dictbuild` のテスト用辞書（壊れたものを含む） |
+| `user_dictionary_text_fuzzer` | 他 IME のユーザー辞書テキストの取り込み | `learning/fuzz/corpus/` と、その UTF-16・CP932 版 |
+| `store_only_zip_fuzzer` | 学習データのバックアップの ZIP。読めた内容の書き戻しが一致することも確かめる | 実行時に作る ZIP |
+
+GGUF は対象にしない。自前のコードが読むのは magic と版だけで、本文は llama.cpp が解析するためである。
 
 #### 4.6.1 `tsf-tip` に対する ASan の適用範囲
 
@@ -753,11 +773,22 @@ ASan を有効にした DLL は ASan runtime の解決を要求するが、ロ�
 VM 上の人間ゲートセッションに限り、対象アプリと解除手順は
 `docs/handoff/human-gate-batch-runbook.md` に置く。
 
+#### 4.6.3 MSVC `/analyze`
+
+`cpp-tidy` は Linux の compile DB を使うので、`tsf-tip` と `_WIN32` の分岐を解析しない。
+`.github/workflows/static-analysis.yml` は `windows-analyze` preset で製品コードをビルドし、週次 schedule と
+手動 dispatch で MSVC の `/analyze` を実行する。対象は `azookey_project_warnings` をリンクする自前の
+target で、llama.cpp、WIL、Windows SDK、MSBuild でビルドする設定アプリは含まない。
+
+所見は **advisory** とし、件数でジョブを失敗させない。configure と build の失敗、解析したファイルが
+1 つも無いログは失敗にする。`scripts/summarize-msvc-analyze.py` が、ルール別・ファイル別の件数と一覧を
+job summary と artifact に出す。必須ゲートにしない理由は §11.5 と同じである。
+
 ### 4.7 コンパイラキャッシュ（sccache）
 
 CI のコンパイルジョブは共通 action `.github/actions/setup-sccache`（中で `mozilla-actions/sccache-action` を
 使う）で sccache を導入し（導入するジョブは各 workflow の
-step が正典。`AZOOKEY_USE_COMPILER_CACHE=OFF` の preset を使う sanitizer と Linux coverage は使わない）、GitHub
+step が正典。`AZOOKEY_USE_COMPILER_CACHE=OFF` の preset を使う sanitizer、`/analyze`、Linux coverage は使わない）、GitHub
 Actions のキャッシュサービス（`SCCACHE_GHA_ENABLED`）でオブジェクトを run 間再利用
 する。ルート `CMakeLists.txt` が sccache を PATH 上で自動検出して compiler launcher
 に設定するため（`AZOOKEY_USE_COMPILER_CACHE` 既定 ON）、ワークフロー側の追加設定は
@@ -808,7 +839,7 @@ test preset の設定をそのまま引き継ぐ。
 `azookey_check` は `AZOOKEY_CTEST_PARALLEL_JOBS`（既定値 4）を使う。
 固定値にするのは、ローカルと CI の論理プロセッサ数が異なっても同じ負荷条件で
 テストできるようにするためである。
-ASan / UBSan preset は並列設定を継承せず、ローカルでは直列で実行する。
+ASan / UBSan / TSan preset は並列設定を継承せず、ローカルでは直列で実行する。
 定期 CI は §4.6 のとおり CTest の並列度を 2 に上書きする。
 
 共有状態を使うテストだけは `RESOURCE_LOCK` で相互排他にする。
@@ -1005,6 +1036,7 @@ clang-tidy / CodeQL は必須ゲートにしない。必須とするのは `clan
 同じ段階導入方針を Release バイナリの BinSkim にも適用する。`continue-on-error` の advisory とし、
 SARIF・job summary・artifact に所見を残す。未署名に由来する `BA2022` だけを抑止し、他のルール結果を
 隠さない。必須ゲート化は、所見の基準線を整理し、ツール取得と解析の安定性を確認した後に判断する。
+MSVC `/analyze`（§4.6.3）も同じ扱いとし、PR では実行しない。
 
 ### 11.6 IPC payload の Protobuf 即時移行 — 不採用
 

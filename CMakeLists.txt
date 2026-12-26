@@ -98,6 +98,8 @@ option(AZOOKEY_EMBED_MSIX_IDENTITY
        "Embed pkg/msix/azookey_inference_host.exe.manifest into the host executable (MSVC)" ON)
 option(AZOOKEY_ENABLE_ASAN "Enable AddressSanitizer for supported targets" OFF)
 option(AZOOKEY_ENABLE_UBSAN "Enable UndefinedBehaviorSanitizer for supported targets" OFF)
+option(AZOOKEY_ENABLE_TSAN "Enable ThreadSanitizer for supported targets" OFF)
+option(AZOOKEY_ENABLE_MSVC_ANALYZE "Run MSVC /analyze on the first-party targets" OFF)
 option(AZOOKEY_ENABLE_COVERAGE
        "Enable Clang source-based coverage instrumentation for supported targets" OFF)
 
@@ -338,6 +340,21 @@ if(AZOOKEY_ENABLE_UBSAN)
   endif()
 endif()
 
+if(AZOOKEY_ENABLE_TSAN)
+  if(AZOOKEY_ENABLE_ASAN)
+    message(FATAL_ERROR "AZOOKEY_ENABLE_TSAN cannot be combined with AZOOKEY_ENABLE_ASAN")
+  endif()
+  if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU" AND NOT WIN32)
+    target_compile_options(azookey_project_options INTERFACE
+      -fsanitize=thread -fno-omit-frame-pointer)
+    target_link_options(azookey_project_options INTERFACE
+      -fsanitize=thread)
+  else()
+    message(FATAL_ERROR
+      "AZOOKEY_ENABLE_TSAN is unsupported with ${CMAKE_CXX_COMPILER_ID} on ${CMAKE_SYSTEM_NAME}")
+  endif()
+endif()
+
 if(AZOOKEY_ENABLE_COVERAGE)
   if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     target_compile_options(azookey_project_options INTERFACE
@@ -369,6 +386,15 @@ target_compile_options(azookey_project_warnings INTERFACE
   $<$<CXX_COMPILER_ID:MSVC>:/W4>
   $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wall -Wextra -Wpedantic>
 )
+if(AZOOKEY_ENABLE_MSVC_ANALYZE)
+  if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
+    message(FATAL_ERROR
+      "AZOOKEY_ENABLE_MSVC_ANALYZE is unsupported with ${CMAKE_CXX_COMPILER_ID}")
+  endif()
+  # Headers included with <> (Windows SDK, STL, WIL) are not ours to analyze.
+  target_compile_options(azookey_project_warnings INTERFACE
+    /analyze /analyze:external- /external:anglebrackets /external:W0)
+endif()
 
 if(AZOOKEY_BUILD_TESTS)
   enable_testing()
@@ -459,6 +485,19 @@ if(AZOOKEY_BUILD_TESTS)
       "re-run CMake with -DAZOOKEY_FETCH_GOOGLETEST=ON to download it.")
     set(AZOOKEY_BUILD_TESTS OFF)
   endif()
+endif()
+
+if(AZOOKEY_BUILD_FUZZERS)
+  # Compile the parser under test into the fuzzer itself (SOURCES), so that only its
+  # code carries libFuzzer's coverage instrumentation. LIBRARIES supply the rest.
+  function(azookey_add_fuzzer target_name)
+    cmake_parse_arguments(AZOOKEY_FUZZER "" "" "SOURCES;LIBRARIES" ${ARGN})
+    add_executable(${target_name} ${AZOOKEY_FUZZER_SOURCES})
+    target_link_libraries(${target_name}
+      PRIVATE ${AZOOKEY_FUZZER_LIBRARIES} azookey_project_options azookey_project_warnings)
+    target_compile_options(${target_name} PRIVATE -fsanitize=fuzzer)
+    target_link_options(${target_name} PRIVATE -fsanitize=fuzzer)
+  endfunction()
 endif()
 
 add_subdirectory(core)

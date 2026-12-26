@@ -199,3 +199,10 @@ if(WIN32 AND MSVC AND AZOOKEY_EMBED_MSIX_IDENTITY)
       "azookey_inference_host.exe will be built without package identity metadata.")
   endif()
 endif()
+
+if(AZOOKEY_BUILD_FUZZERS)
+  azookey_add_fuzzer(store_only_zip_fuzzer
+    SOURCES fuzz/store_only_zip_fuzzer.cpp src/StoreOnlyZip.cpp
+    LIBRARIES azookey_host
+  )
+endif()

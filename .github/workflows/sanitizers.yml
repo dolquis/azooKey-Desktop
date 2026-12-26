@@ -52,23 +52,9 @@ jobs:
           ctest --preset linux-asan-ubsan --no-tests=error --parallel 2 \
             2>&1 | tee build/linux-asan-ubsan/ctest.log
 
-      - name: Fuzz IPC JSON parser
+      - name: Fuzz the parsers
         shell: bash
-        env:
-          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1:strict_string_checks=1
-          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
-        run: |
-          set -o pipefail
-          mkdir -p build/linux-asan-ubsan/fuzz-artifacts
-          mkdir -p build/linux-asan-ubsan/fuzz-corpus
-          cp -a ipc/testdata/. build/linux-asan-ubsan/fuzz-corpus/
-          build/linux-asan-ubsan/ipc/ipc_json_fuzzer build/linux-asan-ubsan/fuzz-corpus \
-            -max_total_time=60 \
-            -timeout=5 \
-            -max_len=1048577 \
-            -print_final_stats=1 \
-            -artifact_prefix=build/linux-asan-ubsan/fuzz-artifacts/ \
-            2>&1 | tee build/linux-asan-ubsan/ipc-json-fuzzer.log
+        run: scripts/run-fuzzers.sh build/linux-asan-ubsan 60
 
       - name: Upload sanitizer diagnostics
         if: always()
@@ -79,6 +65,59 @@ jobs:
             build/linux-asan-ubsan/*.log
             build/linux-asan-ubsan/Testing/Temporary/*.log
             build/linux-asan-ubsan/fuzz-artifacts/**
+          if-no-files-found: ignore
+          retention-days: 14
+
+  linux-tsan:
+    name: Linux TSan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: false
+
+      - name: Install ThreadSanitizer runtime
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends --yes libclang-rt-18-dev libicu-dev libstdc++-13-dev
+
+      - name: Configure
+        shell: bash
+        # libstdc++ 14 の <mutex> は、TSan の下で std::timed_mutex をコンパイルできない。
+        # clang は入っている最新の libstdc++ を選ぶので、13 に固定する。
+        run: |
+          set -o pipefail
+          mkdir -p build/linux-tsan
+          cmake --preset linux-tsan \
+            -DCMAKE_CXX_FLAGS=--gcc-install-dir=/usr/lib/gcc/x86_64-linux-gnu/13 \
+            -DAZOOKEY_FETCH_GOOGLETEST=ON \
+            -DAZOOKEY_FETCH_LLAMA_CPP=OFF \
+            2>&1 | tee build/linux-tsan/configure.log
+
+      - name: Build
+        shell: bash
+        run: |
+          set -o pipefail
+          cmake --build --preset linux-tsan --parallel 4 \
+            2>&1 | tee build/linux-tsan/build.log
+
+      - name: Test
+        shell: bash
+        run: |
+          set -o pipefail
+          ctest --preset linux-tsan --no-tests=error --parallel 2 \
+            2>&1 | tee build/linux-tsan/ctest.log
+
+      - name: Upload sanitizer diagnostics
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-tsan-diagnostics
+          path: |
+            build/linux-tsan/*.log
+            build/linux-tsan/Testing/Temporary/*.log
           if-no-files-found: ignore
           retention-days: 14
 

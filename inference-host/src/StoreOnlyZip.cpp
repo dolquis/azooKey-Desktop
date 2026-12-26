@@ -269,8 +269,10 @@ std::optional<std::vector<ZipEntry>> ParseStoreOnlyZip(std::string_view bytes,
             [&](size_t a, size_t b) { return central[a].local_offset < central[b].local_offset; });
   std::vector<size_t> data_offsets(central.size());
   for (size_t k = 0; k < order.size(); ++k) {
-    const uint64_t limit =
-        k + 1 < order.size() ? central[order[k + 1]].local_offset : eocd.cd_offset;
+    // The next record's offset is not checked yet and may lie past the end of the file.
+    const uint64_t limit = k + 1 < order.size()
+                               ? (std::min)(central[order[k + 1]].local_offset, eocd.cd_offset)
+                               : eocd.cd_offset;
     const auto& entry = central[order[k]];
     if (!d::CheckLocalEntry(bytes, entry, limit, data_offsets[order[k]], error)) {
       return std::nullopt;

@@ -1,0 +1,70 @@
+name: Static analysis
+
+on:
+  schedule:
+    - cron: "47 3 * * 3"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # Findings are advisory (docs/build-ci-spec.md 4.6.3); a failed configure or build is not.
+  windows-analyze:
+    name: MSVC /analyze (advisory findings)
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: false
+
+      - name: Test the summary script
+        shell: pwsh
+        run: python scripts/tests/test_summarize_msvc_analyze.py
+
+      - name: Set up MSVC environment
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+
+      - name: Configure
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force build/windows-analyze | Out-Null
+          cmake --preset windows-analyze -DAZOOKEY_FETCH_WIL=ON `
+            *> build/windows-analyze/configure.log
+          $exitCode = $LASTEXITCODE
+          Get-Content build/windows-analyze/configure.log
+          exit $exitCode
+
+      - name: Build
+        shell: pwsh
+        run: |
+          cmake --build --preset windows-analyze --parallel 4 `
+            *> build/windows-analyze/build.log
+          $exitCode = $LASTEXITCODE
+          Get-Content build/windows-analyze/build.log
+          exit $exitCode
+
+      - name: Summarize findings
+        shell: pwsh
+        run: |
+          python scripts/summarize-msvc-analyze.py build/windows-analyze/build.log `
+            --output build/windows-analyze/findings.md
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-Content build/windows-analyze/findings.md |
+            Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+
+      - name: Upload analysis logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-analyze
+          path: |
+            build/windows-analyze/*.log
+            build/windows-analyze/findings.md
+          if-no-files-found: ignore
+          retention-days: 14

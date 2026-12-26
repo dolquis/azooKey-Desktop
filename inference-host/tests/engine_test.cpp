@@ -1354,11 +1354,17 @@ TEST(InferenceEngineTest, ImportWaitingForTheUserDictionaryFileLockDoesNotBlockQ
   waiting.get_future().wait();
   // This thread releases the file lock only after both calls return.
   (void)engine->model_loaded();
-  (void)engine->QueryCandidates("にほん", "", kNowBase);
+  // The import swaps the dictionary under the engine's lock, so ask the engine, not `dict`.
+  const auto suggests_imported = [&] {
+    const auto candidates = engine->QueryCandidates("imported", "", kNowBase);
+    return std::any_of(candidates.begin(), candidates.end(),
+                       [](const auto& candidate) { return candidate.surface == "Imported"; });
+  };
+  EXPECT_FALSE(suggests_imported());
   EXPECT_EQ(imported.wait_for(std::chrono::seconds(0)), std::future_status::timeout);
-  EXPECT_TRUE(dict.Lookup("imported").empty());
   holder.reset();
   EXPECT_EQ(imported.get().error, azookey::host::BackupError::None);
+  EXPECT_TRUE(suggests_imported());
   EXPECT_EQ(dict.Lookup("imported").size(), 1u);
   azookey::learning::UserDictionary loaded(udict_path, &azookey::learning::test::Crypto());
   ASSERT_TRUE(loaded.Load());
@@ -7109,6 +7115,7 @@ TEST(EngineAutoWordMiningTest, MiningDisabledAndNoStoreAreBothNoOps) {
   engine->SetAutoWordStore(&auto_words);
   engine->CommitObservation("あずきー", "アズーキー", kNowBase);
   EXPECT_EQ(auto_words.Size(), 0u);
+  engine.reset();  // One engine at a time owns the learning store.
 
   // No store at all must not crash the commit path.
   azookey::host::EngineConfig enabled;

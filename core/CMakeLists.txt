@@ -64,3 +64,17 @@ else()
   find_package(ICU REQUIRED COMPONENTS uc)
   target_link_libraries(azookey_core PRIVATE ICU::uc)
 endif()
+
+# The fuzzer feeds its input through memfd_create, which only Linux has.
+if(AZOOKEY_BUILD_FUZZERS AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  azookey_add_fuzzer(azdic_fuzzer
+    SOURCES
+      fuzz/azdic_fuzzer.cpp
+      src/DoubleArrayTrie.cpp
+      src/LatticeConnection.cpp
+      src/LatticeDictionary.cpp
+    LIBRARIES azookey_core
+  )
+  # AddressSanitizer does not see reads past the end of a mapped file within its last page.
+  target_compile_definitions(azdic_fuzzer PRIVATE AZOOKEY_DICTIONARY_NO_MMAP)
+endif()

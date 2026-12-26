@@ -68,3 +68,10 @@ if(WIN32)
 else()
   target_link_libraries(azookey_learning PRIVATE Threads::Threads)
 endif()
+
+if(AZOOKEY_BUILD_FUZZERS)
+  azookey_add_fuzzer(user_dictionary_text_fuzzer
+    SOURCES fuzz/user_dictionary_text_fuzzer.cpp src/UserDictionaryTextImport.cpp
+    LIBRARIES azookey_learning
+  )
+endif()

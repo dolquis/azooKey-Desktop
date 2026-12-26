@@ -147,6 +147,19 @@
       }
     },
     {
+      "name": "windows-analyze",
+      "displayName": "Windows MSVC /analyze",
+      "description": "Analyzes the product code only. The compiler cache would drop the warnings of a cached object.",
+      "inherits": "windows-debug",
+      "binaryDir": "${sourceDir}/build/windows-analyze",
+      "cacheVariables": {
+        "AZOOKEY_BUILD_TESTS": "OFF",
+        "AZOOKEY_BUILD_BENCH": "OFF",
+        "AZOOKEY_ENABLE_MSVC_ANALYZE": "ON",
+        "AZOOKEY_USE_COMPILER_CACHE": "OFF"
+      }
+    },
+    {
       "name": "linux-asan-ubsan",
       "displayName": "Linux AddressSanitizer + UndefinedBehaviorSanitizer",
       "inherits": "linux-debug",
@@ -157,6 +170,20 @@
         "AZOOKEY_BUILD_FUZZERS": "ON",
         "AZOOKEY_ENABLE_ASAN": "ON",
         "AZOOKEY_ENABLE_UBSAN": "ON",
+        "AZOOKEY_USE_COMPILER_CACHE": "OFF"
+      }
+    },
+    {
+      "name": "linux-tsan",
+      "displayName": "Linux ThreadSanitizer",
+      "description": "TSan slows execution by about 5 to 15 times, so each test case gets a longer timeout.",
+      "inherits": "linux-debug",
+      "binaryDir": "${sourceDir}/build/linux-tsan",
+      "cacheVariables": {
+        "CMAKE_CXX_COMPILER": "clang++-18",
+        "AZOOKEY_BUILD_BENCH": "OFF",
+        "AZOOKEY_ENABLE_TSAN": "ON",
+        "AZOOKEY_GTEST_TEST_TIMEOUT": "300",
         "AZOOKEY_USE_COMPILER_CACHE": "OFF"
       }
     }
@@ -199,8 +226,16 @@
       "configurePreset": "windows-asan"
     },
     {
+      "name": "windows-analyze",
+      "configurePreset": "windows-analyze"
+    },
+    {
       "name": "linux-asan-ubsan",
       "configurePreset": "linux-asan-ubsan"
+    },
+    {
+      "name": "linux-tsan",
+      "configurePreset": "linux-tsan"
     }
   ],
   "testPresets": [
@@ -276,6 +311,16 @@
       "environment": {
         "ASAN_OPTIONS": "detect_leaks=1:halt_on_error=1:strict_string_checks=1",
         "UBSAN_OPTIONS": "halt_on_error=1:print_stacktrace=1"
+      }
+    },
+    {
+      "name": "linux-tsan",
+      "configurePreset": "linux-tsan",
+      "output": {
+        "outputOnFailure": true
+      },
+      "environment": {
+        "TSAN_OPTIONS": "halt_on_error=1:second_deadlock_stack=1"
       }
     }
   ]

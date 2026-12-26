@@ -205,6 +205,17 @@ TEST(StoreOnlyZipTest, RejectsLocalOffsetBeyondCentralDirectory) {
   EXPECT_EQ(ParseError(bytes), ZipError::BadOffset);
 }
 
+// Found by store_only_zip_fuzzer: the span of the first entry was bounded by the
+// second record's offset alone, so its header was read past the end of the file.
+TEST(StoreOnlyZipTest, RejectsLocalOffsetsThatAllLieBeyondTheFile) {
+  std::string bytes = BuildStoreOnlyZip({{"a", "x"}, {"b", "y"}});
+  const size_t first_central = 2 * (kLocalHeaderSize + 2);
+  const size_t second_central = first_central + kCentralHeaderSize + 1;
+  SetU32(bytes, first_central + 42, 0x10000);
+  SetU32(bytes, second_central + 42, 0x20000);
+  EXPECT_EQ(ParseError(bytes), ZipError::BadOffset);
+}
+
 TEST(StoreOnlyZipTest, RejectsEntryWhoseDataRunsIntoTheNextEntry) {
   // Point the second entry at the first entry's data so the spans overlap.
   std::string bytes = BuildStoreOnlyZip({{"a", "alpha"}, {"b", "beta"}});

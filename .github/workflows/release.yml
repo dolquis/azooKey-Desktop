@@ -357,10 +357,10 @@ jobs:
             throw "MSI version must satisfy MAJOR <= 255, MINOR <= 255, PATCH <= 65535: $version"
           }
           "version=$version" >> $env:GITHUB_OUTPUT
-      # 配布物をビルドするタグ push では復元しないので、汚染されたキャッシュは届かない。
-      # zizmor は if を考慮しないため、所見を抑止する。
       - name: Cache Vulkan SDK installer
         if: github.ref_type != 'tag'
+        # 配布物をビルドするタグ push では復元しないので、汚染されたキャッシュは届かない。
+        # zizmor は if を考慮しないため、所見を抑止する。
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # zizmor: ignore[cache-poisoning] v6.1.0
         with:
           path: ${{ runner.temp }}\vulkan-sdk

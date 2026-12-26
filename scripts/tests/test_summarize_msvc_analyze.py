@@ -57,6 +57,11 @@ class SummarizeMsvcAnalyzeTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("nothing was analyzed", result.stderr)
 
+    def test_log_with_an_ignored_option_fails(self):
+        result = self.run_script(LOG + "\ncl : Command line warning D9040 : ignoring option '/analyze'")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("D9040", result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

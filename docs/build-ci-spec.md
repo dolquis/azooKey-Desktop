@@ -740,6 +740,9 @@ MSVC は ThreadSanitizer に対応しないため、`tsf-tip` と `_WIN32` の�
 | `user_dictionary_text_fuzzer` | 他 IME のユーザー辞書テキストの取り込み | `learning/fuzz/corpus/` と、その UTF-16・CP932 版 |
 | `store_only_zip_fuzzer` | 学習データのバックアップの ZIP。読めた内容の書き戻しが一致することも確かめる | 実行時に作る ZIP |
 
+`azdic_fuzzer` は辞書を `mmap` せずに読む。ASan は、マップしたファイルの末尾を同じページ内で越える
+読み取りを検出できないためである。
+
 GGUF は対象にしない。自前のコードが読むのは magic と版だけで、本文は llama.cpp が解析するためである。
 
 #### 4.6.1 `tsf-tip` に対する ASan の適用範囲
@@ -778,11 +781,13 @@ VM 上の人間ゲートセッションに限り、対象アプリと解除手�
 `cpp-tidy` は Linux の compile DB を使うので、`tsf-tip` と `_WIN32` の分岐を解析しない。
 `.github/workflows/static-analysis.yml` は `windows-analyze` preset で製品コードをビルドし、週次 schedule と
 手動 dispatch で MSVC の `/analyze` を実行する。対象は `azookey_project_warnings` をリンクする自前の
-target で、llama.cpp、WIL、Windows SDK、MSBuild でビルドする設定アプリは含まない。
+target で、llama.cpp、WIL、Windows SDK、MSBuild でビルドする設定アプリは含まない。llama.cpp なしで
+ビルドするため、自前のコードでも `AZOOKEY_WITH_LLAMA_CPP` の分岐は解析しない。
 
-所見は **advisory** とし、件数でジョブを失敗させない。configure と build の失敗、解析したファイルが
-1 つも無いログは失敗にする。`scripts/summarize-msvc-analyze.py` が、ルール別・ファイル別の件数と一覧を
-job summary と artifact に出す。必須ゲートにしない理由は §11.5 と同じである。
+所見は **advisory** とし、件数でジョブを失敗させない。configure と build の失敗、コンパイルした
+ファイルが 1 つも無いログ、`cl` がオプションを無視したログは失敗にする。
+`scripts/summarize-msvc-analyze.py` が、ルール別・ファイル別の件数と一覧を job summary と artifact に
+出す。必須ゲートにしない理由は §11.5 と同じである。
 
 ### 4.7 コンパイラキャッシュ（sccache）
 

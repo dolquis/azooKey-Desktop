@@ -75,4 +75,6 @@ if(AZOOKEY_BUILD_FUZZERS AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
       src/LatticeDictionary.cpp
     LIBRARIES azookey_core
   )
+  # AddressSanitizer does not see reads past the end of a mapped file within its last page.
+  target_compile_definitions(azdic_fuzzer PRIVATE AZOOKEY_DICTIONARY_NO_MMAP)
 endif()

@@ -3,8 +3,9 @@
 
 Reads the output of building the windows-analyze preset, keeps the code analysis
 warnings (C6xxx, C26xxx, C28xxx) of files in the repository, and drops the repeats that
-a header gives in every translation unit. Findings do not change the exit code; a log
-without any compile step does, so that a build that analyzed nothing is not read as clean.
+a header gives in every translation unit. Findings do not change the exit code. A log
+without any compile step, or in which cl ignored an option, does, so that a build that
+analyzed nothing is not read as clean.
 """
 
 from __future__ import annotations
@@ -22,6 +23,8 @@ WARNING = re.compile(
 )
 # Ninja prints one of these for each source file, also with --verbose off.
 COMPILE_STEP = re.compile(r"^\[\d+/\d+\] Building CXX object ", re.MULTILINE)
+# D9002: unknown option. D9040: this edition of the compiler has no /analyze.
+IGNORED_OPTION = re.compile(r"warning D90(?:02|40)\b.*")
 
 
 class Finding(NamedTuple):
@@ -77,6 +80,10 @@ def main() -> int:
     log = args.log.read_text(encoding="utf-8", errors="replace")
     if not COMPILE_STEP.search(log):
         print(f"{args.log} has no compile step; nothing was analyzed.", file=sys.stderr)
+        return 1
+    ignored = IGNORED_OPTION.search(log)
+    if ignored:
+        print(f"cl ignored an option: {ignored[0].strip()}", file=sys.stderr)
         return 1
     summary = render(parse_findings(log, str(args.root)))
     if args.output:

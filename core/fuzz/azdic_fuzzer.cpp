@@ -15,7 +15,7 @@
 
 namespace {
 
-// The dictionary classes take a path and map it, so the input goes through one anonymous file
+// The dictionary classes take a path, so the input goes through one anonymous file
 // that every run rewrites.
 class InputFile {
  public:

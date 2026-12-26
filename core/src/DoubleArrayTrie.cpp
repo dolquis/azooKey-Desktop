@@ -195,7 +195,7 @@ struct DoubleArrayTrie::Impl {
       if (mapping)
         data = static_cast<const uint8_t*>(MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0));
     }
-#else
+#elif !defined(AZOOKEY_DICTIONARY_NO_MMAP)
     file = open(path.c_str(), O_RDONLY);
     struct stat info {};
     if (file >= 0 && fstat(file, &info) == 0 && info.st_size > 0 &&

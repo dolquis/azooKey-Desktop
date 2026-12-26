@@ -102,7 +102,8 @@ cmake --preset windows-release && cmake --build --preset windows-release && ctes
   `azookey_ime_switch.exe` だけが `PRIVATE` でリンクする。Release で `/DEBUG` と
   `/PDBALTPATH:%_PDB%` を渡し、ビルドディレクトリを実行体に残さずに PDB を作る。`/DEBUG` は
   `/OPT:REF` と `/OPT:ICF` の既定を無効にするため、両方を明示して配布コードを変えない。
-  行番号の情報は `azookey_project_options` が Release に付ける `/Z7` から得る。
+  行番号の情報は `azookey_project_options` が Release に付ける `/Z7` から得る。`/Z7` はオブジェクトの
+  セクションを増やすため、`/bigobj` を併せて付ける。
   保存先は `sideload-packaging-spec.md` §4.5 が定める。
 - `azookey_binary_hardening` — `azookey_tsf_tip.dll` と
   `azookey_inference_host.exe` だけが `PRIVATE` でリンクする。MSVC linker に
@@ -762,7 +763,7 @@ Actions のキャッシュサービス（`SCCACHE_GHA_ENABLED`）でオブジェ
 に設定するため（`AZOOKEY_USE_COMPILER_CACHE` 既定 ON）、ワークフロー側の追加設定は
 不要。MSVC ではキャッシュ互換のため Debug / RelWithDebInfo のデバッグ情報を `/Z7`
 （Embedded）へ切り替える。Release では自前のコードだけに `/Z7` を付け（§2.2）、
-llama.cpp には付けない。各ジョブ末尾で `sccache --show-stats` で
+llama.cpp と SQLite には付けない。各ジョブ末尾で `sccache --show-stats` で
 ヒット率を可視化する。
 
 `windows-llama-build` と `windows-vulkan-compile` はビルドを 2 並列で実行する。

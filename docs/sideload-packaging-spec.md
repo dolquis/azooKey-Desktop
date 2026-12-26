@@ -646,7 +646,7 @@ Vulkan add-on の Host の PDB は `azooKey-vulkan-addon-symbols.zip` に分け�
 - 同 script は、実行体が記録した PDB と実ファイルの署名の一致を確かめ、不一致、PDB の欠落、
   実行体に残ったビルドディレクトリの絶対パスを拒否する。
 - PDB は MSI に入れない。SBOM と attestation の対象は MSI だけとする。
-- llama.cpp は行番号の情報を付けずにビルドするので、その内部のフレームは関数名までの解決になる。
+- llama.cpp と SQLite は行番号の情報を付けずにビルドするので、その内部のフレームは関数名までの解決になる。
 
 ダンプの解析手順は [`handoff/windows-diagnostics-playbook.md`](handoff/windows-diagnostics-playbook.md) が持つ。
 

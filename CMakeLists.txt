@@ -277,8 +277,9 @@ target_compile_options(azookey_project_options INTERFACE
   $<$<CXX_COMPILER_ID:MSVC>:/utf-8 /permissive- /EHsc /Zc:__cplusplus /sdl /guard:cf /Qspectre>
   $<$<BOOL:${AZOOKEY_CLANG_CL}>:/utf-8 /EHsc /guard:cf>
   # Line information for azookey_release_symbols. /Z7 keeps it in the object, which
-  # sccache can cache. llama.cpp is built without it and resolves to function names only.
-  $<$<AND:$<CONFIG:Release>,$<OR:$<CXX_COMPILER_ID:MSVC>,$<BOOL:${AZOOKEY_CLANG_CL}>>>:/Z7>
+  # sccache can cache; it adds a section per function, so large files need /bigobj.
+  # llama.cpp and SQLite are built without it and resolve to function names only.
+  $<$<AND:$<CONFIG:Release>,$<OR:$<CXX_COMPILER_ID:MSVC>,$<BOOL:${AZOOKEY_CLANG_CL}>>>:/Z7 /bigobj>
 )
 
 # Link-time mitigations are limited to the two native shipping binaries.

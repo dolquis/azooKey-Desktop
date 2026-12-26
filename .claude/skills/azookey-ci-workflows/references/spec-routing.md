@@ -15,7 +15,7 @@
 | `.github/workflows/secret-scan.yml` | gitleaks による PR range / 作業ツリーの走査 | `docs/build-ci-spec.md` §4.3 | pre-commit の `gitleaks` hook |
 | `.github/actions/setup-sccache` | sccache の導入と起動、失敗時の fallback。build する各 workflow が使う | `docs/build-ci-spec.md` §4.7 | `pre-commit run --all-files`（actionlint が呼び出し側の output 名を検査する） |
 | `CMakePresets.json` | preset の定義 | `docs/build-ci-spec.md` §2.1・§4.2、`README.md` | `cmake --list-presets` |
-| `.pre-commit-config.yaml` | clang-format、gitleaks、actionlint、PowerShell 品質、settings schema、yamlfmt、taplo | `docs/build-ci-spec.md` §4.3 | `pre-commit run --all-files` |
+| `.pre-commit-config.yaml` | clang-format、gitleaks、actionlint、zizmor、PowerShell 品質、settings schema、yamlfmt、taplo | `docs/build-ci-spec.md` §4.3 | `pre-commit run --all-files` |
 | `justfile` | preset を束ねる開発者向けレシピ（`ci`、`doctor`、`register` など） | `README.md`、`docs/handoff/agent-tooling-setup.md` | `just --list` |
 | `.github/dependabot.yml`、`.github/CODEOWNERS` | Actions の週次更新（group せず個別 PR）、レビュー担当 | `docs/build-ci-spec.md` §3.4（pin 済み依存の更新手順）。CODEOWNERS の正典はファイル自身 | なし |
 | `scripts/cloud-setup.sh`、`.claude/settings.json` の `SessionStart` hook | Claude Code on the web の初期化 | `docs/handoff/agent-tooling-setup.md`「Claude Code on the web」 | `bash scripts/cloud-setup.sh` |
@@ -32,7 +32,7 @@
 | `changes` | 必須 | 変更ファイルから、後続 job を走らせるかを分類する |
 | `settings-schema` | 必須 | settings の JSON Schema と sample の検査 |
 | `powershell-quality` | 必須 | PowerShell の lint とテスト |
-| `quality` | 必須 | pre-commit（clang-format、gitleaks、actionlint など） |
+| `quality` | 必須 | pre-commit（clang-format、gitleaks、actionlint、zizmor など） |
 | `dependency-review` | 必須 | 依存の変更の検査 |
 | `windows-build` | 必須 | Windows Debug / Release の build と CTest |
 | `windows-llama-build` | 必須 | llama.cpp の実モデル smoke |

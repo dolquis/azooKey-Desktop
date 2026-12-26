@@ -260,7 +260,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python -m pip install pre-commit==4.7.0
+          python -m pip install pre-commit==4.7.0 zizmor==1.33.1
+          zizmor --version
           bin_dir="$RUNNER_TEMP/azookey-quality/bin"
           "$bin_dir/actionlint" --version
           "$bin_dir/yamlfmt" --version
@@ -269,7 +270,7 @@ jobs:
           echo "$RUNNER_TEMP/azookey-quality/taplo/bin" >> "$GITHUB_PATH"
 
       # These hooks have dedicated CI jobs (including the non-staged scan in
-      # secret-scan.yml), so pre-commit owns actionlint/yamlfmt/taplo here.
+      # secret-scan.yml), so pre-commit owns actionlint/zizmor/yamlfmt/taplo here.
       - name: Run pre-commit CI-owned hooks
         env:
           SKIP: >-

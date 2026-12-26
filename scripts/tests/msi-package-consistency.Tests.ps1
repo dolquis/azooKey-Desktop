@@ -380,7 +380,11 @@ Describe "WiX MSI package consistency" {
     $baseCacheSetup = [regex]::Match($base, '(?ms)      - name: Set up sccache\r?\n.*?(?=      - name: Resolve MSI version)').Value
     $cacheSetup | Should -Not -BeNullOrEmpty
     $cacheSetup | Should -Be $baseCacheSetup
-    $addon | Should -Match ([regex]::Escape("-DAZOOKEY_USE_COMPILER_CACHE=`${{ steps.sccache.outputs.launcher }} --preset windows-vulkan-release"))
+    # Shipped binaries are built without restoring any cache.
+    $cacheSetup | Should -Match "(?m)^        if: github\.ref_type != 'tag'\r?$"
+    $addon | Should -Match "name: Cache Vulkan SDK installer\r?\n        if: github\.ref_type != 'tag'"
+    $addon | Should -Match ([regex]::Escape("-DAZOOKEY_USE_COMPILER_CACHE=`${{ steps.sccache.outputs.launcher || 'OFF' }} --preset windows-vulkan-release"))
+    $base | Should -Match ([regex]::Escape("-DAZOOKEY_USE_COMPILER_CACHE=`${{ steps.sccache.outputs.launcher || 'OFF' }} --preset windows-release"))
     $addon | Should -Match "name: Report sccache stats\r?\n        if: always\(\) && steps\.sccache\.outputs\.available == 'true'"
     $addon | Should -Match 'dotnet build pkg\\msi-vulkan\\azooKey\.VulkanAddon\.wixproj'
     $addon | Should -Match 'dotnet build pkg\\msi-vulkan\\azooKey\.VulkanAddon\.wixproj --configuration Release --output "\$\{\{ github\.workspace \}\}\\pkg\\msi-vulkan\\bin\\Release"'

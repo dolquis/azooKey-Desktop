@@ -10185,7 +10185,7 @@ TEST_F(DispatcherTest, ForgettingReachesPairsOnlyInTheLegacyFile) {
                       std::ios::binary | std::ios::trunc);
     out << "undecipherable";
   }
-  store.Observe("にほん", "日本", 0.8, 1'700'000'000);
+  ASSERT_TRUE(engine.CommitObservation("にほん", "日本", 1'700'000'000));
   reply = SendLearningData(dispatcher, 761, ipc::MessageType::ForgetLearningEntry,
                            ipc::BuildForgetLearningEntryRequest(forget));
   forgot = ipc::ParseForgetLearningEntryResponse(reply->payload_json);
@@ -10744,9 +10744,6 @@ TEST(AmbiguousReadingDispatchTest, LearningDecidesBeforeTheModelScores) {
   ScopedTempDirectory temp_directory;
   azookey::learning::LearningStore store(temp_directory.File("learning.tsv"),
                                          &azookey::learning::test::Crypto());
-  azookey::host::InferenceEngine engine(std::make_unique<ScoredReadingConverter>(), &store, {});
-  azookey::host::RequestScheduler scheduler;
-  azookey::host::Dispatcher dispatcher(&engine, &scheduler, nullptr, DefaultDispatcherConfig());
   const auto now = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(
                                              std::chrono::system_clock::now().time_since_epoch())
                                              .count());
@@ -10758,9 +10755,16 @@ TEST(AmbiguousReadingDispatchTest, LearningDecidesBeforeTheModelScores) {
     record.last_event = azookey::learning::LearningEventType::Commit;
     store.Set(reading, "model:" + reading, record);
   };
+  // The engine's flush worker reads the store, so learn before the engine exists.
+  learn("ないぶげんにん", now);
+  learn("さんいん", now);
+  learn("せんえん", now - 60ULL * 24 * 60 * 60, 1.5);
+  learn("せんねん", now);
+  azookey::host::InferenceEngine engine(std::make_unique<ScoredReadingConverter>(), &store, {});
+  azookey::host::RequestScheduler scheduler;
+  azookey::host::Dispatcher dispatcher(&engine, &scheduler, nullptr, DefaultDispatcherConfig());
 
   // The model alone switches ないぶげんにん; a typed-reading commit keeps it.
-  learn("ないぶげんにん", now);
   const auto kept =
       DispatchAmbiguous(dispatcher, AmbiguousQuery(1, "ないぶげんにん", {"ないぶげんいん"}));
   EXPECT_TRUE(kept.corrected_reading.empty());
@@ -10768,7 +10772,6 @@ TEST(AmbiguousReadingDispatchTest, LearningDecidesBeforeTheModelScores) {
 
   // The model alone keeps さんにん (within the margin); an other-reading commit
   // switches it the way a model switch does.
-  learn("さんいん", now);
   const auto switched = DispatchAmbiguous(dispatcher, AmbiguousQuery(2, "さんにん", {"さんいん"}));
   EXPECT_EQ(switched.corrected_reading, "さんいん");
   EXPECT_EQ(switched.candidates.front().surface, "model:さんいん");
@@ -10776,8 +10779,6 @@ TEST(AmbiguousReadingDispatchTest, LearningDecidesBeforeTheModelScores) {
   // A heavier but older commit of the other reading loses to a newer one of the
   // typed: 1.5 decays over two 30-day half-lives to 0.375, below 1.0. Without
   // the decay it would win, so this does not pass on a tie.
-  learn("せんえん", now - 60ULL * 24 * 60 * 60, 1.5);
-  learn("せんねん", now);
   const auto newer = DispatchAmbiguous(dispatcher, AmbiguousQuery(3, "せんねん", {"せんえん"}));
   EXPECT_TRUE(newer.corrected_reading.empty());
   EXPECT_EQ(newer.candidates.front().surface, "model:せんねん");

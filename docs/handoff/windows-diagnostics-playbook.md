@@ -33,6 +33,7 @@ doctor は次の安定 ID を返す。
 | `tool.procmon` | file、registry、process、thread activity の採取 | Sysinternals Suite |
 | `tool.appverifier` | heap、handle、lock の実行時検証 | Windows SDK の Application Verifier |
 | `tool.handle` | process ごとの handle 集計 | Sysinternals Suite |
+| `tool.ttd` | 実行の記録と逆向きの再生 | https://aka.ms/ttd/download |
 
 WinDbg は `WinDbgX.exe`、`windbg.exe`、既知の Windows SDK 配置、`Microsoft.WinDbg` Appx package の順で検出する。
 CDB と GFlags は PATH に加えて Windows SDK の既定 x64 配置も検出する。
@@ -54,7 +55,7 @@ $handleExe = (Get-Command handle64.exe, handle.exe -ErrorAction Stop |
 
 ## 成果物の保存先
 
-dump、ETL、PML、debugger log には、変換中の本文、候補、ローカルパス、環境変数、API key が含まれる可能性がある。
+dump、ETL、PML、TTD trace、debugger log には、変換中の本文、候補、ローカルパス、環境変数、API key が含まれる可能性がある。
 採取先はリポジトリ外の一時ディレクトリに固定し、issue や PR へ添付する前に内容を確認する。
 
 ```powershell
@@ -64,7 +65,7 @@ $captureRoot = Join-Path $env:TEMP (
 New-Item -ItemType Directory -Path $captureRoot | Out-Null
 ```
 
-リポジトリは `*.dmp`、`*.mdmp`、`*.etl`、`*.pml` と `diagnostics/captures/` を ignore する。
+リポジトリは `*.dmp`、`*.mdmp`、`*.etl`、`*.pml`、`*.run` と `diagnostics/captures/` を ignore する。
 解析結果にローカルの絶対パスやユーザー入力本文が残っている場合も commit しない。
 
 ## 対象プロセスの確認
@@ -299,17 +300,67 @@ try {
 Application Verifier の基本操作と解除方法は [Application Verifier testing applications](https://learn.microsoft.com/windows-hardware/drivers/devtest/application-verifier-testing-applications) を参照する。
 Handle の `-c` による強制 close の警告は [Handle usage](https://learn.microsoft.com/sysinternals/downloads/handle#usage) を参照する。
 
+## 実行の記録と逆再生（TTD）
+
+値がいつ、どのコードで壊れたかを追うときは、Time Travel Debugging（TTD）で実行を記録し、
+WinDbg で逆向きに再生する。dump は停止した瞬間しか持たないため、破損した後で止まる不具合に向く。
+
+TTD は次の制約を持つ。
+
+- 記録中のメモリの内容が trace に残る。入力した本文、候補、API key も含まれるため、
+  検証 VM でダミーの入力だけを使って記録し、trace を issue や PR に添付しない。
+- 記録には管理者権限が要る。
+- 対象は 5〜20 倍以上遅くなる。IPC timeout や起動待ちの超過は TTD でも起きるため、時間に依存する
+  問題の調査には WPR を使う。
+- 一度 attach した process からは外せない。記録後に対象を必ず終了する。
+
+Host を記録するときは、管理者 PowerShell で実行中の process に attach する。
+`-maxFile` の単位は MB で、`-ring` は最後の範囲だけを残す。
+
+```powershell
+$ttdExe = (Get-Command ttd.exe -ErrorAction Stop).Source
+$hostProcess = Get-Process azookey_inference_host -ErrorAction Stop |
+  Select-Object -First 1
+& $ttdExe -attach $hostProcess.Id -ring -maxFile 4096 -out (Join-Path $captureRoot 'host.run')
+```
+
+TIP は入力先アプリの process で動くため、入力先アプリに attach する。`-module` で TIP の DLL と、
+そこから呼ばれるコードだけに絞ると、記録の負荷と trace のサイズが減る。
+
+```powershell
+$app = Get-Process notepad -ErrorAction Stop | Select-Object -First 1
+& $ttdExe -module azookey_tsf_tip.dll -attach $app.Id -out (Join-Path $captureRoot 'tip.run')
+```
+
+不具合を再現したら、別の管理者 PowerShell で `ttd.exe -stop <PID>` を実行し、対象の process を終了する。
+
+trace は WinDbg で開く。配布版なら「Crash の再現と採取」と同じ PDB を使う。
+壊れた値のアドレスに書き込みの break を置き、`g-` で逆向きに進めると、最後に書いた命令で止まる。
+
+```text
+!tt 100
+ba w8 <アドレス>
+g-
+kb
+```
+
+`!tt <位置>` は記録された位置へ移動する。見つけた位置（`Time Travel Position`）を調査メモに残すと、
+同じ trace で同じ瞬間へ戻れる。
+
+記録の選択肢は [TTD.exe command line utility](https://learn.microsoft.com/windows-hardware/drivers/debuggercmds/time-travel-debugging-ttd-exe-command-line-util)、
+再生の操作は [Replay a trace](https://learn.microsoft.com/windows-hardware/drivers/debuggercmds/time-travel-debugging-replay) を参照する。
+
 ## 後始末
 
-診断を終える前に、WPR、ProcDump、Process Monitor の採取 process が残っていないことを確認する。
+診断を終える前に、WPR、ProcDump、Process Monitor、TTD の採取 process が残っていないことを確認する。
 Application Verifier と GFlags の対象設定も解除する。
 
 ```powershell
 wpr.exe -status
-Get-Process procdump*, procmon* -ErrorAction SilentlyContinue
+Get-Process procdump*, procmon*, ttd* -ErrorAction SilentlyContinue
 appverif.exe -query '*' -for azookey_inference_host.exe
 gflags.exe /p
 ```
 
-必要な解析結果だけを Linear へ記録し、dump、ETL、PML、ユーザー入力本文、ローカル絶対パスは添付しない。
+必要な解析結果だけを Linear へ記録し、dump、ETL、PML、TTD trace、ユーザー入力本文、ローカル絶対パスは添付しない。
 成果物を共有する必要がある場合は、共有先、保持期間、redaction の確認結果を Linear のコメントへ残す。

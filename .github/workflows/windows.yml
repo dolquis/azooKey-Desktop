@@ -592,7 +592,7 @@ jobs:
       - name: Build shipped binaries, host tests and Zenzai bench with llama.cpp
         shell: pwsh
         run: |
-          cmake --build build/windows-llama --target azookey_tsf_tip azookey_inference_host azookey_settings host_engine_tests azookey_zenzai_bench azookey_nll_bench --parallel 2 2>&1 | Tee-Object -FilePath build-llama.log
+          cmake --build build/windows-llama --target azookey_tsf_tip azookey_inference_host azookey_ime_switch azookey_settings host_engine_tests azookey_zenzai_bench azookey_nll_bench --parallel 2 2>&1 | Tee-Object -FilePath build-llama.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Verify the MSI ships every imported MSVC runtime
@@ -606,6 +606,18 @@ jobs:
               "$settingsPayload\azookey_settings.exe" `
             -PackagePath "${{ github.workspace }}\pkg\msi\Package.wxs" `
             -PayloadDirectory "$settingsPayload" 2>&1 | Tee-Object -FilePath runtime-llama.log
+
+      # The same script and binaries as release.yml, which no PR runs.
+      - name: Collect symbols of the shipped binaries
+        shell: pwsh
+        run: |
+          ./scripts/collect-release-symbols.ps1 `
+            -BinaryPath `
+              build/windows-llama/tsf-tip/azookey_tsf_tip.dll, `
+              build/windows-llama/inference-host/azookey_inference_host.exe, `
+              build/windows-llama/tsf-tip/azookey_ime_switch.exe, `
+              build/windows-llama/settings-app/Release/azookey_settings.exe `
+            -OutputPath azooKey-symbols.zip
 
       - name: Cache pinned BinSkim package
         continue-on-error: true
@@ -670,13 +682,12 @@ jobs:
             test-llama.log
           if-no-files-found: ignore
 
-      # Only the settings app writes a PDB in a Release build.
-      - name: Upload settings app symbols
+      - name: Upload symbols of the shipped binaries
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-release-pdb
-          path: build/windows-llama/settings-app/Release/azookey_settings.pdb
+          path: azooKey-symbols.zip
           if-no-files-found: ignore
           retention-days: 14
 

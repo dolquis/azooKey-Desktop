@@ -729,6 +729,7 @@ CI では build を 4 並列、CTest を 2 並列で実行し、compiler cache �
 CMake は `AZOOKEY_ENABLE_TSAN` と `AZOOKEY_ENABLE_ASAN` の同時指定を拒否する。実行が大きく遅くなるので、
 preset はケースごとの timeout を延ばす。見つかった競合は suppression で隠さず、直すか起票する。
 MSVC は ThreadSanitizer に対応しないため、`tsf-tip` と `_WIN32` の分岐は対象外である。
+libstdc++ 14 は ThreadSanitizer の下で `std::timed_mutex` をコンパイルできないため、CI は libstdc++ 13 を指定する。
 
 `linux-asan-ubsan` は CTest の後に `scripts/run-fuzzers.sh` で次の fuzzer を同時に実行し、
 クラッシュ検体を診断 artifact に含める。

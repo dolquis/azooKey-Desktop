@@ -81,14 +81,17 @@ jobs:
         shell: bash
         run: |
           sudo apt-get update
-          sudo apt-get install --no-install-recommends --yes libclang-rt-18-dev libicu-dev
+          sudo apt-get install --no-install-recommends --yes libclang-rt-18-dev libicu-dev libstdc++-13-dev
 
       - name: Configure
         shell: bash
+        # libstdc++ 14 の <mutex> は、TSan の下で std::timed_mutex をコンパイルできない。
+        # clang は入っている最新の libstdc++ を選ぶので、13 に固定する。
         run: |
           set -o pipefail
           mkdir -p build/linux-tsan
           cmake --preset linux-tsan \
+            -DCMAKE_CXX_FLAGS=--gcc-install-dir=/usr/lib/gcc/x86_64-linux-gnu/13 \
             -DAZOOKEY_FETCH_GOOGLETEST=ON \
             -DAZOOKEY_FETCH_LLAMA_CPP=OFF \
             2>&1 | tee build/linux-tsan/configure.log

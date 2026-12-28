@@ -56,7 +56,9 @@ Describe "VM batch runner dry run (vm-batch-runner-design.md 4.1 and 9.2)" {
       }
       Mock Enter-VmBatchExclusion {
         Add-Call "Enter-VmBatchExclusion"
-        [pscustomobject]@{ Ok = $script:world.Refuse -ne "exclusion"; Message = "refused" }
+        [pscustomobject]@{
+          Ok = $script:world.Refuse -ne "exclusion"; Message = "refused"; Stage = $script:world.Stage
+        }
       }
       Mock Exit-VmBatchExclusion { Add-Call "Exit-VmBatchExclusion" }
       Mock Test-VmBatchArtifact {
@@ -186,6 +188,7 @@ Describe "VM batch runner dry run (vm-batch-runner-design.md 4.1 and 9.2)" {
       }
       Mock Find-VmBatchForeignOperation {
         Add-Call "Find-VmBatchForeignOperation"
+        if ($script:world.ForeignFound -is [string]) { throw "the guest went away" }
         $script:world.ForeignFound
       }
       Mock Export-VmBatchEvidence {
@@ -243,6 +246,31 @@ Describe "VM batch runner dry run (vm-batch-runner-design.md 4.1 and 9.2)" {
       param($Run)
       return Invoke-VmBatchRestore -VMName "verify-vm" -VMId $VmBatchSyntheticVMId -RunId (Get-RunId -Run $Run) `
         -RunsRoot $Run.Runs -ResultsDirectory $Run.Results -WarningAction SilentlyContinue
+    }
+
+    function Get-RunDirectory {
+      param($Run)
+      return Join-Path $Run.Runs (Get-RunId -Run $Run)
+    }
+
+    # "name=length" of every file of the run.
+    function Get-FileList {
+      param($Run)
+      return @(Get-ChildItem -LiteralPath (Get-RunDirectory -Run $Run) |
+          ForEach-Object { "$($_.Name)=$($_.Length)" }) -join ","
+    }
+
+    # Cuts the first journal file after the first line that Test accepts, as if the
+    # process had ended right after writing it.
+    function Limit-Journal {
+      param($Run, [scriptblock]$Test)
+      $path = Join-Path (Get-RunDirectory -Run $Run) "journal-0001.jsonl"
+      $kept = New-Object System.Collections.Generic.List[string]
+      foreach ($line in [System.IO.File]::ReadAllLines($path)) {
+        $kept.Add($line)
+        if (& $Test ($line | ConvertFrom-Json)) { break }
+      }
+      [System.IO.File]::WriteAllText($path, (($kept -join "`n") + "`n"))
     }
 
     function Get-Journal {
@@ -481,6 +509,7 @@ Describe "VM batch runner dry run (vm-batch-runner-design.md 4.1 and 9.2)" {
     It "blocks the rest when the state after a pass no longer holds" {
       $rows = @(
         @(@{ InputMethodIsAzooKey = $false }, "C-002 unobservable input-method-changed 1", "input-method-changed"),
+        @(@{ InputMethodIsAzooKey = $null }, "C-002 unobservable precondition-not-met 1", "precondition-not-met"),
         @(@{ PreconditionsMet = $false }, "C-002 pass expected-commit-observed 1", "precondition-not-met"),
         @(@{ ForeignOperationDetected = $null }, "C-002 unobservable precondition-not-met 1",
           "precondition-not-met"))
@@ -803,6 +832,246 @@ Describe "VM batch runner dry run (vm-batch-runner-design.md 4.1 and 9.2)" {
 
       (Get-Journal -Run $run).Closed | Should -Be $true
       Get-CallCount "Clear-VmBatchActiveRun" | Should -Be 1
+    }
+  }
+
+  Context "a stop between two writes, and records that cannot be written (design 6, 7.2)" {
+    BeforeEach {
+      $script:world = Get-SyntheticWorld
+      Register-SyntheticOperation
+    }
+
+    It "returns to the wait when the host stopped before the stage was rewritten" {
+      $run = Get-SyntheticRun -Case @("C-002")
+      Invoke-SyntheticStart -Run $run | Out-Null
+      $script:world.Stage = "running"
+      $script:world.Log.Clear()
+
+      (Resume-SyntheticRun -Run $run).Outcome | Should -Be "awaiting-human"
+
+      $script:world.Stage | Should -Be "awaiting_human"
+      Get-CallCount "Invoke-VmBatchCase" | Should -Be 0
+    }
+
+    It "refuses a resume by the stage of the record, whatever the journal ends with" {
+      $run = Get-SyntheticRun -Case @("C-002")
+      Invoke-SyntheticStart -Run $run | Out-Null
+      Limit-Journal -Run $run -Test { $args[0].event -ceq "case-ended" }
+      $script:world.Log.Clear()
+
+      (Resume-SyntheticRun -Run $run).Failures.Condition | Should -Contain 0
+
+      foreach ($name in (Get-MutatingOperation)) { "$name $(Get-CallCount $name)" | Should -Be "$name 0" }
+    }
+
+    It "records what the wait found even when the next check breaks" {
+      $run = Get-WaitingRun
+      $script:world.ForeignWhileSettling = $true
+      $script:world.ForeignFound = "throw"
+
+      (Resume-SyntheticRun -Run $run).Failures.Condition | Should -Contain 5
+
+      Get-EventCount -Run $run -Name "foreign-operation" | Should -Be 1
+    }
+
+    It "refuses a resume when the host stopped while recording an operation found after a case" {
+      $script:world.After["C-002"] = @{ ForeignOperationDetected = $true }
+      $run = Get-SyntheticRun -Case @("C-002", "C-003")
+      Invoke-SyntheticStart -Run $run | Out-Null
+      Limit-Journal -Run $run -Test { @("case-ended", "foreign-operation") -ccontains $args[0].event }
+      $script:world.Stage = "running"
+
+      (Resume-SyntheticRun -Run $run).Failures.Condition | Should -Contain 5
+    }
+
+    It "restores the VM when the journal cannot be written, and says so" {
+      $run = Get-SyntheticRun -Case @("C-002")
+      Invoke-SyntheticStart -Run $run | Out-Null
+      Mock Write-VmBatchDurableFile { [System.IO.File]::WriteAllBytes($Path, [byte[]]@()); throw "disk full" }
+
+      $outcome = Restore-SyntheticRun -Run $run
+
+      $outcome.Outcome | Should -Be "restored-without-record"
+      $outcome.Message | Should -BeLike "*journal could not be written*disk full*"
+      Get-CallCount "Restore-VmBatchCheckpoint" | Should -Be 1
+      Get-CallCount "Clear-VmBatchActiveRun" | Should -Be 1
+      (Get-Journal -Run $run).Decidable | Should -Be $true
+    }
+
+    It "keeps the run restoring when an unwritten journal cannot hold what forbids a resume" {
+      $run = Get-SyntheticRun -Case @("C-002")
+      # The case stays unobservable, so it is left to run.
+      $script:world.After["C-002"] = @{ InputMethodIsAzooKey = $false }
+      Invoke-SyntheticStart -Run $run | Out-Null
+      $script:world.Restore.Closable = $false
+      $script:world.DiskFull = $true
+      $script:world.Write = (Get-Command Write-VmBatchDurableFile -CommandType Function).ScriptBlock
+      Mock Write-VmBatchDurableFile {
+        if ($script:world.DiskFull) { throw "disk full" }
+        & $script:world.Write -Path $Path -Bytes $Bytes -Mode $Mode
+      }
+
+      (Restore-SyntheticRun -Run $run).Outcome | Should -Be "restore-not-closable"
+
+      $script:world.Stage | Should -Be "restoring"
+      Get-CallCount "Clear-VmBatchActiveRun" | Should -Be 0
+      # The journal can be written again and a case is left to run, so the stage
+      # alone forbids the resume.
+      $script:world.DiskFull = $false
+      (Resume-SyntheticRun -Run $run).Outcome | Should -Be "resume-refused"
+    }
+
+    It "reports a journal that stops accepting lines after the VM was restored" {
+      $run = Get-SyntheticRun -Case @("C-002")
+      Invoke-SyntheticStart -Run $run | Out-Null
+      $script:world.Write = (Get-Command Write-VmBatchDurableFile -CommandType Function).ScriptBlock
+      Mock Write-VmBatchDurableFile {
+        if ($script:world.Log -ccontains "Restore-VmBatchCheckpoint") { throw "disk full" }
+        & $script:world.Write -Path $Path -Bytes $Bytes -Mode $Mode
+      }
+      $script:world.Log.Clear()
+
+      $outcome = Restore-SyntheticRun -Run $run
+
+      $outcome.Outcome | Should -Be "restored-without-record"
+      $outcome.Message | Should -BeLike "*journal could not be written*"
+      Get-CallCount "Clear-VmBatchActiveRun" | Should -Be 1
+    }
+
+    It "tells in the message what a restore could not do" {
+      $run = Get-SyntheticRun -Case @("C-002")
+      Invoke-SyntheticStart -Run $run | Out-Null
+      $script:world.Evidence = $false
+      Add-Content -LiteralPath (Join-Path (Get-RunDirectory -Run $run) "plan.json") -Value " "
+
+      $message = (Restore-SyntheticRun -Run $run).Message
+
+      $message | Should -BeLike "*restore message*"
+      $message | Should -BeLike "*cases are not closed one by one*"
+      $message | Should -BeLike "*evidence JSON was not created*no space*"
+
+      $script:world = Get-SyntheticWorld
+      $run = Get-SyntheticRun -Case @("C-002")
+      Invoke-SyntheticStart -Run $run | Out-Null
+      Set-Content -LiteralPath (Join-Path (Get-RunDirectory -Run $run) "journal-0002.jsonl") -Value "x" -Encoding ASCII
+      (Restore-SyntheticRun -Run $run).Message | Should -BeLike "*evidence JSON cannot be created*"
+    }
+
+    It "refuses a journal of another run or VM before anything is done" {
+      $run = Get-SyntheticRun -Case @("C-002")
+      $script:world.Crash = "case C-002"
+      { Invoke-SyntheticStart -Run $run } | Should -Throw
+      $script:world.Crash = ""
+      $script:world.Log.Clear()
+
+      $other = Invoke-VmBatchRestore -VMName "verify-vm" -VMId "99999999-2222-3333-4444-555555555555" `
+        -RunId (Get-RunId -Run $run) -RunsRoot $run.Runs -ResultsDirectory $run.Results
+      $other.Outcome | Should -Be "stopped"
+      $other.Message | Should -BeLike "*another VM*"
+
+      Rename-Item -LiteralPath (Get-RunDirectory -Run $run) -NewName "vm-20260101-0000abcd"
+      $restored = Restore-SyntheticRun -Run $run
+      $restored.Outcome | Should -Be "stopped"
+      $restored.Message | Should -BeLike "*another run*"
+      (Resume-SyntheticRun -Run $run).Failures.Message | Should -BeLike "*another run*"
+
+      foreach ($name in (Get-MutatingOperation)) { "$name $(Get-CallCount $name)" | Should -Be "$name 0" }
+      Get-CallCount "Test-VmBatchArtifact" | Should -Be 0
+    }
+  }
+
+  Context "refusals and order of resume and restore (design 6, 7)" {
+    BeforeEach {
+      $script:world = Get-SyntheticWorld
+      Register-SyntheticOperation
+    }
+
+    It "does nothing when a resume or a restore is refused at the permission or the lock" {
+      $run = Get-WaitingRun
+      $stages = @{ permission = 1; exclusion = 2 }
+      foreach ($refuse in $stages.Keys) {
+        $script:world.Refuse = $refuse
+        $script:world.Log.Clear()
+
+        $resumed = Resume-SyntheticRun -Run $run
+        $restored = Restore-SyntheticRun -Run $run
+
+        "$($resumed.Outcome) $($resumed.Stage)" | Should -Be "stopped $($stages[$refuse])"
+        "$($restored.Outcome) $($restored.Stage)" | Should -Be "stopped $($stages[$refuse])"
+        foreach ($name in (Get-MutatingOperation)) { "$name $(Get-CallCount $name)" | Should -Be "$name 0" }
+      }
+    }
+
+    It "refuses a run ID that is not of the documented shape before any operation" {
+      $run = Get-SyntheticRun -Case @("C-002")
+      $startInput = $run.Input.PSObject.Copy()
+      $startInput.RunId = "..\x"
+
+      { Invoke-VmBatchResume -StartInput $startInput -RunsRoot $run.Runs -ResultsDirectory $run.Results } |
+        Should -Throw -ExpectedMessage "*needs the run ID*"
+      { Invoke-VmBatchRestore -VMName "verify-vm" -VMId $VmBatchSyntheticVMId -RunId "..\x" `
+          -RunsRoot $run.Runs -ResultsDirectory $run.Results } | Should -Throw -ExpectedMessage "*needs the run ID*"
+
+      $script:world.Log.Count | Should -Be 0
+    }
+
+    It "closes the journal before the active run record is removed" {
+      $run = Get-SyntheticRun -Case @("C-002")
+      Invoke-SyntheticStart -Run $run | Out-Null
+      $script:world.Directory = Get-RunDirectory -Run $run
+      Mock Clear-VmBatchActiveRun {
+        $script:world.ClosedAtClear = (Read-VmBatchJournal -RunDirectory $script:world.Directory).Closed
+      }
+
+      Restore-SyntheticRun -Run $run | Out-Null
+
+      $script:world.ClosedAtClear | Should -Be $true
+    }
+
+    It "keeps the record of a journal that cannot be judged when the restore does not close it" {
+      foreach ($key in @("Ok", "Closable")) {
+        $script:world = Get-SyntheticWorld
+        $run = Get-SyntheticRun -Case @("C-002")
+        Invoke-SyntheticStart -Run $run | Out-Null
+        Set-Content -LiteralPath (Join-Path (Get-RunDirectory -Run $run) "journal-0002.jsonl") -Value "x" -Encoding ASCII
+        $script:world.Restore[$key] = $false
+
+        Restore-SyntheticRun -Run $run | Out-Null
+
+        "$key $(Get-CallCount 'Clear-VmBatchActiveRun')" | Should -Be "$key 0"
+      }
+    }
+
+    It "adds no line when a closed run is restored again" {
+      $run = Get-SyntheticRun -Case @("C-002")
+      Invoke-SyntheticStart -Run $run | Out-Null
+      Restore-SyntheticRun -Run $run | Out-Null
+      $before = Get-FileList -Run $run
+
+      (Restore-SyntheticRun -Run $run).Outcome | Should -Be "restored"
+
+      Get-FileList -Run $run | Should -Be $before
+    }
+
+    It "resumes a second time, with the stamp of the first resume" {
+      $script:world.Observation["C-002"] = @(@{ Status = "failing-skip" }, @{ Status = "failing-skip" })
+      $run = Get-SyntheticRun -Case @("C-002")
+      Invoke-SyntheticStart -Run $run | Out-Null
+      (Resume-SyntheticRun -Run $run).Outcome | Should -Be "awaiting-human"
+
+      (Resume-SyntheticRun -Run $run).Outcome | Should -Be "awaiting-human"
+
+      Get-Summary -Run $run | Should -BeLike "C-002 pass * 3"
+    }
+
+    It "releases the lock when a start or a resume ends with an exception" {
+      $script:world.Crash = "case C-002"
+      $run = Get-SyntheticRun -Case @("C-002")
+      { Invoke-SyntheticStart -Run $run } | Should -Throw
+      Get-CallCount "Exit-VmBatchExclusion" | Should -Be 1
+
+      { Resume-SyntheticRun -Run $run } | Should -Throw
+      Get-CallCount "Exit-VmBatchExclusion" | Should -Be 2
     }
   }
 

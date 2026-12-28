@@ -40,11 +40,16 @@ Describe "VM batch plan and start inputs (vm-batch-runner-design.md 3 and 8.3)" 
       ($sources -join "`n") | Should -BeLike "*`"baseline-case-excluded`"*"
     }
 
-    It "lists every reason word that the compat cases write" {
-      # Literals in the cases that are test data, not reason_code values.
-      $notReason = @("azookey-clipboard-test", "azookey-shortcut-test")
+    It "lists every reason word that the compat cases and the runner write" {
+      # Literals that are test data, statuses, or names, not reason_code values.
+      $notReason = @("azookey-clipboard-test", "azookey-shortcut-test", "failing-skip", "post-failure",
+        "typed-ascii", "configured-path", "search-path", "app-paths")
+      $files = @(
+        foreach ($folder in @("compat-test\cases", "compat-test\runner")) {
+          Get-ChildItem -Path (Join-Path $repoRoot $folder) -File | Where-Object { $_.Extension -in ".cpp", ".h" }
+        })
       $unlisted = @(
-        foreach ($file in Get-ChildItem -Path (Join-Path $repoRoot "compat-test\cases") -Filter "C*.cpp") {
+        foreach ($file in $files) {
           $source = Get-Content -Raw -LiteralPath $file.FullName
           foreach ($match in [regex]::Matches($source, '"([a-z][a-z0-9]*(?:-[a-z0-9]+)+)"')) {
             $word = $match.Groups[1].Value
@@ -204,6 +209,62 @@ Describe "VM batch plan and start inputs (vm-batch-runner-design.md 3 and 8.3)" 
       }
       $events = Get-VmBatchSyntheticCase -Id "scenario.nihongo" -Change @{ tip_events = @() }
       Get-PlanError -Name "events" -Case @($events) | Should -BeLike "*'tip_events'*"
+    }
+
+    It "refuses a value that differs only by a character a culture comparison ignores" {
+      $mark = [string][char]0x00AD
+      $scenario = @{
+        expected = (Get-VmBatchSyntheticCase -Id "scenario.nihongo" -Change @{ expected = $VmBatchSyntheticWord + $mark })
+        kind = (Get-VmBatchSyntheticCase -Id "scenario.nihongo" -Change @{ kind = "scenario$mark" })
+        key = (Get-VmBatchSyntheticCase -Id "C-002" -Change @{ "order$mark" = "x" })
+        effect = (Get-VmBatchSyntheticCase -Id "C-011" -Change @{
+            side_effects = @("clipboard$mark"); order = "last"; cleanup = "restored"
+          })
+      }
+      foreach ($name in $scenario.Keys) {
+        "$name $(Get-PlanError -Name "ignored-$name" -Case @($scenario[$name]))" |
+          Should -BeLike "$name The plan was refused.*"
+      }
+      Get-PlanError -Name "ignored-target" -Case @("C-002") -Change @{ target = "notepad$mark" } |
+        Should -BeLike "*'target' must be one of*"
+      ConvertTo-VmBatchReasonWord -Reason "focus-lost$mark" | Should -Be "unlisted-reason"
+    }
+
+    It "refuses a key sequence that compat_test would refuse" {
+      $refused = @("Ctrl+Ctrl+a", "Shift+Alt+shift+F1", "VK_00", "VK_07", "VK_FF", ([string][char]0x212A))
+      $index = 0
+      foreach ($keys in $refused) {
+        $index++
+        $case = Get-VmBatchSyntheticCase -Id "scenario.nihongo" -Change @{ keys = $keys }
+        "$index $(Get-PlanError -Name "refused-keys-$index" -Case @($case))" | Should -BeLike "$index *'keys'*"
+      }
+      $case = Get-VmBatchSyntheticCase -Id "scenario.nihongo" -Change @{ keys = "vk_08 VK_FE Ctrl+Shift+Alt+f12" }
+      Get-PlanError -Name "accepted-keys" -Case @($case) | Should -Be ""
+    }
+
+    It "refuses a repeated key, whose first value would stay in the copy of the plan" {
+      $path = Write-VmBatchSyntheticPlan -Path (Join-Path $TestDrive "repeated.json") -Case @("C-002")
+      $text = [System.IO.File]::ReadAllText($path)
+      $rows = @(
+        @('"target":', '"target": "edge", "target":'),
+        @('"target":', '"\u0074arget": "edge", "target":'),
+        @('"id":', '"id": "C-003", "id":'))
+      foreach ($row in $rows) {
+        [System.IO.File]::WriteAllText($path, $text.Replace($row[0], $row[1]))
+        { Read-VmBatchPlan -Path $path } | Should -Throw -ExpectedMessage "*a key is repeated*"
+      }
+      # What only a lenient parser reads cannot be checked for repeated keys.
+      [System.IO.File]::WriteAllText($path, $text.Replace('"target":', '/* x */ "target":'))
+      { Read-VmBatchPlan -Path $path } | Should -Throw -ExpectedMessage "*not a UTF-8 JSON object*"
+    }
+
+    It "refuses an array of one value where a value is expected, and a null case" {
+      Get-PlanError -Name "target-array" -Case @("C-002") -Change @{ target = @("notepad") } |
+        Should -BeLike "*'target' must be one of*"
+      $case = Get-VmBatchSyntheticCase -Id "scenario.nihongo" -Change @{ kind = @("scenario") }
+      Get-PlanError -Name "kind-array" -Case @($case) | Should -BeLike "*'kind' must be*"
+      Get-PlanError -Name "null-case" -Change @{ cases = @($null) } -Case @("C-002") |
+        Should -BeLike "*cases?0?: not an object*"
     }
 
     It "refuses a file that is not a JSON object, or is missing" {

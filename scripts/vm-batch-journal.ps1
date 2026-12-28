@@ -70,7 +70,7 @@ function Test-VmBatchJournalData {
   if ($Data -isnot [System.Management.Automation.PSCustomObject]) { return "data is not an object" }
   $names = @(Get-VmBatchPropertyName -InputObject $Data)
   foreach ($key in (Get-VmBatchJournalEventField)[$Name]) {
-    if ($names -cnotcontains $key) { return "'$key' is missing" }
+    if (-not (Test-VmBatchListed -Value $key -List $names)) { return "'$key' is missing" }
   }
 
   $guid = "[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}"
@@ -115,7 +115,7 @@ function Test-VmBatchJournalData {
     if (-not (Test-VmBatchPattern -Value $Data.status -Pattern $statuses)) { return "'status' is not valid" }
     if ($null -eq $Data.reason) {
       if ($Data.status -cne "pass" -and $Data.status -cne "completed") { return "'reason' is required" }
-    } elseif ($Data.reason -isnot [string] -or @(Get-VmBatchReasonWord) -cnotcontains $Data.reason) {
+    } elseif (-not (Test-VmBatchListed -Value $Data.reason -List @(Get-VmBatchReasonWord))) {
       return "'reason' is not a listed word"
     }
     # The only blocked result of a case that was started.
@@ -202,8 +202,19 @@ function Initialize-VmBatchJournalFile {
 
   $path = Join-Path $RunDirectory ("journal-{0:D4}.jsonl" -f $Number)
   $line = ConvertTo-VmBatchJournalLine -Sequence $Sequence -Name $Name -Data $Data
-  Write-VmBatchDurableFile -Path $path -Mode ([System.IO.FileMode]::CreateNew) `
-    -Bytes ([System.Text.Encoding]::UTF8.GetBytes($line + "`n"))
+  # A journal file without its first line would make the whole journal
+  # undecidable, so the file gets its name only after the line is on disk. A name
+  # that does not end in .jsonl is not read.
+  $pending = "$path.$(Get-VmBatchRandomHex -ByteCount 4).pending"
+  try {
+    Write-VmBatchDurableFile -Path $pending -Mode ([System.IO.FileMode]::CreateNew) `
+      -Bytes ([System.Text.Encoding]::UTF8.GetBytes($line + "`n"))
+    # Fails when the journal file already exists.
+    [System.IO.File]::Move($pending, $path)
+  } finally {
+    # A file that cannot be removed is harmless, and the first failure is the one to report.
+    if (Test-Path -LiteralPath $pending) { Remove-Item -LiteralPath $pending -Force -ErrorAction SilentlyContinue }
+  }
   return [pscustomobject]@{ Path = $path; NextSequence = $Sequence + 1; Broken = $false }
 }
 
@@ -425,8 +436,7 @@ function Read-VmBatchJournal {
       }
       $expected++
       if (-not (Test-VmBatchInteger -Value $record.v -Minimum 1 -Maximum 1) -or
-          $record.event -isnot [string] -or
-          @((Get-VmBatchJournalEventField).Keys) -cnotcontains $record.event) {
+          -not (Test-VmBatchListed -Value $record.event -List @((Get-VmBatchJournalEventField).Keys))) {
         $violations += @{ Row = 3; Message = "an unknown version or event name" }
         continue
       }
@@ -504,6 +514,8 @@ function Get-VmBatchActiveRunVerdict {
   } catch {
     $record = $null
   }
+  # The record keeps the absolute path that the start resolved.
+  $root = Get-VmBatchAbsolutePath -Path $RunsRoot
   $guid = "[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}"
   if ($record -isnot [System.Management.Automation.PSCustomObject] -or
       -not (Test-VmBatchRunId -RunId $record.run_id) -or
@@ -512,11 +524,12 @@ function Get-VmBatchActiveRunVerdict {
       -not (Test-VmBatchStringArray -Value $record.checkpoint_ids_at_start -Pattern $guid) -or
       $record.run_directory -isnot [string] -or
       # The stored path is compared, never followed.
-      $record.run_directory -ne (Join-Path $RunsRoot $record.run_id)) {
+      -not [string]::Equals($record.run_directory, (Join-Path $root $record.run_id),
+        [System.StringComparison]::OrdinalIgnoreCase)) {
     return Get-Verdict -Kind "unreadable"
   }
 
-  $journal = Read-VmBatchJournal -RunDirectory (Join-Path $RunsRoot $record.run_id)
+  $journal = Read-VmBatchJournal -RunDirectory (Join-Path $root $record.run_id)
   if ($journal.Closed) { return Get-Verdict -Kind "stale-closed" -Record $record }
   return Get-Verdict -Kind "occupied" -Record $record
 }

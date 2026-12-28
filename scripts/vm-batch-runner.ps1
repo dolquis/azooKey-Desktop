@@ -45,7 +45,8 @@ function Invoke-VmBatchPermissionCheck {
 # Stage 2: takes the lock and applies design 6 for Operation (start, resume, or
 # restore). StartInput carries the guest credential for design 6.3; a restore
 # has none. A restore with a run ID other than the recorded one is refused here.
-# Returns Ok and Message.
+# Returns Ok, Message, and, for a resume, Stage: the stage of the active-run
+# record before this operation (design 5.2 and 6).
 function Enter-VmBatchExclusion {
   [Diagnostics.CodeAnalysis.SuppressMessageAttribute("PSReviewUnusedParameter", "")]
   param([string]$VMId, [string]$Operation, [string]$RunId, $StartInput)
@@ -335,21 +336,26 @@ function Invoke-VmBatchCaseSequence {
       -Observation $observation -AfterCase $after
     $data.case_id = $case.Id
     $data.attempt = $attempt
+    # Recorded before the result, so that a stop between the two lines still
+    # forbids a resume (design 7.3).
+    if ($after.ForeignOperationDetected -eq $true) {
+      Write-VmBatchJournalEvent -Writer $Writer -Name "foreign-operation" | Out-Null
+    }
     Write-VmBatchJournalEvent -Writer $Writer -Name "case-ended" -Data $data | Out-Null
 
     if ($observation.Completion -ceq "stopped-by-person") {
       Write-VmBatchJournalEvent -Writer $Writer -Name "run-stopped-by-person" | Out-Null
       $BlockReason = "run-interrupted"
     } elseif ($after.ForeignOperationDetected -eq $true) {
-      Write-VmBatchJournalEvent -Writer $Writer -Name "foreign-operation" | Out-Null
       $BlockReason = "foreign-operation-detected"
     } elseif ($observation.Completion -ceq "host-timeout") {
       $BlockReason = "guest-not-responding"
     } elseif ($observation.Completion -ceq "connection-lost") {
       $BlockReason = "guest-connection-lost"
-    } elseif ($after.InputMethodIsAzooKey -ne $true) {
+    } elseif ($after.InputMethodIsAzooKey -is [bool] -and -not $after.InputMethodIsAzooKey) {
       $BlockReason = "input-method-changed"
-    } elseif ($after.PreconditionsMet -ne $true -or $after.ForeignOperationDetected -ne $false) {
+    } elseif ($after.InputMethodIsAzooKey -ne $true -or $after.PreconditionsMet -ne $true -or
+        $after.ForeignOperationDetected -ne $false) {
       $BlockReason = "precondition-not-met"
     } elseif (($data.status -ceq "timeout" -or $data.status -ceq "error") -and
         (Test-VmBatchRecovery -StartInput $StartInput -RunId $RunId) -ne $true) {
@@ -401,15 +407,6 @@ function Invoke-VmBatchEvidenceStep {
   }
   Write-Warning $problem
   return $problem
-}
-
-function Get-VmBatchAbsolutePath {
-  param(
-    [Parameter(Mandatory = $true)]
-    [string]$Path
-  )
-
-  return $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
 }
 
 # Stages 1 to 10 of design 4.1. StartInput comes from Assert-VmBatchStartInput.
@@ -563,6 +560,11 @@ function Invoke-VmBatchResume {
     $runResults = Join-Path (Get-VmBatchAbsolutePath -Path $ResultsDirectory) $runId
     $journal = Read-VmBatchJournal -RunDirectory $runDirectory
     # What the host alone can refuse is refused before the guest is contacted.
+    $owner = Test-VmBatchJournalOwner -Journal $journal -RunId $runId -VMId $StartInput.VMId
+    if ($owner) {
+      return Get-VmBatchOutcome -Outcome "resume-refused" -RunId $runId -RunDirectory $runDirectory `
+        -Failures @($owner)
+    }
     if (-not $journal.Decidable -or $journal.Closed) {
       return Get-VmBatchOutcome -Outcome "resume-refused" -RunId $runId -RunDirectory $runDirectory `
         -Failures @(Test-VmBatchResumeRecord -Journal $journal -Plan $plan -ResultsDirectory $runResults)
@@ -574,7 +576,7 @@ function Invoke-VmBatchResume {
         -PackageSha256 $(if ($artifact.Ok -eq $true) { $StartInput.PackageSha256 }) `
         -Commit $(if ($artifact.Ok -eq $true) { $artifact.Commit }) `
         -Stamp (Get-VmBatchGuestStamp -StartInput $StartInput) `
-        -ResultsDirectory $runResults)
+        -Stage $exclusion.Stage -ResultsDirectory $runResults)
     if ($failures.Count -ne 0) {
       return Get-VmBatchOutcome -Outcome "resume-refused" -RunId $runId -RunDirectory $runDirectory `
         -Failures $failures
@@ -587,12 +589,17 @@ function Invoke-VmBatchResume {
       $limit = @($plan.Cases | Where-Object { $_.Id -ceq $entry.data.case_id })[0].TimeLimitSeconds
     }
     $settle = Wait-VmBatchOwnRunProcess -StartInput $StartInput -RunId $runId -TimeLimitSeconds $limit
-    $found = Find-VmBatchForeignOperation -StartInput $StartInput -RunId $runId
+    # What the wait saw is recorded at once: it may leave no trace to find again.
     $foreign = $null
-    if ($settle.ForeignOperationDetected -eq $true -or $found -eq $true) {
+    if ($settle.ForeignOperationDetected -eq $true) {
       $foreign = $true
-    } elseif ($settle.ForeignOperationDetected -is [bool] -and $found -is [bool]) {
-      $foreign = $false
+    } else {
+      $found = Find-VmBatchForeignOperation -StartInput $StartInput -RunId $runId
+      if ($found -eq $true) {
+        $foreign = $true
+      } elseif ($settle.ForeignOperationDetected -is [bool] -and $found -is [bool]) {
+        $foreign = $false
+      }
     }
     $failures = @(Test-VmBatchResumeGuest -OwnRunSettled $settle.Settled -ForeignOperationDetected $foreign)
     if ($failures.Count -ne 0) {
@@ -640,6 +647,16 @@ function Invoke-VmBatchResume {
   }
 }
 
+function Join-VmBatchNote {
+  param(
+    [Parameter(Mandatory = $true)]
+    [AllowEmptyCollection()]
+    [System.Collections.Generic.List[string]]$Note
+  )
+
+  return ($Note.ToArray() -join [Environment]::NewLine)
+}
+
 # Stages 11 and 12: restores the checkpoint of the run and closes it. No guest
 # credential is needed. A journal that cannot be judged is left as it is.
 function Invoke-VmBatchRestore {
@@ -670,59 +687,105 @@ function Invoke-VmBatchRestore {
   }
   try {
     $runDirectory = Join-Path (Get-VmBatchAbsolutePath -Path $RunsRoot) $RunId
-    $journal = Read-VmBatchJournal -RunDirectory $runDirectory
+    # What could not be done is told to the person who restores.
+    $notes = New-Object System.Collections.Generic.List[string]
+    try {
+      $journal = Read-VmBatchJournal -RunDirectory $runDirectory
+    } catch {
+      $notes.Add("The journal could not be read: $($_.Exception.Message)")
+      $journal = [pscustomobject]@{ Decidable = $false; Closed = $false; Header = $null }
+    }
+    $owner = Test-VmBatchJournalOwner -Journal $journal -RunId $RunId -VMId $VMId
+    if ($owner) {
+      return Get-VmBatchOutcome -Outcome "stopped" -Stage 2 -Message "Nothing was restored: $($owner.Message)." `
+        -RunId $RunId -RunDirectory $runDirectory
+    }
     Write-VmBatchActiveRunStage -VMId $VMId -RunId $RunId -Stage "restoring"
+    # A journal that cannot be written does not keep the VM from being restored.
     $writer = $null
     if ($journal.Decidable -and -not $journal.Closed) {
-      $writer = Add-VmBatchJournalFile -RunDirectory $runDirectory -Journal $journal
-      Write-VmBatchJournalEvent -Writer $writer -Name "restore-started" | Out-Null
+      try {
+        $writer = Add-VmBatchJournalFile -RunDirectory $runDirectory -Journal $journal
+        Write-VmBatchJournalEvent -Writer $writer -Name "restore-started" | Out-Null
+      } catch {
+        $writer = $null
+        $notes.Add("The journal could not be written: $($_.Exception.Message)")
+      }
     }
 
     $restore = Restore-VmBatchCheckpoint -VMName $VMName -VMId $VMId -RunId $RunId
+    if ($restore.Message) { $notes.Insert(0, [string]$restore.Message) }
     if ($restore.Ok -ne $true) {
-      if ($writer) { Write-VmBatchJournalEvent -Writer $writer -Name "restore-failed" | Out-Null }
-      return Get-VmBatchOutcome -Outcome "restore-failed" -Stage 11 -Message $restore.Message `
+      if ($writer) {
+        try {
+          Write-VmBatchJournalEvent -Writer $writer -Name "restore-failed" | Out-Null
+        } catch {
+          $notes.Add("The journal could not be written: $($_.Exception.Message)")
+        }
+      }
+      return Get-VmBatchOutcome -Outcome "restore-failed" -Stage 11 -Message (Join-VmBatchNote -Note $notes) `
         -RunId $RunId -RunDirectory $runDirectory -Cleanup "failed"
     }
     if ($restore.Closable -ne $true) {
-      if ($writer) { Write-VmBatchJournalEvent -Writer $writer -Name "foreign-operation" | Out-Null }
-      Write-VmBatchActiveRunStage -VMId $VMId -RunId $RunId -Stage "awaiting_human"
-      return Get-VmBatchOutcome -Outcome "restore-not-closable" -Stage 11 -Message $restore.Message `
+      # An open journal that can be judged must hold what forbids a resume. When
+      # it cannot, the run stays at the stage restoring, which forbids it too.
+      $unrecorded = $journal.Decidable -and -not $journal.Closed
+      if ($writer) {
+        try {
+          Write-VmBatchJournalEvent -Writer $writer -Name "foreign-operation" | Out-Null
+          $unrecorded = $false
+        } catch {
+          $notes.Add("The journal could not be written: $($_.Exception.Message)")
+        }
+      }
+      if (-not $unrecorded) { Write-VmBatchActiveRunStage -VMId $VMId -RunId $RunId -Stage "awaiting_human" }
+      return Get-VmBatchOutcome -Outcome "restore-not-closable" -Stage 11 -Message (Join-VmBatchNote -Note $notes) `
         -RunId $RunId -RunDirectory $runDirectory -Cleanup "not_done"
     }
 
     $cleanup = if ($restore.Cleanup -ceq "done") { "done" } else { "unknown" }
-    if (-not $writer) {
-      Clear-VmBatchActiveRun -VMId $VMId -RunId $RunId
-      $outcome = if ($journal.Closed) { "restored" } else { "restored-without-record" }
-      return Get-VmBatchOutcome -Outcome $outcome -Stage 12 -RunId $RunId `
-        -RunDirectory $runDirectory -Cleanup $cleanup
-    }
-
-    # The copy of the plan is used only when it is the plan the run started with.
-    # The VM is already restored, so a copy that cannot be used must not keep the
-    # run open: it is closed without the lines of its cases.
-    $lines = @()
-    try {
-      $copy = Join-Path $runDirectory "plan.json"
-      if ((Get-VmBatchSha256 -Bytes ([System.IO.File]::ReadAllBytes($copy))) -cne $journal.Header.plan_sha256) {
-        throw "The copy of the plan does not match the journal."
+    $closed = $journal.Closed
+    if ($writer) {
+      # The copy of the plan is used only when it is the plan the run started with.
+      # The VM is already restored, so a copy that cannot be used must not keep
+      # the run open: it is closed without the lines of its cases.
+      $lines = @()
+      try {
+        $copy = Join-Path $runDirectory "plan.json"
+        if ((Get-VmBatchSha256 -Bytes ([System.IO.File]::ReadAllBytes($copy))) -cne $journal.Header.plan_sha256) {
+          throw "The copy of the plan does not match the journal."
+        }
+        $lines = @(Get-VmBatchCloseEvent -Journal $journal -Plan (Read-VmBatchPlan -Path $copy))
+      } catch {
+        $notes.Add("The cases are not closed one by one: $($_.Exception.Message)")
+        Write-Warning $notes[$notes.Count - 1]
       }
-      $lines = @(Get-VmBatchCloseEvent -Journal $journal -Plan (Read-VmBatchPlan -Path $copy))
-    } catch {
-      Write-Warning "The cases are not closed one by one: $($_.Exception.Message)"
+      try {
+        foreach ($line in $lines) {
+          Write-VmBatchJournalEvent -Writer $writer -Name $line.Name -Data $line.Data | Out-Null
+        }
+        Write-VmBatchJournalEvent -Writer $writer -Name "run-closed" `
+          -Data @{ ending = "restored"; cleanup = $cleanup } | Out-Null
+        $closed = $true
+      } catch {
+        $notes.Add("The journal could not be written: $($_.Exception.Message)")
+      }
     }
-    foreach ($line in $lines) {
-      Write-VmBatchJournalEvent -Writer $writer -Name $line.Name -Data $line.Data | Out-Null
-    }
-    Write-VmBatchJournalEvent -Writer $writer -Name "run-closed" `
-      -Data @{ ending = "restored"; cleanup = $cleanup } | Out-Null
     Clear-VmBatchActiveRun -VMId $VMId -RunId $RunId
-    $runResults = Join-Path (Get-VmBatchAbsolutePath -Path $ResultsDirectory) $RunId
-    # Nothing may follow run-closed, so a failure here is only reported.
-    Invoke-VmBatchEvidenceStep -RunDirectory $runDirectory -ResultsDirectory $runResults | Out-Null
-    return Get-VmBatchOutcome -Outcome "restored" -Stage 12 -RunId $RunId `
-      -RunDirectory $runDirectory -Cleanup $cleanup
+
+    if (-not $journal.Decidable) {
+      $notes.Add("The evidence JSON cannot be created for run $RunId, because its journal cannot be judged.")
+    } elseif (-not $closed) {
+      $notes.Add("The evidence JSON was not created for run $RunId, because its journal was not closed.")
+    } elseif ($writer) {
+      # Nothing may follow run-closed, so a failure here is only reported.
+      $runResults = Join-Path (Get-VmBatchAbsolutePath -Path $ResultsDirectory) $RunId
+      $problem = Invoke-VmBatchEvidenceStep -RunDirectory $runDirectory -ResultsDirectory $runResults
+      if ($problem) { $notes.Add($problem) }
+    }
+    $outcome = if ($closed) { "restored" } else { "restored-without-record" }
+    return Get-VmBatchOutcome -Outcome $outcome -Stage 12 -Message (Join-VmBatchNote -Note $notes) `
+      -RunId $RunId -RunDirectory $runDirectory -Cleanup $cleanup
   } finally {
     Exit-VmBatchExclusion -VMId $VMId
   }

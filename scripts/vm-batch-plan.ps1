@@ -48,6 +48,15 @@ function Get-VmBatchNextRunId {
   return "vm-$date-$(Get-VmBatchRandomHex -ByteCount 4)"
 }
 
+function Get-VmBatchAbsolutePath {
+  param(
+    [Parameter(Mandatory = $true)]
+    [string]$Path
+  )
+
+  return $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+}
+
 function Test-VmBatchRunId {
   param(
     [AllowNull()]
@@ -177,10 +186,10 @@ function Test-VmBatchKeySet {
 
   $names = @(Get-VmBatchPropertyName -InputObject $InputObject)
   foreach ($key in $Required) {
-    if ($names -cnotcontains $key) { "${Where}: '$key' is missing." }
+    if (-not (Test-VmBatchListed -Value $key -List $names)) { "${Where}: '$key' is missing." }
   }
   foreach ($name in $names) {
-    if (($Required + $Optional) -cnotcontains $name) { "${Where}: unknown key." }
+    if (-not (Test-VmBatchListed -Value $name -List ($Required + $Optional))) { "${Where}: unknown key." }
   }
 }
 
@@ -211,20 +220,29 @@ function Test-VmBatchInteger {
 }
 
 # A key sequence of compat_test --scenario. Only the documented key names pass, so
-# a value can never carry quoting or command characters to the guest.
+# a value can never carry quoting or command characters to the guest. What the
+# runner would refuse (compat-test/runner/Scenario.cpp) is refused here too.
 function Test-VmBatchScenarioKey {
   param(
     [AllowNull()]
     $Keys
   )
 
-  if ($Keys -isnot [string] -or $Keys.Length -gt 1000) { return $false }
-  $tokens = @($Keys -split " " | Where-Object { $_ })
+  # ASCII first: a case-insensitive match would take U+212A for the letter k.
+  if ($Keys -isnot [string] -or $Keys.Length -gt 1000 -or $Keys -cmatch "[^\x20-\x7e]") { return $false }
+  $tokens = @($Keys.ToLowerInvariant() -split " " | Where-Object { $_ })
   if ($tokens.Count -eq 0) { return $false }
-  $named = ("Space|Enter|Esc|Escape|Tab|Backspace|Delete|Insert|Home|End|Left|Right|Up|Down|" +
-    "PageUp|PageDown|Convert|NonConvert|Kanji|F1[0-2]|F[1-9]|VK_[0-9A-F]{2}|[A-Z0-9]")
+  $named = ("space|enter|esc|escape|tab|backspace|delete|insert|home|end|left|right|up|down|" +
+    "pageup|pagedown|convert|nonconvert|kanji|f1[0-2]|f[1-9]|vk_[0-9a-f]{2}|[a-z0-9]")
   foreach ($token in $tokens) {
-    if ($token -notmatch "\A((Ctrl|Shift|Alt)\+){0,3}($named)\z") { return $false }
+    if ($token -cnotmatch "\A((ctrl|shift|alt)\+){0,3}($named)\z") { return $false }
+    $parts = @($token -split "\+")
+    $modifiers = @($parts | Select-Object -First ($parts.Count - 1))
+    if (@($modifiers | Sort-Object -Unique).Count -ne $modifiers.Count) { return $false }
+    if ($parts[-1] -cmatch "\Avk_([0-9a-f]{2})\z") {
+      $code = [Convert]::ToInt32($Matches[1], 16)
+      if ($code -lt 0x08 -or $code -gt 0xfe) { return $false }
+    }
   }
   return $true
 }
@@ -246,7 +264,8 @@ function Test-VmBatchFixturePath {
 
 function Test-VmBatchPlanCase {
   param(
-    [Parameter(Mandatory = $true)]
+    # A null entry must be judged, not refused by parameter binding.
+    [AllowNull()]
     $Case,
     [Parameter(Mandatory = $true)]
     [int]$Index
@@ -264,24 +283,23 @@ function Test-VmBatchPlanCase {
   }
   $where = "case '$($Case.id)'"
   $kind = $Case.kind
+  if (-not (Test-VmBatchListed -Value $kind -List @("compat", "scenario", "diag", "human"))) {
+    "${where}: 'kind' must be compat, scenario, diag, or human."
+    return
+  }
   $compatCases = Get-VmBatchCompatCase
-  $allowed = switch -CaseSensitive ([string]$kind) {
+  $allowed = switch -CaseSensitive ($kind) {
     "compat" { @($compatCases.Keys) }
     "scenario" { @(Get-VmBatchScenarioCaseId) }
     "human" { @(Get-VmBatchHumanCaseId) }
     "diag" { @(Get-VmBatchDiagCaseId) }
-    default { $null }
-  }
-  if ($null -eq $allowed) {
-    "${where}: 'kind' must be compat, scenario, diag, or human."
-    return
   }
 
   $required = @("id", "kind", "time_limit_seconds", "side_effects", "fixture")
   if ($kind -ceq "scenario") { $required += @("keys", "expected", "tip_events") }
   Test-VmBatchKeySet -InputObject $Case -Required $required -Optional @("order", "cleanup") -Where $where
 
-  if (@($allowed) -cnotcontains $Case.id) {
+  if (-not (Test-VmBatchListed -Value $Case.id -List @($allowed))) {
     "${where}: the ID is not in the list of $kind case IDs (scripts/vm-batch-catalog.ps1)."
     return
   }
@@ -332,7 +350,7 @@ function Test-VmBatchPlanCase {
     if (-not (Test-VmBatchScenarioKey -Keys $Case.keys)) {
       "${where}: 'keys' is not a key sequence of compat_test --scenario."
     }
-    if ($Case.expected -isnot [string] -or @(Get-VmBatchSyntheticExpectation) -cnotcontains $Case.expected) {
+    if (-not (Test-VmBatchListed -Value $Case.expected -List @(Get-VmBatchSyntheticExpectation))) {
       "${where}: 'expected' is not one of the synthetic strings listed in scripts/vm-batch-catalog.ps1."
     }
     if (-not (Test-VmBatchStringArray -Value $Case.tip_events -Pattern "[a-z][a-z0-9_]{0,63}") -or
@@ -375,6 +393,87 @@ function ConvertFrom-VmBatchPlanCase {
   }
 }
 
+# ConvertFrom-Json accepts more than JSON and keeps only the last value of a
+# repeated key, while the copy of the plan keeps every value. Returns "syntax" or
+# "repeated-key" for a text that must not be read, or nothing.
+function Get-VmBatchJsonProblem {
+  param(
+    [Parameter(Mandatory = $true)]
+    [AllowEmptyString()]
+    [string]$Text
+  )
+
+  $token = [regex]('\G[ \t\r\n]*(?:(?<string>"(?:[^"\\\x00-\x1f]|\\["\\/bfnrt]|\\u[0-9a-fA-F]{4})*")|' +
+    '(?<scalar>-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?|true|false|null)|(?<punct>[{}\[\]:,]))')
+  $unescape = [System.Text.RegularExpressions.MatchEvaluator] {
+    param($match)
+    $value = $match.Groups[1].Value
+    if ($value.Length -eq 5) { return [string][char][Convert]::ToInt32($value.Substring(1), 16) }
+    switch -CaseSensitive ($value) {
+      "b" { return "`b" }
+      "f" { return "`f" }
+      "n" { return "`n" }
+      "r" { return "`r" }
+      "t" { return "`t" }
+      default { return $value }
+    }
+  }
+  # A set of names for an open object, $null for an open array.
+  $open = New-Object System.Collections.Stack
+  $expect = "value"
+  $position = 0
+  while ($true) {
+    $match = $token.Match($Text, $position)
+    if (-not $match.Success) {
+      if ($expect -ceq "end" -and -not $Text.Substring($position).Trim(" `t`r`n".ToCharArray())) { return }
+      return "syntax"
+    }
+    $position = $match.Index + $match.Length
+    $isString = $match.Groups["string"].Success
+    $punct = $match.Groups["punct"].Value
+    $closed = $false
+    if ($expect -ceq "value" -or $expect -ceq "value-or-close") {
+      if ($isString -or $match.Groups["scalar"].Success) {
+        $closed = $true
+      } elseif ($punct -ceq "{") {
+        $open.Push((New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)))
+        $expect = "name-or-close"
+      } elseif ($punct -ceq "[") {
+        $open.Push($null)
+        $expect = "value-or-close"
+      } elseif ($punct -ceq "]" -and $expect -ceq "value-or-close") {
+        [void]$open.Pop()
+        $closed = $true
+      } else {
+        return "syntax"
+      }
+    } elseif ($expect -ceq "name" -or $expect -ceq "name-or-close") {
+      if ($isString) {
+        $quoted = $match.Groups["string"].Value
+        $name = [regex]::Replace($quoted.Substring(1, $quoted.Length - 2), '\\(u[0-9a-fA-F]{4}|.)', $unescape)
+        if (-not $open.Peek().Add($name)) { return "repeated-key" }
+        $expect = "colon"
+      } elseif ($punct -ceq "}" -and $expect -ceq "name-or-close") {
+        [void]$open.Pop()
+        $closed = $true
+      } else {
+        return "syntax"
+      }
+    } elseif ($expect -ceq "colon" -and $punct -ceq ":") {
+      $expect = "value"
+    } elseif ($expect -ceq "comma-or-close" -and $punct -ceq ",") {
+      $expect = if ($null -eq $open.Peek()) { "value" } else { "name" }
+    } elseif ($expect -ceq "comma-or-close" -and
+        (($punct -ceq "]" -and $null -eq $open.Peek()) -or ($punct -ceq "}" -and $null -ne $open.Peek()))) {
+      [void]$open.Pop()
+      $closed = $true
+    } else {
+      return "syntax"
+    }
+    if ($closed) { $expect = if ($open.Count -eq 0) { "end" } else { "comma-or-close" } }
+  }
+}
+
 # Reads and checks a plan. A plan with any error is refused as a whole, with every
 # reason listed, before anything is done to a VM (design 3.2, 4.1).
 function Read-VmBatchPlan {
@@ -389,11 +488,18 @@ function Read-VmBatchPlan {
   }
   $bytes = [System.IO.File]::ReadAllBytes($fullPath)
   $plan = $null
+  $problem = "syntax"
   try {
     $text = (New-Object System.Text.UTF8Encoding($false, $true)).GetString($bytes).TrimStart([char]0xFEFF).Trim()
-    if ($text.StartsWith("{")) { $plan = $text | ConvertFrom-Json }
+    if ($text.StartsWith("{")) {
+      $problem = Get-VmBatchJsonProblem -Text $text
+      if (-not $problem) { $plan = $text | ConvertFrom-Json }
+    }
   } catch {
     $plan = $null
+  }
+  if ($problem -ceq "repeated-key") {
+    throw "The plan was refused: a key is repeated in one object."
   }
   if ($plan -isnot [System.Management.Automation.PSCustomObject]) {
     throw "The plan was refused: it is not a UTF-8 JSON object."
@@ -404,7 +510,7 @@ function Read-VmBatchPlan {
   if (-not (Test-VmBatchInteger -Value $plan.schema_version -Minimum 1 -Maximum 1)) {
     $errors += "plan: 'schema_version' must be 1."
   }
-  if (@(Get-VmBatchTarget) -cnotcontains $plan.target) {
+  if (-not (Test-VmBatchListed -Value $plan.target -List @(Get-VmBatchTarget))) {
     $errors += "plan: 'target' must be one of $((Get-VmBatchTarget) -join ', ')."
   }
   # The shapes of the evidence contract, so a bad value is found before the run.

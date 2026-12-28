@@ -114,6 +114,38 @@ Describe "VM batch journal (vm-batch-runner-design.md 7.1 and 7.2)" {
         Should -Throw -ExpectedMessage "*no more lines*"
     }
 
+    It "leaves the journal as it was when a new file cannot be written" {
+      $directory = (Get-SampleRun).Directory
+      $journal = Read-VmBatchJournal -RunDirectory $directory
+      Mock Write-VmBatchDurableFile { [System.IO.File]::WriteAllBytes($Path, [byte[]]@()); throw "disk full" }
+
+      { Add-VmBatchJournalFile -RunDirectory $directory -Journal $journal } | Should -Throw -ExpectedMessage "*disk full*"
+
+      (Read-VmBatchJournal -RunDirectory $directory).Decidable | Should -Be $true
+      @(Get-ChildItem -LiteralPath $directory -Filter "journal-*").Count | Should -Be 1
+    }
+
+    It "writes text outside ASCII as UTF-8" {
+      $directory = (Get-SampleRun).Directory
+      $writer = Add-VmBatchJournalFile -RunDirectory $directory -Journal (Read-VmBatchJournal -RunDirectory $directory)
+
+      Write-VmBatchJournalEvent -Writer $writer -Name "evidence-failed" -Data @{ detail = $VmBatchSyntheticWord } |
+        Out-Null
+
+      $text = [System.Text.Encoding]::UTF8.GetString([System.IO.File]::ReadAllBytes($writer.Path))
+      ($text.Contains($VmBatchSyntheticWord) -or $text -match "\\u65e5\\u672c\\u8a9e") | Should -Be $true
+      (Read-VmBatchJournal -RunDirectory $directory).Events[-1].data.detail | Should -Be $VmBatchSyntheticWord
+    }
+
+    It "does not write a reason word that only a culture comparison would accept" {
+      $directory = (Get-SampleRun).Directory
+      $writer = Add-VmBatchJournalFile -RunDirectory $directory -Journal (Read-VmBatchJournal -RunDirectory $directory)
+
+      { Write-VmBatchJournalEvent -Writer $writer -Name "case-not-started" -Data @{
+          case_id = "C-002"; status = "blocked"; reason = "preparation-failed$([char]0x00AD)"
+        } } | Should -Throw -ExpectedMessage "*not a listed word*"
+    }
+
     It "appends into a new file that pins the previous one" {
       $run = Get-SampleRun
       Add-RawText -Path $run.First -Text '{"v":1,"seq":4,'
@@ -275,6 +307,19 @@ Describe "VM batch journal (vm-batch-runner-design.md 7.1 and 7.2)" {
       # -Prepare cannot read the stamp; the next -Run or batch start stops instead.
       (Get-VmBatchActiveRunVerdict -Text $null -GuestStamp "unknown" -UsesGuestCredential $false `
           -RunsRoot $TestDrive).Kind | Should -Be "none"
+    }
+
+    It "compares the stored directory with the absolute form of a relative RunsRoot" {
+      $run = Get-SampleRun
+      $text = Get-ActiveText -Run $run
+      Push-Location -LiteralPath (Split-Path -Parent $run.RunsRoot)
+      try {
+        $relative = Join-Path "." (Split-Path -Leaf $run.RunsRoot)
+        (Get-VmBatchActiveRunVerdict -Text $text -GuestStamp "absent" -UsesGuestCredential $true `
+            -RunsRoot $relative).Kind | Should -Be "occupied"
+      } finally {
+        Pop-Location
+      }
     }
 
     It "a record that points to a closed journal is left over" {

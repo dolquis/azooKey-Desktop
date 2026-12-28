@@ -15,6 +15,25 @@
 
 $ErrorActionPreference = "Stop"
 
+# Membership by ordinal characters. -ccontains and switch compare by culture,
+# which ignores characters such as U+00AD, so a value that is not the listed one
+# would pass. A value that is not a string is never a member.
+function Test-VmBatchListed {
+  param(
+    [AllowNull()]
+    $Value,
+    [AllowNull()]
+    [AllowEmptyCollection()]
+    [object[]]$List
+  )
+
+  if ($Value -isnot [string]) { return $false }
+  foreach ($item in $List) {
+    if ([string]::Equals([string]$item, $Value, [System.StringComparison]::Ordinal)) { return $true }
+  }
+  return $false
+}
+
 # compat cases. requires_baseline must equal the runner's definition
 # (compat-test/cases); scripts/tests/vm-batch-plan.Tests.ps1 compares the two and
 # fails when the runner gains a case that is missing here.
@@ -147,7 +166,7 @@ function ConvertTo-VmBatchReasonWord {
     $Reason
   )
 
-  if ($Reason -is [string] -and (@(Get-VmBatchReasonWord) -ccontains $Reason)) {
+  if (Test-VmBatchListed -Value $Reason -List @(Get-VmBatchReasonWord)) {
     return $Reason
   }
   return "unlisted-reason"

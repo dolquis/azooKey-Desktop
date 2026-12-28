@@ -70,6 +70,7 @@ function Get-VmBatchSyntheticReport {
     [string]$Reason = "expected-commit-observed",
     # "" leaves the prerequisite out; otherwise its status.
     [string]$Prerequisite = "",
+    [string]$PrerequisiteReason = "expected-commit-observed",
     [string[]]$TipEvents = @("conversion_selected"),
     [string]$Target = "notepad",
     [int]$SchemaVersion = 1
@@ -77,7 +78,7 @@ function Get-VmBatchSyntheticReport {
 
   $results = @()
   if ($Prerequisite) {
-    $results += @{ id = "C-001"; status = $Prerequisite; reason_code = "expected-commit-observed"; duration_ms = 5 }
+    $results += @{ id = "C-001"; status = $Prerequisite; reason_code = $PrerequisiteReason; duration_ms = 5 }
   }
   $main = @{ id = $CaseId; status = $Status; reason_code = $Reason; duration_ms = 7 }
   if ($CaseId -eq "scenario") {

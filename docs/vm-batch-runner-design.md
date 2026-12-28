@@ -378,6 +378,9 @@ run ID を明示しない `-Run` は、確認待ちに気づいていない実�
 `running` のまま復元した run も `restored` で閉じる。開始だけを記録したケースは `error`（理由は `case-end-not-recorded`）、始めていないケースは `not_run`（理由は `run-closed-before-case`）とする。人が止めた run では、始めていないケースの理由を `run-interrupted` のまま変えない。
 計画の写しを使えないとき（§7.1）は、ケースごとの行を書かずに閉じる。VM は戻っているので、run を開いたままにしない。
 
+記録が判定できるのに、先頭の行の run ID か VM ID が指定と違えば、何も変えずに止める。
+記録に書き足せなくても復元は行い、書けなかったことを表示する。閉じない復元先へ戻して外部の操作を書けないときは、段階を `restoring` のままにして再開を拒む。
+
 記録が §7.2 で判定できないときも復元は行い、復元先は未完了の記録にある一覧で分ける。run の開始時にあった checkpoint なら、記録に何も書き足さずに未完了の記録だけを消し、run ID と、証跡 JSON を作れないことを表示する。それ以外の復元先なら、未完了の記録を残す。
 
 ### 6.3 記録に無い復元
@@ -424,6 +427,7 @@ run ID は `vm-<UTC の日付 8 桁>-<16 進の乱数 8 桁>` とする。VM 名
 ### 7.2 途中で切れた記録
 
 書きかけの行は消さず、続きも書き足さない。再開、`-Run`、復元で書き足すときは、`journal-0002.jsonl` のような次のファイルを作り、先頭の行に、前のファイルの読めた行数とファイルの SHA-256 を書く。これにより、書きかけの行は各ファイルの末尾にだけ許され、後からの書き換えにも気づける。
+記録のファイルは、先頭の行を別の名前のファイルへ書いてディスクに反映してから、その名前にする。名前を付ける前のファイルは記録ではないので、書けなければ消してよく、元の記録の判定は変わらない。
 
 記録は、次の表を上から順に当て、最初に当たった行で判定する。
 
@@ -531,7 +535,7 @@ User 環境変数の設定が対象アプリに届き、`tip_events` が得ら�
 契約の `interrupted` は人が止めたことを表すので、ほかの中断には使わない。
 
 理由の語は `scripts/vm-batch-catalog.ps1` の一覧が定める。本書が語を示していない出来事（準備の失敗、開始前の確認と失敗の後の確認の不通過、runner の出力の不備など）の語もそこに置く。
-ケースの後に外部の操作が無いことを確かめられないときは、`pass`、`fail`、完了した `diag` を採らず、`unobservable`（`precondition-not-met`）とする。
+ケースの後の確認ができないときは、`unobservable`（`precondition-not-met`）とする。入力方式を読み戻せないときは `pass` と `fail` を採らず、外部の操作が無いことを確かめられないときは、完了した `diag` も採らない。
 
 run 全体の合否は作らない。
 
@@ -684,4 +688,4 @@ TIP 登録の round-trip を自動で実行する試験は、登録そのもの�
 
 条件を満たせないケースは compat に置いてよいが、バッチの計画には入れない。Office のように自動化しない対象は、[`diagnostics-compat-spec.md`](diagnostics-compat-spec.md) §13.3.1 のチェックリストで扱う。
 
-ケース、理由の語、`diag` のチェックを足すときは、`scripts/vm-batch-catalog.ps1` の一覧も同じ PR で直す。`scripts/tests/vm-batch-plan.Tests.ps1` が、一覧を `compat-test/cases/` と `diagnostics/Diagnostics.cpp` に突き合わせる。
+ケース、理由の語、`diag` のチェックを足すときは、`scripts/vm-batch-catalog.ps1` の一覧も同じ PR で直す。`scripts/tests/vm-batch-plan.Tests.ps1` が、一覧を `compat-test/cases/`、`compat-test/runner/`、`diagnostics/Diagnostics.cpp` に突き合わせる。

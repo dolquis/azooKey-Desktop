@@ -47,7 +47,7 @@ function Get-VmBatchCompatReport {
   $report = ConvertFrom-VmBatchOutputText -Text $Text
   if ($report -isnot [System.Management.Automation.PSCustomObject] -or
       -not (Test-VmBatchInteger -Value $report.schema_version -Minimum 1 -Maximum 1) -or
-      $report.target.id -cne $Target -or
+      -not (Test-VmBatchListed -Value $report.target.id -List @($Target)) -or
       $report.results -isnot [array] -or
       $report.case_selection.prerequisites_added -isnot [array]) {
     return $null
@@ -58,16 +58,16 @@ function Get-VmBatchCompatReport {
   $prerequisite = @()
   foreach ($result in $report.results) {
     if (-not (Test-VmBatchPattern -Value $result.status -Pattern "pass|fail|failing-skip")) { return $null }
-    if ($result.id -ceq $CaseId) {
+    if (Test-VmBatchListed -Value $result.id -List @($CaseId)) {
       $main += $result
-    } elseif ($result.id -ceq "C-001") {
+    } elseif (Test-VmBatchListed -Value $result.id -List @("C-001")) {
       $prerequisite += $result
     } else {
       return $null
     }
   }
   if ($main.Count -ne 1 -or $prerequisite.Count -gt 1 -or
-      @($added | Where-Object { $_ -cne "C-001" }).Count -ne 0 -or
+      @($added | Where-Object { -not (Test-VmBatchListed -Value $_ -List @("C-001")) }).Count -ne 0 -or
       $prerequisite.Count -ne $added.Count) {
     return $null
   }
@@ -96,7 +96,7 @@ function Get-VmBatchDiagCheck {
   $listed = @(Get-VmBatchDiagCheckId)
   foreach ($check in $report.checks) {
     # An unlisted check would stop the adapter (design 8.3), so it is found here.
-    if ($listed -cnotcontains $check.id -or
+    if (-not (Test-VmBatchListed -Value $check.id -List $listed) -or
         -not (Test-VmBatchPattern -Value $check.status -Pattern "[a-z_]{1,32}")) {
       return
     }
@@ -228,9 +228,12 @@ function Resolve-VmBatchCaseResult {
     $requiresBaseline = (Get-VmBatchCompatCase)[$Case.Id].RequiresBaseline -or $report.PrerequisiteAdded
   }
   $downgrade = $null
-  if ($AfterCase.InputMethodIsAzooKey -ne $true) {
+  # Only a read back that answered says that the input method changed; one that
+  # could not be made is a check that did not pass (design 8.2).
+  $inputMethod = $AfterCase.InputMethodIsAzooKey
+  if ($inputMethod -is [bool] -and -not $inputMethod) {
     $downgrade = "input-method-changed"
-  } elseif ($AfterCase.ForeignOperationDetected -ne $false) {
+  } elseif ($inputMethod -ne $true -or $AfterCase.ForeignOperationDetected -ne $false) {
     $downgrade = "precondition-not-met"
   } elseif ($requiresBaseline -and $report.Prerequisite.status -cne "pass") {
     $downgrade = "prerequisite-not-passed"
@@ -321,8 +324,30 @@ function Test-VmBatchCaseRunsOnResume {
   return @("pass", "fail", "completed") -cnotcontains $State.Status
 }
 
+# Returns why a journal that can be judged does not belong to this run and VM, as
+# a resume failure, or nothing.
+function Test-VmBatchJournalOwner {
+  param(
+    [Parameter(Mandatory = $true)]
+    $Journal,
+    [Parameter(Mandatory = $true)]
+    [string]$RunId,
+    [Parameter(Mandatory = $true)]
+    [string]$VMId
+  )
+
+  if (-not $Journal.Decidable) { return }
+  if (-not [string]::Equals([string]$Journal.Header.run_id, $RunId, [System.StringComparison]::Ordinal)) {
+    return [pscustomobject]@{ Condition = 1; Message = "the journal belongs to another run" }
+  }
+  if (-not [string]::Equals([string]$Journal.Header.vm_id, $VMId, [System.StringComparison]::OrdinalIgnoreCase)) {
+    return [pscustomobject]@{ Condition = 2; Message = "the journal belongs to another VM" }
+  }
+}
+
 # Conditions of design 7.3 that are decided from what is already at hand: 1 to 4,
 # 6, and the recorded part of 5. Anything that is missing refuses the resume.
+# Stage is the stage of the active-run record before the resume (design 5.2).
 function Test-VmBatchResumeRecord {
   param(
     [Parameter(Mandatory = $true)]
@@ -334,6 +359,7 @@ function Test-VmBatchResumeRecord {
     [AllowNull()][string]$PackageSha256,
     [AllowNull()][string]$Commit,
     [AllowNull()]$Stamp,
+    [AllowNull()]$Stage,
     [Parameter(Mandatory = $true)]
     [string]$ResultsDirectory
   )
@@ -359,7 +385,8 @@ function Test-VmBatchResumeRecord {
     @("commit", $Commit, $header.commit),
     @("plan SHA-256", $Plan.Sha256, $header.plan_sha256))
   foreach ($pair in $pairs) {
-    if (-not $pair[1] -or $pair[1] -ne $pair[2]) {
+    if (-not $pair[1] -or
+        -not [string]::Equals([string]$pair[1], [string]$pair[2], [System.StringComparison]::OrdinalIgnoreCase)) {
       $failures += Get-ResumeFailure 2 "the $($pair[0]) differs from the one the run started with"
     }
   }
@@ -370,8 +397,10 @@ function Test-VmBatchResumeRecord {
   if (-not $lastStart) {
     $lastStart = @($Journal.Events | Where-Object { $_.event -ceq "stamp-placed" }) | Select-Object -Last 1
   }
-  if (-not $lastStart -or -not $Stamp -or $Stamp.RunId -cne $header.run_id -or
-      $Stamp.Nonce -cne $header.stamp_nonce -or $Stamp.Serial -ne $lastStart.seq) {
+  if (-not $lastStart -or -not $Stamp -or
+      -not (Test-VmBatchListed -Value $Stamp.RunId -List @($header.run_id)) -or
+      -not (Test-VmBatchListed -Value $Stamp.Nonce -List @($header.stamp_nonce)) -or
+      $Stamp.Serial -ne $lastStart.seq) {
     $failures += Get-ResumeFailure 3 "the stamp in the guest is missing or does not match the journal"
   }
 
@@ -421,13 +450,17 @@ function Test-VmBatchResumeRecord {
     $failures += Get-ResumeFailure 6 "an artifact of a finished case is missing or has a different SHA-256"
   }
 
-  # Design 6: a run that waits for a person is resumed only when a case is left.
-  # A resume would otherwise change the guest under the person's hands.
-  $waiting = $false
-  foreach ($entry in $Journal.Events) {
-    if ($entry.event -ceq "awaiting-human") { $waiting = $true }
-    if ($entry.event -ceq "run-resumed") { $waiting = $false }
+  # Design 6: a run whose restore was started can only be restored.
+  if (Test-VmBatchListed -Value $Stage -List @("restoring")) {
+    $failures += Get-ResumeFailure 0 "a restore of the run was started, so it can only be restored"
   }
+
+  # Design 6: a run that waits for a person is resumed only when a case is left.
+  # A resume would otherwise change the guest under the person's hands. The stage
+  # of the record says whether it waits, because the process can stop between the
+  # journal line and the rewrite of the stage. Anything but "running" counts as
+  # waiting.
+  $waiting = -not (Test-VmBatchListed -Value $Stage -List @("running"))
   if ($waiting -and @($states.Values | Where-Object { Test-VmBatchCaseRunsOnResume -State $_ }).Count -eq 0) {
     $failures += Get-ResumeFailure 0 "the run waits for a person and no case is left to run"
   }

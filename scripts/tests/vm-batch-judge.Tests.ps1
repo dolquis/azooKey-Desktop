@@ -173,16 +173,40 @@ Describe "VM batch judgements (vm-batch-runner-design.md 7.3, 8.1 and 8.2)" {
     }
   }
 
+  Context "words from outside (design 8.3)" {
+    It "replaces a reason word of the prerequisite that is not listed" {
+      $result = Get-Result -CaseId "C-002" -Report @{ Prerequisite = "pass"; PrerequisiteReason = "C:\\someone\\x" }
+      $result.prerequisite.reason | Should -Be "unlisted-reason"
+    }
+
+    It "takes no diag check ID that only a culture comparison accepts" {
+      $text = (Get-VmBatchSyntheticDiag).Replace("D-001", "D-001$([char]0x00AD)")
+      $result = Resolve-VmBatchCaseResult -Case $caseOf["diag"] -Target "notepad" `
+        -Observation (Get-Observation -Change @{ DiagText = $text }) -AfterCase $healthy
+      "$($result.status) $($result.reason)" | Should -Be "error runner-report-mismatch"
+    }
+  }
+
   Context "downgrades (design 8.1)" {
     It "row 1: the input method is not azooKey after the case, for pass and fail" {
       foreach ($status in @("pass", "fail")) {
-        foreach ($readback in @($false, $null)) {
-          $result = Get-Result -CaseId "C-002" -Report @{ Status = $status; Prerequisite = "pass" } `
-            -AfterCase (Get-After -Change @{ InputMethodIsAzooKey = $readback })
-          "$($result.status) $($result.reason)" | Should -Be "unobservable input-method-changed"
-          $result.runner_status | Should -Be $status
+        $result = Get-Result -CaseId "C-002" -Report @{ Status = $status; Prerequisite = "pass" } `
+          -AfterCase (Get-After -Change @{ InputMethodIsAzooKey = $false })
+        "$($result.status) $($result.reason)" | Should -Be "unobservable input-method-changed"
+        $result.runner_status | Should -Be $status
+      }
+    }
+
+    It "says precondition-not-met when the input method cannot be read back (design 8.2)" {
+      foreach ($status in @("pass", "fail")) {
+        foreach ($case in @("C-002", "scenario.nihongo")) {
+          $result = Get-Result -CaseId $case -Report @{ Status = $status; Prerequisite = "pass" } `
+            -AfterCase (Get-After -Change @{ InputMethodIsAzooKey = $null })
+          "$($result.status) $($result.reason)" | Should -Be "unobservable precondition-not-met"
         }
       }
+      (Get-Result -CaseId "C-002" -Report @{ Prerequisite = "pass" } -AfterCase $null).reason |
+        Should -Be "precondition-not-met"
     }
 
     It "row 2: the prerequisite C-001 did not pass or has no result, for pass and fail" {
@@ -296,7 +320,7 @@ Describe "VM batch judgements (vm-batch-runner-design.md 7.3, 8.1 and 8.2)" {
           Journal = Read-VmBatchJournal -RunDirectory $Run.Directory; Plan = $Plan
           VMId = $VmBatchSyntheticVMId; CheckpointId = $VmBatchSyntheticCheckpointId
           PackageSha256 = $VmBatchSyntheticSha; Commit = $VmBatchSyntheticCommit
-          Stamp = $Run.Stamp; ResultsDirectory = $Run.Results
+          Stamp = $Run.Stamp; ResultsDirectory = $Run.Results; Stage = "running"
         }
         foreach ($entry in $Change.GetEnumerator()) { $inputs[$entry.Key] = $entry.Value }
         return (@(Test-VmBatchResumeRecord @inputs | ForEach-Object { $_.Condition }) |
@@ -361,13 +385,15 @@ Describe "VM batch judgements (vm-batch-runner-design.md 7.3, 8.1 and 8.2)" {
         @("C-011", "pass", "expected-commit-observed"))
       $finished = Get-SampleRun -Case $done
       # The run ended before it began to wait, so the resume only hands it over.
-      Get-Condition -Run $finished | Should -Be ""
-      Write-VmBatchJournalEvent -Writer $finished.Writer -Name "awaiting-human" | Out-Null
-      Get-Condition -Run $finished | Should -Be "0"
+      Get-Condition -Run $finished -Change @{ Stage = "running" } | Should -Be ""
+      Get-Condition -Run $finished -Change @{ Stage = "awaiting_human" } | Should -Be "0"
+      # A stage that cannot be read counts as waiting.
+      Get-Condition -Run $finished -Change @{ Stage = $null } | Should -Be "0"
 
       $left = Get-SampleRun -Case @(, @("C-002", "unobservable", "focus-lost"))
-      Write-VmBatchJournalEvent -Writer $left.Writer -Name "awaiting-human" | Out-Null
-      Get-Condition -Run $left | Should -Be ""
+      Get-Condition -Run $left -Change @{ Stage = "awaiting_human" } | Should -Be ""
+      # A started restore can only be finished (design 6).
+      Get-Condition -Run $left -Change @{ Stage = "restoring" } | Should -Be "0"
     }
 
     It "runs again according to the table of 7.3" {
@@ -380,6 +406,16 @@ Describe "VM batch judgements (vm-batch-runner-design.md 7.3, 8.1 and 8.2)" {
       foreach ($row in $table) {
         $state = [pscustomobject]@{ Kind = $row[0]; Status = $row[1] }
         "$($row[1])=$(Test-VmBatchCaseRunsOnResume -State $state)" | Should -Be "$($row[1])=$($row[2])"
+      }
+    }
+
+    It "compares the stamp by ordinal characters" {
+      $run = Get-SampleRun -Case @(, @("C-002", "open"))
+      $mark = [string][char]0x00AD
+      foreach ($name in @("RunId", "Nonce")) {
+        $stamp = $run.Stamp.PSObject.Copy()
+        $stamp.$name = $stamp.$name + $mark
+        Get-Condition -Run $run -Change @{ Stamp = $stamp } | Should -Be "3"
       }
     }
 

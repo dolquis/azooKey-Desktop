@@ -194,12 +194,19 @@ UTF-8 の basename を `Invalidate()` までキャッシュする。各 `Get()` 
 学習が無言で広範に停止するためである。
 
 AI 送信には、フォーカス欄と入力 scope の両方が通常であることを求める。
-`GUID_PROP_INPUTSCOPE` が無い、または値の取得に成功して値が空（`VT_EMPTY`）の場合は
-未提供（`NoProperty`）とし、AI 送信の scope 軸だけを通常として扱う。
+次の場合は未提供（`NoProperty`）とし、AI 送信の scope 軸だけを通常として扱う。
+
+- `GUID_PROP_INPUTSCOPE` が無い。
+- `GetValue` が成功し、値が空（`VT_EMPTY`）である。
+- `GetValue` が `E_FAIL` を返し、値が空（`VT_EMPTY`）である。WinUI 3 の `TextBox` は、
+  欄の種類の指定が無いときにこの形で返し、指定があれば（パスワードと PIN を含む）その値を返す。
+  メモ帳の本文もこの形で返す。`E_FAIL` は一般的な失敗の値なので、本当の読取失敗をこの形で返すアプリとは区別できない。
+
 フォーカス欄が `ES_PASSWORD` なら AI を抑止し、前面アプリ軸も `autoSecureInput` と
 `secureApps` に従って secure を適用するため、これらで検出できるパスワード欄やアプリの
-抑止は維持される。同期読取セッションの拒否（`SessionFailed`）、scope の読取失敗
-（`ReadFailed`）、scope 0 件（`Empty`）では AI 送信を抑止する。
+抑止は維持される。同期読取セッションの拒否（`SessionFailed`）、上の場合を除く scope の
+読取失敗（`ReadFailed`）、scope 0 件（`Empty`）では AI 送信を抑止する。`GetInputScopes` が
+成功しても、件数があるのに配列が NULL なら読取失敗とする。
 `CombineInputGate` / `EvaluateInputGate`（`tsf-tip/src/AiInputGuard.cpp`）は
 この規則で `ai_allowed` と `secure` を決める。
 TIP の `ResolvePrivacy` は `autoSecureInput` で後者の自動 secure の適用を切り替え、
@@ -232,8 +239,9 @@ URL・メール・数値・検索欄の scope による入力挙動の切替は 
 判定に使った compartment、scope 値（`InputScope` の数値）、分類、結果は、値が
 変わったときだけ TIP の info ログ `input_gate` に記録する。入力本文は含めない。
 同ログの `scope_status` は未提供を `no_property`、読取失敗を `read_failed` とする。
+`get_value_hr` は `GetValue` の戻り値（符号付き HRESULT）で、`GetValue` を呼ばなかったときは書かない。
 M16 の Human Gate では、メモ帳（WinUI 版）、Word、WinUI 3 の TextBox で
-`scope_status` を確認し、未提供と読取失敗のどちらの経路に入るかを記録する。
+`scope_status` と `get_value_hr` を確認し、未提供と読取失敗のどちらの経路に入るかを記録する。
 
 ## 5. secure 中の挙動契約
 

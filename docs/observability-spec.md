@@ -334,7 +334,7 @@ IME である以上、入力本文・候補語をそのままログに出すと�
   `RequestCommitEditSession` より前に解決した policy と `reading` / `surface` を渡す。
   非 secure、入力先アプリの解決成功、通常のフォーカス欄と通常の入力 scope の読取成功、
   グローバルの詳細ログ許可をすべて満たし、プロファイルが `private` でない場合だけ本文を許可する。
-  `input_gate` の `scope_status` が未提供（プロパティが無い、または取得した値が空の
+  `input_gate` の `scope_status` が未提供（プロパティが無い、または値が空の
   `no_property`）または読取失敗（`read_failed`）の場合も詳細ログを拒否する
   （`docs/privacy-and-secure-input-spec.md` §4.3）。
   非同期の確定処理へ許可を持ち越さない。他のメタデータの出力条件は変えない。

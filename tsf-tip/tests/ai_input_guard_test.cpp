@@ -144,6 +144,10 @@ class FakeInputScope : public ITfInputScope {
     *out = nullptr;
     *count = 0;
     if (FAILED(get_result)) return get_result;
+    if (null_array) {
+      *count = static_cast<UINT>(scopes.size());
+      return S_OK;
+    }
     // The guard frees this with CoTaskMemFree, as TSF requires of a provider.
     const UINT size = static_cast<UINT>(scopes.size());
     if (size) {
@@ -165,6 +169,8 @@ class FakeInputScope : public ITfInputScope {
 
   std::vector<InputScope> scopes;
   HRESULT get_result{S_OK};
+  // Breaks the contract: a count without an array (DEV-2770).
+  bool null_array{false};
 
  private:
   LONG refs_{1};
@@ -197,16 +203,16 @@ class FakeInputScopeProperty final : public ITfReadOnlyProperty {
   STDMETHODIMP GetValue(TfEditCookie, ITfRange*, VARIANT* value) override {
     if (!value) return E_POINTER;
     VariantInit(value);
-    if (FAILED(get_value_result) || empty_value) return get_value_result;
+    if (empty_value || (FAILED(get_value_result) && !value_on_failure)) return get_value_result;
     if (!variant_is_unknown) {
       value->vt = VT_I4;
       value->lVal = 1;
-      return S_OK;
+      return get_value_result;
     }
     value->vt = VT_UNKNOWN;
     value->punkVal = scope;
     if (value->punkVal) value->punkVal->AddRef();
-    return S_OK;
+    return get_value_result;
   }
   STDMETHODIMP GetContext(ITfContext** context) override {
     if (context) *context = nullptr;
@@ -216,6 +222,7 @@ class FakeInputScopeProperty final : public ITfReadOnlyProperty {
   IUnknown* scope{nullptr};
   bool variant_is_unknown{true};
   bool empty_value{false};
+  bool value_on_failure{false};
   HRESULT get_value_result{S_OK};
 
  private:
@@ -739,6 +746,78 @@ TEST_F(TsfTipAiInputScopeGateTest, EmptyPropertyValueCountsAsMissing) {
   }
 }
 
+// DEV-2735: what WinUI 3 text boxes and Notepad answer when no scope is named.
+TEST_F(TsfTipAiInputScopeGateTest, EFailWithEmptyValueCountsAsMissing) {
+  context->property.get_value_result = E_FAIL;
+  const auto gate = EvaluateInputGate(context.Get(), 1);
+  EXPECT_EQ(gate.scope.status, InputScopeProbeStatus::NoProperty);
+  EXPECT_EQ(gate.scope.classification, InputScopeClass::Unknown);
+  EXPECT_TRUE(gate.ai_allowed);
+  EXPECT_FALSE(gate.secure);
+}
+
+TEST_F(TsfTipAiInputScopeGateTest, EFailWithValueBlocksAi) {
+  context->property.get_value_result = E_FAIL;
+  context->property.value_on_failure = true;
+  for (const bool readable_type : {true, false}) {
+    SCOPED_TRACE(readable_type);
+    context->property.variant_is_unknown = readable_type;
+    const auto gate = EvaluateInputGate(context.Get(), 1);
+    EXPECT_EQ(gate.scope.status, InputScopeProbeStatus::ReadFailed);
+    EXPECT_FALSE(gate.ai_allowed);
+  }
+}
+
+TEST_F(TsfTipAiInputScopeGateTest, OtherGetValueFailuresBlockAi) {
+  for (const auto result : {E_UNEXPECTED, E_NOTIMPL, E_INVALIDARG, TF_E_NOLOCK, TF_E_DISCONNECTED,
+                            HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED)}) {
+    SCOPED_TRACE(result);
+    context->property.get_value_result = result;
+    const auto gate = EvaluateInputGate(context.Get(), 1);
+    EXPECT_EQ(gate.scope.status, InputScopeProbeStatus::ReadFailed);
+    EXPECT_FALSE(gate.ai_allowed);
+  }
+}
+
+// An ai-cleanup batch is learned only when both the AI and the learning axis
+// allow it, so these pairs fix which fields the E_FAIL rule opens.
+TEST_F(TsfTipAiInputScopeGateTest, AiAndLearningAxesPerScopeAnswer) {
+  azookey::tsf::TextService service;
+  service.set_foreground_app_for_test({"notepad.exe", "Notepad", true});
+  service.set_privacy_settings_for_test(R"({"privacy":{"mode":"normal"}})");
+  const auto expect_axes = [&](bool ai, bool learning) {
+    EXPECT_EQ(service.resolve_ai_privacy_for_test(context.Get()).ai, ai);
+    EXPECT_EQ(service.resolve_learning_allowed_for_test(context.Get()), learning);
+  };
+
+  context->property.get_value_result = E_FAIL;
+  expect_axes(true, true);
+  context->property.get_value_result = E_UNEXPECTED;
+  expect_axes(false, true);
+  context->property.get_value_result = S_OK;
+
+  for (const auto value : {IS_PASSWORD, IS_NUMERIC_PASSWORD, IS_NUMERIC_PIN, IS_ALPHANUMERIC_PIN,
+                           IS_ALPHANUMERIC_PIN_SET, IS_PRIVATE}) {
+    SCOPED_TRACE(value);
+    scope->scopes = {value};
+    expect_axes(false, false);
+  }
+  // A password-styled window decides before the scope answer is read.
+  const ScopedFocusClassificationForTest password_focus{InputScopeClass::Password};
+  context->property.get_value_result = E_FAIL;
+  expect_axes(false, false);
+}
+
+TEST_F(TsfTipAiInputScopeGateTest, ProbeKeepsTheGetValueResult) {
+  EXPECT_EQ(EvaluateInputGate(context.Get(), 1).scope.value_result, S_OK);
+  for (const auto result : {E_FAIL, E_UNEXPECTED}) {
+    context->property.get_value_result = result;
+    EXPECT_EQ(EvaluateInputGate(context.Get(), 1).scope.value_result, result);
+  }
+  context->provides_input_scope = false;
+  EXPECT_FALSE(EvaluateInputGate(context.Get(), 1).scope.value_result);
+}
+
 TEST_F(TsfTipAiInputScopeGateTest, ScopeReadFailuresBlockAi) {
   const auto expect_read_failure = [this] {
     const auto gate = EvaluateInputGate(context.Get(), 1);
@@ -751,10 +830,6 @@ TEST_F(TsfTipAiInputScopeGateTest, ScopeReadFailuresBlockAi) {
   expect_read_failure();
   context->app_property_result = S_OK;
 
-  context->property.get_value_result = E_FAIL;
-  expect_read_failure();
-  context->property.get_value_result = S_OK;
-
   context->property.variant_is_unknown = false;
   expect_read_failure();
   context->property.variant_is_unknown = true;
@@ -764,6 +839,10 @@ TEST_F(TsfTipAiInputScopeGateTest, ScopeReadFailuresBlockAi) {
   context->property.scope = scope.Get();
 
   scope->get_result = E_FAIL;
+  expect_read_failure();
+  scope->get_result = S_OK;
+
+  scope->null_array = true;
   expect_read_failure();
 }
 

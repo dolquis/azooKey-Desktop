@@ -17,8 +17,9 @@ enum class InputScopeClass { Unknown, Password, Private, Normal };
 // Why the TSF probe ended where it did. Logged next to the classification so a
 // field report can tell "the app gave no scope" from "the app gave IS_DEFAULT".
 // SessionFailed: the read session was refused, deferred, or had no selection.
-// NoProperty: GUID_PROP_INPUTSCOPE is absent or its value is VT_EMPTY.
-// ReadFailed: the property lookup or scope read failed.
+// NoProperty: GUID_PROP_INPUTSCOPE is absent, or its value is VT_EMPTY after
+// GetValue succeeded or returned E_FAIL.
+// ReadFailed: the property lookup or scope read failed in any other way.
 // Skipped: a disabled context or a password-styled window already decided.
 enum class InputScopeProbeStatus {
   NoContext,
@@ -54,6 +55,8 @@ struct InputScopeProbe {
   bool private_scope{false};
   // From the same values as the classification. M46 never reads it.
   InputScopeField field{InputScopeField::None};
+  // What ITfReadOnlyProperty::GetValue returned; empty when it was not called.
+  std::optional<HRESULT> value_result;
 };
 
 // Win32 half: the focus window's class name and ES_PASSWORD style.

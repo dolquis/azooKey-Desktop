@@ -9017,28 +9017,80 @@ TEST(TsfTipDocumentSwitchTest, HeldFirstKeyCommitsWhenTheNextDocumentWouldDropIt
   }
 }
 
-// Word grants no sync lock outside its own key callback. The commit at the end
-// of the window is queued and written once when the session runs.
-TEST(TsfTipDocumentSwitchTest, HeldFirstKeyCommitIsQueuedWhenTheOldDocumentRefuses) {
-  for (const bool batch_romaji : {true, false}) {
-    SCOPED_TRACE(batch_romaji);
-    DocumentSwitch s(batch_romaji);
+// A settings reload while the key is held asks for no prediction in the old
+// document, whose window would keep the key from moving on.
+TEST(TsfTipDocumentSwitchTest, SettingsReloadWhileTheFirstKeyIsHeldAsksNoPrediction) {
+  DocumentSwitch s(/*batch_romaji=*/false);
+  FixDocumentSwitchHarness(s);
+  ASSERT_TRUE(s.h.service.create_candidate_window_for_test());
+  s.h.service.set_prediction_enabled_for_test(true);
+  ASSERT_TRUE(s.h.Press('A'));
+  s.h.service.age_first_key_carry_window_for_test(-std::chrono::hours(1));
+  ASSERT_NE(s.h.service.pending_prediction_generation_for_test(), 0u);
+  s.Switch(nullptr, &s.grid_document);
+  ASSERT_TRUE(s.h.service.first_key_held_for_test());
+  ASSERT_EQ(s.h.service.pending_prediction_generation_for_test(), 0u);
+
+  s.h.service.mark_prediction_settings_changed_for_test();
+  s.h.service.process_candidates_ready_for_test();
+  EXPECT_EQ(s.h.service.pending_prediction_generation_for_test(), 0u);
+  EXPECT_FALSE(s.h.service.prediction_window_visible_for_test());
+
+  s.Switch(&s.cell_document, nullptr);
+  EXPECT_EQ(s.h.context.document->text, L"");
+  EXPECT_EQ(s.cell.document->text, L"\x3042");
+}
+
+// Keys an app acts on: the probe commits the held key once and leaves the key
+// to the app, which has no TIP input any more.
+TEST(TsfTipDocumentSwitchTest, ProbeWhileTheFirstKeyIsHeldLeavesTheKeyToTheApp) {
+  for (const WPARAM key : {VK_RETURN, VK_ESCAPE, VK_LEFT, VK_RIGHT, VK_UP, VK_DOWN}) {
+    SCOPED_TRACE(key);
+    DocumentSwitch s(/*batch_romaji=*/false);
     FixDocumentSwitchHarness(s);
     ASSERT_NO_FATAL_FAILURE(HoldShownFirstKey(s));
-    s.h.context.refuse_sync_write = true;
 
-    s.h.service.fire_first_key_hold_timer_for_test();
-    EXPECT_FALSE(s.h.service.first_key_held_for_test());
-    EXPECT_EQ(s.h.context.document->text, L"k") << "the key must stay on screen";
-    ASSERT_FALSE(s.h.context.deferred_writes.empty()) << "the commit must be queued";
-
-    s.h.context.refuse_sync_write = false;
-    EXPECT_EQ(s.h.context.RunDeferredWrites(), S_OK);
+    s.h.keyboard_state.Reapply();
+    BOOL eaten = TRUE;
+    EXPECT_EQ(RecordedKeyDown(s.h.service, &s.h.context, key, 0, &eaten, true), S_OK);
+    EXPECT_FALSE(eaten);
     ExpectHeldKeyCommittedInTheGrid(s);
-    s.Switch(&s.cell_document, nullptr);
-    s.Type(s.cell, {'Y', 'O', 'U'});
-    EXPECT_EQ(s.h.context.document->text, L"k");
-    EXPECT_EQ(s.cell.document->text, kYouText);
+  }
+}
+
+// Word grants no sync lock outside its own key callback. The commit at the end
+// of the window, or when the focus is lost, is queued and written once when the
+// session runs.
+TEST(TsfTipDocumentSwitchTest, HeldFirstKeyCommitIsQueuedWhenTheOldDocumentRefuses) {
+  const std::function<void(DocumentSwitch&)> ends[] = {
+      [](DocumentSwitch& s) { s.h.service.fire_first_key_hold_timer_for_test(); },
+      [](DocumentSwitch& s) { EXPECT_EQ(s.h.service.OnKillThreadFocus(), S_OK); },
+      [](DocumentSwitch& s) {
+        EXPECT_EQ(s.h.service.OnSetFocus(FALSE), S_OK);
+        EXPECT_EQ(s.h.service.OnKillThreadFocus(), S_OK);
+      },
+  };
+  for (const bool batch_romaji : {true, false}) {
+    for (size_t end = 0; end < std::size(ends); ++end) {
+      SCOPED_TRACE(testing::Message() << "batch " << batch_romaji << " end " << end);
+      DocumentSwitch s(batch_romaji);
+      FixDocumentSwitchHarness(s);
+      ASSERT_NO_FATAL_FAILURE(HoldShownFirstKey(s));
+      s.h.context.refuse_sync_write = true;
+
+      ends[end](s);
+      EXPECT_FALSE(s.h.service.first_key_held_for_test());
+      EXPECT_EQ(s.h.context.document->text, L"k") << "the key must stay on screen";
+      ASSERT_FALSE(s.h.context.deferred_writes.empty()) << "the commit must be queued";
+
+      s.h.context.refuse_sync_write = false;
+      EXPECT_EQ(s.h.context.RunDeferredWrites(), S_OK);
+      ExpectHeldKeyCommittedInTheGrid(s);
+      s.Switch(&s.cell_document, nullptr);
+      s.Type(s.cell, {'Y', 'O', 'U'});
+      EXPECT_EQ(s.h.context.document->text, L"k");
+      EXPECT_EQ(s.cell.document->text, kYouText);
+    }
   }
 }
 
@@ -9229,6 +9281,58 @@ TEST(TsfTipDocumentSwitchTest, UnshownKeysWithLiveConversionContinueInTheFocused
 
   EXPECT_EQ(s.h.context.document->text, L"");
   EXPECT_EQ(s.cell.document->text, kKyouText);
+}
+
+// Space asked for the candidate window before any document showed the input.
+// Its answer never comes after the switch, so the wait ends with it and the
+// keys typed in the next document go on from the reading.
+TEST(TsfTipDocumentSwitchTest, UnshownInputWaitingForTheWindowGoesOnTyping) {
+  for (const bool live : {false, true}) {
+    for (const bool legacy : {false, true}) {
+      SCOPED_TRACE(testing::Message() << "live " << live << " legacy " << legacy);
+      DocumentSwitch s(/*batch_romaji=*/false);
+      FixDocumentSwitchHarness(s);
+      s.h.service.set_number_rewriter_enabled_for_test(legacy);
+      s.h.service.set_live_conversion_for_test(live);
+      s.h.context.skip_write_callback = true;
+      ASSERT_TRUE(s.h.Press('A'));
+      ASSERT_TRUE(s.h.Press(VK_SPACE));
+      ASSERT_EQ(s.h.service.composition_, nullptr);
+      ASSERT_TRUE(legacy ? s.h.service.candidate_window_show_pending_for_test()
+                         : s.h.service.input_state_for_test().awaiting_candidates());
+      s.h.context.skip_write_callback = false;
+
+      s.Switch(&s.cell_document, &s.grid_document);
+      EXPECT_EQ(s.cell.document->text, L"\x3042");
+      s.Type(s.cell, {'I', 'U'});
+      EXPECT_EQ(s.cell.document->text, L"\x3042\x3044\x3046");
+      s.Type(s.cell, {VK_RETURN});
+
+      EXPECT_EQ(s.h.context.document->text, L"");
+      EXPECT_EQ(s.cell.document->text, L"\x3042\x3044\x3046");
+      EXPECT_EQ(s.h.service.composition_, nullptr);
+    }
+  }
+}
+
+// The same wait, begun in a document the first key passed through.
+TEST(TsfTipDocumentSwitchTest, CarriedOnInputWaitingForTheWindowGoesOnTyping) {
+  DocumentSwitch s(/*batch_romaji=*/false);
+  FixDocumentSwitchHarness(s);
+  ASSERT_TRUE(s.h.Press('A'));
+  s.h.service.age_first_key_carry_window_for_test(-std::chrono::hours(1));
+  s.cell.skip_write_callback = true;
+  s.Switch(&s.cell_document, &s.grid_document);
+  s.Type(s.cell, {VK_SPACE});
+  ASSERT_TRUE(s.h.service.input_state_for_test().awaiting_candidates());
+  ASSERT_EQ(s.h.service.composition_, nullptr);
+
+  s.Switch(&s.dialog_document, &s.cell_document);
+  s.Type(s.dialog, {'I', 'U', VK_RETURN});
+
+  EXPECT_EQ(s.h.context.document->text, L"");
+  EXPECT_EQ(s.cell.document->text, L"");
+  EXPECT_EQ(s.dialog.document->text, L"\x3042\x3044\x3046");
 }
 
 // An answer applied before the preedit showed is no longer the plain reading,

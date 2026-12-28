@@ -3136,8 +3136,11 @@ STDMETHODIMP TextService::OnSetFocus(BOOL foreground) try {
   AZOOKEY_ASSERT_UI_THREAD();
   if (!foreground) {
     ResetTypoTracking();
-    CleanupForLifecycleLoss(active_context_, /*release_active_context=*/true,
-                            LifecycleCleanupFailurePolicy::PreserveComposition);
+    if (HoldsShownFirstKey())
+      CommitHeldFirstKey();  // DEV-2733: as in OnKillThreadFocus.
+    else
+      CleanupForLifecycleLoss(active_context_, /*release_active_context=*/true,
+                              LifecycleCleanupFailurePolicy::PreserveComposition);
   }
   return S_OK;
 } catch (const std::bad_alloc&) {
@@ -7064,7 +7067,11 @@ void TextService::CleanupForLifecycleLoss(ITfContext* context, bool release_acti
   ITfContext* cleanup_context = context ? context : active_context_;
   if (keep_unshown_input) {
     // The caller carries the input to the next document (DEV-1637), or on to
-    // another one before it shows (DEV-2353).
+    // another one before it shows (DEV-2353). The window query cancelled above
+    // brings no answer, so the input stops waiting for it, or every later key
+    // would wait too (DEV-2733).
+    if (input_state_.awaiting_candidates())
+      input_state_ = input_state_.HandleCandidatesArrived({}).next;
   } else if (CarriesUnshownInput()) {
     // Input carried over a document switch is still not shown anywhere, so a
     // second loss drops it instead of committing it.
@@ -11757,6 +11764,12 @@ void TextService::RefreshPrediction(ITfContext* context) {
   // nothing (tsf-deep-integration-spec section 4.5, DEV-2094).
   if (thread_focus_lost_) {
     LogPredictionOnce(PredictionLogReason::ThreadFocusLost);
+    ClearPrediction();
+    return;
+  }
+  // Nor while the first key waits in the old document for the next one
+  // (section 4.3, DEV-2733); the next key asks.
+  if (HoldsShownFirstKey()) {
     ClearPrediction();
     return;
   }

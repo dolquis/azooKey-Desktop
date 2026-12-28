@@ -125,6 +125,62 @@ Describe "App-local MSVC runtime coverage check" {
     }
   }
 
+  Context "a binary that requires onnxruntime.dll beside it" {
+    BeforeEach {
+      $script:hostDirectory = Join-Path $TestDrive "inference-host"
+      $tipDirectory = Join-Path $TestDrive "tsf-tip"
+      New-Item -ItemType Directory -Path $script:hostDirectory, $tipDirectory -Force | Out-Null
+      $script:hostBinary = Join-Path $script:hostDirectory "azookey_inference_host.exe"
+      $script:tipBinary = Join-Path $tipDirectory "azookey_tsf_tip.dll"
+      $script:onnxRuntime = Join-Path $script:hostDirectory "onnxruntime.dll"
+      "host" | Set-Content -LiteralPath $script:hostBinary
+      "tip" | Set-Content -LiteralPath $script:tipBinary
+      Remove-Item -LiteralPath $script:onnxRuntime -ErrorAction SilentlyContinue
+    }
+
+    It "inspects the DLL when it is there, without requiring it beside other binaries" {
+      "ort" | Set-Content -LiteralPath $script:onnxRuntime
+
+      Add-RuntimeLoadedBinary -BinaryPath @($script:tipBinary, $script:hostBinary) `
+        -RequireOnnxRuntimeBeside @($script:hostBinary) |
+        Should -Be @($script:tipBinary, $script:hostBinary, $script:onnxRuntime)
+      Add-RuntimeLoadedBinary -BinaryPath @($script:tipBinary) `
+        -RequireOnnxRuntimeBeside @($script:hostBinary) |
+        Should -Be @($script:tipBinary, $script:hostBinary, $script:onnxRuntime)
+    }
+
+    It "fails when the DLL is absent" {
+      {
+        Add-RuntimeLoadedBinary -BinaryPath @($script:tipBinary, $script:hostBinary) `
+          -RequireOnnxRuntimeBeside @($script:hostBinary)
+      } | Should -Throw "*onnxruntime.dll is missing beside*"
+    }
+
+    It "skips an absent DLL when nothing requires it" {
+      Add-RuntimeLoadedBinary -BinaryPath @($script:tipBinary, $script:hostBinary) |
+        Should -Be @($script:tipBinary, $script:hostBinary)
+    }
+
+    It "passes the requirement from the command line to the check" {
+      # dumpbin を関数で差し替え、スクリプトを起動する経路を通す。
+      function dumpbin {
+        $global:LASTEXITCODE = 0
+        "    KERNEL32.dll"
+      }
+      $checker = Join-Path $script:repoRoot "scripts\check-app-local-runtime.ps1"
+      $package = Join-Path $script:repoRoot "pkg\msi\Package.wxs"
+
+      @(& $checker -BinaryPath $script:hostBinary -PackagePath $package).Count | Should -Be 1
+      { & $checker -BinaryPath $script:hostBinary -PackagePath $package `
+          -RequireOnnxRuntimeBeside $script:hostBinary } |
+        Should -Throw "*onnxruntime.dll is missing beside*"
+
+      "ort" | Set-Content -LiteralPath $script:onnxRuntime
+      @(& $checker -BinaryPath $script:hostBinary -PackagePath $package `
+          -RequireOnnxRuntimeBeside $script:hostBinary).Count | Should -Be 2
+    }
+  }
+
   It "rejects a report with no import names instead of passing vacuously" {
     {
       Assert-AppLocalRuntime `

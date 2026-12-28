@@ -61,7 +61,8 @@ OpenMP 経路で暗黙インポートするため、欠けるとクリーン環�
 `0xC0000135` で即時終了します。同梱漏れは
 `scripts/check-app-local-runtime.ps1` が、配布する PE の import と
 `Package.wxs` の同梱一覧を突き合わせて検出します。release workflow は MSI を
-ビルドする前にこれを実行します。
+ビルドする前にこれを実行します。手元で実行するときは、Inference Host のパスを
+`-RequireOnnxRuntimeBeside` にも渡すと、隣に `onnxruntime.dll` が無い状態を失敗にできます。
 本体の `LICENSE` と、同梱依存を記録した `THIRD_PARTY_LICENSES` も
 テキストファイルとして配置します。
 

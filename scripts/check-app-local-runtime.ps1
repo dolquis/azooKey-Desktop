@@ -28,7 +28,10 @@
 
   Host は `onnxruntime.dll` を実行時に絶対パスで読むので、Host の import には現れない
   （docs/neural-reranker-spec.md §7.3）。渡したバイナリと同じディレクトリにあれば、
-  検査対象へ自動で加える。
+  検査対象へ自動で加える。隣に無ければ黙って進むので、Host のように DLL を
+  必ず隣へ置くバイナリは `-RequireOnnxRuntimeBeside` に渡す。渡したバイナリの隣に
+  `onnxruntime.dll` が無ければ失敗し、ここに渡したバイナリも検査対象になる。
+  ONNX Runtime を使わないバイナリ（TIP・IME 切り替え・設定アプリ）は渡さない。
 
   Release workflow は MSI をビルドする前にこれを実行する。dumpbin は MSVC 開発者
   環境の PATH から解決する。
@@ -36,7 +39,8 @@
 param(
   [string[]]$BinaryPath = @(),
   [string]$PackagePath = "",
-  [string[]]$PayloadDirectory = @()
+  [string[]]$PayloadDirectory = @(),
+  [string[]]$RequireOnnxRuntimeBeside = @()
 )
 
 $ErrorActionPreference = "Stop"
@@ -166,14 +170,28 @@ function Add-RuntimeLoadedBinary {
   <#
     .SYNOPSIS
       渡されたバイナリの隣にある onnxruntime.dll を検査対象に加えて返す。
+    .PARAMETER RequireOnnxRuntimeBeside
+      隣に onnxruntime.dll が無ければ失敗するバイナリ。BinaryPath に無いものは加える。
   #>
   param(
     [Parameter(Mandatory = $true)]
-    [string[]]$BinaryPath
+    [string[]]$BinaryPath,
+    [AllowEmptyCollection()]
+    [string[]]$RequireOnnxRuntimeBeside = @()
   )
 
   $paths = @($BinaryPath)
-  foreach ($binary in $BinaryPath) {
+  foreach ($binary in $RequireOnnxRuntimeBeside) {
+    $sibling = Join-Path (Split-Path -Parent $binary) "onnxruntime.dll"
+    if (-not (Test-Path -LiteralPath $sibling -PathType Leaf)) {
+      throw ("onnxruntime.dll is missing beside '$binary'. The MSI takes it from " +
+        "there; configure with AZOOKEY_FETCH_ONNXRUNTIME=ON and rebuild the host.")
+    }
+    if ($paths -notcontains $binary) {
+      $paths += $binary
+    }
+  }
+  foreach ($binary in @($paths)) {
     $sibling = Join-Path (Split-Path -Parent $binary) "onnxruntime.dll"
     if ((Test-Path -LiteralPath $sibling -PathType Leaf) -and ($paths -notcontains $sibling)) {
       $paths += $sibling
@@ -272,7 +290,8 @@ if ($MyInvocation.InvocationName -ne ".") {
   $shipped += @(Get-AppLocalPayloadFileName -PayloadDirectory $PayloadDirectory)
 
   $result = Assert-AppLocalRuntime `
-    -BinaryPath @(Add-RuntimeLoadedBinary -BinaryPath $BinaryPath) -ShippedName $shipped
+    -BinaryPath @(Add-RuntimeLoadedBinary -BinaryPath $BinaryPath `
+      -RequireOnnxRuntimeBeside $RequireOnnxRuntimeBeside) -ShippedName $shipped
   foreach ($entry in $result) {
     $imports = if ($entry.runtimeImports) { $entry.runtimeImports -join ", " } else { "(none)" }
     Write-Output "$($entry.path): $imports"

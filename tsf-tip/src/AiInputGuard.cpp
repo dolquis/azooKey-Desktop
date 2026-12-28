@@ -50,7 +50,11 @@ class ScopeSession final : public ITfEditSession {
     VARIANT value;
     VariantInit(&value);
     const auto result = property->GetValue(cookie, range.Get(), &value);
-    if (SUCCEEDED(result) && value.vt == VT_EMPTY) {
+    probe.value_result = result;
+    // A WinUI 3 TextBox answers E_FAIL with VT_EMPTY when it names no scope and
+    // succeeds once it names one; Notepad's body answers the same E_FAIL
+    // (DEV-2735). Any other failure stays ReadFailed.
+    if ((SUCCEEDED(result) || result == E_FAIL) && value.vt == VT_EMPTY) {
       probe.status = InputScopeProbeStatus::NoProperty;
       return E_FAIL;
     }
@@ -61,7 +65,8 @@ class ScopeSession final : public ITfEditSession {
     if (!scope_read || !scope) return E_FAIL;
     InputScope* scopes = nullptr;
     UINT count = 0;
-    if (FAILED(scope->GetInputScopes(&scopes, &count))) return E_FAIL;
+    // A provider may break the contract and report values without an array.
+    if (FAILED(scope->GetInputScopes(&scopes, &count)) || (count > 0 && !scopes)) return E_FAIL;
     // An empty scope set says nothing about the field, so it stays Unknown.
     probe.status = count > 0 ? InputScopeProbeStatus::Read : InputScopeProbeStatus::Empty;
     bool password = false;

@@ -321,7 +321,8 @@ TIP は環境変数を TIP の生成時に読むので、設定より前から�
 `autoSecureInput` が有効で、入力 scope の読み取りに失敗した場合（`session_failed` または
 `read_failed`）、ほかの条件で secure と判定できた場合を除き、`tip_state` を書かず、`seq` も
 `dropped` も進めない。状態が変わらなかったのか、読み取りに失敗したのかを切り分けるには、
-同じ時期の `input_gate` があれば `scope_status` を確認する。`tip_state` の判定だけでは
+同じ時期の `input_gate` があれば `scope_status` と `get_value_hr`（`GetValue` の戻り値。
+`docs/privacy-and-secure-input-spec.md` §4.3）を確認する。`tip_state` の判定だけでは
 `input_gate` は出ないため、記録がない場合は原因を特定できない。
 
 上限で捨てた状態は次の記録契機まで出力されない。直前に書いた状態と異なる限り、同じ状態を

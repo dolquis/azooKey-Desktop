@@ -3390,6 +3390,71 @@ TEST(InferenceEngineTest, DeadlineBestSoFarTrimsOnlyIncompleteUtf8Suffix) {
   RemoveProtectedStoreFile(lpath);
 }
 
+// DEV-2637 (benchmark spec section 6.3): the result says whether the model converter answered the
+// reading with its fallback's candidates, also when the cut to max_candidates left none of them.
+TEST(InferenceEngineTest, TheResultSaysTheModelFellBackEvenWithoutAMarkedCandidateLeft) {
+  if (ProbeOnlyGgufUnsupportedWithRealLlama()) {
+    GTEST_SKIP() << "The minimal GGUF fixture is probe-only; real llama.cpp "
+                    "loads require a full model fixture.";
+  }
+
+  ScopedTempDirectory temp;
+  azookey::learning::LearningStore store(temp.File("learning.tsv"),
+                                         &azookey::learning::test::Crypto());
+  azookey::learning::UserDictionary dictionary(temp.File("user.json"),
+                                               &azookey::learning::test::Crypto());
+  ASSERT_TRUE(dictionary.Load());
+  auto engine = MakeEngine(store);
+  engine->SetUserDictionary(&dictionary);
+  // Five words of one reading fill a window of five candidates.
+  for (const char* surface : {"今日は", "京は", "教派", "強は", "共は"}) {
+    azookey::learning::UserWord word;
+    word.word = surface;
+    word.ruby = "きょうは";
+    ASSERT_TRUE(engine->AddUserWord(word));
+  }
+  const auto query = [&engine](const std::string& kana, const std::atomic<bool>* cancel = nullptr) {
+    return engine->QueryCandidatesEx(kana, "", kNowBase, cancel, 5);
+  };
+  const auto marked = [](const azookey::core::Candidate& c) {
+    return c.debug_info.find("zenzai-degraded") != std::string::npos ||
+           c.debug_info.find("zenzai-deadline-fallback") != std::string::npos;
+  };
+  // Without a model the fallback converter is not the model's fallback.
+  EXPECT_FALSE(query("きょうは").model_fell_back);
+
+  const std::string model_path = temp.File("model.gguf");
+  WriteMinimalGguf(model_path);
+  azookey::host::ModelLoadOptions options;
+  options.path = model_path;
+  EnableMockZenzaiCandidatesForTests(options);
+  ASSERT_TRUE(engine->LoadModelWithResult(options).ok);
+
+  EXPECT_FALSE(query("にほんご").model_fell_back);
+  // The deadline cut the decode off, but its best-so-far beam answers.
+  const auto cut_off = query("ちゅうだん");
+  EXPECT_TRUE(cut_off.model_deadline_exceeded);
+  EXPECT_FALSE(cut_off.model_fell_back);
+  // The deadline passed before the first beam step: zenzai-deadline-fallback.
+  EXPECT_TRUE(query("じかんぎれ").model_fell_back);
+  // The mock generates nothing: zenzai-degraded, and the five words push every marked one out.
+  const auto degraded = query("きょうは");
+  ASSERT_EQ(degraded.candidates.size(), 5u);
+  EXPECT_TRUE(std::none_of(degraded.candidates.begin(), degraded.candidates.end(), marked));
+  EXPECT_TRUE(degraded.model_fell_back);
+  const std::atomic<bool> canceled{true};
+  EXPECT_FALSE(query("じかんぎれ", &canceled).model_fell_back);
+
+  // The model converter itself throws (here its fallback does), and the engine converts again
+  // with the fallback converter. No candidate carries a mark then.
+  azookey::host::InferenceEngine throwing(std::make_unique<ThrowOnceConverter>(), nullptr, {});
+  ASSERT_TRUE(throwing.LoadModelWithResult(options).ok);
+  const auto recovered = throwing.QueryCandidatesEx("にほん", "", kNowBase, nullptr, 5);
+  ASSERT_FALSE(recovered.candidates.empty());
+  EXPECT_TRUE(std::none_of(recovered.candidates.begin(), recovered.candidates.end(), marked));
+  EXPECT_TRUE(recovered.model_fell_back);
+}
+
 // DEV-1700: a deadline that passes before the first beam step leaves no beam to return. The
 // fallback candidates stand in, and the cut-off is still not a degradation (spec 8.2).
 TEST(InferenceEngineTest, DeadlineBeforeFirstBeamStepFallsBackWithoutDegrading) {

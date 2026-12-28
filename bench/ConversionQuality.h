@@ -171,6 +171,8 @@ struct CandidateQueryResult {
   std::vector<TypoWordObservation> typo_words;
   // With --typo-hyp-nll, on a query that made hypothesis words.
   std::optional<TypoHypothesisNllDiagnostic> typo_hyp_nll;
+  // InferenceEngine::CandidatesResult::model_fell_back, counted into summary.fallback_rate.
+  bool model_fell_back{false};
 };
 
 // Called with the reading, the left context and the case's raw_keys (empty for a case without

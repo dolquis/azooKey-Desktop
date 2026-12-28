@@ -1283,6 +1283,7 @@ int main(int argc, char** argv) {
           azookey::bench::CandidateQueryResult output(std::move(result.candidates));
           output.corrected_reading = std::move(result.corrected_reading);
           output.typo_words = std::move(typo_words);
+          output.model_fell_back = result.model_fell_back;
           if (hyp_nll_observed) {
             azookey::bench::TypoHypothesisNllDiagnostic diagnostic;
             diagnostic.reason = std::move(hyp_nll_observed->reason);

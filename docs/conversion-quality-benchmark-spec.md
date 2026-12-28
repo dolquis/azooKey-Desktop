@@ -384,8 +384,23 @@ M54 / M55 の訂正イベントテレメトリで収集・計測する。
 | `latency_p95_ms` | 95 パーセンタイル |
 | `latency_p99_ms` | 99 パーセンタイル |
 | `timeout_rate` | timeout 発生率 |
-| `fallback_rate` | SimpleConverter / no-reranker fallback の率 |
+| `summary.fallback_rate` | モデル（`--model`）を指定した実行の計測要求のうち、モデルの変換器が代替の候補で答えた要求の率 |
+| `tiny_reranker.fallback_rate` | `--tiny-reranker on` の実行で `tiny_rerank` のログを残した計測要求のうち、並べ替えなかった要求の率 |
 | `memory_peak_mb` | プロセス RSS のピーク |
+
+`summary.fallback_rate` の分母は計測で送った全要求（ケース数 × `--iterations`）で、warm-up と
+`--first-clause-probe` の追加の要求は含めない。代替で答えたかはエンジンの判定
+（`InferenceEngine::CandidatesResult::model_fell_back`）による。`zenzai-degraded`、最初の beam step より前の
+期限切れ、変換器の例外でエンジンが代替に切り替えた要求を数え、代替の印を持つ候補が上位に残らなくても数える。
+期限で打ち切った beam が答えた要求は数えない。判定は要求の読みの変換（打ち間違え補正の `aggressive` で読みを置き換えた要求は、
+置き換えた後の読み）について行い、打ち間違え補正が足す追加の変換は数えない。モデルを指定しない実行と、要求が 0 件の実行は、項目を出さない。
+`by_category` には出さない。
+
+`tiny_reranker.fallback_rate` は、`not_applied` の合計を `applied` と `not_applied` の合計で割る。ログの無い要求
+（`unlogged`。スキップを含む）と warm-up は含めない。`off` の実行（全行が `disabled`）と、分母が 0 の実行は、
+項目を出さない。
+
+2 つの `fallback_rate` は診断値で、`diff_vs_baseline` と §14.3 の回帰ゲートの対象にしない。
 
 ## 7. CLI
 
@@ -568,6 +583,7 @@ per-case には、`typo_hyp_nll` として、`reason`、`latency_ms`、対象に
     "reading_fidelity_rate": 0.99,
     "latency_p95_ms": 45.2,
     "latency_p99_ms": 61.8,
+    "fallback_rate": 0.01,
     "memory_peak_mb": 1820
   },
   "by_subset": {
@@ -601,7 +617,7 @@ per-case には、`typo_hyp_nll` として、`reason`、`latency_ms`、対象に
 - §7 の `--tiny-reranker` を指定した実行だけ、`config` に `tiny_reranker` と `tiny_reranker_model_sha256`（§14.1）を、
   最上位に `tiny_reranker` を足す。`tiny_reranker` は計測した要求の件数で、`requests`、`applied`（並べ替えた件数）、
   `not_applied`（並べ替えなかった理由ごとの件数）、`unlogged`（ログの無い件数）と、件数に含めない `warmup` の要求数を持つ。
-  指定しない実行は、どれも出さない。
+  `on` の実行は §6.3 の `fallback_rate` も持つ。指定しない実行は、どれも出さない。
 - `diff_vs_baseline` の符号は「値の増分」。精度系（`top1_accuracy` /
   `exact_match_rate` など）は **正が改善**、誤り系（`cer` / `nfkc_cer` /
   `typo_false_positive_rate` など）は**負が改善**。回帰ゲート（§14.3）はこの向きを
@@ -1179,7 +1195,8 @@ typo 補正は `off`、カテゴリの絞り込みは `all` とする。top5 系
 `summary` には件数として、ケース数 `n_cases`、純拒否の表層を持つケース数 `n_rejected_cases`、読んだ行数
 `n_rows_read`（評価に使える形で読めた行。`malformed_row` に数えた行は含まない）、理由ごとの除外の件数 `skipped`
 （`malformed_row`、`no_net_commit`、`secure_app`、`app_privacy_mode`、
-`app_learning_disabled`、`over_max_cases`）を載せる。latency は §6.3 と同じに求める。
+`app_learning_disabled`、`over_max_cases`）を載せる。latency と `summary.fallback_rate` は §6.3 と同じに求める
+（ケースが 0 件のとき、`fallback_rate` は 0 にせず出さない）。
 
 ### 15.7 出力と baseline
 

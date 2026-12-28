@@ -176,7 +176,8 @@ bool ProofreadSessionServer::Start(std::string_view token, std::string document_
 
 void ProofreadSessionServer::CompleteSelection(ipc::proofread::SelectResult result) {
   std::lock_guard lock(mutex_);
-  if (!result_event_) return;
+  if (!result_event_ || !awaiting_answer_) return;
+  awaiting_answer_ = false;
   result_ = result;
   SetEvent(result_event_);
 }
@@ -201,6 +202,7 @@ void ProofreadSessionServer::Stop() {
   stop_event_ = nullptr;
   result_event_ = nullptr;
   pending_request_.reset();
+  awaiting_answer_ = false;
   result_.reset();
   WipeDocumentLocked();
 }
@@ -262,13 +264,16 @@ void ProofreadSessionServer::DeliverSelect() {
     std::lock_guard lock(mutex_);
     request = std::exchange(pending_request_, std::nullopt);
   }
-  if (request) callbacks_.on_select(callbacks_.context, *request);
+  if (!request) return;
+  // After true the server may be gone.
+  if (!callbacks_.on_select(callbacks_.context, callbacks_.session_id, *request))
+    CompleteSelection(proofread::SelectResult::ContextGone);
 }
 
 void ProofreadSessionServer::DeliverEnd() {
   const auto callbacks = callbacks_;
   Stop();
-  callbacks.on_end(callbacks.context);
+  callbacks.on_end(callbacks.context, callbacks.session_id);
 }
 
 void ProofreadSessionServer::Run() noexcept {
@@ -328,6 +333,7 @@ void ProofreadSessionServer::Run() noexcept {
       {
         std::lock_guard lock(mutex_);
         pending_request_ = *request;
+        awaiting_answer_ = true;
         result_.reset();
         ResetEvent(result_event_);
       }

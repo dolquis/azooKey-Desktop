@@ -13,8 +13,9 @@ namespace azookey::tsf {
 HRESULT LaunchSettingsApplication(HWND parent, LANGID langid, REFGUID profile,
                                   std::wstring_view pane = {});
 // Opens the batch correction view of the settings app on a session pipe
-// (proofread-view-spec §2). Only the token is on the command line.
-HRESULT LaunchSettingsApplicationForProofread(HWND parent, std::string_view session_token);
+// (proofread-view-spec §2). Only the token is on the command line. For a thread
+// of its own: returns once the launch is done, and a failure shows no dialog.
+HRESULT LaunchSettingsApplicationForProofread(std::string_view session_token);
 // azookey_settings.exe next to this module (or the test override).
 HRESULT ResolveSettingsExecutable(std::wstring* executable);
 

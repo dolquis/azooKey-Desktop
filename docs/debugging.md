@@ -360,6 +360,27 @@ TIP は環境変数を TIP の生成時に読むので、設定より前から�
 
 本文・読み・候補の文字列は出力しない。
 
+### 校正の session を調べる
+
+校正ビュー（`proofread-view-spec.md` §2）で、設定アプリが開かない、「該当箇所を選択」に応答しない、アプリの
+画面が止まるときは、`AZOOKEY_LOG=1` の `tip-YYYYMMDD.jsonl` で次を順に見る。`session` は TIP ごとの番号で、
+`process_id` と合わせて 1 回の押下を追う。session の token と本文は出力しない。
+
+- `event=proofread_launch`: 設定アプリの起動。`stage` = `requested`（session を保存し、起動を依頼した）/
+  `started`（起動のスレッドが起動の API を呼ぶ）/ `finished`（API が戻った。`hr` がその結果）。
+  - `requested` だけで `started` が無い: 前の起動が戻っていないか、起動の前に session が終わった。
+    COM の初期化に失敗したときも `started` は出ないが、`finished` が出る。
+  - `started` だけで `finished` が無い: 起動の API が戻っていない。その間の後の押下は起動されない。
+- `event=proofread_settings_launch_failed`（warn）: 起動の失敗。ダイアログは出ないので、`hr` で原因を見る。
+- `event=proofread_session_end`: session の終わり。`reason` = `replaced`（押し直した）/ `context_pop` /
+  `document_uninit`（文書が閉じられた）/ `deactivate`（TIP が無効化された）/ `server_end`（設定アプリが
+  切断した、時間切れ、契約外の要求）/ `launch_failed`。
+- `event=proofread_select`: `select` への結果（`result`）。`session_lost` は、TIP がもう持っていない session に
+  `select` が届き、設定アプリへ `context_gone` を返したこと。
+
+`requested` と `finished` があるのに画面が止まったままなら、止まっているのは起動の経路ではない。止まっている間に
+アプリのフルダンプを採り、UI スレッドのスタックを見る。
+
 ### 候補 UI の `pbShow` を収集する
 
 アプリ互換確認では、前述のユーザー環境変数を設定してから検証対象アプリを新しく起動し、

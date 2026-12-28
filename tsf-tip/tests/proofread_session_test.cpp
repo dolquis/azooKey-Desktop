@@ -394,22 +394,34 @@ TEST(ProofreadSelectionTest, HashTellsChangedTextApart) {
   EXPECT_NE(ProofreadTextHash(L"ab"), ProofreadTextHash(L"ba"));
 }
 
+constexpr uint64_t kSessionId = 41;
+
 struct ServerProbe {
   std::vector<proofread::SelectRequest> requests;
   int ends{0};
   ProofreadSessionServer* server{nullptr};
   std::optional<proofread::SelectResult> answer;
+  // Tried after `answer`; only the first answer to a request may count.
+  std::optional<proofread::SelectResult> second_answer;
+  // False: the owner does not hold the session.
+  bool holds_session{true};
   std::optional<bool> held_document_at_select;
 };
 
-void ProbeSelect(void* context, proofread::SelectRequest request) noexcept {
+bool ProbeSelect(void* context, uint64_t session_id, proofread::SelectRequest request) noexcept {
   auto* probe = static_cast<ServerProbe*>(context);
+  EXPECT_EQ(session_id, kSessionId);
   probe->requests.push_back(request);
   if (probe->server) probe->held_document_at_select = probe->server->holds_document_for_test();
   if (probe->answer) probe->server->CompleteSelection(*probe->answer);
+  if (probe->second_answer) probe->server->CompleteSelection(*probe->second_answer);
+  return probe->holds_session;
 }
 
-void ProbeEnd(void* context) noexcept { ++static_cast<ServerProbe*>(context)->ends; }
+void ProbeEnd(void* context, uint64_t session_id) noexcept {
+  EXPECT_EQ(session_id, kSessionId);
+  ++static_cast<ServerProbe*>(context)->ends;
+}
 
 bool AcceptAnyClient(HANDLE) noexcept { return true; }
 bool RefuseEveryClient(HANDLE) noexcept { return false; }
@@ -435,7 +447,7 @@ TEST(ProofreadSessionServerTest, ServesTheDocumentAndAnswersSelectRequests) {
   ProofreadSessionServer server;
   probe.server = &server;
   probe.answer = proofread::SelectResult::Ok;
-  ASSERT_TRUE(server.Start(token, TestDocument(), {&probe, &ProbeSelect, &ProbeEnd},
+  ASSERT_TRUE(server.Start(token, TestDocument(), {&probe, kSessionId, &ProbeSelect, &ProbeEnd},
                            TestOptions(&AcceptAnyClient)));
 
   std::atomic<bool> finished{false};
@@ -470,6 +482,56 @@ TEST(ProofreadSessionServerTest, ServesTheDocumentAndAnswersSelectRequests) {
   EXPECT_EQ(probe.ends, 1);
 }
 
+// One request, one answer. The server itself says context_gone only when the
+// owner does not hold the session, and never on top of the owner's answer.
+TEST(ProofreadSessionServerTest, AnswersContextGoneOnlyForAnOwnerWithoutTheSession) {
+  struct Case {
+    const char* name;
+    bool holds_session;
+    std::optional<proofread::SelectResult> answer;
+    std::optional<proofread::SelectResult> second_answer;
+    proofread::SelectResult expected;
+  };
+  using proofread::SelectResult;
+  for (const auto& c :
+       {Case{"not held", false, std::nullopt, std::nullopt, SelectResult::ContextGone},
+        Case{"answered, then not held", false, SelectResult::Ok, std::nullopt, SelectResult::Ok},
+        Case{"answered twice", true, SelectResult::Ok, SelectResult::Failed, SelectResult::Ok}}) {
+    SCOPED_TRACE(c.name);
+    const auto token = FreshToken();
+    ServerProbe probe;
+    ProofreadSessionServer server;
+    probe.server = &server;
+    probe.holds_session = c.holds_session;
+    probe.answer = c.answer;
+    probe.second_answer = c.second_answer;
+    ASSERT_TRUE(server.Start(token, TestDocument(), {&probe, kSessionId, &ProbeSelect, &ProbeEnd},
+                             TestOptions(&AcceptAnyClient)));
+    std::atomic<bool> finished{false};
+    std::vector<std::optional<SelectResult>> results;
+    std::thread client_thread([&] {
+      ProofreadPipeClient client;
+      if (client.Connect(token) && client.Read(proofread::kMaxDocumentFrameBytes)) {
+        // The second round trip would read a duplicate answer to the first.
+        for (int round = 0; round < 2; ++round) {
+          if (!client.Write(proofread::BuildSelectRequest({1, 1}))) break;
+          const auto response = client.Read(proofread::kMaxRequestFrameBytes);
+          results.push_back(response ? proofread::ParseSelectResponse(*response) : std::nullopt);
+        }
+      }
+      finished = true;
+    });
+    const bool pumped = PumpUntil([&] { return finished.load() && probe.ends > 0; });
+    server.Stop();
+    client_thread.join();
+    EXPECT_TRUE(pumped);
+    ASSERT_EQ(results.size(), 2u);
+    EXPECT_EQ(results[0], c.expected);
+    EXPECT_EQ(results[1], c.expected);
+    EXPECT_EQ(probe.requests.size(), 2u);
+  }
+}
+
 TEST(ProofreadSessionServerTest, RefusedClientNeverReceivesTheDocument) {
   const auto token = FreshToken();
   ServerProbe probe;
@@ -477,7 +539,7 @@ TEST(ProofreadSessionServerTest, RefusedClientNeverReceivesTheDocument) {
   probe.server = &server;
   auto options = TestOptions(&RefuseEveryClient);
   options.max_rejected_clients = 1;
-  ASSERT_TRUE(server.Start(token, TestDocument(), {&probe, &ProbeSelect, &ProbeEnd}, options));
+  ASSERT_TRUE(server.Start(token, TestDocument(), {&probe, kSessionId, &ProbeSelect, &ProbeEnd}, options));
 
   std::atomic<bool> finished{false};
   bool connected = false;
@@ -503,7 +565,7 @@ TEST(ProofreadSessionServerTest, EndsAfterTheIdleLimitWithoutAClient) {
   ProofreadSessionServer server;
   auto options = TestOptions(&AcceptAnyClient);
   options.idle_timeout = std::chrono::milliseconds(20);
-  ASSERT_TRUE(server.Start(token, TestDocument(), {&probe, &ProbeSelect, &ProbeEnd}, options));
+  ASSERT_TRUE(server.Start(token, TestDocument(), {&probe, kSessionId, &ProbeSelect, &ProbeEnd}, options));
   EXPECT_TRUE(PumpUntil([&] { return probe.ends > 0; }));
   EXPECT_FALSE(server.active());
 }
@@ -515,7 +577,7 @@ TEST(ProofreadSessionServerTest, EndsOnAnOversizedOrMalformedRequest) {
     ServerProbe probe;
     ProofreadSessionServer server;
     probe.server = &server;
-    ASSERT_TRUE(server.Start(token, TestDocument(), {&probe, &ProbeSelect, &ProbeEnd},
+    ASSERT_TRUE(server.Start(token, TestDocument(), {&probe, kSessionId, &ProbeSelect, &ProbeEnd},
                              TestOptions(&AcceptAnyClient)));
     std::atomic<bool> finished{false};
     std::thread client_thread([&] {
@@ -547,14 +609,14 @@ TEST(ProofreadSessionServerTest, StopRunsNoCallback) {
   const auto token = FreshToken();
   ServerProbe probe;
   ProofreadSessionServer server;
-  ASSERT_TRUE(server.Start(token, TestDocument(), {&probe, &ProbeSelect, &ProbeEnd},
+  ASSERT_TRUE(server.Start(token, TestDocument(), {&probe, kSessionId, &ProbeSelect, &ProbeEnd},
                            TestOptions(&AcceptAnyClient)));
   EXPECT_TRUE(server.active());
   server.Stop();
   EXPECT_FALSE(server.active());
   EXPECT_EQ(probe.ends, 0);
   // The name is free again once the session stopped.
-  ASSERT_TRUE(server.Start(token, TestDocument(), {&probe, &ProbeSelect, &ProbeEnd},
+  ASSERT_TRUE(server.Start(token, TestDocument(), {&probe, kSessionId, &ProbeSelect, &ProbeEnd},
                            TestOptions(&AcceptAnyClient)));
   server.Stop();
 }

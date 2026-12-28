@@ -144,6 +144,8 @@ TSF/COM object ではないが、thread 境界と責務境界を持つため変�
 - `DelayedActionTimer` (`DelayedActionTimer.h`)、`TypoCorrectionTracker` (`TypoCorrectionTracker.h`)、
   `CharacterFormEditSession` (`CharacterFormEditSession.h`)、`ProofreadSessionServer`
   (`ProofreadSessionServer.h`) — 遅延実行、タイプミス学習の観測、字形の切り替え、校正ビューとの往復。
+- `ProofreadLauncher` (`ProofreadLauncher.h`) — 校正ビューの設定アプリの起動を、キー処理の外の専用スレッドで
+  行う。スレッドは TSF/COM object に触らず、失敗だけを UI thread へ返し、終わるまで DLL の参照を持つ。
 - `TipLocalSettings` (`TipLocalSettings.h`) — Host に依存せず共有 `settings.json` を読み、
   directory watch worker で再読込する。worker は TSF/COM object に触らず、`Snapshot` /
   `RewriterSnapshot` の値型だけを UI thread へ渡す。

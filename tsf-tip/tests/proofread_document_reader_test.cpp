@@ -6,10 +6,16 @@
 #include <algorithm>
 #include <atomic>
 #include <deque>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <iterator>
 #include <memory>
 #include <new>
 #include <optional>
+#include <sstream>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -20,8 +26,10 @@
 #include "azookey/ipc/Json.h"
 #include "azookey/tsf/AiInputGuard.h"
 #include "azookey/tsf/ProofreadDocumentReader.h"
+#include "azookey/tsf/ProofreadLauncher.h"
 #include "azookey/tsf/SettingsLauncher.h"
 #include "azookey/tsf/TextService.h"
+#include "azookey/tsf/TipRuntimeLog.h"
 
 // Batch correction view (docs/proofread-view-spec.md §2): the window cut to
 // the DetectAnomalies limit, the document read, and the hotkey's privacy gate.
@@ -443,10 +451,59 @@ TEST(ProofreadDocumentReaderTest, ReportsNothingWithoutAContext) {
 }
 
 std::wstring g_launch_parameters;
+int g_launches = 0;
+ULONG g_launch_mask = 0;
+HWND g_launch_owner = nullptr;
+// Runs inside ShellExecuteExW; its result is what the launch returns.
+std::function<BOOL()> g_during_launch;
 
 BOOL WINAPI CaptureLaunch(SHELLEXECUTEINFOW* info) {
   g_launch_parameters = info->lpParameters ? info->lpParameters : L"";
-  return TRUE;
+  g_launch_mask = info->fMask;
+  g_launch_owner = info->hwnd;
+  ++g_launches;
+  return g_during_launch ? g_during_launch() : TRUE;
+}
+
+BOOL FailLaunch() {
+  SetLastError(ERROR_FILE_NOT_FOUND);
+  return FALSE;
+}
+
+// Launch threads that the test runs when it wants to.
+std::vector<std::function<void()>> g_deferred_launches;
+
+HRESULT LaunchHere(std::function<void()> body) {
+  body();
+  return S_OK;
+}
+
+HRESULT DeferLaunch(std::function<void()> body) {
+  g_deferred_launches.push_back(std::move(body));
+  return S_OK;
+}
+
+HRESULT RefuseLaunchThread(std::function<void()>) { return E_OUTOFMEMORY; }
+
+// A thread already in the multithreaded apartment refuses the launch's own
+// CoInitializeEx.
+HRESULT LaunchWithoutCom(std::function<void()> body) {
+  std::thread([&] {
+    const HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    body();
+    if (SUCCEEDED(hr)) CoUninitialize();
+  }).join();
+  return S_OK;
+}
+
+void RunDeferredLaunches() {
+  for (auto& body : std::exchange(g_deferred_launches, {})) body();
+}
+
+// Dispatches what is already posted to this thread.
+void DrainMessages() {
+  MSG msg;
+  while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
 }
 
 bool AcceptAnyClient(HANDLE) noexcept { return true; }
@@ -460,6 +517,8 @@ class ProofreadHotkeyTest : public ::testing::Test {
  protected:
   void SetUp() override {
     g_launch_parameters.clear();
+    g_launches = 0;
+    azookey::tsf::testing::SetProofreadLaunchExecutorForTest(&LaunchHere);
     azookey::tsf::testing::SetSettingsLauncherForTest(L"C:\\azooKey\\azookey_settings.exe",
                                                       &CaptureLaunch);
     azookey::tsf::testing::SetProofreadClientVerifierForTest(&AcceptAnyClient);
@@ -469,7 +528,10 @@ class ProofreadHotkeyTest : public ::testing::Test {
   }
   void TearDown() override {
     azookey::tsf::testing::SetProofreadClientVerifierForTest(nullptr);
+    azookey::tsf::testing::SetProofreadLaunchExecutorForTest(nullptr);
     azookey::tsf::testing::ClearSettingsLauncherForTest();
+    g_during_launch = nullptr;
+    g_deferred_launches.clear();
   }
 
   // The token the settings app was launched with.
@@ -674,6 +736,11 @@ TEST_F(ProofreadHotkeyTest, LaunchesTheSettingsAppWithOnlyTheSessionToken) {
   EXPECT_TRUE(Press(&context));
   EXPECT_TRUE(proofread::IsValidSessionToken(LaunchedToken()));
   EXPECT_EQ(g_launch_parameters.find(L"本文"), std::wstring::npos);
+  // Launched from a thread without a message loop, and without a dialog or an
+  // owner window of the application.
+  EXPECT_NE(g_launch_mask & SEE_MASK_NOASYNC, 0u);
+  EXPECT_NE(g_launch_mask & SEE_MASK_FLAG_NO_UI, 0u);
+  EXPECT_EQ(g_launch_owner, nullptr);
   EXPECT_TRUE(service_.proofread_session_active_for_test());
 
   const auto run = RunClient(std::nullopt);
@@ -764,16 +831,256 @@ TEST_F(ProofreadHotkeyTest, PoppingTheContextEndsItsSession) {
 }
 
 TEST_F(ProofreadHotkeyTest, NoSessionWhenTheSettingsAppCannotStart) {
-  azookey::tsf::testing::SetSettingsLauncherForTest(L"C:\\azooKey\\azookey_settings.exe",
-                                                    [](SHELLEXECUTEINFOW*) -> BOOL {
-                                                      SetLastError(ERROR_FILE_NOT_FOUND);
-                                                      return FALSE;
-                                                    });
+  g_during_launch = &FailLaunch;
   auto document = MakeDocument(L"本文");
   auto& context = NewContext(document);
   context.selection = 0;
   EXPECT_TRUE(Press(&context));
+  EXPECT_TRUE(azookey::tsf::test::PumpUntil(
+      [&] { return !service_.proofread_session_active_for_test(); }));
+  EXPECT_EQ(g_launches, 1);
+}
+
+// DEV-2750: the settings app may ask before the launch call returns, so the
+// session must be in place before it is made.
+TEST_F(ProofreadHotkeyTest, AnswersASelectThatArrivesDuringTheLaunch) {
+  auto document = MakeDocument(L"校正する本文。");
+  auto& context = NewContext(document);
+  context.selection = 0;
+  std::optional<proofread::DocumentMessage> served;
+  std::optional<proofread::SelectResult> result;
+  std::atomic<bool> finished{false};
+  std::thread client_thread;
+  bool answered = false;
+  g_during_launch = [&]() -> BOOL {
+    client_thread = std::thread([&, token = LaunchedToken()] {
+      azookey::tsf::test::ProofreadPipeClient client;
+      if (client.Connect(token)) {
+        if (const auto json = client.Read(proofread::kMaxDocumentFrameBytes))
+          served = proofread::ParseDocumentMessage(*json);
+        if (client.Write(proofread::BuildSelectRequest({2, 2}))) {
+          if (const auto json = client.Read(proofread::kMaxRequestFrameBytes))
+            result = proofread::ParseSelectResponse(*json);
+        }
+      }
+      finished = true;
+    });
+    answered = azookey::tsf::test::PumpUntil([&] { return finished.load(); });
+    return TRUE;
+  };
+  EXPECT_TRUE(Press(&context));
+  // Lets a client that got no answer go.
+  service_.end_proofread_session_for_test();
+  ASSERT_TRUE(client_thread.joinable());
+  client_thread.join();
+  EXPECT_TRUE(answered);
+  ASSERT_TRUE(served);
+  EXPECT_EQ(served->text, "校正する本文。");
+  EXPECT_EQ(result, proofread::SelectResult::Ok);
+}
+
+// The key returns to the application while the launch is still running.
+TEST_F(ProofreadHotkeyTest, KeyReturnsBeforeTheLaunchOnAnotherThreadEnds) {
+  azookey::tsf::testing::SetProofreadLaunchExecutorForTest(nullptr);
+  auto document = MakeDocument(L"本文");
+  auto& context = NewContext(document);
+  context.selection = 0;
+  const HANDLE key_returned = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  ASSERT_NE(key_returned, nullptr);
+  std::atomic<DWORD> launch_thread{0};
+  std::atomic<DWORD> wait{WAIT_FAILED};
+  g_during_launch = [&]() -> BOOL {
+    launch_thread = GetCurrentThreadId();
+    wait = WaitForSingleObject(key_returned, 10000);
+    return TRUE;
+  };
+  EXPECT_TRUE(Press(&context));
+  EXPECT_TRUE(service_.proofread_session_active_for_test());
+  SetEvent(key_returned);
+  EXPECT_TRUE(azookey::tsf::test::PumpUntil(
+      [&] { return service_.proofread_launcher_idle_for_test(); }));
+  CloseHandle(key_returned);
+  EXPECT_EQ(wait.load(), static_cast<DWORD>(WAIT_OBJECT_0));
+  EXPECT_NE(launch_thread.load(), 0u);
+  EXPECT_NE(launch_thread.load(), GetCurrentThreadId());
+  EXPECT_TRUE(service_.proofread_session_active_for_test());
+}
+
+// Presses during a running launch leave one more launch, for the last session.
+TEST_F(ProofreadHotkeyTest, LaunchesOnlyTheNewestSessionThatWaited) {
+  auto document = MakeDocument(L"本文");
+  auto& context = NewContext(document);
+  context.selection = 0;
+  std::vector<std::string> tokens;
+  g_during_launch = [&]() -> BOOL {
+    tokens.push_back(LaunchedToken());
+    if (tokens.size() == 1) {
+      EXPECT_TRUE(Press(&context));
+      EXPECT_TRUE(Press(&context));
+    }
+    return TRUE;
+  };
+  EXPECT_TRUE(Press(&context));
+  ASSERT_EQ(tokens.size(), 2u);
+  azookey::tsf::test::ProofreadPipeClient stale;
+  EXPECT_FALSE(stale.Connect(tokens[0]));
+  EXPECT_TRUE(service_.proofread_session_active_for_test());
+  const auto run = RunClient(proofread::SelectRequest{0, 1});
+  ASSERT_TRUE(run.document);
+  EXPECT_EQ(run.result, proofread::SelectResult::Ok);
+}
+
+TEST_F(ProofreadHotkeyTest, EndedSessionIsNeverLaunched) {
+  azookey::tsf::testing::SetProofreadLaunchExecutorForTest(&DeferLaunch);
+  auto document = MakeDocument(L"本文");
+  auto& context = NewContext(document);
+  context.selection = 0;
+  EXPECT_TRUE(Press(&context));
+  ASSERT_EQ(g_deferred_launches.size(), 1u);
+  ASSERT_EQ(service_.OnPopContext(&context), S_OK);
+  RunDeferredLaunches();
+  EXPECT_EQ(g_launches, 0);
+}
+
+TEST_F(ProofreadHotkeyTest, FailureOfAnOlderLaunchKeepsTheNewSession) {
+  auto document = MakeDocument(L"本文");
+  auto& context = NewContext(document);
+  context.selection = 0;
+  g_during_launch = &FailLaunch;
+  EXPECT_TRUE(Press(&context));
+  // The failure is posted but not delivered when the key is pressed again.
+  g_during_launch = nullptr;
+  EXPECT_TRUE(Press(&context));
+  DrainMessages();
+  EXPECT_EQ(g_launches, 2);
+  EXPECT_TRUE(service_.proofread_session_active_for_test());
+}
+
+TEST_F(ProofreadHotkeyTest, FailureAfterDeactivateReachesNoSession) {
+  auto document = MakeDocument(L"本文");
+  auto& context = NewContext(document);
+  context.selection = 0;
+  g_during_launch = [&]() -> BOOL {
+    EXPECT_EQ(service_.Deactivate(), S_OK);
+    return FailLaunch();
+  };
+  EXPECT_TRUE(Press(&context));
   EXPECT_FALSE(service_.proofread_session_active_for_test());
+  g_during_launch = nullptr;
+  EXPECT_TRUE(Press(&context));
+  DrainMessages();
+  EXPECT_TRUE(service_.proofread_session_active_for_test());
+}
+
+// A launch that cannot even begin ends its session like one that failed, and
+// the next press works again.
+TEST_F(ProofreadHotkeyTest, NoSessionWithoutALaunchThreadOrCom) {
+  auto document = MakeDocument(L"本文");
+  auto& context = NewContext(document);
+  context.selection = 0;
+  for (const auto executor : {&RefuseLaunchThread, &LaunchWithoutCom}) {
+    SCOPED_TRACE(executor == &RefuseLaunchThread ? "no thread" : "no COM");
+    azookey::tsf::testing::SetProofreadLaunchExecutorForTest(executor);
+    g_launches = 0;
+    EXPECT_TRUE(Press(&context));
+    EXPECT_TRUE(azookey::tsf::test::PumpUntil(
+        [&] { return !service_.proofread_session_active_for_test(); }));
+    EXPECT_EQ(g_launches, 0);
+    EXPECT_TRUE(service_.proofread_launcher_idle_for_test());
+    azookey::tsf::testing::SetProofreadLaunchExecutorForTest(&LaunchHere);
+    EXPECT_TRUE(Press(&context));
+    DrainMessages();
+    EXPECT_EQ(g_launches, 1);
+    EXPECT_TRUE(service_.proofread_session_active_for_test());
+  }
+}
+
+// A select on a pipe whose session the TIP no longer holds is answered at once.
+TEST_F(ProofreadHotkeyTest, AnswersContextGoneForASessionItNoLongerHolds) {
+  auto document = MakeDocument(L"本文");
+  auto& context = NewContext(document);
+  context.selection = 0;
+  EXPECT_TRUE(Press(&context));
+  const auto server = service_.detach_proofread_session_for_test();
+  ASSERT_TRUE(server);
+  const auto run = RunClient(proofread::SelectRequest{0, 1});
+  EXPECT_EQ(run.result, proofread::SelectResult::ContextGone);
+  EXPECT_FALSE(context.selected);
+}
+
+// The records that tell where a session was lost (docs/debugging.md) carry the
+// session number and fixed words, never the token or the text.
+TEST_F(ProofreadHotkeyTest, LogsTheLaunchAndTheEndWithoutTokenOrText) {
+  const auto root =
+      std::filesystem::temp_directory_path() /
+      (L"azookey-proofread-log-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
+       std::to_wstring(GetTickCount64()));
+  std::filesystem::create_directories(root);
+  azookey::logging::RuntimeLoggerOptions options;
+  options.enabled = true;
+  options.component = "tip";
+  options.logs_directory = root;
+  options.output_path = root / L"tip.jsonl";
+  std::vector<std::string> tokens;
+  {
+    azookey::logging::RuntimeLogger logger(options);
+    azookey::tsf::SetTipRuntimeLoggerForTest(&logger);
+    auto document = MakeDocument(L"校正する本文。");
+    auto& context = NewContext(document);
+    context.selection = 0;
+    EXPECT_TRUE(Press(&context));
+    tokens.push_back(LaunchedToken());
+    EXPECT_TRUE(Press(&context));
+    tokens.push_back(LaunchedToken());
+    EXPECT_EQ(service_.OnPopContext(&context), S_OK);
+    g_during_launch = &FailLaunch;
+    EXPECT_TRUE(Press(&context));
+    tokens.push_back(LaunchedToken());
+    EXPECT_TRUE(azookey::tsf::test::PumpUntil(
+        [&] { return !service_.proofread_session_active_for_test(); }));
+    g_during_launch = nullptr;
+    EXPECT_TRUE(Press(&context));
+    tokens.push_back(LaunchedToken());
+    RunClient(std::nullopt);
+    EXPECT_TRUE(azookey::tsf::test::PumpUntil(
+        [&] { return !service_.proofread_session_active_for_test(); }));
+    EXPECT_TRUE(Press(&context));
+    tokens.push_back(LaunchedToken());
+    EXPECT_EQ(service_.Deactivate(), S_OK);
+    azookey::tsf::SetTipRuntimeLoggerForTest(nullptr);
+  }
+  std::string log;
+  {
+    std::ifstream in(options.output_path, std::ios::binary);
+    log.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+  }
+  std::error_code error;
+  std::filesystem::remove_all(root, error);
+
+  // Each record of one session, in order, as "event:word".
+  std::vector<std::string> records;
+  std::istringstream lines(log);
+  for (std::string line; std::getline(lines, line);) {
+    const auto json = azookey::ipc::json::Parse(line);
+    ASSERT_TRUE(json) << line;
+    const auto text = [&](const char* key) { return json->GetString(key).value_or(""); };
+    const auto event = text("event");
+    if (event == "proofread_launch") records.push_back("launch:" + text("stage"));
+    if (event == "proofread_settings_launch_failed") records.push_back("launch_failed");
+    if (event == "proofread_session_end") records.push_back("end:" + text("reason"));
+  }
+  const std::vector<std::string> expected{
+      "launch:requested", "launch:started", "launch:finished", "end:replaced",
+      "launch:requested", "launch:started", "launch:finished", "end:context_pop",
+      "launch:requested", "launch:started", "launch:finished", "launch_failed", "end:launch_failed",
+      "launch:requested", "launch:started", "launch:finished", "end:server_end",
+      "launch:requested", "launch:started", "launch:finished", "end:deactivate"};
+  EXPECT_EQ(records, expected);
+  for (const auto& token : tokens) {
+    ASSERT_TRUE(proofread::IsValidSessionToken(token));
+    EXPECT_EQ(log.find(token), std::string::npos);
+  }
+  EXPECT_EQ(log.find("本文"), std::string::npos);
 }
 
 TEST_F(ProofreadHotkeyTest, DisabledProcessLeavesTheKeyToTheApplication) {

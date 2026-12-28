@@ -70,11 +70,11 @@ def validate_structure(value, depth=0):
                 validate_structure(item, depth + 1)
 
 
-def read_result(path):
+def read_result(path, max_bytes=1024 * 1024):
     # Python otherwise accepts NaN/Infinity and silently replaces duplicate keys,
     # which can disagree with the native evaluator's JSON parser.
     content = path.read_bytes()
-    if len(content) > 1024 * 1024:
+    if len(content) > max_bytes:
         raise ValueError("JSON size limit exceeded")
     try:
         result = json.loads(content.decode("utf-8"), object_pairs_hook=unique_object,

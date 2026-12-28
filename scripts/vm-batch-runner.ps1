@@ -689,9 +689,12 @@ function Invoke-VmBatchRestore {
     $runDirectory = Join-Path (Get-VmBatchAbsolutePath -Path $RunsRoot) $RunId
     # What could not be done is told to the person who restores.
     $notes = New-Object System.Collections.Generic.List[string]
+    # A journal that could not be read may still be read later and allow a resume.
+    $unread = $false
     try {
       $journal = Read-VmBatchJournal -RunDirectory $runDirectory
     } catch {
+      $unread = $true
       $notes.Add("The journal could not be read: $($_.Exception.Message)")
       $journal = [pscustomobject]@{ Decidable = $false; Closed = $false; Header = $null }
     }
@@ -727,9 +730,10 @@ function Invoke-VmBatchRestore {
         -RunId $RunId -RunDirectory $runDirectory -Cleanup "failed"
     }
     if ($restore.Closable -ne $true) {
-      # An open journal that can be judged must hold what forbids a resume. When
-      # it cannot, the run stays at the stage restoring, which forbids it too.
-      $unrecorded = $journal.Decidable -and -not $journal.Closed
+      # An open journal that can be judged, or one that was not read, must hold
+      # what forbids a resume. When it cannot, the run stays at the stage
+      # restoring, which forbids it too.
+      $unrecorded = $unread -or ($journal.Decidable -and -not $journal.Closed)
       if ($writer) {
         try {
           Write-VmBatchJournalEvent -Writer $writer -Name "foreign-operation" | Out-Null

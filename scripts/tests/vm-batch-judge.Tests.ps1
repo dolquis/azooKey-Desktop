@@ -387,13 +387,15 @@ Describe "VM batch judgements (vm-batch-runner-design.md 7.3, 8.1 and 8.2)" {
       # The run ended before it began to wait, so the resume only hands it over.
       Get-Condition -Run $finished -Change @{ Stage = "running" } | Should -Be ""
       Get-Condition -Run $finished -Change @{ Stage = "awaiting_human" } | Should -Be "0"
-      # A stage that cannot be read counts as waiting.
       Get-Condition -Run $finished -Change @{ Stage = $null } | Should -Be "0"
 
       $left = Get-SampleRun -Case @(, @("C-002", "unobservable", "focus-lost"))
       Get-Condition -Run $left -Change @{ Stage = "awaiting_human" } | Should -Be ""
-      # A started restore can only be finished (design 6).
-      Get-Condition -Run $left -Change @{ Stage = "restoring" } | Should -Be "0"
+      # A started restore can only be finished (design 6), and a stage that
+      # cannot be confirmed refuses as well (design 7.3).
+      foreach ($stage in @("restoring", $null, "", "paused", "Running")) {
+        Get-Condition -Run $left -Change @{ Stage = $stage } | Should -Be "0"
+      }
     }
 
     It "runs again according to the table of 7.3" {

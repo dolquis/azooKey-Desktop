@@ -450,17 +450,17 @@ function Test-VmBatchResumeRecord {
     $failures += Get-ResumeFailure 6 "an artifact of a finished case is missing or has a different SHA-256"
   }
 
-  # Design 6: a run whose restore was started can only be restored.
-  if (Test-VmBatchListed -Value $Stage -List @("restoring")) {
-    $failures += Get-ResumeFailure 0 "a restore of the run was started, so it can only be restored"
+  # Design 6 and 7.3: only a running or a waiting run is resumed. A started
+  # restore can only be finished, and a stage that cannot be confirmed refuses.
+  if (-not (Test-VmBatchListed -Value $Stage -List @("running", "awaiting_human"))) {
+    $failures += Get-ResumeFailure 0 "the stage of the run does not allow a resume"
   }
 
   # Design 6: a run that waits for a person is resumed only when a case is left.
   # A resume would otherwise change the guest under the person's hands. The stage
   # of the record says whether it waits, because the process can stop between the
-  # journal line and the rewrite of the stage. Anything but "running" counts as
-  # waiting.
-  $waiting = -not (Test-VmBatchListed -Value $Stage -List @("running"))
+  # journal line and the rewrite of the stage.
+  $waiting = Test-VmBatchListed -Value $Stage -List @("awaiting_human")
   if ($waiting -and @($states.Values | Where-Object { Test-VmBatchCaseRunsOnResume -State $_ }).Count -eq 0) {
     $failures += Get-ResumeFailure 0 "the run waits for a person and no case is left to run"
   }

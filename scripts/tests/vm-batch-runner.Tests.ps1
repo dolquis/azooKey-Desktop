@@ -921,6 +921,29 @@ Describe "VM batch runner dry run (vm-batch-runner-design.md 4.1 and 9.2)" {
       (Resume-SyntheticRun -Run $run).Outcome | Should -Be "resume-refused"
     }
 
+    It "keeps the run restoring when the journal could not be read at the restore" {
+      $run = Get-SyntheticRun -Case @("C-002")
+      $script:world.After["C-002"] = @{ InputMethodIsAzooKey = $false }
+      Invoke-SyntheticStart -Run $run | Out-Null
+      $script:world.Restore.Closable = $false
+      $script:world.Unreadable = $true
+      $script:world.Read = (Get-Command Read-VmBatchJournal -CommandType Function).ScriptBlock
+      Mock Read-VmBatchJournal {
+        if ($script:world.Unreadable) { throw "sharing violation" }
+        & $script:world.Read -RunDirectory $RunDirectory
+      }
+
+      $outcome = Restore-SyntheticRun -Run $run
+
+      $outcome.Outcome | Should -Be "restore-not-closable"
+      $outcome.Message | Should -BeLike "*journal could not be read*sharing violation*"
+      $script:world.Stage | Should -Be "restoring"
+      Get-CallCount "Clear-VmBatchActiveRun" | Should -Be 0
+      # The journal reads again and holds nothing that forbids a resume.
+      $script:world.Unreadable = $false
+      (Resume-SyntheticRun -Run $run).Outcome | Should -Be "resume-refused"
+    }
+
     It "reports a journal that stops accepting lines after the VM was restored" {
       $run = Get-SyntheticRun -Case @("C-002")
       Invoke-SyntheticStart -Run $run | Out-Null

@@ -25,6 +25,12 @@
   -CleanCheckpointName, takes a checkpoint named from the MSI hash, and then
   transfers the MSI. A person runs msiexec, so -Run is not available for an MSI.
 
+  -Prepare, -Run, -Collect, and -Restore take the lock of the VM and follow the
+  record of an unfinished VM batch run (docs/vm-batch-runner-design.md 5 and 6).
+  -VMId, when given, must be the ID of the VM named by -VMName. While a batch run
+  waits for a person, -Run needs its -RunId, and -Restore needs -RunId or
+  -DiscardAwaitingRun. Wildcard characters in a VM or checkpoint name are refused.
+
   -CompatCases / -CompatSkip of -Run are case IDs (C-001 format) passed to
   compat_test.exe --cases / --skip. C-013 suspends the Host and C-010 ends it, so
   run with -CompatSkip C-013,C-010 before the manual typing gates and run those
@@ -58,12 +64,15 @@ param(
   [ValidateRange(1, 240)]
   [int]$TimeoutMinutes = 45,
   [string[]]$CompatCases = @(),
-  [string[]]$CompatSkip = @()
+  [string[]]$CompatSkip = @(),
+  [string]$VMId = "",
+  [string]$RunId = "",
+  [switch]$DiscardAwaitingRun
 )
 
 $ErrorActionPreference = "Stop"
 
-. (Join-Path $PSScriptRoot "vm-verify-guest.ps1")
+. (Join-Path $PSScriptRoot "vm-batch-exclusion.ps1")
 . (Join-Path $PSScriptRoot "vm-verify-msi.ps1")
 
 function Get-VmVerifySessionAbsolutePath {
@@ -150,32 +159,38 @@ function Get-VmVerifySessionCheckpointName {
   return "pre-azookey-$($Manifest.preset)-$shortCommit"
 }
 
-# Thin wrappers around the Hyper-V cmdlets from here on. Each call is enclosed in
-# its own function so that Pester can replace it even without the Hyper-V module.
-function Get-VmVerifySessionVM {
+# The thin wrappers around Hyper-V and PowerShell Direct are in vm-batch-host.ps1.
+
+# The one VM of that name; its ID is compared when -VMId is given.
+function Resolve-VmVerifySessionVM {
   param(
     [Parameter(Mandatory = $true)]
-    [string]$VMName
+    [string]$VMName,
+    [string]$VMId = ""
   )
 
-  return Get-VM -Name $VMName -ErrorAction Stop
+  try {
+    return Get-VmBatchNamedVM -VMName $VMName -VMId $VMId
+  } catch {
+    throw ("Hyper-V virtual machine '$VMName' was not found on this host or cannot be used. " +
+      "Check the name with Get-VM. Original error: $($_.Exception.Message)")
+  }
 }
 
-# The component ID of Guest Service Interface. The display name (Name) is localized
-# to the host language (Japanese Windows shows it in Japanese), so looking it up by
-# display name always fails on such hosts. Select it by the language-independent ID.
-function Get-VmVerifySessionGuestServiceInterface {
+# Get-VMSnapshot would expand wildcard characters to another checkpoint.
+function Assert-VmVerifySessionCheckpointName {
   param(
     [Parameter(Mandatory = $true)]
-    [string]$VMName
+    [string]$CheckpointName
   )
 
-  return Get-VMIntegrationService -VMName $VMName -ErrorAction Stop |
-    Where-Object { $_.Id -like "*6C09BB55-D683-4DA0-8931-C9BF705F6480" } |
-    Select-Object -First 1
+  if (-not (Test-VmBatchPattern -Value $CheckpointName -Pattern "[^\x00-\x1f*?\[\]]{1,200}")) {
+    throw "The checkpoint name must not contain wildcard characters."
+  }
 }
 
-function Get-VmVerifySessionCheckpoint {
+# The checkpoint of that exact name, or nothing.
+function Get-VmVerifySessionNamedCheckpoint {
   param(
     [Parameter(Mandatory = $true)]
     [string]$VMName,
@@ -183,60 +198,23 @@ function Get-VmVerifySessionCheckpoint {
     [string]$CheckpointName
   )
 
-  return Get-VMSnapshot -VMName $VMName -Name $CheckpointName -ErrorAction SilentlyContinue
-}
-
-function Invoke-VmVerifySessionCheckpoint {
-  param(
-    [Parameter(Mandatory = $true)]
-    [string]$VMName,
-    [Parameter(Mandatory = $true)]
-    [string]$CheckpointName
-  )
-
-  Checkpoint-VM -Name $VMName -SnapshotName $CheckpointName -ErrorAction Stop
-}
-
-function Invoke-VmVerifySessionFileCopy {
-  param(
-    [Parameter(Mandatory = $true)]
-    [string]$VMName,
-    [Parameter(Mandatory = $true)]
-    [string]$SourcePath,
-    [Parameter(Mandatory = $true)]
-    [string]$DestinationPath
-  )
-
-  Copy-VMFile -Name $VMName -SourcePath $SourcePath -DestinationPath $DestinationPath `
-    -FileSource Host -CreateFullPath -Force -ErrorAction Stop
-}
-
-function Invoke-VmVerifySessionCheckpointRestore {
-  param(
-    [Parameter(Mandatory = $true)]
-    [string]$VMName,
-    [Parameter(Mandatory = $true)]
-    [string]$CheckpointName
-  )
-
-  Restore-VMSnapshot -VMName $VMName -Name $CheckpointName -Confirm:$false -ErrorAction Stop
+  Assert-VmVerifySessionCheckpointName -CheckpointName $CheckpointName
+  $found = @(Get-VmVerifySessionCheckpoint -VMName $VMName -CheckpointName $CheckpointName | Where-Object { $_ })
+  if ($found.Count -gt 1) {
+    throw ("$($found.Count) checkpoints of '$VMName' are named '$CheckpointName', so none is used. " +
+      "Rename or remove the extra ones.")
+  }
+  return $found
 }
 
 function Assert-VmVerifySessionVMRunning {
   param(
     [Parameter(Mandatory = $true)]
-    [string]$VMName
+    [string]$VMName,
+    [string]$VMId = ""
   )
 
-  try {
-    $vm = Get-VmVerifySessionVM -VMName $VMName
-  } catch {
-    throw ("Hyper-V virtual machine '$VMName' was not found on this host. " +
-      "Check the name with Get-VM. Original error: $($_.Exception.Message)")
-  }
-  if (-not $vm) {
-    throw "Hyper-V virtual machine '$VMName' was not found on this host. Check the name with Get-VM."
-  }
+  $vm = Resolve-VmVerifySessionVM -VMName $VMName -VMId $VMId
   if ($vm.State -ne "Running") {
     throw ("Hyper-V virtual machine '$VMName' is '$($vm.State)', but it must be Running " +
       "to take a checkpoint and copy the package. Start it with Start-VM -Name '$VMName'.")
@@ -289,7 +267,8 @@ function Invoke-VmVerifySessionPrepare {
     [string]$PackagePath = "",
     [string]$CheckpointName = "",
     [Parameter(Mandatory = $true)]
-    [string]$GuestDestination
+    [string]$GuestDestination,
+    [string]$VMId = ""
   )
 
   $package = Resolve-VmVerifySessionPackage -RepositoryRoot $RepositoryRoot -PackagePath $PackagePath
@@ -298,31 +277,41 @@ function Invoke-VmVerifySessionPrepare {
   if (-not $checkpoint) {
     $checkpoint = Get-VmVerifySessionCheckpointName -Manifest $manifest
   }
+  Assert-VmVerifySessionCheckpointName -CheckpointName $checkpoint
 
-  Assert-VmVerifySessionVMRunning -VMName $VMName | Out-Null
+  $vm = Assert-VmVerifySessionVMRunning -VMName $VMName -VMId $VMId
   Assert-VmVerifySessionGuestService -VMName $VMName
 
-  # Never silently overwrite an existing checkpoint of the same name. The VM may be
-  # dirty from a previous verification, and saving that state as "before
-  # verification" would lose the baseline.
-  if (Get-VmVerifySessionCheckpoint -VMName $VMName -CheckpointName $checkpoint) {
-    throw (@(
-      "Checkpoint '$checkpoint' already exists on '$VMName'."
-      "It was created for this same package, so the guest may already be dirty."
-      "Restore it first (-Restore), or remove it with:"
-      "  Remove-VMSnapshot -VMName '$VMName' -Name '$checkpoint'"
-    ) -join [Environment]::NewLine)
+  $lock = Enter-VmBatchLock -VMId ([string]$vm.Id)
+  if (-not $lock.Acquired) { throw $lock.Message }
+  try {
+    $gate = Resolve-VmBatchGate -VMId ([string]$vm.Id) -Operation "prepare"
+    if (-not $gate.Ok) { throw $gate.Message }
+
+    # Never silently overwrite an existing checkpoint of the same name. The VM may be
+    # dirty from a previous verification, and saving that state as "before
+    # verification" would lose the baseline.
+    if (Get-VmVerifySessionCheckpoint -VMName $VMName -CheckpointName $checkpoint) {
+      throw (@(
+        "Checkpoint '$checkpoint' already exists on '$VMName'."
+        "It was created for this same package, so the guest may already be dirty."
+        "Restore it first (-Restore), or remove it with:"
+        "  Remove-VMSnapshot -VMName '$VMName' -Name '$checkpoint'"
+      ) -join [Environment]::NewLine)
+    }
+
+    Write-Host "Taking checkpoint '$checkpoint' on '$VMName'..."
+    Invoke-VmVerifySessionCheckpoint -VMName $VMName -CheckpointName $checkpoint | Out-Null
+
+    $destinationPath = Join-Path $GuestDestination ([System.IO.Path]::GetFileName($package.ZipPath))
+    Write-Host "Copying $($package.ZipPath) to '$VMName':$destinationPath ..."
+    Invoke-VmVerifySessionFileCopy `
+      -VMName $VMName `
+      -SourcePath $package.ZipPath `
+      -DestinationPath $destinationPath | Out-Null
+  } finally {
+    Exit-VmBatchLock -Lock $lock
   }
-
-  Write-Host "Taking checkpoint '$checkpoint' on '$VMName'..."
-  Invoke-VmVerifySessionCheckpoint -VMName $VMName -CheckpointName $checkpoint | Out-Null
-
-  $destinationPath = Join-Path $GuestDestination ([System.IO.Path]::GetFileName($package.ZipPath))
-  Write-Host "Copying $($package.ZipPath) to '$VMName':$destinationPath ..."
-  Invoke-VmVerifySessionFileCopy `
-    -VMName $VMName `
-    -SourcePath $package.ZipPath `
-    -DestinationPath $destinationPath | Out-Null
 
   Write-Host "Checkpoint: $checkpoint"
   Write-Host "Guest path: $destinationPath"
@@ -340,6 +329,47 @@ function Invoke-VmVerifySessionPrepare {
   }
 }
 
+# Restores the checkpoint of an unfinished batch run record (design 6.2). The
+# target decides whether the run can be closed.
+function Invoke-VmVerifySessionRunRestore {
+  param(
+    [Parameter(Mandatory = $true)]
+    [string]$VMId,
+    [Parameter(Mandatory = $true)]
+    $Record,
+    [Parameter(Mandatory = $true)]
+    $Target
+  )
+
+  $id = [string]$Target.Id
+  $checkpointObject = $Target
+  return Invoke-VmBatchRestoreSequence -VMId $VMId -RunId $Record.run_id `
+    -RunDirectory $Record.run_directory -Restore {
+      try {
+        Invoke-VmVerifySessionCheckpointRestore -Checkpoint $checkpointObject | Out-Null
+      } catch {
+        return [pscustomobject]@{
+          Ok = $false; Closable = $false; Cleanup = "unknown"; Message = "The restore failed: $($_.Exception.Message)"
+        }
+      }
+      if ($id -and $id -eq $Record.checkpoint_id) {
+        return [pscustomobject]@{ Ok = $true; Closable = $true; Cleanup = "done"; Message = "" }
+      }
+      if ($id -and @($Record.checkpoint_ids_at_start) -contains $id) {
+        return [pscustomobject]@{
+          Ok = $true; Closable = $true; Cleanup = "unknown"
+          Message = ("This is not the checkpoint of run $($Record.run_id). A registration of an " +
+            "earlier verification may remain in it.")
+        }
+      }
+      return [pscustomobject]@{
+        Ok = $true; Closable = $false; Cleanup = "unknown"
+        Message = ("This checkpoint was taken after run $($Record.run_id) started, so the registration " +
+          "may remain. The run stays unfinished; restore the checkpoint $($Record.checkpoint_id) to end it.")
+      }
+    }
+}
+
 function Invoke-VmVerifySessionRestore {
   param(
     [Parameter(Mandatory = $true)]
@@ -347,7 +377,10 @@ function Invoke-VmVerifySessionRestore {
     [Parameter(Mandatory = $true)]
     [string]$VMName,
     [string]$PackagePath = "",
-    [string]$CheckpointName = ""
+    [string]$CheckpointName = "",
+    [string]$VMId = "",
+    [string]$RunId = "",
+    [switch]$DiscardAwaitingRun
   )
 
   $checkpoint = $CheckpointName
@@ -357,20 +390,38 @@ function Invoke-VmVerifySessionRestore {
     $checkpoint = Get-VmVerifySessionCheckpointName -Manifest $manifest
   }
 
+  $vm = Resolve-VmVerifySessionVM -VMName $VMName -VMId $VMId
+  $id = [string]$vm.Id
+
+  $lock = Enter-VmBatchLock -VMId $id
+  if (-not $lock.Acquired) { throw $lock.Message }
   try {
-    Get-VmVerifySessionVM -VMName $VMName | Out-Null
-  } catch {
-    throw ("Hyper-V virtual machine '$VMName' was not found on this host. " +
-      "Check the name with Get-VM. Original error: $($_.Exception.Message)")
-  }
+    $target = Get-VmVerifySessionNamedCheckpoint -VMName $VMName -CheckpointName $checkpoint
+    if (-not $target) {
+      throw ("Checkpoint '$checkpoint' was not found on '$VMName'. " +
+        "List the available checkpoints with Get-VMSnapshot -VMName '$VMName'.")
+    }
+    $gate = Resolve-VmBatchGate -VMId $id -Operation "restore" -RunId $RunId `
+      -DiscardAwaitingRun ([bool]$DiscardAwaitingRun)
+    if (-not $gate.Ok) { throw $gate.Message }
 
-  if (-not (Get-VmVerifySessionCheckpoint -VMName $VMName -CheckpointName $checkpoint)) {
-    throw ("Checkpoint '$checkpoint' was not found on '$VMName'. " +
-      "List the available checkpoints with Get-VMSnapshot -VMName '$VMName'.")
+    Write-Host "Restoring '$VMName' to checkpoint '$checkpoint'..."
+    if ($gate.Kind -ne "occupied") {
+      Invoke-VmVerifySessionCheckpointRestore -Checkpoint $target | Out-Null
+      if ($gate.Kind -eq "unreadable") {
+        Write-Warning ("The record of the unfinished run cannot be read, so it was left as it is: " +
+          "$(Get-VmBatchActiveRunPath -VMId $id). Delete it after checking it; until then only a " +
+          "restore is accepted for this VM.")
+      }
+    } else {
+      $result = Invoke-VmVerifySessionRunRestore -VMId $id -Record $gate.Record -Target $target
+      if ($result.Outcome -eq "stopped" -or $result.Outcome -eq "restore-failed") { throw $result.Message }
+      if ($result.Message) { Write-Warning $result.Message }
+      Write-Host "Batch run $($gate.Record.run_id): $($result.Outcome) (cleanup: $($result.Cleanup))"
+    }
+  } finally {
+    Exit-VmBatchLock -Lock $lock
   }
-
-  Write-Host "Restoring '$VMName' to checkpoint '$checkpoint'..."
-  Invoke-VmVerifySessionCheckpointRestore -VMName $VMName -CheckpointName $checkpoint | Out-Null
 
   Write-Host "Restored: $checkpoint"
 
@@ -603,7 +654,7 @@ function Invoke-VmVerifySessionGuestRun {
     [Parameter(Mandatory = $true)]
     $Session,
     [Parameter(Mandatory = $true)]
-    [string]$VMName,
+    $User,
     [Parameter(Mandatory = $true)]
     $Paths,
     [Parameter(Mandatory = $true)]
@@ -619,8 +670,6 @@ function Invoke-VmVerifySessionGuestRun {
         -ArgumentList @($Paths.GuestPackageRoot))
     Assert-VmVerifySessionCaseSelection -TargetCases $targetCases -Cases $Cases -Skip $Skip
   }
-  $user = Invoke-VmVerifySessionGuestStep -Session $Session -Name "Get-VmVerifyGuestInteractiveUser"
-  Assert-VmVerifySessionInteractiveUser -Info $user -VMName $VMName
 
   Write-Host "Running verify-bootstrap.ps1 -Json in '$VMName' over PowerShell Direct..."
   $directPath = Join-Path $Paths.GuestRunRoot "bootstrap-direct.json"
@@ -659,13 +708,13 @@ function Invoke-VmVerifySessionGuestRun {
   }
   $taskName = "azooKey-vm-verify-" + (Split-Path -Leaf $Paths.GuestRunRoot)
 
-  Write-Host ("Running compat_test.exe ($($targets -join ', ')) as '$($user.ConsoleUser)' " +
+  Write-Host ("Running compat_test.exe ($($targets -join ', ')) as '$($User.ConsoleUser)' " +
     "through an interactive scheduled task...")
   if ($Cases -or $Skip) {
     Write-Host "Compat case selection: cases=$(if ($Cases) { $Cases } else { 'all' }) skip=$(if ($Skip) { $Skip } else { 'none' })"
   }
   $taskExitCode = Invoke-VmVerifySessionGuestStep -Session $Session -Name "Invoke-VmVerifyGuestInteractiveTask" `
-    -ArgumentList @($taskName, $user.ConsoleUser, (Get-VmVerifySessionEncodedArgument -Command $command), $TimeoutSeconds)
+    -ArgumentList @($taskName, $User.ConsoleUser, (Get-VmVerifySessionEncodedArgument -Command $command), $TimeoutSeconds)
   $taskResult = "0x{0:X8}" -f [int64]$taskExitCode
   $statusText = Invoke-VmVerifySessionGuestStep -Session $Session -Name "Read-VmVerifyGuestText" `
     -ArgumentList @((Join-Path $Paths.GuestRunRoot "interactive-status.json"))
@@ -719,6 +768,47 @@ function Receive-VmVerifySessionArtifact {
   }
 }
 
+# Design 6 for -Run: everything that can refuse it is checked before the guest is
+# changed, and only then is an unfinished run marked as operated from outside.
+# Returns the interactive user of the guest.
+function Assert-VmVerifySessionRunAllowed {
+  param(
+    [Parameter(Mandatory = $true)]
+    $Session,
+    [Parameter(Mandatory = $true)]
+    [string]$VMName,
+    [Parameter(Mandatory = $true)]
+    [string]$VMId,
+    [Parameter(Mandatory = $true)]
+    [string]$ZipPath,
+    [string]$RunId = ""
+  )
+
+  $stamp = Get-VmBatchSessionStamp -Session $Session
+  $packageSha256 = ""
+  if (Test-Path -LiteralPath (Get-VmBatchActiveRunPath -VMId $VMId)) {
+    $packageSha256 = (Get-FileHash -LiteralPath $ZipPath -Algorithm SHA256).Hash
+  }
+  $gate = Resolve-VmBatchGate -VMId $VMId -Operation "run" -RunId $RunId -GuestStamp $stamp.State `
+    -PackageSha256 $packageSha256
+  if (-not $gate.Ok) {
+    if ($stamp.Message) { throw "$($gate.Message) ($($stamp.Message))" }
+    throw $gate.Message
+  }
+  $problem = Get-VmBatchResidualRunProblem -Session $Session
+  if ($problem) { throw $problem }
+  $user = Invoke-VmVerifySessionGuestStep -Session $Session -Name "Get-VmVerifyGuestInteractiveUser"
+  Assert-VmVerifySessionInteractiveUser -Info $user -VMName $VMName
+
+  if ($gate.Kind -eq "occupied") {
+    # A run that cannot be marked could be resumed later, so -Run stops here.
+    $writer = Add-VmBatchJournalFile -RunDirectory $gate.Record.run_directory -Journal $gate.Journal
+    Write-VmBatchJournalEvent -Writer $writer -Name "foreign-operation" | Out-Null
+    Write-Warning "Batch run $($gate.Record.run_id) can no longer be resumed. End it with a restore."
+  }
+  return $user
+}
+
 function Invoke-VmVerifySessionRun {
   param(
     [Parameter(Mandatory = $true)]
@@ -733,7 +823,9 @@ function Invoke-VmVerifySessionRun {
     [string]$ResultsDirectory = "",
     [int]$TimeoutMinutes = 45,
     [string[]]$CompatCases = @(),
-    [string[]]$CompatSkip = @()
+    [string[]]$CompatSkip = @(),
+    [string]$VMId = "",
+    [string]$RunId = ""
   )
 
   $cases = ConvertTo-VmVerifySessionCaseList -Value $CompatCases -ParameterName "CompatCases"
@@ -745,10 +837,10 @@ function Invoke-VmVerifySessionRun {
     $checkpoint = Get-VmVerifySessionCheckpointName -Manifest $manifest
   }
 
-  Assert-VmVerifySessionVMRunning -VMName $VMName | Out-Null
+  $vm = Assert-VmVerifySessionVMRunning -VMName $VMName -VMId $VMId
   # bootstrap registers the TIP machine-wide. Do not run it on a VM with no baseline
   # to restore to.
-  if (-not (Get-VmVerifySessionCheckpoint -VMName $VMName -CheckpointName $checkpoint)) {
+  if (-not (Get-VmVerifySessionNamedCheckpoint -VMName $VMName -CheckpointName $checkpoint)) {
     throw ("Checkpoint '$checkpoint' was not found on '$VMName'. Run -Prepare first: " +
       "-Run registers the TIP machine-wide and needs a checkpoint to restore afterwards.")
   }
@@ -778,25 +870,36 @@ function Invoke-VmVerifySessionRun {
     }
   }
 
+  $lock = Enter-VmBatchLock -VMId ([string]$vm.Id)
+  if (-not $lock.Acquired) { throw $lock.Message }
   try {
-    $session = Open-VmVerifySessionGuestSession -VMName $VMName -Credential $Credential
-  } catch {
-    throw ("Could not open a PowerShell Direct session to '$VMName'. Check the guest " +
-      "credentials, that the guest has finished booting, and that the PowerShell Direct " +
-      "integration service is running. Original error: $($_.Exception.Message)")
-  }
+    try {
+      $session = Open-VmVerifySessionGuestSession -VMName $VMName -Credential $Credential
+    } catch {
+      throw ("Could not open a PowerShell Direct session to '$VMName'. Check the guest " +
+        "credentials, that the guest has finished booting, and that the PowerShell Direct " +
+        "integration service is running. Original error: $($_.Exception.Message)")
+    }
 
-  $outcome = $null
-  $failures = @()
-  try {
-    $outcome = Invoke-VmVerifySessionGuestRun -Session $session -VMName $VMName `
-      -Paths $paths -TimeoutSeconds ($TimeoutMinutes * 60) -Cases $cases -Skip $skip
-  } catch {
-    $failures += $_.Exception.Message
+    $outcome = $null
+    $failures = @()
+    try {
+      $user = Assert-VmVerifySessionRunAllowed -Session $session -VMName $VMName -VMId ([string]$vm.Id) `
+        -ZipPath $package.ZipPath -RunId $RunId
+      try {
+        $outcome = Invoke-VmVerifySessionGuestRun -Session $session -User $user `
+          -Paths $paths -TimeoutSeconds ($TimeoutMinutes * 60) -Cases $cases -Skip $skip
+      } catch {
+        $failures += $_.Exception.Message
+      } finally {
+        $collection = Receive-VmVerifySessionArtifact -Session $session `
+          -GuestRunRoot $paths.GuestRunRoot -HostRunRoot $hostRunRoot
+      }
+    } finally {
+      Close-VmVerifySessionGuestSession -Session $session
+    }
   } finally {
-    $collection = Receive-VmVerifySessionArtifact -Session $session `
-      -GuestRunRoot $paths.GuestRunRoot -HostRunRoot $hostRunRoot
-    Close-VmVerifySessionGuestSession -Session $session
+    Exit-VmBatchLock -Lock $lock
   }
 
   if ($collection.Error) {
@@ -863,6 +966,15 @@ if ($MyInvocation.InvocationName -ne ".") {
   if ($CleanCheckpointName -and -not ($isMsi -and $Prepare)) {
     throw "-CleanCheckpointName applies only to -Prepare with an MSI."
   }
+  if ($VMId -and -not (Test-VmBatchGuid -Value $VMId)) {
+    throw "-VMId must be a GUID."
+  }
+  if ($RunId -and -not (($Run -or $Restore) -and (Test-VmBatchRunId -RunId $RunId))) {
+    throw "-RunId applies only to -Run and -Restore and looks like vm-yyyyMMdd-xxxxxxxx."
+  }
+  if ($DiscardAwaitingRun -and -not $Restore) {
+    throw "-DiscardAwaitingRun applies only to -Restore."
+  }
 
   $repositoryRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 
@@ -874,7 +986,8 @@ if ($MyInvocation.InvocationName -ne ".") {
       -CleanCheckpointName $CleanCheckpointName `
       -CheckpointName $CheckpointName `
       -GuestDestination $GuestDestination `
-      -ResultsDirectory $ResultsDirectory | Out-Null
+      -ResultsDirectory $ResultsDirectory `
+      -VMId $VMId | Out-Null
   } elseif ($Collect) {
     Invoke-VmVerifyMsiCollect `
       -RepositoryRoot $repositoryRoot `
@@ -882,7 +995,8 @@ if ($MyInvocation.InvocationName -ne ".") {
       -PackagePath $PackagePath `
       -GuestDestination $GuestDestination `
       -Credential $Credential `
-      -ResultsDirectory $ResultsDirectory | Out-Null
+      -ResultsDirectory $ResultsDirectory `
+      -VMId $VMId | Out-Null
   } elseif ($isMsi -and $Restore) {
     $msiCheckpoint = $CheckpointName
     if (-not $msiCheckpoint) {
@@ -891,14 +1005,18 @@ if ($MyInvocation.InvocationName -ne ".") {
     Invoke-VmVerifySessionRestore `
       -RepositoryRoot $repositoryRoot `
       -VMName $VMName `
-      -CheckpointName $msiCheckpoint | Out-Null
+      -CheckpointName $msiCheckpoint `
+      -VMId $VMId `
+      -RunId $RunId `
+      -DiscardAwaitingRun:$DiscardAwaitingRun | Out-Null
   } elseif ($Prepare) {
     Invoke-VmVerifySessionPrepare `
       -RepositoryRoot $repositoryRoot `
       -VMName $VMName `
       -PackagePath $PackagePath `
       -CheckpointName $CheckpointName `
-      -GuestDestination $GuestDestination | Out-Null
+      -GuestDestination $GuestDestination `
+      -VMId $VMId | Out-Null
   } elseif ($Run) {
     Invoke-VmVerifySessionRun `
       -RepositoryRoot $repositoryRoot `
@@ -910,12 +1028,17 @@ if ($MyInvocation.InvocationName -ne ".") {
       -ResultsDirectory $ResultsDirectory `
       -TimeoutMinutes $TimeoutMinutes `
       -CompatCases $CompatCases `
-      -CompatSkip $CompatSkip | Out-Null
+      -CompatSkip $CompatSkip `
+      -VMId $VMId `
+      -RunId $RunId | Out-Null
   } else {
     Invoke-VmVerifySessionRestore `
       -RepositoryRoot $repositoryRoot `
       -VMName $VMName `
       -PackagePath $PackagePath `
-      -CheckpointName $CheckpointName | Out-Null
+      -CheckpointName $CheckpointName `
+      -VMId $VMId `
+      -RunId $RunId `
+      -DiscardAwaitingRun:$DiscardAwaitingRun | Out-Null
   }
 }

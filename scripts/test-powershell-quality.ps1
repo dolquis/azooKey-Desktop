@@ -37,6 +37,8 @@ $powerShellFiles = @(
   Join-Path $PSScriptRoot "vm-batch-plan.ps1"
   Join-Path $PSScriptRoot "vm-batch-journal.ps1"
   Join-Path $PSScriptRoot "vm-batch-judge.ps1"
+  Join-Path $PSScriptRoot "vm-batch-host.ps1"
+  Join-Path $PSScriptRoot "vm-batch-exclusion.ps1"
   Join-Path $PSScriptRoot "vm-batch-runner.ps1"
   Join-Path $PSScriptRoot "tests/fixtures/vm-batch-synthetic.ps1"
   Join-Path $PSScriptRoot "learning-data-snapshot.ps1"

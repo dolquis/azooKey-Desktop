@@ -6,14 +6,20 @@
 .DESCRIPTION
   Invoke-VmBatchStart, Invoke-VmBatchResume, and Invoke-VmBatchRestore sequence
   the stages and keep the journal. Everything that touches the lock, the VM, the
-  guest, or the evidence file is an operation below. Those bodies throw until the
-  later stages of design 10 implement them, so an incomplete runner cannot report
-  success, and the synthetic dry run replaces them.
+  guest, or the evidence file is an operation below. The bodies of the later
+  stages of design 10 throw until they are implemented, so an incomplete runner
+  cannot report success, and the synthetic dry run replaces the operations.
+
+  The record of an unfinished run accepts only a journal under
+  Get-VmBatchRunsRoot, so that directory is the RunsRoot of a real run.
 #>
 
 $ErrorActionPreference = "Stop"
 
-. (Join-Path $PSScriptRoot "vm-batch-judge.ps1")
+. (Join-Path $PSScriptRoot "vm-batch-exclusion.ps1")
+
+# The locks that this process holds, by VM ID.
+$script:VmBatchLocks = @{}
 
 function Invoke-VmBatchUnimplemented {
   param(
@@ -31,15 +37,39 @@ function Invoke-VmBatchUnimplemented {
 # ended, from which it is restored or resumed.
 
 # ---------------------------------------------------------------------------
-# Operations of stage 2 of design 10 (DEV-2601): permission, lock, active-run
-# record, artifact, checkpoint, guest state, and restore.
+# Operations of stage 2 of design 10 (DEV-2601): permission, lock, artifact,
+# checkpoint, guest state, stamp, and restore. The record of the unfinished run
+# (Write-VmBatchActiveRun, Write-VmBatchActiveRunStage, and
+# Clear-VmBatchActiveRun) is in vm-batch-exclusion.ps1.
 # ---------------------------------------------------------------------------
+
+# Runs Action with a guest session and always closes it.
+function Invoke-VmBatchWithSession {
+  param(
+    [Parameter(Mandatory = $true)]
+    $StartInput,
+    [Parameter(Mandatory = $true)]
+    [scriptblock]$Action
+  )
+
+  $session = Open-VmVerifySessionGuestSession -VMName $StartInput.VMName -Credential $StartInput.Credential
+  try {
+    return & $Action $session
+  } finally {
+    Close-VmVerifySessionGuestSession -Session $session
+  }
+}
 
 # Design 4.1 stage 1. Returns Ok and Message.
 function Invoke-VmBatchPermissionCheck {
-  [Diagnostics.CodeAnalysis.SuppressMessageAttribute("PSReviewUnusedParameter", "")]
   param([string]$VMName, [string]$VMId)
-  Invoke-VmBatchUnimplemented -Operation "Invoke-VmBatchPermissionCheck" -Issue "DEV-2601"
+
+  try {
+    Get-VmBatchNamedVM -VMName $VMName -VMId $VMId | Out-Null
+    return [pscustomobject]@{ Ok = $true; Message = "" }
+  } catch {
+    return [pscustomobject]@{ Ok = $false; Message = $_.Exception.Message }
+  }
 }
 
 # Stage 2: takes the lock and applies design 6 for Operation (start, resume, or
@@ -48,85 +78,215 @@ function Invoke-VmBatchPermissionCheck {
 # Returns Ok, Message, and, for a resume, Stage: the stage of the active-run
 # record before this operation (design 5.2 and 6).
 function Enter-VmBatchExclusion {
-  [Diagnostics.CodeAnalysis.SuppressMessageAttribute("PSReviewUnusedParameter", "")]
   param([string]$VMId, [string]$Operation, [string]$RunId, $StartInput)
-  Invoke-VmBatchUnimplemented -Operation "Enter-VmBatchExclusion" -Issue "DEV-2601"
+
+  $lock = Enter-VmBatchLock -VMId $VMId
+  if (-not $lock.Acquired) {
+    return [pscustomobject]@{ Ok = $false; Message = $lock.Message; Stage = "" }
+  }
+  $kept = $false
+  try {
+    $stamp = "unknown"
+    $problem = ""
+    if ($Operation -cne "restore") {
+      try {
+        $read = Invoke-VmBatchWithSession -StartInput $StartInput -Action {
+          param($session)
+          Get-VmBatchSessionStamp -Session $session
+        }
+        $stamp = $read.State
+        $problem = $read.Message
+      } catch {
+        $problem = $_.Exception.Message
+      }
+    }
+    $gate = Resolve-VmBatchGate -VMId $VMId -Operation $Operation -RunId $RunId -GuestStamp $stamp
+    if (-not $gate.Ok) {
+      $message = $gate.Message
+      if ($problem) { $message = "$message ($problem)" }
+      return [pscustomobject]@{ Ok = $false; Message = $message; Stage = $gate.Stage }
+    }
+    $script:VmBatchLocks[$VMId.ToLowerInvariant()] = $lock
+    $kept = $true
+    return [pscustomobject]@{ Ok = $true; Message = ""; Stage = $gate.Stage }
+  } catch {
+    return [pscustomobject]@{ Ok = $false; Message = $_.Exception.Message; Stage = "" }
+  } finally {
+    if (-not $kept) { Exit-VmBatchLock -Lock $lock }
+  }
 }
 
 function Exit-VmBatchExclusion {
-  [Diagnostics.CodeAnalysis.SuppressMessageAttribute("PSReviewUnusedParameter", "")]
   param([string]$VMId)
-  Invoke-VmBatchUnimplemented -Operation "Exit-VmBatchExclusion" -Issue "DEV-2601"
+
+  $key = $VMId.ToLowerInvariant()
+  Exit-VmBatchLock -Lock $script:VmBatchLocks[$key]
+  $script:VmBatchLocks.Remove($key)
 }
 
 # Stage 3: zip SHA-256, the manifest inside the zip, and fixtures. Returns Ok,
-# Message, and Commit.
+# Message, and Commit. The zip stays open without write sharing between the two
+# reads, so the manifest is the one of the verified bytes.
 function Test-VmBatchArtifact {
-  [Diagnostics.CodeAnalysis.SuppressMessageAttribute("PSReviewUnusedParameter", "")]
   param($StartInput, $Plan)
-  Invoke-VmBatchUnimplemented -Operation "Test-VmBatchArtifact" -Issue "DEV-2601"
+
+  try {
+    Add-Type -AssemblyName System.IO.Compression
+    $path = Get-VmBatchAbsolutePath -Path $StartInput.PackagePath
+    $stream = New-Object System.IO.FileStream(
+      $path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
+    try {
+      $algorithm = [System.Security.Cryptography.SHA256]::Create()
+      try {
+        $actual = -join ($algorithm.ComputeHash($stream) | ForEach-Object { $_.ToString("x2") })
+      } finally {
+        $algorithm.Dispose()
+      }
+      if ($actual -ne $StartInput.PackageSha256) { throw "Its SHA-256 is not the expected one." }
+      $stream.Position = 0
+      $zip = New-Object System.IO.Compression.ZipArchive(
+        $stream, [System.IO.Compression.ZipArchiveMode]::Read, $true)
+      try {
+        $entries = @($zip.Entries | Where-Object { $_.FullName -ceq "manifest.json" })
+        if ($entries.Count -ne 1 -or $entries[0].Length -gt 4MB) {
+          throw "It does not hold one manifest.json of at most 4 MB."
+        }
+        $reader = New-Object System.IO.StreamReader($entries[0].Open())
+        try {
+          $manifest = $reader.ReadToEnd() | ConvertFrom-Json
+        } finally {
+          $reader.Dispose()
+        }
+      } finally {
+        $zip.Dispose()
+      }
+    } finally {
+      $stream.Dispose()
+    }
+    if (-not (Test-VmBatchPattern -Value $manifest.commit -Pattern "[0-9a-f]{40}")) {
+      throw "Its manifest.json does not carry a full commit hash."
+    }
+    foreach ($case in $Plan.Cases) {
+      if (-not $case.Fixture) { continue }
+      $fixture = Get-VmBatchAbsolutePath -Path $case.Fixture.Path
+      if ((Get-FileHash -LiteralPath $fixture -Algorithm SHA256 -ErrorAction Stop).Hash -ne $case.Fixture.Sha256) {
+        throw "The fixture of case '$($case.Id)' does not match its SHA-256."
+      }
+    }
+    return [pscustomobject]@{ Ok = $true; Message = ""; Commit = $manifest.commit }
+  } catch {
+    return [pscustomobject]@{
+      Ok = $false; Message = "The package or a fixture cannot be used: $($_.Exception.Message)"; Commit = ""
+    }
+  }
 }
 
 # Stage 4. Returns Ok, Message, CheckpointId, and CheckpointIdsAtStart.
 function Get-VmBatchCheckpointState {
-  [Diagnostics.CodeAnalysis.SuppressMessageAttribute("PSReviewUnusedParameter", "")]
   param($StartInput)
-  Invoke-VmBatchUnimplemented -Operation "Get-VmBatchCheckpointState" -Issue "DEV-2601"
+
+  try {
+    $vm = Get-VmBatchNamedVM -VMName $StartInput.VMName -VMId $StartInput.VMId
+    if ([string]$vm.State -ne "Running") {
+      throw "The VM is $($vm.State), not Running. Restore the checkpoint and start the VM."
+    }
+    $all = @(Get-VmVerifySessionCheckpointList -VMName $StartInput.VMName)
+    $named = @($all | Where-Object { $_.Name -eq $StartInput.CheckpointName })
+    if ($named.Count -ne 1) {
+      throw "$($named.Count) checkpoints are named '$($StartInput.CheckpointName)'; exactly one is needed."
+    }
+    if ([string]$vm.ParentSnapshotId -ne [string]$named[0].Id) {
+      throw "The VM does not continue from the checkpoint '$($StartInput.CheckpointName)'. Restore it first."
+    }
+    return [pscustomobject]@{
+      Ok = $true; Message = ""; CheckpointId = [string]$named[0].Id
+      CheckpointIdsAtStart = [string[]]@($all | ForEach-Object { [string]$_.Id })
+    }
+  } catch {
+    return [pscustomobject]@{
+      Ok = $false; Message = $_.Exception.Message; CheckpointId = ""; CheckpointIdsAtStart = @()
+    }
+  }
 }
 
 # Stage 5, read only. Returns Ok and Message.
 function Test-VmBatchGuestState {
-  [Diagnostics.CodeAnalysis.SuppressMessageAttribute("PSReviewUnusedParameter", "")]
   param($StartInput)
-  Invoke-VmBatchUnimplemented -Operation "Test-VmBatchGuestState" -Issue "DEV-2601"
+
+  try {
+    $problem = Invoke-VmBatchWithSession -StartInput $StartInput -Action {
+      param($session)
+      $restore = "Restore the checkpoint before a new run."
+      $stamp = Get-VmBatchSessionStamp -Session $session
+      if ($stamp.State -cne "absent") {
+        return "The guest has, or may have, the stamp of a batch run. $restore $($stamp.Message)".Trim()
+      }
+      $tip = Invoke-VmVerifySessionGuestStep -Session $session -Name "Get-VmVerifyGuestTipRegistration"
+      if ($tip.Completed -ne $true) { return "It could not be checked whether the TIP is registered in the guest." }
+      if (@($tip.Found | Where-Object { $_ }).Count -ne 0) {
+        return "The TIP is registered in the guest. $restore"
+      }
+      $left = Get-VmBatchResidualRunProblem -Session $session
+      if ($left) { return "$left$([Environment]::NewLine)$restore" }
+      $user = Invoke-VmVerifySessionGuestStep -Session $session -Name "Get-VmVerifyGuestInteractiveUser"
+      Assert-VmVerifySessionInteractiveUser -Info $user -VMName $StartInput.VMName
+      return ""
+    }
+  } catch {
+    $problem = "The guest could not be checked: $($_.Exception.Message)"
+  }
+  return [pscustomobject]@{ Ok = (-not $problem); Message = [string]$problem }
 }
 
-function Write-VmBatchActiveRun {
-  [Diagnostics.CodeAnalysis.SuppressMessageAttribute("PSReviewUnusedParameter", "")]
-  param(
-    [string]$VMId, [string]$RunId, [string]$Stage, [string]$CheckpointId,
-    [string[]]$CheckpointIdsAtStart, [string]$RunDirectory)
-  Invoke-VmBatchUnimplemented -Operation "Write-VmBatchActiveRun" -Issue "DEV-2601"
-}
+# Returns RunId, Nonce, and Serial, or $null when there is no readable stamp.
+function Get-VmBatchGuestStamp {
+  param($StartInput)
 
-# Neither this nor Clear-VmBatchActiveRun changes a record that cannot be read
-# (design 6.2 and 7.2).
-function Write-VmBatchActiveRunStage {
-  [Diagnostics.CodeAnalysis.SuppressMessageAttribute("PSReviewUnusedParameter", "")]
-  param([string]$VMId, [string]$RunId, [string]$Stage)
-  Invoke-VmBatchUnimplemented -Operation "Write-VmBatchActiveRunStage" -Issue "DEV-2601"
-}
-
-function Clear-VmBatchActiveRun {
-  [Diagnostics.CodeAnalysis.SuppressMessageAttribute("PSReviewUnusedParameter", "")]
-  param([string]$VMId, [string]$RunId)
-  Invoke-VmBatchUnimplemented -Operation "Clear-VmBatchActiveRun" -Issue "DEV-2601"
+  try {
+    $read = Invoke-VmBatchWithSession -StartInput $StartInput -Action {
+      param($session)
+      Get-VmBatchSessionStamp -Session $session
+    }
+    return $read.Stamp
+  } catch {
+    Write-Warning "The stamp could not be read: $($_.Exception.Message)"
+    return $null
+  }
 }
 
 # Stage 11. Returns Ok, Closable (false when the restore target can keep the
-# registration, design 6.2), Cleanup (done or unknown), and Message.
+# registration, design 6.2), Cleanup (done or unknown), and Message. The target
+# is the checkpoint of the run, found by the ID in its record.
 function Restore-VmBatchCheckpoint {
-  [Diagnostics.CodeAnalysis.SuppressMessageAttribute("PSReviewUnusedParameter", "")]
   param([string]$VMName, [string]$VMId, [string]$RunId)
-  Invoke-VmBatchUnimplemented -Operation "Restore-VmBatchCheckpoint" -Issue "DEV-2601"
+
+  try {
+    Get-VmBatchNamedVM -VMName $VMName -VMId $VMId | Out-Null
+    $record = Get-VmBatchOwnActiveRun -VMId $VMId -RunId $RunId
+    if (-not $record) { throw "There is no readable record of run $RunId." }
+    $target = @(Get-VmVerifySessionCheckpointList -VMName $VMName |
+        Where-Object { [string]$_.Id -eq $record.checkpoint_id })
+    if ($target.Count -ne 1) {
+      throw "The checkpoint of run $RunId ($($record.checkpoint_id)) is not on this VM."
+    }
+    Invoke-VmVerifySessionCheckpointRestore -Checkpoint $target[0]
+    return [pscustomobject]@{ Ok = $true; Closable = $true; Cleanup = "done"; Message = "" }
+  } catch {
+    return [pscustomobject]@{
+      Ok = $false; Closable = $false; Cleanup = "unknown"; Message = "The restore failed: $($_.Exception.Message)"
+    }
+  }
 }
 
 # ---------------------------------------------------------------------------
 # Operations of stage 3 of design 10 (DEV-2603): guest preparation, case
-# execution, stamp, and the read-only guest checks.
+# execution, placing the stamp, and the guest checks of a run.
 # ---------------------------------------------------------------------------
 
 function Write-VmBatchGuestStamp {
   [Diagnostics.CodeAnalysis.SuppressMessageAttribute("PSReviewUnusedParameter", "")]
   param($StartInput, [string]$RunId, [string]$Nonce, [long]$Serial)
   Invoke-VmBatchUnimplemented -Operation "Write-VmBatchGuestStamp" -Issue "DEV-2603"
-}
-
-# Returns RunId, Nonce, and Serial, or $null when there is no readable stamp.
-function Get-VmBatchGuestStamp {
-  [Diagnostics.CodeAnalysis.SuppressMessageAttribute("PSReviewUnusedParameter", "")]
-  param($StartInput)
-  Invoke-VmBatchUnimplemented -Operation "Get-VmBatchGuestStamp" -Issue "DEV-2603"
 }
 
 # Step 1 to 7 of design 4.2. Returns Ok, Skipped, Message, and optionally
@@ -218,29 +378,6 @@ function Export-VmBatchEvidence {
 # ---------------------------------------------------------------------------
 # State machine
 # ---------------------------------------------------------------------------
-
-function Get-VmBatchOutcome {
-  param(
-    [Parameter(Mandatory = $true)]
-    [string]$Outcome,
-    [int]$Stage = 0,
-    [string]$Message = "",
-    [string]$RunId = "",
-    [string]$RunDirectory = "",
-    [object[]]$Failures = @(),
-    [string]$Cleanup = ""
-  )
-
-  return [pscustomobject][ordered]@{
-    Outcome = $Outcome
-    Stage = $Stage
-    Message = $Message
-    RunId = $RunId
-    RunDirectory = $RunDirectory
-    Failures = $Failures
-    Cleanup = $Cleanup
-  }
-}
 
 function Write-VmBatchCaseNotStarted {
   param(
@@ -647,16 +784,6 @@ function Invoke-VmBatchResume {
   }
 }
 
-function Join-VmBatchNote {
-  param(
-    [Parameter(Mandatory = $true)]
-    [AllowEmptyCollection()]
-    [System.Collections.Generic.List[string]]$Note
-  )
-
-  return ($Note.ToArray() -join [Environment]::NewLine)
-}
-
 # Stages 11 and 12: restores the checkpoint of the run and closes it. No guest
 # credential is needed. A journal that cannot be judged is left as it is.
 function Invoke-VmBatchRestore {
@@ -687,109 +814,10 @@ function Invoke-VmBatchRestore {
   }
   try {
     $runDirectory = Join-Path (Get-VmBatchAbsolutePath -Path $RunsRoot) $RunId
-    # What could not be done is told to the person who restores.
-    $notes = New-Object System.Collections.Generic.List[string]
-    # A journal that could not be read may still be read later and allow a resume.
-    $unread = $false
-    try {
-      $journal = Read-VmBatchJournal -RunDirectory $runDirectory
-    } catch {
-      $unread = $true
-      $notes.Add("The journal could not be read: $($_.Exception.Message)")
-      $journal = [pscustomobject]@{ Decidable = $false; Closed = $false; Header = $null }
-    }
-    $owner = Test-VmBatchJournalOwner -Journal $journal -RunId $RunId -VMId $VMId
-    if ($owner) {
-      return Get-VmBatchOutcome -Outcome "stopped" -Stage 2 -Message "Nothing was restored: $($owner.Message)." `
-        -RunId $RunId -RunDirectory $runDirectory
-    }
-    Write-VmBatchActiveRunStage -VMId $VMId -RunId $RunId -Stage "restoring"
-    # A journal that cannot be written does not keep the VM from being restored.
-    $writer = $null
-    if ($journal.Decidable -and -not $journal.Closed) {
-      try {
-        $writer = Add-VmBatchJournalFile -RunDirectory $runDirectory -Journal $journal
-        Write-VmBatchJournalEvent -Writer $writer -Name "restore-started" | Out-Null
-      } catch {
-        $writer = $null
-        $notes.Add("The journal could not be written: $($_.Exception.Message)")
-      }
-    }
-
-    $restore = Restore-VmBatchCheckpoint -VMName $VMName -VMId $VMId -RunId $RunId
-    if ($restore.Message) { $notes.Insert(0, [string]$restore.Message) }
-    if ($restore.Ok -ne $true) {
-      if ($writer) {
-        try {
-          Write-VmBatchJournalEvent -Writer $writer -Name "restore-failed" | Out-Null
-        } catch {
-          $notes.Add("The journal could not be written: $($_.Exception.Message)")
-        }
-      }
-      return Get-VmBatchOutcome -Outcome "restore-failed" -Stage 11 -Message (Join-VmBatchNote -Note $notes) `
-        -RunId $RunId -RunDirectory $runDirectory -Cleanup "failed"
-    }
-    if ($restore.Closable -ne $true) {
-      # An open journal that can be judged, or one that was not read, must hold
-      # what forbids a resume. When it cannot, the run stays at the stage
-      # restoring, which forbids it too.
-      $unrecorded = $unread -or ($journal.Decidable -and -not $journal.Closed)
-      if ($writer) {
-        try {
-          Write-VmBatchJournalEvent -Writer $writer -Name "foreign-operation" | Out-Null
-          $unrecorded = $false
-        } catch {
-          $notes.Add("The journal could not be written: $($_.Exception.Message)")
-        }
-      }
-      if (-not $unrecorded) { Write-VmBatchActiveRunStage -VMId $VMId -RunId $RunId -Stage "awaiting_human" }
-      return Get-VmBatchOutcome -Outcome "restore-not-closable" -Stage 11 -Message (Join-VmBatchNote -Note $notes) `
-        -RunId $RunId -RunDirectory $runDirectory -Cleanup "not_done"
-    }
-
-    $cleanup = if ($restore.Cleanup -ceq "done") { "done" } else { "unknown" }
-    $closed = $journal.Closed
-    if ($writer) {
-      # The copy of the plan is used only when it is the plan the run started with.
-      # The VM is already restored, so a copy that cannot be used must not keep
-      # the run open: it is closed without the lines of its cases.
-      $lines = @()
-      try {
-        $copy = Join-Path $runDirectory "plan.json"
-        if ((Get-VmBatchSha256 -Bytes ([System.IO.File]::ReadAllBytes($copy))) -cne $journal.Header.plan_sha256) {
-          throw "The copy of the plan does not match the journal."
-        }
-        $lines = @(Get-VmBatchCloseEvent -Journal $journal -Plan (Read-VmBatchPlan -Path $copy))
-      } catch {
-        $notes.Add("The cases are not closed one by one: $($_.Exception.Message)")
-        Write-Warning $notes[$notes.Count - 1]
-      }
-      try {
-        foreach ($line in $lines) {
-          Write-VmBatchJournalEvent -Writer $writer -Name $line.Name -Data $line.Data | Out-Null
-        }
-        Write-VmBatchJournalEvent -Writer $writer -Name "run-closed" `
-          -Data @{ ending = "restored"; cleanup = $cleanup } | Out-Null
-        $closed = $true
-      } catch {
-        $notes.Add("The journal could not be written: $($_.Exception.Message)")
-      }
-    }
-    Clear-VmBatchActiveRun -VMId $VMId -RunId $RunId
-
-    if (-not $journal.Decidable) {
-      $notes.Add("The evidence JSON cannot be created for run $RunId, because its journal cannot be judged.")
-    } elseif (-not $closed) {
-      $notes.Add("The evidence JSON was not created for run $RunId, because its journal was not closed.")
-    } elseif ($writer) {
-      # Nothing may follow run-closed, so a failure here is only reported.
-      $runResults = Join-Path (Get-VmBatchAbsolutePath -Path $ResultsDirectory) $RunId
-      $problem = Invoke-VmBatchEvidenceStep -RunDirectory $runDirectory -ResultsDirectory $runResults
-      if ($problem) { $notes.Add($problem) }
-    }
-    $outcome = if ($closed) { "restored" } else { "restored-without-record" }
-    return Get-VmBatchOutcome -Outcome $outcome -Stage 12 -Message (Join-VmBatchNote -Note $notes) `
-      -RunId $RunId -RunDirectory $runDirectory -Cleanup $cleanup
+    $runResults = Join-Path (Get-VmBatchAbsolutePath -Path $ResultsDirectory) $RunId
+    return Invoke-VmBatchRestoreSequence -VMId $VMId -RunId $RunId -RunDirectory $runDirectory `
+      -Restore { Restore-VmBatchCheckpoint -VMName $VMName -VMId $VMId -RunId $RunId } `
+      -Evidence { Invoke-VmBatchEvidenceStep -RunDirectory $runDirectory -ResultsDirectory $runResults }
   } finally {
     Exit-VmBatchExclusion -VMId $VMId
   }

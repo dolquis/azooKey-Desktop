@@ -211,6 +211,29 @@ VM 側の bootstrap は manifest から GGUF、bench、mock dictionary を自動
 
 ## 手順
 
+### 操作に共通の条件（lock と未完了の run）
+
+`vm-verify-session.ps1` の `-Prepare` / `-Run` / `-Collect` / `-Restore` は、VM ごとの lock を取り、
+VM バッチの未完了の run があれば [`../vm-batch-runner-design.md`](../vm-batch-runner-design.md) §5 と §6 に従う。
+
+- 同じ VM を別のプロセスが操作している間は、どの操作も何もせずに止まる。急いで戻すときは、先にそのプロセスを止める。
+- VM と checkpoint の名前にワイルドカードは使えない。同じ名前の VM や checkpoint が 2 つ以上あると止まる。
+  `-VMId <GUID>` を渡すと、名前が指す VM の ID も照合する。ID は `(Get-VM -Name "<VM名>").Id` で分かる。
+- バッチの run が未完了の VM では、`-Prepare` と `-Collect` は止まる。
+- `-Run` は、run が人の確認待ちのときに `-RunId <run ID>` を付けた場合だけ進む。zip はその run のものに限る。
+  実行するとその run は再開できなくなる。
+- `-Restore` は、run が人の確認待ちのとき、`-RunId <run ID>` か `-DiscardAwaitingRun` を求める。
+  復元で、人が確認している登録状態は消える。
+- 復元先が run の checkpoint なら run を閉じる。run の開始後に取った checkpoint へ戻した場合は、
+  登録が残りうるので run を閉じない。表示される checkpoint の ID へもう一度戻す。
+- 未完了の記録が壊れているときは、`-Restore -DiscardAwaitingRun` だけを受け付け、記録のファイルは残す。
+  表示されるパスを確かめてから削除する。
+- Hyper-V マネージャーなどで戻した後は、`-Restore` をもう一度実行すると未完了の記録が消える。
+- lock が権限の不良などで取れないときは、Hyper-V マネージャーで run の checkpoint へ戻せる。
+
+run ID は、バッチの表示と、拒否の表示に出る。エージェントがこれらの指定を付けてよい条件は、
+上記「エージェントへの委任」に従う。
+
 ### 1. チェックポイントと VM への転送（ホスト側・1 コマンド）
 
 ```powershell
@@ -307,6 +330,11 @@ powershell -ExecutionPolicy Bypass -File .\verify-bootstrap.ps1 `
 .\scripts\vm-verify-session.ps1 -Run -VMName "<VM名>" -Credential (Get-Secret -Name "<名前>")
 ```
 
+- ゲストを変える前に、前の実行がゲストに残っていないこと（`azooKey-vm-verify-*` と `azooKey-vm-batch-*` の
+  タスク、`compat_test.exe`、`verify-bootstrap.ps1` を実行中のプロセス）と、バッチの印を確かめる。
+  残っているか確かめられない場合は、見つけたものを表示して止まる。自動では何も止めない。
+  実行が終わるのを待つか、復元する。終わったタスクの登録だけが残っているときは、人がその登録を消す。
+  バッチの記録が無いホストで、ゲストに印がある場合も止まる。`-Restore` で戻してから使う。
 - 前提は、手順 1 の checkpoint があること、ゲストのコンソール（VMConnect の基本セッション）に
   ローカル管理者がサインインしていてロックされていないこと、資格情報がそのユーザーのものであること。
   いずれかを満たさない場合は理由を出して非ゼロ終了する。
@@ -410,7 +438,8 @@ TIP のログを取るときは、User 環境変数として設定する。設�
     ```
     対象のチェックポイントが存在しない場合は、名前を表示して非ゼロ終了する。
     別名で取った場合は `-CheckpointName` を渡す。
-  - スクリプトで解除:
+    バッチの run が人の確認待ちなら、`-RunId <run ID>` を付ける（「操作に共通の条件」）。
+  - スクリプトで解除（バッチの run には使えない。印が残るので、バッチの後始末は復元に限る）:
     ```powershell
     Stop-Process -Name azookey_inference_host -Force -ErrorAction SilentlyContinue
     powershell -ExecutionPolicy Bypass -File .\unregister-dev.ps1 -TipDllPath .\azookey_tsf_tip.dll

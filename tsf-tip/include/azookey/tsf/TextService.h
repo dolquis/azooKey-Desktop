@@ -343,6 +343,10 @@ class TextService final : public ITfTextInputProcessorEx,
   // typed and already showed. Set by a key that starts the input, cleared by
   // the next key, an input that ends and any document switch.
   std::optional<std::chrono::steady_clock::time_point> first_key_carry_deadline_;
+  // DEV-2733: armed while a switch to no document leaves that input in the old
+  // document, until the next document takes it or the window ends. A timer of
+  // its own, as the end of a composition cancels every punctuation timer.
+  DelayedActionTimer first_key_hold_timer_;
   // Set while the edit session that removes that input from the old document
   // runs, so the session ends the composition without committing its text.
   bool discarding_first_key_composition_{false};
@@ -703,6 +707,14 @@ class TextService final : public ITfTextInputProcessorEx,
   bool commit_undo_target_for_test() const { return commit_undo_target_.has_value(); }
   bool pending_undo_correction_for_test() const { return pending_undo_correction_.has_value(); }
   bool first_key_carry_open_for_test() const { return first_key_carry_deadline_.has_value(); }
+  bool first_key_held_for_test() const { return HoldsShownFirstKey(); }
+  uint32_t first_key_hold_delay_for_test() const {
+    return first_key_hold_timer_.ArmedDelayMs(kFirstKeyHoldSlot);
+  }
+  // Runs the handler the expired timer would, without waiting.
+  void fire_first_key_hold_timer_for_test() {
+    first_key_hold_timer_.FireForTest(kFirstKeyHoldSlot);
+  }
   // A live conversion answer for `reading`, as the IPC worker leaves it.
   void set_live_display_for_test(std::string reading, std::string surface) {
     live_display_reading_ = std::move(reading);
@@ -2185,6 +2197,7 @@ class TextService final : public ITfTextInputProcessorEx,
   void SyncEnglishRawRomaji();
   std::string BatchPreviewSurface() const;
   std::string BatchReadingForConversion() const;
+  std::string PendingReadingToCommit() const;
   void RefreshBatchPreeditSurface();
   void ClearBatchState();
   enum class LifecycleCleanupFailurePolicy {
@@ -2329,7 +2342,14 @@ class TextService final : public ITfTextInputProcessorEx,
                                bool keep_unshown_input = false);
   bool CanCarryUnshownInput(ITfDocumentMgr* focus) const;
   bool HasCarryableInput() const;
+  std::string_view ShownFirstKeyBlocker() const;
   std::string_view ShownFirstKeyCarryBlocker(ITfDocumentMgr* focus) const;
+  // DEV-2733: the shown first key waiting in the old document for the next one.
+  static constexpr DelayedActionTimer::Slot kFirstKeyHoldSlot = DelayedActionTimer::kIdle;
+  bool HoldsShownFirstKey() const { return first_key_hold_timer_.IsArmed(kFirstKeyHoldSlot); }
+  bool HoldShownFirstKey();
+  void CommitHeldFirstKey();
+  static void FirstKeyHoldTrampoline(void* context, DelayedActionTimer::Slot slot) noexcept;
   std::string_view CarriedInputMoveBlocker(ITfDocumentMgr* focus);
   bool FocusedDocumentKeepsCarriedInput(ITfDocumentMgr* focus);
   bool DiscardShownFirstKey(ITfContext* context);

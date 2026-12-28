@@ -11,7 +11,8 @@ namespace azookey::tsf {
 // retries already use). The callback runs on the thread that created the
 // window, from its message loop. Used for the dynamic punctuation idle timer
 // and the bounded wait of the final request (docs/dynamic-punctuation-spec.md
-// sections 4.3.1 and 7.3).
+// sections 4.3.1 and 7.3), and, as an instance of its own, for the first key
+// held without a focused document (docs/tsf-deep-integration-spec.md §4.3).
 class DelayedActionTimer final {
  public:
   enum Slot : unsigned { kIdle = 0, kFinal = 1, kSlotCount = 2 };

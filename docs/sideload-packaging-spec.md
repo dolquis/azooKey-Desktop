@@ -457,7 +457,9 @@ base MSI は、reranker の推論ランタイム `onnxruntime.dll` も Host と�
 import を `dumpbin /dependents`（delay load を含む）で読み、MSVC ランタイムの命名規則
 （`msvcp` / `msvcr` / `vcruntime` / `vcomp` / `concrt` / `vccorlib` で始まり、
 `msvcp140_atomic_wait` のような非数値の接尾辞も含む）に一致する名前が、MSI の同梱一覧に
-あるかを検査する。Host の隣に `onnxruntime.dll` があれば、import に現れなくても検査対象に加える。Release workflow は MSI をビルドする前にこれを実行する。
+あるかを検査する。Host の隣に `onnxruntime.dll` があれば、import に現れなくても検査対象に加える。
+`-RequireOnnxRuntimeBeside` に渡したバイナリは、隣に `onnxruntime.dll` が無ければ検査を失敗させる。
+指定しなければ、隣に無い場合はその DLL を検査せずに進む。Release workflow は MSI をビルドする前にこれを実行する。
 Build workflow の `windows-llama-build` も、Release / CPU / llama.cpp 構成の TIP・Host・
 self-contained 設定アプリに同じ検査を実行する（実行条件は `build-ci-spec.md` §4.3）。
 本節は同 spec の app-local MSVC runtime 検査から参照される。

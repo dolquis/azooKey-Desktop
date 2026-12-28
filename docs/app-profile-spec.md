@@ -553,7 +553,7 @@ M46 の判定を先に確定させ、欄の種類はその結果を変えない�
 
 次のときは欄の種類なしとし、本節の切替を行わない（§13.7）。
 
-- `GUID_PROP_INPUTSCOPE` を提供しない。
+- `GUID_PROP_INPUTSCOPE` が未提供である（`docs/privacy-and-secure-input-spec.md` §4.3 の `NoProperty`）。
 - 値が 0 件である。
 - 表に当たる値が無い。
 

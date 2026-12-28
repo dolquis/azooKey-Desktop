@@ -10805,8 +10805,8 @@ void TextService::ApplyProofreadSelection(ipc::proofread::SelectRequest request)
 
 void TextService::CompleteProofreadSelection(uint64_t generation,
                                              ipc::proofread::SelectResult result) {
-  RuntimeLog(azookey::logging::RuntimeLogLevel::Info, "proofread_select",
-             {{"result", SafeLogText(std::string(ipc::proofread::SelectResultName(result)))}});
+  LogProofreadSession("proofread_select", "result", ipc::proofread::SelectResultName(result),
+                      generation);
 #ifdef AZOOKEY_TSF_TESTING
   if (generation == proofread_generation_) last_proofread_select_result_for_test_ = result;
 #endif

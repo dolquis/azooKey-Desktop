@@ -836,8 +836,8 @@ TEST_F(ProofreadHotkeyTest, NoSessionWhenTheSettingsAppCannotStart) {
   auto& context = NewContext(document);
   context.selection = 0;
   EXPECT_TRUE(Press(&context));
-  EXPECT_TRUE(azookey::tsf::test::PumpUntil(
-      [&] { return !service_.proofread_session_active_for_test(); }));
+  EXPECT_TRUE(
+      azookey::tsf::test::PumpUntil([&] { return !service_.proofread_session_active_for_test(); }));
   EXPECT_EQ(g_launches, 1);
 }
 
@@ -897,8 +897,8 @@ TEST_F(ProofreadHotkeyTest, KeyReturnsBeforeTheLaunchOnAnotherThreadEnds) {
   EXPECT_TRUE(Press(&context));
   EXPECT_TRUE(service_.proofread_session_active_for_test());
   SetEvent(key_returned);
-  EXPECT_TRUE(azookey::tsf::test::PumpUntil(
-      [&] { return service_.proofread_launcher_idle_for_test(); }));
+  EXPECT_TRUE(
+      azookey::tsf::test::PumpUntil([&] { return service_.proofread_launcher_idle_for_test(); }));
   CloseHandle(key_returned);
   EXPECT_EQ(wait.load(), static_cast<DWORD>(WAIT_OBJECT_0));
   EXPECT_NE(launch_thread.load(), 0u);
@@ -966,6 +966,10 @@ TEST_F(ProofreadHotkeyTest, FailureAfterDeactivateReachesNoSession) {
   };
   EXPECT_TRUE(Press(&context));
   EXPECT_FALSE(service_.proofread_session_active_for_test());
+  // The other order: the failure is already posted when the TIP is deactivated.
+  g_during_launch = &FailLaunch;
+  EXPECT_TRUE(Press(&context));
+  EXPECT_EQ(service_.Deactivate(), S_OK);
   g_during_launch = nullptr;
   EXPECT_TRUE(Press(&context));
   DrainMessages();
@@ -1011,10 +1015,9 @@ TEST_F(ProofreadHotkeyTest, AnswersContextGoneForASessionItNoLongerHolds) {
 // The records that tell where a session was lost (docs/debugging.md) carry the
 // session number and fixed words, never the token or the text.
 TEST_F(ProofreadHotkeyTest, LogsTheLaunchAndTheEndWithoutTokenOrText) {
-  const auto root =
-      std::filesystem::temp_directory_path() /
-      (L"azookey-proofread-log-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
-       std::to_wstring(GetTickCount64()));
+  const auto root = std::filesystem::temp_directory_path() /
+                    (L"azookey-proofread-log-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
+                     std::to_wstring(GetTickCount64()));
   std::filesystem::create_directories(root);
   azookey::logging::RuntimeLoggerOptions options;
   options.enabled = true;
@@ -1070,11 +1073,12 @@ TEST_F(ProofreadHotkeyTest, LogsTheLaunchAndTheEndWithoutTokenOrText) {
     if (event == "proofread_session_end") records.push_back("end:" + text("reason"));
   }
   const std::vector<std::string> expected{
-      "launch:requested", "launch:started", "launch:finished", "end:replaced",
-      "launch:requested", "launch:started", "launch:finished", "end:context_pop",
-      "launch:requested", "launch:started", "launch:finished", "launch_failed", "end:launch_failed",
-      "launch:requested", "launch:started", "launch:finished", "end:server_end",
-      "launch:requested", "launch:started", "launch:finished", "end:deactivate"};
+      "launch:requested",  "launch:started",   "launch:finished", "end:replaced",
+      "launch:requested",  "launch:started",   "launch:finished", "end:context_pop",
+      "launch:requested",  "launch:started",   "launch:finished", "launch_failed",
+      "end:launch_failed", "launch:requested", "launch:started",  "launch:finished",
+      "end:server_end",    "launch:requested", "launch:started",  "launch:finished",
+      "end:deactivate"};
   EXPECT_EQ(records, expected);
   for (const auto& token : tokens) {
     ASSERT_TRUE(proofread::IsValidSessionToken(token));

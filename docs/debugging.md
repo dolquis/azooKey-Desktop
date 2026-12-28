@@ -363,18 +363,22 @@ TIP は環境変数を TIP の生成時に読むので、設定より前から�
 ### 校正の session を調べる
 
 校正ビュー（`proofread-view-spec.md` §2）で、設定アプリが開かない、「該当箇所を選択」に応答しない、アプリの
-画面が止まるときは、`AZOOKEY_LOG=1` の `tip-YYYYMMDD.jsonl` で次を順に見る。`session` は TIP ごとの番号で、
-`process_id` と合わせて 1 回の押下を追う。session の token と本文は出力しない。
+画面が止まるときは、`AZOOKEY_LOG=1` の `tip-YYYYMMDD.jsonl` で次を順に見る。下の 4 つの記録は `session`（TIP ごとの番号）と
+`process_id` を持ち、合わせて 1 回の押下を追う。入力のスレッドが複数あるアプリでは、TIP もスレッドごとにあるので
+番号が重なりうる。session の token と本文は出力しない。
 
 - `event=proofread_launch`: 設定アプリの起動。`stage` = `requested`（session を保存し、起動を依頼した）/
   `started`（起動のスレッドが起動の API を呼ぶ）/ `finished`（API が戻った。`hr` がその結果）。
-  - `requested` だけで `started` が無い: 前の起動が戻っていないか、起動の前に session が終わった。
-    COM の初期化に失敗したときも `started` は出ないが、`finished` が出る。
+  - `requested` も無い: `proofread_session_token_failed` か `proofread_session_start_failed`（どちらも warn）を見る。
+  - `requested` だけで `started` が無い: 前の起動が戻っていないか、起動の前に session が終わったか、起動の
+    スレッドを作れなかった（`proofread_settings_launch_failed` が出る）。COM の初期化に失敗したときも `started` は
+    出ないが、`finished` が出る。
   - `started` だけで `finished` が無い: 起動の API が戻っていない。その間の後の押下は起動されない。
 - `event=proofread_settings_launch_failed`（warn）: 起動の失敗。ダイアログは出ないので、`hr` で原因を見る。
 - `event=proofread_session_end`: session の終わり。`reason` = `replaced`（押し直した）/ `context_pop` /
   `document_uninit`（文書が閉じられた）/ `deactivate`（TIP が無効化された）/ `server_end`（設定アプリが
-  切断した、時間切れ、契約外の要求）/ `launch_failed`。
+  切断した、時間切れ、契約外の要求、pipe の入出力の失敗、`proofread_client_rejected`（warn）が 8 回に達した）/
+  `launch_failed`。
 - `event=proofread_select`: `select` への結果（`result`）。`session_lost` は、TIP がもう持っていない session に
   `select` が届き、設定アプリへ `context_gone` を返したこと。
 

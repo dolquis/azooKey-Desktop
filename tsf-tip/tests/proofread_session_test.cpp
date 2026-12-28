@@ -539,7 +539,8 @@ TEST(ProofreadSessionServerTest, RefusedClientNeverReceivesTheDocument) {
   probe.server = &server;
   auto options = TestOptions(&RefuseEveryClient);
   options.max_rejected_clients = 1;
-  ASSERT_TRUE(server.Start(token, TestDocument(), {&probe, kSessionId, &ProbeSelect, &ProbeEnd}, options));
+  ASSERT_TRUE(
+      server.Start(token, TestDocument(), {&probe, kSessionId, &ProbeSelect, &ProbeEnd}, options));
 
   std::atomic<bool> finished{false};
   bool connected = false;
@@ -565,7 +566,8 @@ TEST(ProofreadSessionServerTest, EndsAfterTheIdleLimitWithoutAClient) {
   ProofreadSessionServer server;
   auto options = TestOptions(&AcceptAnyClient);
   options.idle_timeout = std::chrono::milliseconds(20);
-  ASSERT_TRUE(server.Start(token, TestDocument(), {&probe, kSessionId, &ProbeSelect, &ProbeEnd}, options));
+  ASSERT_TRUE(
+      server.Start(token, TestDocument(), {&probe, kSessionId, &ProbeSelect, &ProbeEnd}, options));
   EXPECT_TRUE(PumpUntil([&] { return probe.ends > 0; }));
   EXPECT_FALSE(server.active());
 }

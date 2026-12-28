@@ -139,8 +139,8 @@ HRESULT ProofreadLauncher::EnsureWindow() {
   return S_OK;
 }
 
-HRESULT ProofreadLauncher::Request(uint64_t session_id, std::string token,
-                                   FailureCallback callback, void* context) noexcept {
+HRESULT ProofreadLauncher::Request(uint64_t session_id, std::string token, FailureCallback callback,
+                                   void* context) noexcept {
   HRESULT hr = E_FAIL;
   bool owns_run = false;
   try {
@@ -199,8 +199,7 @@ bool ProofreadLauncher::idle_for_test() const {
 #endif
 
 void ProofreadLauncher::RunLaunches(State& state) noexcept {
-  const HRESULT com_hr =
-      CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+  const HRESULT com_hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
   for (;;) {
     State::Launch launch;
     {

@@ -12,8 +12,8 @@ namespace azookey::tsf {
 // Opens the settings app on a batch correction session (proofread-view-spec
 // §2.4) from a thread of its own: ShellExecuteExW may run a message loop or
 // call into the application, which must not happen inside its key handling.
-// The members run on the TSF UI thread. Launches run one at a time in request
-// order, so the settings app sees the newest session last.
+// The members run on the TSF UI thread. The launch calls are made one at a time
+// in request order.
 class ProofreadLauncher final {
  public:
   // The launch for `session_id` failed. Runs on the UI thread, never after

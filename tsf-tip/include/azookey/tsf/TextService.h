@@ -43,6 +43,7 @@
 #include "azookey/tsf/PromptDialog.h"
 #include "azookey/tsf/PromptDialogModel.h"
 #include "azookey/tsf/ProofreadDocumentReader.h"
+#include "azookey/tsf/ProofreadLauncher.h"
 #include "azookey/tsf/ProofreadSessionServer.h"
 #include "azookey/tsf/ReconversionFunction.h"
 #include "azookey/tsf/SelectedTextEditSession.h"
@@ -539,14 +540,19 @@ class TextService final : public ITfTextInputProcessorEx,
   // pipe or the settings app.
   void begin_proofread_session_for_test(ITfContext* context, ITfRange* range,
                                         std::wstring_view text) {
-    EndProofreadSession();
+    EndProofreadSession("test");
     ++proofread_generation_;
     proofread_context_ = context;
     proofread_range_ = range;
     proofread_hash_ = ProofreadTextHash(text);
     proofread_length_ = text.size();
   }
-  void end_proofread_session_for_test() { EndProofreadSession(); }
+  void end_proofread_session_for_test() { EndProofreadSession("test"); }
+  // Leaves the pipe serving while this object no longer holds the session.
+  std::unique_ptr<ProofreadSessionServer> detach_proofread_session_for_test() {
+    return std::move(proofread_session_);
+  }
+  bool proofread_launcher_idle_for_test() const { return proofread_launcher_.idle_for_test(); }
   void apply_proofread_selection_for_test(ipc::proofread::SelectRequest request) {
     ApplyProofreadSelection(request);
   }
@@ -1536,10 +1542,12 @@ class TextService final : public ITfTextInputProcessorEx,
   // The batch correction session (proofread-view-spec §2). The TIP keeps the window range and
   // its hash, not the text, to place the selection the settings app asks for.
   std::unique_ptr<ProofreadSessionServer> proofread_session_;
+  ProofreadLauncher proofread_launcher_;
   Microsoft::WRL::ComPtr<ITfContext> proofread_context_;
   Microsoft::WRL::ComPtr<ITfRange> proofread_range_;
   uint64_t proofread_hash_{0};
   size_t proofread_length_{0};
+  // The id of the current session; an ended or replaced one never matches it.
   uint64_t proofread_generation_{0};
   // Candidates for the range a select placed. The reconversion path takes its
   // own edit sessions, so it runs on the UI thread after the select session.
@@ -2411,11 +2419,14 @@ class TextService final : public ITfTextInputProcessorEx,
   bool ClaimsProofreadKey(ITfContext* context) const;
   ProofreadCapture CaptureProofreadDocument(ITfContext* context);
   // Replaces any session: captures the document, serves it on a new session
-  // pipe and opens the settings app on it.
+  // pipe and asks for the settings app, which another thread starts on it.
   void StartProofreadSession(ITfContext* context);
-  void EndProofreadSession();
-  static void OnProofreadSelect(void* context, ipc::proofread::SelectRequest request) noexcept;
-  static void OnProofreadEnd(void* context) noexcept;
+  // `reason` is a fixed word for the log.
+  void EndProofreadSession(std::string_view reason);
+  static bool OnProofreadSelect(void* context, uint64_t session_id,
+                                ipc::proofread::SelectRequest request) noexcept;
+  static void OnProofreadEnd(void* context, uint64_t session_id) noexcept;
+  static void OnProofreadLaunchFailed(void* context, uint64_t session_id) noexcept;
   // With `request.reconvert`, a placed selection also opens reconversion candidates.
   void ApplyProofreadSelection(ipc::proofread::SelectRequest request);
   void CompleteProofreadSelection(uint64_t generation, ipc::proofread::SelectResult result);

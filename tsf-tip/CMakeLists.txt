@@ -10,6 +10,7 @@ add_library(azookey_tsf_tip SHARED
   src/DebugWindow.cpp
   src/DelayedActionTimer.cpp
   src/ProofreadDocumentReader.cpp
+  src/ProofreadLauncher.cpp
   src/ProofreadSessionServer.cpp
   src/PromptDialog.cpp
   src/PromptDialogModel.cpp
@@ -78,6 +79,7 @@ if(AZOOKEY_BUILD_TESTS)
     src/DebugWindow.cpp
     src/DelayedActionTimer.cpp
     src/ProofreadDocumentReader.cpp
+    src/ProofreadLauncher.cpp
     src/ProofreadSessionServer.cpp
     src/PromptDialog.cpp
     src/PromptDialogModel.cpp

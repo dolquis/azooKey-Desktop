@@ -80,7 +80,7 @@ HRESULT ResolveSettingsExecutable(std::wstring* executable) {
 
 namespace {
 
-HRESULT LaunchWithParameters(HWND parent, const std::wstring& parameters) {
+HRESULT LaunchWithParameters(HWND parent, const std::wstring& parameters, ULONG extra_mask = 0) {
   std::wstring executable;
   const HRESULT resolve_hr = ResolveSettingsExecutable(&executable);
   if (FAILED(resolve_hr)) return resolve_hr;
@@ -88,7 +88,7 @@ HRESULT LaunchWithParameters(HWND parent, const std::wstring& parameters) {
 
   SHELLEXECUTEINFOW execute_info{};
   execute_info.cbSize = sizeof(execute_info);
-  execute_info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_LOG_USAGE;
+  execute_info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_LOG_USAGE | extra_mask;
   execute_info.hwnd = parent;
   execute_info.lpVerb = L"open";
   execute_info.lpFile = executable.c_str();
@@ -137,12 +137,14 @@ HRESULT LaunchSettingsApplication(HWND parent, LANGID langid, REFGUID profile,
   }
 }
 
-HRESULT LaunchSettingsApplicationForProofread(HWND parent, std::string_view session_token) {
+HRESULT LaunchSettingsApplicationForProofread(std::string_view session_token) {
   try {
     if (!ipc::proofread::IsValidSessionToken(session_token)) return E_INVALIDARG;
     std::wstring parameters = L"--proofread-session ";
     parameters.append(session_token.begin(), session_token.end());
-    return LaunchWithParameters(parent, parameters);
+    // The calling thread has no message loop, and a dialog owned by the
+    // application's window would block that window from another thread.
+    return LaunchWithParameters(nullptr, parameters, SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI);
   } catch (const std::bad_alloc&) {
     return E_OUTOFMEMORY;
   } catch (...) {

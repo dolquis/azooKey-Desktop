@@ -21198,7 +21198,7 @@ class StateScopeProperty final : public PrivateScopeProperty {
     return left;
   }
   STDMETHODIMP GetValue(TfEditCookie cookie, ITfRange* range, VARIANT* result) override {
-    return fail ? E_FAIL : PrivateScopeProperty::GetValue(cookie, range, result);
+    return fail ? E_UNEXPECTED : PrivateScopeProperty::GetValue(cookie, range, result);
   }
   bool fail = false;
 

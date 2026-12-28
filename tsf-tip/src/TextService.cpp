@@ -2698,6 +2698,8 @@ void TextService::LogInputGateOnChange(const azookey::tsf::InputGateDecision& ga
         .append(scope_status)
         .append("|")
         .append(gate.scope.scopes)
+        .append("|")
+        .append(gate.scope.value_result ? std::to_string(*gate.scope.value_result) : "")
         .append(secure ? "|1" : "|0");
     if (signature == input_gate_logged_signature_) return;
     input_gate_logged_signature_ = std::move(signature);
@@ -2707,6 +2709,9 @@ void TextService::LogInputGateOnChange(const azookey::tsf::InputGateDecision& ga
                 {"scope_status", SafeLogText(std::string(scope_status))},
                 {"scope_class", SafeLogText(std::string(scope_class))},
                 {"scopes", SafeLogText(gate.scope.scopes)},
+                // An empty key leaves the field out: GetValue was not called.
+                {gate.scope.value_result ? "get_value_hr" : "",
+                 static_cast<int64_t>(gate.scope.value_result.value_or(S_OK))},
                 {"gate_secure", gate.secure},
                 {"gate_ai_allowed", gate.ai_allowed},
                 {"gate_learning_allowed", gate.learning_allowed},

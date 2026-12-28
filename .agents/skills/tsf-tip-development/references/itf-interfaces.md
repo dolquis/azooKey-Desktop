@@ -112,10 +112,11 @@ COM interfaceそのものではないが、自前`CandidateWindow`と`ITfUIEleme
 `EditSession` のほかに、翻訳単位の短い同期 EditSession を内部 class として持つ補助がある。
 どちらも public header には COM class を出さず、関数または static メソッドだけを公開する。
 
-- `AiInputAllowed` (`tsf-tip/include/azookey/tsf/AiInputGuard.h`) — 内部の `ScopeSession` が
+- `ProbeInputScope` / `EvaluateInputGate` (`tsf-tip/include/azookey/tsf/AiInputGuard.h`) — 内部の `ScopeSession` が
   `ITfEditSession` を実装し、`TF_ES_SYNC | TF_ES_READ` で `RequestEditSession` を発行して
-  context の `InputScope` を読む。owner thread 専用で、InputScope が判定できない場合は
-  fail closed（AI 入力を許可しない）。UIA や network を呼ばない。
+  context の `InputScope` を読む。owner thread 専用で、InputScope の読取失敗は
+  fail closed（AI 入力を許可しない）、未提供は許可する。区別は
+  `docs/privacy-and-secure-input-spec.md` §4.3 が定める。UIA や network を呼ばない。
 - `BracketEditSession` (`tsf-tip/include/azookey/tsf/BracketEditSession.h`) — 内部の
   `SynchronousSession` が `ITfEditSession` を実装し、`ReadHint` / `Apply` / `Finish` の static
   メソッドが同期 EditSession を要求して括弧ペアリング（`core::BracketPairingAction`）を

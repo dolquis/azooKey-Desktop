@@ -547,6 +547,20 @@ class InferenceEngine {
   // with the transient-conflict retry budget that save is given. Set it before
   // any observation is committed.
   void SetBeforeLearningSaveForTests(std::function<void(std::chrono::milliseconds)> hook);
+  // Test-only: the time from which a learning store save is logged as slow, in place of
+  // 200 ms (learning-data-management-spec section 11.1). Set it before any observation is
+  // committed.
+  void SetSlowLearningSaveThresholdForTests(std::chrono::milliseconds threshold) {
+    slow_learning_save_threshold_ = threshold;
+  }
+  // Logs learning_save_stalled with the stage a learning store save is in, once per save, when
+  // the save has been running for a second. Takes no engine lock, so a request may call it
+  // before it waits for that save.
+  void LogStalledLearningSave();
+  // Test-only: that second. Set it from the thread that calls LogStalledLearningSave.
+  void SetStalledLearningSaveThresholdForTests(std::chrono::milliseconds threshold) {
+    stalled_learning_save_threshold_ = threshold;
+  }
   // Test-only: the budget of a lattice built after the model fell back (15 ms,
   // docs/lattice-conversion-spec.md section 3.2), so a slow build (coverage) does not cut the
   // lattice off by time. Set it before any query.
@@ -1021,6 +1035,8 @@ class InferenceEngine {
   // and keep the store dirty. Shutdown and explicit flushes retry conflicts.
   bool FlushLearningStoreLocked(std::chrono::milliseconds retry_budget);
   void RecordLearningSaveFailureLocked();
+  // Logs learning_save_slow with the time of each stage when the save took too long.
+  void LogSlowLearningSave(learning::SaveStageTimings& timings, bool saved) const;
   void RecordUserDictionaryFailureLocked(const char* error);
   void LearningFlushWorker();
   // The typo store's share of the flush rules. The Locked one expects
@@ -1133,6 +1149,10 @@ class InferenceEngine {
   std::function<void()> before_user_dictionary_file_lock_for_tests_;
   size_t user_dict_import_word_limit_{learning::kTextImportMaxWords};
   std::function<void(std::chrono::milliseconds)> before_learning_save_for_tests_;
+  std::chrono::milliseconds slow_learning_save_threshold_{200};
+  std::chrono::milliseconds stalled_learning_save_threshold_{1000};
+  // Saves do not overlap: a flush holds state_mutex_, and none starts during an erasure.
+  learning::SaveProgress learning_save_progress_;
   std::function<void(const core::ConversionContext&)> nll_context_observer_for_tests_;
   NllRerankForTests nll_rerank_for_tests_;
   std::function<void(const TypoHypothesisNllObservation&)> typo_hypothesis_nll_observer_;

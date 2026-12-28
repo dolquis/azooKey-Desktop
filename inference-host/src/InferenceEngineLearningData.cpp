@@ -278,7 +278,11 @@ InferenceEngine::LearningSnapshots InferenceEngine::SnapshotLearningStoresLocked
 bool InferenceEngine::SaveLearningSnapshots(LearningSnapshots& snapshots) {
   bool saved = true;
   for (auto& [target, snapshot] : snapshots) {
-    if (!snapshot.dirty() || snapshot.Save(learning::kTransientFileRetryBudget)) continue;
+    if (!snapshot.dirty()) continue;
+    learning::SaveStageTimings timings(target == store_ ? &learning_save_progress_ : nullptr);
+    const bool ok = snapshot.Save(learning::kTransientFileRetryBudget, &timings);
+    if (target == store_) LogSlowLearningSave(timings, ok);
+    if (ok) continue;
     saved = false;
     if (target == store_) {
       std::scoped_lock lock(state_mutex_);

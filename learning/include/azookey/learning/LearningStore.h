@@ -13,6 +13,7 @@
 
 #include "azookey/learning/DpapiCrypto.h"
 #include "azookey/learning/ImportConflictPolicy.h"
+#include "azookey/learning/SaveStageTimings.h"
 
 namespace azookey::learning {
 
@@ -125,7 +126,9 @@ class LearningStore {
   // `malformed_rows`, when given, receives the number of rows skipped because they did not parse.
   bool LoadReadOnly(size_t* malformed_rows = nullptr);
   // retry_budget bounds transient file-conflict retries; zero tries once.
-  bool Save(std::chrono::milliseconds retry_budget = kTransientFileRetryBudget) const;
+  // `timings`, when given, is charged for each step; its last one is left running.
+  bool Save(std::chrono::milliseconds retry_budget = kTransientFileRetryBudget,
+            SaveStageTimings* timings = nullptr) const;
   void Reset();
   // A full erasure saves even a clean, empty table and discards malformed rows.
   void PrepareFullReset();

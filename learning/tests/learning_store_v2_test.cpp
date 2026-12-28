@@ -24,6 +24,7 @@
 #include "azookey/learning/FileLock.h"
 #include "azookey/learning/LearningDecay.h"
 #include "azookey/learning/LearningStore.h"
+#include "azookey/learning/SaveStageTimings.h"
 
 namespace {
 
@@ -85,6 +86,66 @@ LearningObservation Event(LearningEventType event, const char* surface = "交渉
 }
 
 }  // namespace
+
+// Each stage is charged for its own time: a slow cipher shows under verify (the stored file is
+// decrypted before it is replaced) and encrypt, and a held file lock under lock_wait.
+TEST(LearningStoreV2Test, SaveChargesEachStageForItsOwnTime) {
+  using learning::SaveStage;
+  using std::chrono::milliseconds;
+  class SlowCrypto final : public learning::ByteCrypto {
+   public:
+    bool Encrypt(const std::vector<uint8_t>& plain, std::vector<uint8_t>& cipher) const override {
+      std::this_thread::sleep_for(milliseconds(40));
+      return cipher_.Encrypt(plain, cipher);
+    }
+    bool Decrypt(const std::vector<uint8_t>& cipher, std::vector<uint8_t>& plain) const override {
+      std::this_thread::sleep_for(milliseconds(40));
+      return cipher_.Decrypt(cipher, plain);
+    }
+
+   private:
+    learning::test::TestByteCrypto cipher_;
+  } crypto;
+  ScopedLearningDirectory directory("azookey_learning_save_stages");
+  LearningStore store(directory.LegacyPath(), &crypto);
+  store.Observe("こうしょう", "交渉", 1.0, kNow);
+  ASSERT_TRUE(store.Save());
+
+  store.Observe("こうしょう", "交渉", 1.0, kNow + 1);
+  learning::SaveStageTimings timings;
+  std::promise<void> locked;
+  std::promise<void> release;
+  std::thread holder([&] {
+    learning::FileLockFailure failure;
+    auto lock = learning::AcquireExclusiveFileLockForPath(
+        learning::EncryptedPathFor(learning::LearningStoreV2PathFor(directory.LegacyPath())),
+        failure);
+    locked.set_value();
+    release.get_future().wait();
+  });
+  locked.get_future().wait();
+  std::promise<void> started;
+  auto save = std::async(std::launch::async, [&] {
+    started.set_value();
+    return store.Save(learning::kTransientFileRetryBudget, &timings);
+  });
+  started.get_future().wait();
+  EXPECT_EQ(save.wait_for(milliseconds(100)), std::future_status::timeout);
+  release.set_value();
+  holder.join();
+  ASSERT_TRUE(save.get());
+  timings.End();
+
+  EXPECT_GE(timings.elapsed(SaveStage::LockWait), milliseconds(50));
+  // Half of each sleep: Windows may end one early.
+  EXPECT_GE(timings.elapsed(SaveStage::Verify), milliseconds(20));
+  EXPECT_GE(timings.elapsed(SaveStage::Encrypt), milliseconds(20));
+  for (const auto stage : {SaveStage::Prepare, SaveStage::Serialize, SaveStage::Write,
+                           SaveStage::Flush, SaveStage::Replace, SaveStage::Cleanup})
+    EXPECT_GT(timings.elapsed(stage), learning::SaveStageTimings::Clock::duration::zero())
+        << static_cast<int>(stage);
+  EXPECT_EQ(timings.elapsed(SaveStage::Prune), learning::SaveStageTimings::Clock::duration::zero());
+}
 
 TEST(LearningStoreV2Test, V2PathSitsBesideTheLegacyFile) {
   EXPECT_EQ(learning::LearningStoreV2PathFor(std::filesystem::path("data") / "learning.tsv"),

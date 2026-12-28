@@ -13,6 +13,7 @@
 
 #include "azookey/learning/PersistenceDiagnostics.h"
 #include "azookey/learning/PersistenceRetry.h"
+#include "azookey/learning/SaveStageTimings.h"
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -107,11 +108,14 @@ inline std::uint64_t NextAtomicFileSequence() {
 // retry_budget bounds each of the flush-open and replace retries on Windows.
 // may_replace is checked after flushing the temporary file, just before each
 // replacement attempt. It must not throw or block on other file operations.
+// `timings`, when given, is charged for the write, the flush and the replacement.
 template <class MayReplace>
 inline AtomicWriteResult WriteTextFileAtomically(const std::filesystem::path& target,
                                                  const std::string& content,
                                                  std::chrono::milliseconds retry_budget,
-                                                 MayReplace may_replace) {
+                                                 MayReplace may_replace,
+                                                 SaveStageTimings* timings = nullptr) {
+  BeginStage(timings, SaveStage::Write);
   const auto failure = [](const char* stage, std::error_code error) {
     detail::ReportPersistenceFailure(stage, error);
     return AtomicWriteResult::Failed;
@@ -154,11 +158,13 @@ inline AtomicWriteResult WriteTextFileAtomically(const std::filesystem::path& ta
       return failure("temp-write", {error, std::generic_category()});
     }
   }
+  BeginStage(timings, SaveStage::Flush);
   if (!FlushFileToDisk(temp, retry_budget)) {
     std::filesystem::remove(temp, ec);
     return AtomicWriteResult::Failed;
   }
 
+  BeginStage(timings, SaveStage::Replace);
 #ifdef _WIN32
   const auto native_temp = temp.wstring();
   const auto native_target = target.wstring();

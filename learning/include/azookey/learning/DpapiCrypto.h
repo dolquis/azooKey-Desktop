@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "azookey/learning/PersistenceRetry.h"
+#include "azookey/learning/SaveStageTimings.h"
 
 namespace azookey::learning {
 
@@ -53,9 +54,11 @@ bool RemovePlaintextMigrationLeftovers(const std::filesystem::path& plain_path);
 
 // Refuses to overwrite undecipherable ciphertext or unmigrated plaintext.
 // retry_budget bounds the transient-conflict retries of the final atomic write.
+// `timings`, when given, is charged from the lock wait to the replacement.
 bool WriteProtectedText(const std::filesystem::path& plain_path, std::string_view text,
                         const ByteCrypto& crypto,
-                        std::chrono::milliseconds retry_budget = kTransientFileRetryBudget);
+                        std::chrono::milliseconds retry_budget = kTransientFileRetryBudget,
+                        SaveStageTimings* timings = nullptr);
 
 // What RewriteProtectedText last wrote to one path: the SHA-256 of the
 // ciphertext, or nothing when the last call failed under the file lock. A call
@@ -76,7 +79,8 @@ bool RewriteProtectedText(const std::filesystem::path& plain_path, std::string_v
 // an orphan .bak, undecipherable ciphertext or unmigrated plaintext, and
 // finishes an interrupted migration. For a store moving to a new file, so
 // that the old file is never shadowed while it still needs attention.
-bool SettleProtectedFile(const std::filesystem::path& plain_path, const ByteCrypto& crypto);
+bool SettleProtectedFile(const std::filesystem::path& plain_path, const ByteCrypto& crypto,
+                         SaveStageTimings* timings = nullptr);
 
 enum class SecretStatus { Ok, InvalidEncoding, CryptoUnavailable, CryptoFailure };
 

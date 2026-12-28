@@ -172,6 +172,8 @@ TIP は `AZOOKEY_LOG=1` のとき、TIP の生成ごとに `event=tip_created` �
 - `autoSecureInput` が有効で入力 scope の読み取りに失敗した欄（`session_failed` / `read_failed`）では、ほかの条件で secure と決まる場合を除き、`tip_state` を書かず、`seq` と `dropped` も進めない。
 - レコードは打鍵と同じスレッドで、他のレコードと同じ同期の経路で書く。打鍵から preedit までの時間への影響は §7.7 の trace で確かめる。
 
+学習ストアの遅い保存の `learning_save_slow` と終わらない保存の `learning_save_stalled` は、
+項目とともに `learning-data-management-spec.md` §11.1 で定義する。
 トレンド語取得の `trending_word_fetch` と固定 `reason` は
 `auto-word-registration-spec.md` §5-1 で定義する。
 更新の確認の `update_check` と固定 `reason` は `sideload-packaging-spec.md` §6.1 で、更新の通知の

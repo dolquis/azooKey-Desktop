@@ -254,20 +254,27 @@ class MigrationSource {
 bool EncryptAndWrite(const std::filesystem::path& encrypted_path, std::string_view text,
                      const ByteCrypto& crypto,
                      std::chrono::milliseconds retry_budget = kTransientFileRetryBudget,
-                     std::optional<std::array<uint8_t, 32>>* written = nullptr) {
+                     std::optional<std::array<uint8_t, 32>>* written = nullptr,
+                     SaveStageTimings* timings = nullptr) {
+  BeginStage(timings, SaveStage::Encrypt);
   std::vector<uint8_t> plain(text.begin(), text.end());
   std::vector<uint8_t> cipher;
   const bool encrypted = crypto.Encrypt(plain, cipher);
   SecureErase(plain);
   if (!encrypted || cipher.empty()) return detail::ReportPersistenceFailure("encrypt");
   const std::string bytes(reinterpret_cast<const char*>(cipher.data()), cipher.size());
-  if (!WriteTextFileAtomically(encrypted_path, bytes, retry_budget)) return false;
+  if (WriteTextFileAtomically(
+          encrypted_path, bytes, retry_budget, [] { return true; }, timings) !=
+      AtomicWriteResult::Written)
+    return false;
   if (written) *written = Sha256(bytes);
   return true;
 }
 
 // Lock failures are persistence errors here, unlike callers that probe a lock.
-std::optional<ScopedFileLock> LockProtectedFile(const std::filesystem::path& encrypted_path) {
+std::optional<ScopedFileLock> LockProtectedFile(const std::filesystem::path& encrypted_path,
+                                                SaveStageTimings* timings = nullptr) {
+  BeginStage(timings, SaveStage::LockWait);
   FileLockFailure failure;
   auto lock = AcquireExclusiveFileLockForPath(encrypted_path, failure);
   if (!lock) detail::ReportPersistenceFailure(failure.stage, failure.error);
@@ -475,12 +482,14 @@ bool PrepareProtectedWrite(
 }  // namespace
 
 bool WriteProtectedText(const std::filesystem::path& plain_path, std::string_view text,
-                        const ByteCrypto& crypto, std::chrono::milliseconds retry_budget) {
+                        const ByteCrypto& crypto, std::chrono::milliseconds retry_budget,
+                        SaveStageTimings* timings) {
   const auto encrypted_path = EncryptedPathFor(plain_path);
-  auto lock = LockProtectedFile(encrypted_path);
+  auto lock = LockProtectedFile(encrypted_path, timings);
   if (!lock) return false;
+  BeginStage(timings, SaveStage::Verify);
   if (!PrepareProtectedWrite(plain_path, encrypted_path, crypto)) return false;
-  return EncryptAndWrite(encrypted_path, text, crypto, retry_budget);
+  return EncryptAndWrite(encrypted_path, text, crypto, retry_budget, nullptr, timings);
 }
 
 bool RewriteProtectedText(const std::filesystem::path& plain_path, std::string_view text,
@@ -495,10 +504,12 @@ bool RewriteProtectedText(const std::filesystem::path& plain_path, std::string_v
                          &last.ciphertext_sha256);
 }
 
-bool SettleProtectedFile(const std::filesystem::path& plain_path, const ByteCrypto& crypto) {
+bool SettleProtectedFile(const std::filesystem::path& plain_path, const ByteCrypto& crypto,
+                         SaveStageTimings* timings) {
   const auto encrypted_path = EncryptedPathFor(plain_path);
-  auto lock = LockProtectedFile(encrypted_path);
+  auto lock = LockProtectedFile(encrypted_path, timings);
   if (!lock) return false;
+  BeginStage(timings, SaveStage::Verify);
   return PrepareProtectedWrite(plain_path, encrypted_path, crypto);
 }
 

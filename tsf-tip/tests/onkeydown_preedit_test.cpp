@@ -8783,6 +8783,386 @@ TEST(TsfTipDocumentSwitchTest, ShownFirstKeyContinuesInTheFocusedDocument) {
   }
 }
 
+// DEV-2733: Excel moves focus to no document first and to the cell editor's a
+// few milliseconds later. The key waits in the grid and moves on with the
+// second switch.
+TEST(TsfTipDocumentSwitchTest, ShownFirstKeyContinuesAfterAMomentWithoutFocus) {
+  for (const bool batch_romaji : {true, false}) {
+    SCOPED_TRACE(batch_romaji);
+    DocumentSwitch s(batch_romaji);
+    FixDocumentSwitchHarness(s);
+    TypeShownFirstKey(s);
+    ASSERT_EQ(s.h.context.document->text, L"k") << "the first key's preedit must show";
+
+    s.Switch(nullptr, &s.grid_document);
+    s.h.service.age_first_key_carry_window_for_test(std::chrono::milliseconds(4));
+    s.Switch(&s.cell_document, nullptr);
+    EXPECT_FALSE(s.h.service.first_key_held_for_test()) << "the wait ends with the switch";
+    EXPECT_EQ(s.h.context.document->text, L"");
+    EXPECT_EQ(s.cell.document->text, L"k");
+    EXPECT_NE(s.h.service.composition_, nullptr);
+    s.Type(s.cell, {'Y', 'O', 'U'});
+
+    EXPECT_EQ(s.h.context.document->text, L"");
+    EXPECT_EQ(s.h.service.preedit_kana_, kKyouKana);
+    EXPECT_EQ(s.cell.document->text, kKyouText);
+  }
+}
+
+namespace {
+// The first key shown in the grid, then focus on no document: the grid keeps
+// the composition, and the key is neither committed nor taken back yet.
+void HoldShownFirstKey(DocumentSwitch& s) {
+  TypeShownFirstKey(s);
+  s.Switch(nullptr, &s.grid_document);
+  ASSERT_TRUE(s.h.service.first_key_held_for_test()) << "the key must be held";
+  ASSERT_NE(s.h.service.composition_, nullptr);
+  ASSERT_EQ(s.h.context.document->text, L"k");
+}
+
+// The held key is in the grid once, committed, and the cell starts afresh.
+void ExpectHeldKeyCommittedInTheGrid(DocumentSwitch& s) {
+  EXPECT_FALSE(s.h.service.first_key_held_for_test());
+  EXPECT_FALSE(s.h.service.first_key_carry_open_for_test());
+  EXPECT_EQ(s.h.service.composition_, nullptr);
+  EXPECT_FALSE(s.h.service.committing_);
+  EXPECT_TRUE(s.h.service.preedit_kana_.empty());
+  EXPECT_FALSE(s.h.service.romaji_pending_for_test());
+  EXPECT_EQ(s.h.context.document->text, L"k");
+  EXPECT_EQ(s.cell.document->text, L"");
+}
+}  // namespace
+
+// DEV-2733: with no document until the first key's window ends, the key
+// commits where it is, as a switch to no document always did.
+TEST(TsfTipDocumentSwitchTest, HeldFirstKeyCommitsWhenTheWindowEnds) {
+  for (const bool batch_romaji : {true, false}) {
+    SCOPED_TRACE(batch_romaji);
+    DocumentSwitch s(batch_romaji);
+    FixDocumentSwitchHarness(s);
+    ASSERT_NO_FATAL_FAILURE(HoldShownFirstKey(s));
+    // What is left of the window (aged by -1 hour), not a new one.
+    EXPECT_GT(s.h.service.first_key_hold_delay_for_test(), 3'000'000u);
+    EXPECT_LE(s.h.service.first_key_hold_delay_for_test(), 3'600'500u);
+
+    s.h.service.fire_first_key_hold_timer_for_test();
+
+    ExpectHeldKeyCommittedInTheGrid(s);
+    s.Switch(&s.cell_document, nullptr);
+    s.Type(s.cell, {'Y', 'O', 'U'});
+    EXPECT_EQ(s.h.context.document->text, L"k");
+    EXPECT_EQ(s.cell.document->text, kYouText);
+  }
+}
+
+// Without a focused document, nothing the first key asked for may come back
+// and show.
+TEST(TsfTipDocumentSwitchTest, HoldingTheFirstKeyCancelsItsQuery) {
+  DocumentSwitch s(/*batch_romaji=*/false);
+  FixDocumentSwitchHarness(s);
+  TypeShownFirstKey(s);
+  s.h.service.post_window_query_for_test(&s.h.context, "k");
+  ASSERT_TRUE(s.h.service.has_pending_ipc_query_for_test()) << "a query must be pending";
+
+  s.Switch(nullptr, &s.grid_document);
+
+  ASSERT_TRUE(s.h.service.first_key_held_for_test());
+  EXPECT_FALSE(s.h.service.has_pending_ipc_query_for_test());
+}
+
+// The document comes after the window, before the late timer ran.
+TEST(TsfTipDocumentSwitchTest, HeldFirstKeyIsNotCarriedAfterTheWindow) {
+  DocumentSwitch s(/*batch_romaji=*/false);
+  FixDocumentSwitchHarness(s);
+  ASSERT_NO_FATAL_FAILURE(HoldShownFirstKey(s));
+  s.h.service.age_first_key_carry_window_for_test(std::chrono::hours(2));
+
+  s.Switch(&s.cell_document, nullptr);
+
+  ExpectHeldKeyCommittedInTheGrid(s);
+}
+
+// Only what a direct switch would carry is held; the rest commits at once.
+TEST(TsfTipDocumentSwitchTest, FocusLeavingTheAppHoldsOnlyTheShownFirstKey) {
+  enum class Case { SecondKey, WindowClosed, Password, ThreadFocusLost };
+  for (const Case kind :
+       {Case::SecondKey, Case::WindowClosed, Case::Password, Case::ThreadFocusLost}) {
+    SCOPED_TRACE(static_cast<int>(kind));
+    PrivateScopeProperty password;
+    password.scope.value = IS_PASSWORD;
+    DocumentSwitch s(/*batch_romaji=*/false);
+    FixDocumentSwitchHarness(s);
+    if (kind == Case::Password) s.h.context.input_scope_property = &password;
+    TypeShownFirstKey(s);
+    if (kind == Case::SecondKey) ASSERT_TRUE(s.h.Press('A'));
+    if (kind == Case::WindowClosed)
+      s.h.service.age_first_key_carry_window_for_test(std::chrono::hours(2));
+    if (kind == Case::ThreadFocusLost) ASSERT_EQ(s.h.service.OnKillThreadFocus(), S_OK);
+    ASSERT_NE(s.h.service.composition_, nullptr);
+
+    s.Switch(nullptr, &s.grid_document);
+
+    EXPECT_FALSE(s.h.service.first_key_held_for_test());
+    EXPECT_EQ(s.h.service.composition_, nullptr);
+    EXPECT_EQ(s.h.context.document->text, kind == Case::SecondKey ? kKaText : L"k");
+    s.h.context.input_scope_property = nullptr;
+  }
+}
+
+// The focus leaves the thread (another app), so no document of this one comes.
+// Either sink may tell it.
+TEST(TsfTipDocumentSwitchTest, HeldFirstKeyCommitsWhenTheThreadLosesTheFocus) {
+  for (const bool thread_sink : {true, false}) {
+    SCOPED_TRACE(thread_sink);
+    DocumentSwitch s(/*batch_romaji=*/false);
+    FixDocumentSwitchHarness(s);
+    ASSERT_NO_FATAL_FAILURE(HoldShownFirstKey(s));
+
+    EXPECT_EQ(thread_sink ? s.h.service.OnKillThreadFocus() : s.h.service.OnSetFocus(FALSE), S_OK);
+
+    EXPECT_FALSE(s.h.service.first_key_held_for_test());
+    EXPECT_EQ(s.h.service.composition_, nullptr);
+    s.Switch(&s.cell_document, nullptr);
+    ExpectHeldKeyCommittedInTheGrid(s);
+  }
+}
+
+// A key without a document switch commits the held key first and starts a new
+// input after it, whether or not the host probes the key.
+TEST(TsfTipDocumentSwitchTest, KeyWhileTheFirstKeyIsHeldStartsAnew) {
+  for (const bool probed : {true, false}) {
+    SCOPED_TRACE(probed);
+    DocumentSwitch s(/*batch_romaji=*/false);
+    FixDocumentSwitchHarness(s);
+    ASSERT_NO_FATAL_FAILURE(HoldShownFirstKey(s));
+
+    if (probed)
+      s.Type(s.h.context, {'A'});
+    else
+      ASSERT_TRUE(s.h.Press('A'));
+
+    EXPECT_FALSE(s.h.service.first_key_held_for_test());
+    EXPECT_EQ(s.h.context.document->text, L"k\x3042");
+    EXPECT_EQ(s.h.service.preedit_kana_, "\xE3\x81\x82");
+    EXPECT_TRUE(s.h.service.first_key_carry_open_for_test()) << "this key starts an input";
+  }
+}
+
+// Focus back in the grid is no move to another document.
+TEST(TsfTipDocumentSwitchTest, HeldFirstKeyCommitsWhenTheOldDocumentReturns) {
+  DocumentSwitch s(/*batch_romaji=*/false);
+  FixDocumentSwitchHarness(s);
+  ASSERT_NO_FATAL_FAILURE(HoldShownFirstKey(s));
+
+  s.Switch(&s.grid_document, nullptr);
+
+  ExpectHeldKeyCommittedInTheGrid(s);
+}
+
+TEST(TsfTipDocumentSwitchTest, HeldFirstKeyCommitsOnDeactivate) {
+  DocumentSwitch s(/*batch_romaji=*/false);
+  FixDocumentSwitchHarness(s);
+  ASSERT_NO_FATAL_FAILURE(HoldShownFirstKey(s));
+
+  EXPECT_TRUE(SUCCEEDED(s.h.service.Deactivate()));
+
+  EXPECT_FALSE(s.h.service.first_key_held_for_test());
+  EXPECT_EQ(s.h.service.composition_, nullptr);
+  EXPECT_EQ(s.h.context.document->text, L"k");
+}
+
+// The grid goes away while it holds the key: it commits there, and no later
+// document takes it.
+TEST(TsfTipDocumentSwitchTest, HeldFirstKeyCommitsWhenTheOldDocumentGoesAway) {
+  DocumentSwitch s(/*batch_romaji=*/false);
+  FixDocumentSwitchHarness(s);
+  ASSERT_NO_FATAL_FAILURE(HoldShownFirstKey(s));
+
+  EXPECT_EQ(s.h.service.OnUninitDocumentMgr(&s.grid_document), S_OK);
+  EXPECT_FALSE(s.h.service.first_key_held_for_test());
+  s.Switch(&s.cell_document, nullptr);
+  s.Type(s.cell, {'Y', 'O', 'U'});
+
+  EXPECT_EQ(s.h.context.document->text, L"k");
+  EXPECT_EQ(s.cell.document->text, kYouText);
+}
+
+// The next document would drop the key: a password field, a keyboard the app
+// disabled there, or an IME turned off meanwhile.
+TEST(TsfTipDocumentSwitchTest, HeldFirstKeyCommitsWhenTheNextDocumentWouldDropIt) {
+  enum class Case { Password, KeyboardDisabled, ImeOff };
+  for (const Case kind : {Case::Password, Case::KeyboardDisabled, Case::ImeOff}) {
+    SCOPED_TRACE(static_cast<int>(kind));
+    PrivateScopeProperty password;
+    password.scope.value = IS_PASSWORD;
+    ChromiumCompartmentMgr compartments;
+    compartments.keyboard_disabled.value = 1;
+    DocumentSwitch s(/*batch_romaji=*/false);
+    FixDocumentSwitchHarness(s);
+    if (kind == Case::Password) s.cell.input_scope_property = &password;
+    if (kind == Case::KeyboardDisabled) s.cell.compartment_mgr = &compartments;
+    // Seen before, so its focus does not open the keyboard again.
+    s.Switch(&s.cell_document, nullptr);
+    s.Switch(&s.grid_document, &s.cell_document);
+    ASSERT_NO_FATAL_FAILURE(HoldShownFirstKey(s));
+    if (kind == Case::ImeOff) s.h.service.set_keyboard_open_for_test(false);
+
+    s.Switch(&s.cell_document, nullptr);
+
+    ExpectHeldKeyCommittedInTheGrid(s);
+    EXPECT_EQ(s.h.service.carried_input_document_, nullptr);
+    s.h.service.set_keyboard_open_for_test(true);
+    s.cell.input_scope_property = nullptr;
+    s.cell.compartment_mgr = nullptr;
+  }
+}
+
+// A settings reload while the key is held asks for no prediction in the old
+// document, whose window would keep the key from moving on.
+TEST(TsfTipDocumentSwitchTest, SettingsReloadWhileTheFirstKeyIsHeldAsksNoPrediction) {
+  DocumentSwitch s(/*batch_romaji=*/false);
+  FixDocumentSwitchHarness(s);
+  ASSERT_TRUE(s.h.service.create_candidate_window_for_test());
+  s.h.service.set_prediction_enabled_for_test(true);
+  ASSERT_TRUE(s.h.Press('A'));
+  s.h.service.age_first_key_carry_window_for_test(-std::chrono::hours(1));
+  ASSERT_NE(s.h.service.pending_prediction_generation_for_test(), 0u);
+  s.Switch(nullptr, &s.grid_document);
+  ASSERT_TRUE(s.h.service.first_key_held_for_test());
+  ASSERT_EQ(s.h.service.pending_prediction_generation_for_test(), 0u);
+
+  s.h.service.mark_prediction_settings_changed_for_test();
+  s.h.service.process_candidates_ready_for_test();
+  EXPECT_EQ(s.h.service.pending_prediction_generation_for_test(), 0u);
+  EXPECT_FALSE(s.h.service.prediction_window_visible_for_test());
+
+  s.Switch(&s.cell_document, nullptr);
+  EXPECT_EQ(s.h.context.document->text, L"");
+  EXPECT_EQ(s.cell.document->text, L"\x3042");
+}
+
+// Keys an app acts on: the probe commits the held key once and leaves the key
+// to the app, which has no TIP input any more.
+TEST(TsfTipDocumentSwitchTest, ProbeWhileTheFirstKeyIsHeldLeavesTheKeyToTheApp) {
+  for (const WPARAM key : {VK_RETURN, VK_ESCAPE, VK_LEFT, VK_RIGHT, VK_UP, VK_DOWN}) {
+    SCOPED_TRACE(key);
+    DocumentSwitch s(/*batch_romaji=*/false);
+    FixDocumentSwitchHarness(s);
+    ASSERT_NO_FATAL_FAILURE(HoldShownFirstKey(s));
+
+    s.h.keyboard_state.Reapply();
+    BOOL eaten = TRUE;
+    EXPECT_EQ(RecordedKeyDown(s.h.service, &s.h.context, key, 0, &eaten, true), S_OK);
+    EXPECT_FALSE(eaten);
+    ExpectHeldKeyCommittedInTheGrid(s);
+  }
+}
+
+// Word grants no sync lock outside its own key callback. The commit at the end
+// of the window, or when the focus is lost, is queued and written once when the
+// session runs.
+TEST(TsfTipDocumentSwitchTest, HeldFirstKeyCommitIsQueuedWhenTheOldDocumentRefuses) {
+  const std::function<void(DocumentSwitch&)> ends[] = {
+      [](DocumentSwitch& s) { s.h.service.fire_first_key_hold_timer_for_test(); },
+      [](DocumentSwitch& s) { EXPECT_EQ(s.h.service.OnKillThreadFocus(), S_OK); },
+      [](DocumentSwitch& s) {
+        EXPECT_EQ(s.h.service.OnSetFocus(FALSE), S_OK);
+        EXPECT_EQ(s.h.service.OnKillThreadFocus(), S_OK);
+      },
+  };
+  for (const bool batch_romaji : {true, false}) {
+    for (size_t end = 0; end < std::size(ends); ++end) {
+      SCOPED_TRACE(testing::Message() << "batch " << batch_romaji << " end " << end);
+      DocumentSwitch s(batch_romaji);
+      FixDocumentSwitchHarness(s);
+      ASSERT_NO_FATAL_FAILURE(HoldShownFirstKey(s));
+      s.h.context.refuse_sync_write = true;
+
+      ends[end](s);
+      EXPECT_FALSE(s.h.service.first_key_held_for_test());
+      EXPECT_EQ(s.h.context.document->text, L"k") << "the key must stay on screen";
+      ASSERT_FALSE(s.h.context.deferred_writes.empty()) << "the commit must be queued";
+
+      s.h.context.refuse_sync_write = false;
+      EXPECT_EQ(s.h.context.RunDeferredWrites(), S_OK);
+      ExpectHeldKeyCommittedInTheGrid(s);
+      s.Switch(&s.cell_document, nullptr);
+      s.Type(s.cell, {'Y', 'O', 'U'});
+      EXPECT_EQ(s.h.context.document->text, L"k");
+      EXPECT_EQ(s.cell.document->text, kYouText);
+    }
+  }
+}
+
+// The old document neither gives the held key back nor commits it when the next
+// one comes. As after a direct switch, the input stays where it is, and no key
+// typed before the old document grants a lock is lost.
+TEST(TsfTipDocumentSwitchTest, HeldFirstKeyRefusedAtTheSwitchLosesNoKey) {
+  for (const bool null_between : {false, true}) {
+    SCOPED_TRACE(null_between);
+    DocumentSwitch s(/*batch_romaji=*/false);
+    FixDocumentSwitchHarness(s);
+    TypeShownFirstKey(s);
+    if (null_between) s.Switch(nullptr, &s.grid_document);
+    s.h.context.refuse_sync_write = true;
+
+    s.Switch(&s.cell_document, null_between ? nullptr : &s.grid_document);
+    EXPECT_FALSE(s.h.service.first_key_held_for_test());
+    EXPECT_EQ(s.h.context.document->text, L"k");
+    s.Type(s.cell, {'Y', 'O', 'U'});
+    s.h.context.refuse_sync_write = false;
+    (void)s.h.context.RunDeferredWrites();
+
+    EXPECT_EQ(s.h.service.preedit_kana_, kKyouKana);
+    EXPECT_EQ(s.h.context.document->text, kKyouText);
+    EXPECT_EQ(s.cell.document->text, L"");
+  }
+}
+
+// The app ends the composition while the key is held. The text it kept stays
+// as it is, and text it cleared comes back, once either way.
+TEST(TsfTipDocumentSwitchTest, HeldFirstKeyTheAppEndedStaysInTheGridOnce) {
+  for (const bool cleared : {false, true}) {
+    for (const bool window_ends : {true, false}) {
+      SCOPED_TRACE(cleared);
+      SCOPED_TRACE(window_ends);
+      DocumentSwitch s(/*batch_romaji=*/false);
+      FixDocumentSwitchHarness(s);
+      ASSERT_NO_FATAL_FAILURE(HoldShownFirstKey(s));
+      ASSERT_EQ(
+          s.h.ExternallyTerminate(cleared ? std::optional<std::wstring_view>(L"") : std::nullopt),
+          S_OK);
+      ASSERT_TRUE(s.h.service.first_key_held_for_test()) << "the end still has to come";
+
+      if (window_ends) s.h.service.fire_first_key_hold_timer_for_test();
+      s.Switch(&s.cell_document, nullptr);
+      s.Type(s.cell, {'Y', 'O', 'U'});
+
+      EXPECT_FALSE(s.h.service.first_key_held_for_test());
+      EXPECT_EQ(s.h.context.document->text, L"k");
+      EXPECT_EQ(s.cell.document->text, kYouText);
+    }
+  }
+}
+
+// The next document has no context yet: the held key is carried through it as
+// after a direct switch (DEV-2353).
+TEST(TsfTipDocumentSwitchTest, HeldFirstKeyMovesOnThroughADocumentWithoutAContext) {
+  FakeDocumentMgr transit;  // outlives the harness
+  DocumentSwitch s(/*batch_romaji=*/false);
+  FixDocumentSwitchHarness(s);
+  ASSERT_NO_FATAL_FAILURE(HoldShownFirstKey(s));
+
+  s.Switch(&transit, nullptr);
+  ASSERT_NE(s.h.service.carried_input_document_, nullptr) << "the key must be carried";
+  ASSERT_EQ(s.h.context.document->text, L"") << "the grid must give the key back";
+  s.Switch(&s.cell_document, &transit);
+  s.Type(s.cell, {'Y', 'O', 'U'});
+
+  EXPECT_EQ(s.h.context.document->text, L"");
+  EXPECT_EQ(s.cell.document->text, kKyouText);
+}
+
 // A key carried once commits in the next switch like any composition.
 TEST(TsfTipDocumentSwitchTest, ShownFirstKeyIsCarriedOnlyOnce) {
   DocumentSwitch s(/*batch_romaji=*/false);
@@ -8857,6 +9237,161 @@ TEST(TsfTipDocumentSwitchTest, LiveConversionOfTheFirstKeyCommitsToTheOldDocumen
   EXPECT_EQ(s.h.context.document->text, L"\x4E9C");
   EXPECT_EQ(s.cell.document->text, L"");
   EXPECT_EQ(s.h.service.composition_, nullptr);
+}
+
+// DEV-2733: with live conversion on, the first key's composition still shows
+// the reading until the Host answers, so it moves like any other first key.
+TEST(TsfTipDocumentSwitchTest, FirstKeyWaitingForLiveConversionContinuesInTheFocusedDocument) {
+  for (const bool shown : {true, false}) {
+    for (const bool null_between : {false, true}) {
+      if (!shown && null_between) continue;  // Unshown input is not held.
+      SCOPED_TRACE(testing::Message() << "shown " << shown << " null " << null_between);
+      DocumentSwitch s(/*batch_romaji=*/false);
+      FixDocumentSwitchHarness(s);
+      s.h.service.set_live_conversion_for_test(true);
+      s.TypeFirstKey(shown);
+      s.h.service.age_first_key_carry_window_for_test(-std::chrono::hours(1));
+
+      if (null_between) s.Switch(nullptr, &s.grid_document);
+      s.Switch(&s.cell_document, null_between ? nullptr : &s.grid_document);
+      EXPECT_EQ(s.h.context.document->text, L"");
+      EXPECT_EQ(s.cell.document->text, L"k");
+      s.Type(s.cell, {'Y', 'O', 'U'});
+
+      EXPECT_EQ(s.h.context.document->text, L"");
+      EXPECT_EQ(s.h.service.preedit_kana_, kKyouKana);
+      EXPECT_EQ(s.cell.document->text, kKyouText);
+    }
+  }
+}
+
+// Input no document has shown moves on whatever its length, live or not.
+TEST(TsfTipDocumentSwitchTest, UnshownKeysWithLiveConversionContinueInTheFocusedDocument) {
+  DocumentSwitch s(/*batch_romaji=*/false);
+  FixDocumentSwitchHarness(s);
+  s.h.service.set_live_conversion_for_test(true);
+  s.h.context.skip_write_callback = true;
+  ASSERT_TRUE(s.h.Press('K'));
+  ASSERT_TRUE(s.h.Press('Y'));
+  ASSERT_EQ(s.h.service.composition_, nullptr);
+  s.h.context.skip_write_callback = false;
+
+  s.Switch(&s.cell_document, &s.grid_document);
+  s.Type(s.cell, {'O', 'U'});
+
+  EXPECT_EQ(s.h.context.document->text, L"");
+  EXPECT_EQ(s.cell.document->text, kKyouText);
+}
+
+// Space asked for the candidate window before any document showed the input.
+// Its answer never comes after the switch, so the wait ends with it and the
+// keys typed in the next document go on from the reading.
+TEST(TsfTipDocumentSwitchTest, UnshownInputWaitingForTheWindowGoesOnTyping) {
+  for (const bool live : {false, true}) {
+    for (const bool legacy : {false, true}) {
+      SCOPED_TRACE(testing::Message() << "live " << live << " legacy " << legacy);
+      DocumentSwitch s(/*batch_romaji=*/false);
+      FixDocumentSwitchHarness(s);
+      s.h.service.set_number_rewriter_enabled_for_test(legacy);
+      s.h.service.set_live_conversion_for_test(live);
+      s.h.context.skip_write_callback = true;
+      ASSERT_TRUE(s.h.Press('A'));
+      ASSERT_TRUE(s.h.Press(VK_SPACE));
+      ASSERT_EQ(s.h.service.composition_, nullptr);
+      ASSERT_TRUE(legacy ? s.h.service.candidate_window_show_pending_for_test()
+                         : s.h.service.input_state_for_test().awaiting_candidates());
+      s.h.context.skip_write_callback = false;
+
+      s.Switch(&s.cell_document, &s.grid_document);
+      EXPECT_EQ(s.cell.document->text, L"\x3042");
+      s.Type(s.cell, {'I', 'U'});
+      EXPECT_EQ(s.cell.document->text, L"\x3042\x3044\x3046");
+      s.Type(s.cell, {VK_RETURN});
+
+      EXPECT_EQ(s.h.context.document->text, L"");
+      EXPECT_EQ(s.cell.document->text, L"\x3042\x3044\x3046");
+      EXPECT_EQ(s.h.service.composition_, nullptr);
+    }
+  }
+}
+
+// The same wait, begun in a document the first key passed through.
+TEST(TsfTipDocumentSwitchTest, CarriedOnInputWaitingForTheWindowGoesOnTyping) {
+  DocumentSwitch s(/*batch_romaji=*/false);
+  FixDocumentSwitchHarness(s);
+  ASSERT_TRUE(s.h.Press('A'));
+  s.h.service.age_first_key_carry_window_for_test(-std::chrono::hours(1));
+  s.cell.skip_write_callback = true;
+  s.Switch(&s.cell_document, &s.grid_document);
+  s.Type(s.cell, {VK_SPACE});
+  ASSERT_TRUE(s.h.service.input_state_for_test().awaiting_candidates());
+  ASSERT_EQ(s.h.service.composition_, nullptr);
+
+  s.Switch(&s.dialog_document, &s.cell_document);
+  s.Type(s.dialog, {'I', 'U', VK_RETURN});
+
+  EXPECT_EQ(s.h.context.document->text, L"");
+  EXPECT_EQ(s.cell.document->text, L"");
+  EXPECT_EQ(s.dialog.document->text, L"\x3042\x3044\x3046");
+}
+
+// An answer applied before the preedit showed is no longer the plain reading,
+// so that input commits to the old document as before.
+TEST(TsfTipDocumentSwitchTest, UnshownLiveConversionStaysInTheOldDocument) {
+  DocumentSwitch s(/*batch_romaji=*/false);
+  FixDocumentSwitchHarness(s);
+  s.h.service.set_live_conversion_for_test(true);
+  s.h.context.skip_write_callback = true;
+  ASSERT_TRUE(s.h.Press('A'));
+  s.h.service.set_live_display_for_test("\xE3\x81\x82", "\xE4\xBA\x9C");
+  ASSERT_EQ(s.h.service.composition_, nullptr);
+  s.h.context.skip_write_callback = false;
+
+  s.Switch(&s.cell_document, &s.grid_document);
+
+  EXPECT_EQ(s.h.context.document->text, L"\x3042");
+  EXPECT_EQ(s.cell.document->text, L"");
+}
+
+// DEV-2733: the answer to the query the first key made in the grid may come
+// after the switch. It shows and commits nothing, in either document.
+TEST(TsfTipDocumentSwitchTest, LateLiveAnswerDoesNotTouchTheMovedFirstKey) {
+  for (const bool null_between : {false, true}) {
+    SCOPED_TRACE(null_between);
+    DocumentSwitch s(/*batch_romaji=*/false);
+    FixDocumentSwitchHarness(s);
+    s.h.service.set_live_conversion_for_test(true);
+    ASSERT_TRUE(s.h.Press('A'));
+    s.h.service.age_first_key_carry_window_for_test(-std::chrono::hours(1));
+    ASSERT_TRUE(s.h.service.pending_ipc_live_for_test());
+    const uint64_t asked_in_the_grid = s.h.service.pending_ipc_request_id_for_test();
+    s.h.service.mark_pending_ipc_query_sent_for_test();
+    const auto answer_late = [&] {
+      s.h.service.set_live_conversion_result_for_test(asked_in_the_grid, "\xE3\x81\x82",
+                                                      "\xE4\xBA\x9C");
+      s.h.service.apply_live_conversion_result_for_test();
+    };
+
+    if (null_between) {
+      s.Switch(nullptr, &s.grid_document);
+      answer_late();
+      EXPECT_TRUE(s.h.service.first_key_held_for_test());
+      EXPECT_EQ(s.h.context.document->text, L"\x3042") << "held, still the reading";
+    }
+    s.Switch(&s.cell_document, null_between ? nullptr : &s.grid_document);
+    answer_late();
+    EXPECT_EQ(s.h.context.document->text, L"");
+    EXPECT_EQ(s.cell.document->text, L"\x3042");
+    EXPECT_NE(s.h.service.composition_, nullptr);
+
+    s.Type(s.cell, {'I'});
+    answer_late();
+    EXPECT_EQ(s.cell.document->text, L"\x3042\x3044");
+    s.Type(s.cell, {VK_RETURN});
+    EXPECT_EQ(s.h.context.document->text, L"");
+    EXPECT_EQ(s.cell.document->text, L"\x3042\x3044");
+    EXPECT_EQ(s.h.service.composition_, nullptr);
+  }
 }
 
 // When the old document does not take the key back now, nothing is carried
@@ -10120,6 +10655,14 @@ TEST(TsfTipKeyPathLogTest, FocusRecordsTheDocumentAndWhyTheInputMovedOrStayed) {
     s.Switch(&s.dialog_document, &s.cell_document);
     ASSERT_EQ(s.h.context.document->text, L"k") << "the key must go back to the grid";
   }
+  {
+    // DEV-2733: Excel's order.
+    DocumentSwitch s(/*batch_romaji=*/false);
+    FixDocumentSwitchHarness(s);
+    ASSERT_NO_FATAL_FAILURE(HoldShownFirstKey(s));
+    s.Switch(&s.cell_document, nullptr);
+    ASSERT_EQ(s.cell.document->text, L"k") << "the key must move to the cell";
+  }
   const auto records = log.Records("key_path_focus");
   const std::vector<std::vector<std::string_view>> expected = {
       {"\"focus\":\"no_context\"", "\"carry\":\"shown_first_key\"", "\"carried\":true"},
@@ -10127,6 +10670,10 @@ TEST(TsfTipKeyPathLogTest, FocusRecordsTheDocumentAndWhyTheInputMovedOrStayed) {
       {"\"focus\":\"none\"", "\"carry\":\"no_focus\"", "\"carried\":false"},
       {"\"focus\":\"context\"", "\"carry\":\"shown_first_key\"", "\"carried\":true"},
       {"\"focus\":\"context\"", "\"carry\":\"window_closed\"", "\"returned\":true"},
+      {"\"focus\":\"none\"", "\"carry\":\"held\"", "\"composition_after\":true",
+       "\"carried\":false"},
+      {"\"focus\":\"context\"", "\"carry\":\"shown_first_key\"", "\"composition_before\":true",
+       "\"carried\":true"},
   };
   ASSERT_EQ(records.size(), expected.size());
   for (size_t i = 0; i < records.size(); ++i) {
@@ -22500,6 +23047,29 @@ TEST(TsfTipInputScopeFieldTest, InputCarriedIntoTheFieldKeepsHiragana) {
   s.Type(s.cell, {VK_RETURN});
   ASSERT_EQ(s.h.service.composition_, nullptr);
   EXPECT_FALSE(s.h.service.alnum_mode_for_test());
+}
+
+// §13.4: leaving the field gives the alphanumeric mode back, which holds no
+// input. The first key typed there in hiragana is not held for the next
+// document (DEV-2733); it commits before the mode returns.
+TEST(TsfTipInputScopeFieldTest, FirstKeyInTheFieldCommitsBeforeTheModeReturns) {
+  InputScopeFieldHarness s;
+  s.Focus(&s.plain_document, nullptr);
+  ASSERT_TRUE(s.Type(s.plain, VK_OEM_ATTN));
+  ASSERT_TRUE(s.h.service.alnum_mode_for_test());
+  s.Focus(&s.field_document, &s.plain_document);
+  ASSERT_TRUE(s.Type(s.h.context, VK_OEM_ATTN));
+  ASSERT_FALSE(s.h.service.alnum_mode_for_test());
+  ASSERT_TRUE(s.Type(s.h.context, 'K'));
+  s.h.service.age_first_key_carry_window_for_test(-std::chrono::hours(1));
+  ASSERT_NE(s.h.service.composition_, nullptr);
+
+  s.Focus(nullptr, &s.field_document);
+
+  EXPECT_FALSE(s.h.service.first_key_held_for_test());
+  EXPECT_EQ(s.h.service.composition_, nullptr);
+  EXPECT_EQ(s.h.context.document->text, L"k");
+  EXPECT_TRUE(s.h.service.alnum_mode_for_test());
 }
 
 // §13.4: a focus read that fails is read once more before the first key

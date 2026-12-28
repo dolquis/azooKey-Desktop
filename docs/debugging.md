@@ -254,7 +254,10 @@ TIP は環境変数を TIP の生成時に読むので、設定より前から�
     （`no_context`）、context がある（`context`）。
   - `carry`: 持ち越したときは、その種類（`unshown` = どの document にも出ていない入力、
     `shown_first_key` = 表示済みの最初の 1 打を旧 document から取り消した、`carried_on` = 持ち越し中の入力を
-    新しい切替先へ持ち越し直した）。持ち越さなかったときは、最初に外れた条件（`no_focus` = 切替先の
+    新しい切替先へ持ち越し直した）。`held` は、切替先の document manager が無いので、表示済みの最初の 1 打を
+    旧 document に残して次の切替を待ち始めたことを表す（`carried=false`、`composition_after=true`）。
+    待ちが次の切替で終わるときは、その切替の `carry` が結果を持つ。その前に上限や打鍵などで確定したときは、
+    `key_path_focus` に結果は出ない。それ以外で持ち越さなかったときは、最初に外れた条件（`no_focus` = 切替先の
     document manager が無い、`not_shown` = 表示中の composition が無い（入力が無いときを含む）、
     `busy` = 確定待ちかカッコのペア、`window_closed` = 最初の 1 打から上限を過ぎた（表示済みの入力では、
     2 打目の後と、一度持ち越して表示された後も含む）、`same_document`、

@@ -99,7 +99,7 @@
   <data name="OpenCrashReportsButton.Content" xml:space="preserve"><value>診断ファイルの保存先を開く</value></data>
   <data name="OpenLogFolderButton.Content" xml:space="preserve"><value>ログ出力先を開く</value></data>
   <data name="LicensesSectionTitle.Text" xml:space="preserve"><value>ライセンス</value></data>
-  <data name="LicensesDescription.Text" xml:space="preserve"><value>同梱辞書のライセンスと帰属を確認できます。</value></data>
+  <data name="LicensesDescription.Text" xml:space="preserve"><value>同梱している辞書とソフトウェアのライセンスと帰属を確認できます。</value></data>
   <data name="OpenThirdPartyNoticesButton.Content" xml:space="preserve"><value>第三者ライセンスを開く</value></data>
   <data name="ThirdPartyNoticesTitle" xml:space="preserve"><value>ライセンス</value></data>
   <data name="ThirdPartyNoticesUnavailable" xml:space="preserve"><value>ライセンス文書が見つからないか、開けません。インストール先の第三者ライセンス文書を確認してください。</value></data>

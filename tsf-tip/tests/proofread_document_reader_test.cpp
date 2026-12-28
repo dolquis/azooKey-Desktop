@@ -577,11 +577,24 @@ TEST_F(ProofreadHotkeyTest, CapturesTextWhenInputScopeIsNotProvided) {
   EXPECT_EQ(document->get_text_calls, 1);
 }
 
+// E_FAIL with an empty value is how a WinUI 3 text box names no scope (DEV-2735).
+TEST_F(ProofreadHotkeyTest, CapturesTextWhenInputScopeValueIsEFailAndEmpty) {
+  auto document = MakeDocument(L"入力 scope を指定しない欄の本文。");
+  auto& context = NewContext(document);
+  context.selection = 0;
+  context.input_scope_value_result = E_FAIL;
+  EXPECT_TRUE(Press(&context));
+  const auto& capture = service_.proofread_capture_for_test();
+  ASSERT_TRUE(capture);
+  EXPECT_EQ(capture->status, ProofreadCapture::Status::Captured);
+  EXPECT_EQ(document->get_text_calls, 1);
+}
+
 TEST_F(ProofreadHotkeyTest, ReadsNoTextWhenInputScopeValueReadFails) {
   auto document = MakeDocument(L"入力 scope を読めない欄の本文。");
   auto& context = NewContext(document);
   context.selection = 0;
-  context.input_scope_value_result = E_FAIL;
+  context.input_scope_value_result = E_UNEXPECTED;
   EXPECT_TRUE(Press(&context));
   const auto& capture = service_.proofread_capture_for_test();
   ASSERT_TRUE(capture);

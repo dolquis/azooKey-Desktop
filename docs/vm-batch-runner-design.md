@@ -684,4 +684,4 @@ TIP 登録の round-trip を自動で実行する試験は、登録そのもの�
 
 条件を満たせないケースは compat に置いてよいが、バッチの計画には入れない。Office のように自動化しない対象は、[`diagnostics-compat-spec.md`](diagnostics-compat-spec.md) §13.3.1 のチェックリストで扱う。
 
-ケースを足すか理由の語を足すときは、`scripts/vm-batch-catalog.ps1` の一覧も同じ PR で直す。`scripts/tests/vm-batch-plan.Tests.ps1` が、一覧と `compat-test/cases/` の一致を確かめる。
+ケース、理由の語、`diag` のチェックを足すときは、`scripts/vm-batch-catalog.ps1` の一覧も同じ PR で直す。`scripts/tests/vm-batch-plan.Tests.ps1` が、一覧を `compat-test/cases/` と `diagnostics/Diagnostics.cpp` に突き合わせる。

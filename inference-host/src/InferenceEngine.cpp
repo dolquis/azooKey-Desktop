@@ -4216,14 +4216,19 @@ bool InferenceEngine::FlushLearningStoreLocked(std::chrono::milliseconds retry_b
     first_unsaved_observation_steady_.reset();
     return true;
   }
+  learning::SaveStageTimings timings(&learning_save_progress_);
   if (last_unsaved_observation_epoch_sec_.has_value() ||
       first_unsaved_observation_epoch_sec_.has_value()) {
+    timings.Begin(learning::SaveStage::Prune);
     const uint64_t prune_epoch_sec = last_unsaved_observation_epoch_sec_.value_or(
         first_unsaved_observation_epoch_sec_.value_or(0));
     store_->Prune(config_.learning_max_records, config_.learning_min_weight, prune_epoch_sec);
   }
+  timings.Begin(learning::SaveStage::Prepare);
   if (before_learning_save_for_tests_) before_learning_save_for_tests_(retry_budget);
-  if (!store_->Save(retry_budget)) {
+  const bool saved = store_->Save(retry_budget, &timings);
+  LogSlowLearningSave(timings, saved);
+  if (!saved) {
     RecordLearningSaveFailureLocked();
     first_unsaved_observation_steady_ = std::chrono::steady_clock::now();
     return false;
@@ -4234,6 +4239,39 @@ bool InferenceEngine::FlushLearningStoreLocked(std::chrono::milliseconds retry_b
   last_unsaved_observation_epoch_sec_.reset();
   first_unsaved_observation_steady_.reset();
   return true;
+}
+
+void InferenceEngine::LogSlowLearningSave(learning::SaveStageTimings& timings, bool saved) const {
+  timings.End();
+  if (!runtime_logger_ || timings.total() < slow_learning_save_threshold_) return;
+  const auto to_ms = [](learning::SaveStageTimings::Clock::duration value) {
+    return std::chrono::duration<double, std::milli>(value).count();
+  };
+  const auto stage_ms = [&](learning::SaveStage stage) { return to_ms(timings.elapsed(stage)); };
+  using enum learning::SaveStage;
+  runtime_logger_->Log(logging::RuntimeLogLevel::Warn, "learning_save_slow",
+                       {{"result", logging::RuntimeLogSafeText(saved ? "ok" : "error")},
+                        {"latency_ms", to_ms(timings.total())},
+                        {"prune_ms", stage_ms(Prune)},
+                        {"prepare_ms", stage_ms(Prepare)},
+                        {"serialize_ms", stage_ms(Serialize)},
+                        {"lock_wait_ms", stage_ms(LockWait)},
+                        {"verify_ms", stage_ms(Verify)},
+                        {"encrypt_ms", stage_ms(Encrypt)},
+                        {"write_ms", stage_ms(Write)},
+                        {"flush_ms", stage_ms(Flush)},
+                        {"replace_ms", stage_ms(Replace)},
+                        {"cleanup_ms", stage_ms(Cleanup)}});
+}
+
+void InferenceEngine::LogStalledLearningSave() {
+  if (!runtime_logger_ || !runtime_logger_->enabled()) return;
+  const auto stall = learning_save_progress_.TakeStall(stalled_learning_save_threshold_);
+  if (!stall) return;
+  runtime_logger_->Log(
+      logging::RuntimeLogLevel::Warn, "learning_save_stalled",
+      {{"stage", logging::RuntimeLogSafeText(std::string(learning::SaveStageName(stall->stage)))},
+       {"latency_ms", std::chrono::duration<double, std::milli>(stall->elapsed).count()}});
 }
 
 void InferenceEngine::RecordLearningSaveFailureLocked() {

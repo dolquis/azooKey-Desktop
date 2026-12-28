@@ -497,6 +497,9 @@ ctest --preset windows-debug --no-tests=error
   再試行・終了時 flush の境界は `docs/learning-data-management-spec.md` §11.1 を参照する。
   `HostProcessTest` は失敗時に子 CLI ごとの経路・stderr と Host ログを出力する。
   テストには一時ディレクトリ内の合成データだけを使い、実ユーザーデータを渡さない。
+- **確定の直後に Host の応答が遅い**: `AZOOKEY_LOG=1` のログで `learning_save_slow` を探し、最も長い段を見る。
+  保存が終わらずに応答が止まっているときは `learning_save_stalled` の `stage` が、その時点の段を示す。
+  条件と項目は `docs/learning-data-management-spec.md` §11.1 が持つ。
 - **学習暴走**: `learning_alpha` を下げる（既定 0.8）。学習を消すときは設定アプリの「全削除」
   （`ResetLearningStore`、`store=learning`。`docs/learning-data-management-spec.md` §4.6）を使う。
   かなと英語の学習チャネル、M7 ファイルの全行に加え、訂正を含む露出トレースの本体・付随ファイル・保留分が消える。

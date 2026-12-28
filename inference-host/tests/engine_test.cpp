@@ -879,6 +879,120 @@ TEST(InferenceEngineTest, ObservationFlushDoesNotWaitOutReplaceBlocker) {
 }
 #endif
 
+// learning-data-management-spec section 11.1: a slow save is one warning with the time of each
+// stage and nothing of what was learned; a save under the threshold logs nothing.
+TEST(InferenceEngineTest, OnlyASlowLearningSaveLogsItsStages) {
+  ScopedTempDirectory temp;
+  const auto log_path = temp.File("host.log");
+  azookey::logging::RuntimeLoggerOptions log_options;
+  log_options.enabled = true;
+  log_options.component = "host";
+  log_options.output_path = log_path;
+  azookey::logging::RuntimeLogger logger(log_options);
+  const auto slow_lines = [&] {
+    std::vector<std::string> lines;
+    std::ifstream stream(log_path);
+    for (std::string line; std::getline(stream, line);) {
+      if (line.find("learning_save_slow") != std::string::npos) lines.push_back(line);
+    }
+    return lines;
+  };
+  BlockingLearningSaveCrypto crypto;
+  azookey::learning::LearningStore store(temp.File("learning.tsv"), &crypto);
+  azookey::host::EngineConfig cfg;
+  cfg.learning_flush_every_n = 1;
+  cfg.learning_flush_interval_sec = 1000;
+  azookey::host::InferenceEngine engine(std::make_unique<azookey::core::SimpleConverter>(), &store,
+                                        cfg, &logger);
+
+  engine.SetSlowLearningSaveThresholdForTests(std::chrono::hours(1));
+  engine.CommitObservation("ひみつ", "秘密", kNowBase + 1);
+  ASSERT_FALSE(store.dirty());
+  EXPECT_TRUE(slow_lines().empty());
+
+  engine.SetSlowLearningSaveThresholdForTests(std::chrono::milliseconds(50));
+  crypto.Arm(true);
+  auto commit = std::async(std::launch::async,
+                           [&] { engine.CommitObservation("ひみつ", "秘密", kNowBase + 2); });
+  const bool entered = crypto.WaitUntilEntered(std::chrono::seconds(10));
+  if (entered) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  crypto.Release();
+  commit.get();
+  ASSERT_TRUE(entered);
+  const auto lines = slow_lines();
+  ASSERT_EQ(lines.size(), 1u);
+  const auto& line = lines.front();
+  EXPECT_NE(line.find("\"level\":\"warn\""), std::string::npos) << line;
+  EXPECT_NE(line.find("\"result\":\"error\""), std::string::npos) << line;
+  const auto field = [&](const std::string& name) {
+    const auto key = "\"" + name + "\":";
+    const auto at = line.find(key);
+    return at == std::string::npos ? -1.0 : std::stod(line.substr(at + key.size()));
+  };
+  for (const char* stage : {"prune_ms", "prepare_ms", "serialize_ms", "lock_wait_ms", "verify_ms"})
+    EXPECT_GE(field(stage), 0.0) << stage;
+  EXPECT_GE(field("encrypt_ms"), 50.0) << line;
+  EXPECT_GE(field("latency_ms"), field("encrypt_ms")) << line;
+  for (const char* stage : {"write_ms", "flush_ms", "replace_ms", "cleanup_ms"})
+    EXPECT_EQ(field(stage), 0.0) << "not reached: " << stage;
+  EXPECT_EQ(line.find("ひみつ"), std::string::npos);
+  EXPECT_EQ(line.find("秘密"), std::string::npos);
+  EXPECT_EQ(line.find("learning.tsv"), std::string::npos);
+
+  // An erasure saves outside the flush, and is measured the same way.
+  engine.SetSlowLearningSaveThresholdForTests(std::chrono::milliseconds(0));
+  EXPECT_EQ(engine.ForgetLearningPair("ひみつ", "秘密"),
+            azookey::host::InferenceEngine::ForgetOutcome::Forgotten);
+  EXPECT_EQ(slow_lines().size(), 2u);
+  engine.SetSlowLearningSaveThresholdForTests(std::chrono::hours(1));
+}
+
+// The same section: a save that runs too long names the stage it is in while it is still there,
+// and one within the threshold is not reported.
+TEST(InferenceEngineTest, AStalledLearningSaveNamesItsStageWhileItRuns) {
+  ScopedTempDirectory temp;
+  const auto log_path = temp.File("host.log");
+  azookey::logging::RuntimeLoggerOptions log_options;
+  log_options.enabled = true;
+  log_options.component = "host";
+  log_options.output_path = log_path;
+  azookey::logging::RuntimeLogger logger(log_options);
+  const auto stalled_lines = [&] {
+    std::vector<std::string> lines;
+    std::ifstream stream(log_path);
+    for (std::string line; std::getline(stream, line);) {
+      if (line.find("learning_save_stalled") != std::string::npos) lines.push_back(line);
+    }
+    return lines;
+  };
+  BlockingLearningSaveCrypto crypto;
+  azookey::learning::LearningStore store(temp.File("learning.tsv"), &crypto);
+  azookey::host::InferenceEngine engine(std::make_unique<azookey::core::SimpleConverter>(), &store,
+                                        {}, &logger);
+  crypto.Arm(false);
+  auto commit = std::async(std::launch::async,
+                           [&] { engine.CommitObservation("ひみつ", "秘密", kNowBase + 1); });
+  const bool entered = crypto.WaitUntilEntered(std::chrono::seconds(10));
+  engine.SetStalledLearningSaveThresholdForTests(std::chrono::hours(1));
+  engine.LogStalledLearningSave();
+  const auto within = stalled_lines();
+  engine.SetStalledLearningSaveThresholdForTests(std::chrono::milliseconds(0));
+  engine.LogStalledLearningSave();
+  const auto lines = stalled_lines();
+  crypto.Release();
+  commit.get();
+  ASSERT_TRUE(entered);
+  EXPECT_TRUE(within.empty());
+  ASSERT_EQ(lines.size(), 1u);
+  const auto& line = lines.front();
+  EXPECT_NE(line.find("\"level\":\"warn\""), std::string::npos) << line;
+  EXPECT_NE(line.find("\"stage\":\"encrypt\""), std::string::npos) << line;
+  EXPECT_NE(line.find("\"latency_ms\":"), std::string::npos) << line;
+  EXPECT_EQ(line.find("ひみつ"), std::string::npos);
+  EXPECT_EQ(line.find("秘密"), std::string::npos);
+  EXPECT_EQ(line.find("learning.tsv"), std::string::npos);
+}
+
 TEST(InferenceEngineTest, BurstStartFlushPersistsFirstObservationWithoutExplicitFlush) {
   const std::string path = TempPath("azookey_host_engine_learning_burst_start.tsv");
   RemoveProtectedStoreFile(path);

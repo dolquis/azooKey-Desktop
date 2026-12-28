@@ -255,6 +255,150 @@ class DispatcherTest : public ::testing::Test {
   azookey::host::Dispatcher dispatcher;
 };
 
+// DEV-2734: which requests wait while a commit saves the learning store. Each runs on its own
+// connection, and the save is held for 300 ms after the last of them was sent.
+TEST_F(DispatcherTest, RequestsThatWaitForALearningSave) {
+  using namespace std::chrono_literals;
+  std::promise<void> entered;
+  std::promise<void> release;
+  auto released = release.get_future().share();
+  std::atomic<bool> armed{true};
+  engine.SetBeforeLearningSaveForTests([&](std::chrono::milliseconds) {
+    if (!armed.exchange(false)) return;
+    entered.set_value();
+    released.wait();
+  });
+  ipc::HandshakeRequest hello;
+  hello.tip_version = "test";
+  hello.client_id = "connected";
+  const auto handshake = [&](uint64_t id) {
+    return MakeReq(id, ipc::MessageType::Handshake, ipc::BuildHandshakeRequest(hello));
+  };
+  azookey::host::Dispatcher connected(&engine, &scheduler, &user_dict, DefaultDispatcherConfig());
+  ASSERT_TRUE(connected.Dispatch(handshake(9500)));
+  hello.client_id = "new";
+
+  auto commit = std::async(std::launch::async,
+                           [&] { engine.CommitObservation("かな", "仮名", 2'000'000'000); });
+  if (entered.get_future().wait_for(10s) != std::future_status::ready) {
+    release.set_value();
+    FAIL() << "the commit did not reach its save";
+  }
+
+  ipc::QueryCandidatesRequest query;
+  query.reading = "かな";
+  struct Probe {
+    const char* name;
+    ipc::Envelope request;
+    bool waits;
+    azookey::host::Dispatcher* target{};
+  };
+  hello.client_id = "connected";
+  const auto again = handshake(9501);
+  hello.client_id = "new";
+  const std::vector<Probe> probes = {
+      {"Ping", MakeReq(9502, ipc::MessageType::Ping, ipc::BuildPing({})), false},
+      {"Handshake of a connected client", again, false, &connected},
+      {"Handshake", handshake(9503), true},
+      {"Health", MakeReq(9504, ipc::MessageType::Health, "{}"), true},
+      {"QueryCandidates",
+       MakeReq(9505, ipc::MessageType::QueryCandidates, ipc::BuildQueryCandidatesRequest(query)),
+       true},
+  };
+  std::atomic<size_t> sent{0};
+  std::vector<std::atomic<bool>> answered(probes.size());
+  std::vector<std::future<void>> replies;
+  for (size_t i = 0; i < probes.size(); ++i) {
+    replies.push_back(std::async(std::launch::async, [&, i] {
+      const auto& probe = probes[i];
+      std::unique_ptr<azookey::host::Dispatcher> own;
+      if (!probe.target) {
+        own = std::make_unique<azookey::host::Dispatcher>(&engine, &scheduler, &user_dict,
+                                                          DefaultDispatcherConfig());
+      }
+      auto& target = probe.target ? *probe.target : *own;
+      ++sent;
+      EXPECT_TRUE(target.Dispatch(probe.request).has_value()) << probe.name;
+      answered[i] = true;
+    }));
+  }
+  const auto deadline = std::chrono::steady_clock::now() + 10s;
+  const auto settled = [&] {
+    if (sent < probes.size()) return false;
+    for (size_t i = 0; i < probes.size(); ++i) {
+      if (!probes[i].waits && !answered[i]) return false;
+    }
+    return true;
+  };
+  while (!settled() && std::chrono::steady_clock::now() < deadline)
+    std::this_thread::sleep_for(1ms);
+  std::this_thread::sleep_for(300ms);
+  for (size_t i = 0; i < probes.size(); ++i)
+    EXPECT_EQ(answered[i], !probes[i].waits) << probes[i].name;
+  release.set_value();
+  commit.get();
+  for (auto& reply : replies) reply.get();
+  engine.SetBeforeLearningSaveForTests(nullptr);
+}
+
+// learning-data-management-spec section 11.1: any request that arrives while a save is stalled
+// logs it before the save ends, once per save. The engine test covers the stage and threshold.
+TEST_F(DispatcherTest, ARequestLogsAStalledLearningSaveOncePerSave) {
+  using namespace std::chrono_literals;
+  const auto log_path = temp_directory.File("stalled.log");
+  azookey::logging::RuntimeLoggerOptions options;
+  options.enabled = true;
+  options.component = "host";
+  options.output_path = log_path;
+  azookey::logging::RuntimeLogger logger(options);
+  const auto stalled_lines = [&] {
+    std::ifstream input(log_path);
+    size_t count = 0;
+    for (std::string line; std::getline(input, line);)
+      count += line.find("learning_save_stalled") != std::string::npos;
+    return count;
+  };
+  azookey::learning::LearningStore local_store(temp_directory.File("stalled.tsv"),
+                                               &azookey::learning::test::Crypto());
+  azookey::host::EngineConfig engine_config;
+  engine_config.learning_flush_every_n = 1;
+  engine_config.learning_flush_interval_sec = 1000;
+  azookey::host::InferenceEngine local_engine(std::make_unique<azookey::core::SimpleConverter>(),
+                                              &local_store, engine_config, &logger);
+  local_engine.SetStalledLearningSaveThresholdForTests(0ms);
+  azookey::host::Dispatcher target(&local_engine, &scheduler, nullptr, DefaultDispatcherConfig(),
+                                   nullptr, nullptr, &logger);
+  const auto ping = [&](uint64_t id) {
+    return target.Dispatch(MakeReq(id, ipc::MessageType::Ping, ipc::BuildPing({}))).has_value();
+  };
+
+  for (size_t save = 1; save <= 2; ++save) {
+    SCOPED_TRACE(save);
+    std::promise<void> entered;
+    std::promise<void> release;
+    local_engine.SetBeforeLearningSaveForTests([&](std::chrono::milliseconds) {
+      entered.set_value();
+      release.get_future().wait();
+    });
+    auto commit = std::async(std::launch::async, [&] {
+      local_engine.CommitObservation("かな", "仮名", 2'000'000'000 + save);
+    });
+    const bool held = entered.get_future().wait_for(10s) == std::future_status::ready;
+    if (held) {
+      EXPECT_TRUE(ping(9600));
+      EXPECT_EQ(stalled_lines(), save) << "logged before the save ends";
+      EXPECT_TRUE(ping(9601));
+      EXPECT_EQ(stalled_lines(), save) << "the second request adds nothing";
+    }
+    release.set_value();
+    commit.get();
+    local_engine.SetBeforeLearningSaveForTests(nullptr);
+    ASSERT_TRUE(held);
+    EXPECT_TRUE(ping(9602));
+    EXPECT_EQ(stalled_lines(), save) << "no save is running";
+  }
+}
+
 TEST_F(DispatcherTest, QueryLatencyUsesConfiguredLogDirectory) {
   const auto directory = std::filesystem::path(temp_directory.File("query_logs"));
   struct Cleanup {

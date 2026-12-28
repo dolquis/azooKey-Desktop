@@ -738,6 +738,8 @@ Dispatcher::~Dispatcher() {
 }
 
 std::optional<ipc::Envelope> Dispatcher::Dispatch(const ipc::Envelope& req) {
+  // Before any engine lock: the save it reports holds the one most requests wait for.
+  engine_->LogStalledLearningSave();
   if (req.type != ipc::MessageType::Handshake && RequiresAuthenticatedSession()) {
     return HandleUnauthenticated(req);
   }

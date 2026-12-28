@@ -573,7 +573,8 @@ bool LearningStore::LoadText(std::string_view text) {
 
 bool LearningStore::save_blocked() const { return save_blocked_by_load_failure_; }
 
-bool LearningStore::Save(std::chrono::milliseconds retry_budget) const {
+bool LearningStore::Save(std::chrono::milliseconds retry_budget, SaveStageTimings* timings) const {
+  BeginStage(timings, SaveStage::Prepare);
   if (save_blocked_by_load_failure_) return false;
   const auto v2_path = LearningStoreV2PathFor(path_);
   // Until the v2 file exists the M7 file is the source of truth: refuse to
@@ -584,11 +585,18 @@ bool LearningStore::Save(std::chrono::milliseconds retry_budget) const {
   const bool v2_exists = std::filesystem::exists(EncryptedPathFor(v2_path), encrypted_error) ||
                          std::filesystem::exists(v2_path, plain_error);
   if (encrypted_error || plain_error) return false;
-  if (!v2_exists && !SettleProtectedFile(path_, *crypto_)) return false;
-  if (preserve_before_save_ && !KeepAsideCopy(v2_path)) return false;
+  if (!v2_exists && !SettleProtectedFile(path_, *crypto_, timings)) return false;
+  if (preserve_before_save_) {
+    BeginStage(timings, SaveStage::Prepare);
+    if (!KeepAsideCopy(v2_path)) return false;
+  }
+  BeginStage(timings, SaveStage::Serialize);
   auto text = SerializeText();
-  const bool saved = WriteProtectedText(v2_path, text, *crypto_, retry_budget);
-  if (saved) RemoveVerifiedLegacyFile(text, retry_budget);
+  const bool saved = WriteProtectedText(v2_path, text, *crypto_, retry_budget, timings);
+  if (saved) {
+    BeginStage(timings, SaveStage::Cleanup);
+    RemoveVerifiedLegacyFile(text, retry_budget);
+  }
   SecureErase(text);
   if (saved) {
     dirty_ = false;

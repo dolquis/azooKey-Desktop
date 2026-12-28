@@ -889,8 +889,12 @@ TEST_F(ProofreadHotkeyTest, KeyReturnsBeforeTheLaunchOnAnotherThreadEnds) {
   ASSERT_NE(key_returned, nullptr);
   std::atomic<DWORD> launch_thread{0};
   std::atomic<DWORD> wait{WAIT_FAILED};
+  std::atomic<APTTYPE> apartment{APTTYPE_CURRENT};
   g_during_launch = [&]() -> BOOL {
     launch_thread = GetCurrentThreadId();
+    APTTYPE type = APTTYPE_CURRENT;
+    APTTYPEQUALIFIER qualifier = APTTYPEQUALIFIER_NONE;
+    if (SUCCEEDED(CoGetApartmentType(&type, &qualifier))) apartment = type;
     wait = WaitForSingleObject(key_returned, 10000);
     return TRUE;
   };
@@ -903,6 +907,8 @@ TEST_F(ProofreadHotkeyTest, KeyReturnsBeforeTheLaunchOnAnotherThreadEnds) {
   EXPECT_EQ(wait.load(), static_cast<DWORD>(WAIT_OBJECT_0));
   EXPECT_NE(launch_thread.load(), 0u);
   EXPECT_NE(launch_thread.load(), GetCurrentThreadId());
+  // The first STA of a process is its main one.
+  EXPECT_TRUE(apartment == APTTYPE_STA || apartment == APTTYPE_MAINSTA) << apartment.load();
   EXPECT_TRUE(service_.proofread_session_active_for_test());
 }
 

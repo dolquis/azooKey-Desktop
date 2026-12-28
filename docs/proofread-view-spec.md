@@ -123,9 +123,10 @@ TIP は窓の range と、窓の本文の UTF-16 長とハッシュだけを保�
 文書が閉じられるか TIP が無効化されるまで持つ。
 `select` を受けると、範囲が窓に収まらなければ `invalid_range` を返す。収まれば read-write の edit session で
 窓を読み直し、長さとハッシュが取得時と同じときだけ、境界がサロゲートペアの途中でないことを確かめて
-その範囲を選択する。文書が変わっていれば `document_changed`、本文を持たない session、文書が閉じられた
-session、TIP がもう持っていない session では `context_gone`、読みの入力中は `failed` を返す。1 つの `select` に
-返す結果は 1 つだけである。設定アプリは `select` を送る前に `window` を
+その範囲を選択する。文書が変わっていれば `document_changed`、本文を持たない session と、アプリが窓の読み直しを
+受け付けない session では `context_gone`、読みの入力中は `failed` を返す。文書が閉じられたときなど、終わった
+session では結果を返さず pipe を切断する。pipe が残っているのに TIP がその session を持っていないときも
+`context_gone` を返す。1 つの `select` に返す結果は 1 つだけである。設定アプリは `select` を送る前に `window` を
 前面へ戻す。
 
 Chromium 系のアプリは、TIP が置いた選択を TSF の選択として返すが、ページの選択には反映しない。TIP からは

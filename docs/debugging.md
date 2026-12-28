@@ -370,6 +370,9 @@ TIP は環境変数を TIP の生成時に読むので、設定より前から�
 - `event=proofread_launch`: 設定アプリの起動。`stage` = `requested`（session を保存し、起動を依頼した）/
   `started`（起動のスレッドが起動の API を呼ぶ）/ `finished`（API が戻った。`hr` がその結果）。
   - `requested` も無い: `proofread_session_token_failed` か `proofread_session_start_failed`（どちらも warn）を見る。
+    warn も無ければ、起動を依頼する前の UI スレッドで止まっている。`proofread_captured` / `proofread_blocked` /
+    `proofread_unavailable` のどれも無ければ、前の session の終了か本文の読み取りの途中、どれかがあれば読み取りの
+    後である。止まっている間にアプリのフルダンプを採り、UI スレッドのスタックを見る。
   - `requested` だけで `started` が無い: 前の起動が戻っていないか、起動の前に session が終わったか、起動の
     スレッドを作れなかった（`proofread_settings_launch_failed` が出る）。COM の初期化に失敗したときも `started` は
     出ないが、`finished` が出る。
@@ -380,7 +383,8 @@ TIP は環境変数を TIP の生成時に読むので、設定より前から�
   切断した、時間切れ、契約外の要求、pipe の入出力の失敗、`proofread_client_rejected`（warn）が 8 回に達した）/
   `launch_failed`。
 - `event=proofread_select`: `select` への結果（`result`）。`session_lost` は、TIP がもう持っていない session に
-  `select` が届き、設定アプリへ `context_gone` を返したこと。
+  `select` が届き、設定アプリへ `context_gone` を返したこと。session が終わるときは pipe も切断するので、
+  通常は出ない。出たら実装の不整合である。
 
 `requested` と `finished` があるのに画面が止まったままなら、止まっているのは起動の経路ではない。止まっている間に
 アプリのフルダンプを採り、UI スレッドのスタックを見る。

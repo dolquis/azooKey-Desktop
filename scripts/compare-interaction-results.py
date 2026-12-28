@@ -28,6 +28,9 @@ COUNTS = ("candidate_moves", "resizes", "partial_commits", "deletions", "retypes
 ANSWER_COUNTS = ("late_answers", "model_deadline_answers", "model_error_answers")
 # Not compatibility keys of section 14.1, but the numbers do not compare when they differ.
 FIXED_REPORT_KEYS = ("build_config", "settings_overrides")
+# The driver writes every other compatibility key, so the defaults for older bench results do not
+# apply to its reports.
+UNWRITTEN_KEYS = ("tiny_reranker", "tiny_reranker_model_sha256")
 MISSING = "欠落"
 DUPLICATED = "重複"
 NEWLY_UNREACHABLE = "新規の到達不能"
@@ -40,6 +43,15 @@ def require(condition, path, what):
 
 def is_count(value):
     return type(value) is int and value >= 0
+
+
+def is_time(value):
+    return type(value) in (int, float) and value >= 0
+
+
+def percentile(values, fraction):
+    """InteractionPercentile of the driver; None without a sample."""
+    return sorted(values)[int(fraction * (len(values) - 1))] if values else None
 
 
 def is_text(value):
@@ -71,6 +83,11 @@ def check_case(case, path):
             and all(is_count(corrections.get(k)) for k in (*COUNTS, "total"))
             and corrections["total"] == sum(corrections[k] for k in COUNTS),
             path, f"{where}: corrections")
+    preedit = case.get("preedit_ms")
+    require(isinstance(preedit, list) and all(map(is_time, preedit)),
+            path, f"{where}: preedit_ms")
+    if case["status"] == "committed":
+        require(is_time(case.get("sentence_ms")), path, f"{where}: sentence_ms")
     if case["status"] == "unreachable":
         require(is_text(case.get("unreachable_reason")), path, f"{where}: unreachable_reason")
 
@@ -91,10 +108,12 @@ def check_summary(summary, members, path, name):
     measured = [c for c in members if c["status"] != "failed"]
     committed = [c for c in measured if c["status"] == "committed"]
     totals = [c["corrections"]["total"] for c in committed]
+    preedit = [value for c in measured for value in c["preedit_ms"]]
+    sentence_ms = [c["sentence_ms"] for c in committed]
     expected = {
         "sentences": len(members), "failed": len(members) - len(measured),
         "committed": len(committed), "unreachable": len(measured) - len(committed),
-        "unedited": totals.count(0),
+        "unedited": totals.count(0), "preedit_samples": len(preedit),
         **{k: sum(c[k] for c in measured) for k in ("missing", "duplicated")},
         **{k: sum(c[k] for c in members) for k in ANSWER_COUNTS},
     }
@@ -108,12 +127,11 @@ def check_summary(summary, members, path, name):
     require("corrections_median" in summary
             and summary["corrections_median"] == (statistics.median(totals) if totals else None),
             path, f"{name}: corrections_median does not match the sentences")
-    for key in ("sentence_ms_p50", "sentence_ms_p95", "preedit_ms_p95"):
-        value = summary.get(key)
-        require(key in summary and (value is None or type(value) in (int, float) and value >= 0),
-                path, f"{name}: {key}")
-        if key.startswith("sentence_ms"):
-            require((value is None) == (not committed), path, f"{name}: {key}")
+    for key, value in (("sentence_ms_p50", percentile(sentence_ms, 0.50)),
+                       ("sentence_ms_p95", percentile(sentence_ms, 0.95)),
+                       ("preedit_ms_p95", percentile(preedit, 0.95))):
+        require(key in summary and summary[key] == value,
+                path, f"{name}: {key} does not match the sentences")
 
 
 def load_report(path):
@@ -127,7 +145,8 @@ def load_report(path):
     require(is_text(report.get("policy_version")), path, "no policy_version")
     for key in ("config", "deadlines", "summary", "by_category", "by_subgroup"):
         require(isinstance(report.get(key), dict), path, f"no {key}")
-    for key in ("build_id", *FIXED_REPORT_KEYS):
+    written = [k for k in QUALITY.COMPATIBLE_KEYS if k not in UNWRITTEN_KEYS]
+    for key in ("build_id", *FIXED_REPORT_KEYS, *written):
         require(key in report["config"], path, f"config has no {key}")
     cases = report.get("cases")
     require(isinstance(cases, list) and cases, path, "no cases")
@@ -301,7 +320,7 @@ def verdict_cell(group):
         notes.append(f"保留（対にできない {group['pending']} 件）")
     if group["no_committed"]:
         notes.append("修正の数は判定不能（前か後に確定した文が無い）")
-    if not text and not notes:
+    if not text and not group["pending"]:
         text = "規則に当たらない"
     if group["undecidable"]:
         notes.append(f"判定不能（{AXIS1.MIN_GROUP_SIZE} 件未満）")

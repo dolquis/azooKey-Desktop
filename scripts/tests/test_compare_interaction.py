@@ -18,40 +18,44 @@ SPEC.loader.exec_module(TOOL)
 
 
 def sentence(case_id, category="general", subgroups=(), status="committed", counts=(0,) * 5,
-             missing=0, duplicated=0, reason="last_segment_missing", late=0):
+             missing=0, duplicated=0, reason="last_segment_missing", late=0, ms=900.0,
+             preedit=(12.0,)):
     row = {"id": case_id, "category": [category], "subgroups": list(subgroups),
            "expected": f"正解 {case_id}", "reading": "よみ", "status": status,
            "late_answers": late, "model_deadline_answers": 0, "model_error_answers": 0}
     if status == "failed":
         row["failure"] = {"kind": "host_error", "detail": "x"}
         return row
-    row.update(missing=missing, duplicated=duplicated,
+    row.update(missing=missing, duplicated=duplicated, preedit_ms=list(preedit),
                corrections=dict(zip(TOOL.COUNTS, counts), total=sum(counts)))
     if status == "unreachable":
         row["unreachable_reason"] = reason
+    else:
+        row["sentence_ms"] = ms
     return row
 
 
-def group_values(members, times):
+def group_values(members):
     measured = [c for c in members if c["status"] != "failed"]
     committed = [c for c in measured if c["status"] == "committed"]
     totals = [c["corrections"]["total"] for c in committed]
-    p50, p95, preedit = times
+    times = [c["sentence_ms"] for c in committed]
+    preedit = [value for c in measured for value in c["preedit_ms"]]
     return {
         "sentences": len(members), "failed": len(members) - len(measured),
         "committed": len(committed), "unreachable": len(measured) - len(committed),
         "unedited": totals.count(0),
         "corrections": {k: sum(c["corrections"][k] for c in committed) for k in TOOL.COUNTS},
         "corrections_median": statistics.median(totals) if totals else None,
-        "sentence_ms_p50": p50 if committed else None,
-        "sentence_ms_p95": p95 if committed else None,
-        "preedit_ms_p95": preedit,
+        "sentence_ms_p50": TOOL.percentile(times, 0.50),
+        "sentence_ms_p95": TOOL.percentile(times, 0.95),
+        "preedit_ms_p95": TOOL.percentile(preedit, 0.95), "preedit_samples": len(preedit),
         **{k: sum(c[k] for c in measured) for k in ("missing", "duplicated")},
         **{k: sum(c[k] for c in members) for k in TOOL.ANSWER_COUNTS},
     }
 
 
-def report(cases, commit="before", times=(900.0, 1800.0, 12.0), **config):
+def report(cases, commit="before", **config):
     main, sub = TOOL.group_members(cases)
     return {
         "version": 1, "policy_version": "v1",
@@ -66,9 +70,9 @@ def report(cases, commit="before", times=(900.0, 1800.0, 12.0), **config):
             "category_filter": "all", "eval_dataset_sha256": "data-hash", "build_id": commit,
             "build_config": "Release", "settings_overrides": {"a": "temporary"}, **config},
         "deadlines": {"window_ms": 0, "per_key_ms": 0, "product_window_ms": 750},
-        "summary": group_values(cases, times),
-        "by_category": {n: group_values(m, times) for n, m in main.items()},
-        "by_subgroup": {n: group_values(m, times) for n, m in sub.items()},
+        "summary": group_values(cases),
+        "by_category": {n: group_values(m) for n, m in main.items()},
+        "by_subgroup": {n: group_values(m) for n, m in sub.items()},
         "cases": cases, "failures": [],
     }
 
@@ -100,15 +104,20 @@ class CompareInteractionTests(unittest.TestCase):
         # before: a needs 0 keys, b 2 moves + 1 resize, c is unreachable, d 1 move, e 4 keys.
         # after:  a needs 0 keys, b 1 move (improved), c commits with 0 (improved),
         #         d 3 moves (regressed), e is unreachable (regressed, an accident).
+        # The times of the committed sentences are 100, 300, 500 and 900 ms before, and 1000, 1200,
+        # 1400 and 2000 ms after. The preedit times include those of the unreachable sentences.
         before = report([
-            sentence("a"), sentence("b", counts=(2, 1, 0, 0, 0)),
-            sentence("c", status="unreachable"), sentence("d", counts=(1, 0, 0, 0, 0)),
-            sentence("e", subgroups=["digit"], counts=(0, 0, 1, 1, 2))])
+            sentence("a", ms=100.0), sentence("b", counts=(2, 1, 0, 0, 0), ms=300.0),
+            sentence("c", status="unreachable", preedit=(40.0, 40.0)),
+            sentence("d", counts=(1, 0, 0, 0, 0), ms=500.0),
+            sentence("e", subgroups=["digit"], counts=(0, 0, 1, 1, 2), ms=900.0)])
         after = report([
-            sentence("a"), sentence("b", counts=(1, 0, 0, 0, 0)), sentence("c"),
-            sentence("d", counts=(3, 0, 0, 0, 0)),
-            sentence("e", subgroups=["digit"], status="unreachable", reason="key_limit")],
-            commit="after", times=(1000.0, 1750.0, 11.0))
+            sentence("a", ms=2000.0, preedit=(11.0,)),
+            sentence("b", counts=(1, 0, 0, 0, 0), ms=1000.0, preedit=(11.0,)),
+            sentence("c", ms=1400.0, preedit=(11.0,)),
+            sentence("d", counts=(3, 0, 0, 0, 0), ms=1200.0, preedit=(11.0,)),
+            sentence("e", subgroups=["digit"], status="unreachable", reason="key_limit",
+                     preedit=(11.0,))], commit="after")
         result = self.compare(before, after)
         groups = self.groups(result)
         self.assertEqual(["general", "digit"], list(groups))
@@ -129,7 +138,7 @@ class CompareInteractionTests(unittest.TestCase):
             "| モデルなし | `general` | 5 | 1→2 | 8 / 2→4 / 0.5 | 3→4 | 1→0 | 1→0 | 1→0 | 2→0 "
             "| 1→1 | 2 | 2 | 1 | 規則 1。判定不能（20 件未満） |", text)
         self.assertIn(
-            "| モデルなし | `general` | 5 | 0.90 / 1.80→1.00 / 1.75 | 12.00→11.00 | 未測定 "
+            "| モデルなし | `general` | 5 | 0.30 / 0.50→1.20 / 1.40 | 40.00→11.00 | 未測定 "
             "| 0→0 | 0→0 |", text)
         self.assertIn("| e | general, digit | 新規の到達不能 | 4 | なし | — | あり（key_limit） |",
                       text)
@@ -176,9 +185,8 @@ class CompareInteractionTests(unittest.TestCase):
         self.assertIn(
             "| モデルなし | `typo` | 20 | 判定不能 | 判定不能 | 判定不能 | 判定不能 | 判定不能 "
             "| 判定不能 | 判定不能 | 20→20 | 0 | 0 | 0（上限 13.91%） "
-            "| 修正の数は判定不能（前か後に確定した文が無い） |", TOOL.markdown(result))
-        self.assertIn("| 0.90 / 1.80", TOOL.markdown(self.compare(
-            report([sentence("a")]), report([sentence("a")], commit="after"))))
+            "| 規則に当たらない。修正の数は判定不能（前か後に確定した文が無い） |",
+            TOOL.markdown(result))
         self.assertIn("| — / —→— / — |", TOOL.markdown(result))
 
     def test_group_that_becomes_unreachable_still_hits_the_rules(self):
@@ -228,9 +236,6 @@ class CompareInteractionTests(unittest.TestCase):
                              "settings_overrides differs")
         self.assert_rejected(before, dict(after, deadlines={"window_ms": 750}),
                              "deadlines differ")
-        missing = report(cases, commit="after")
-        del missing["config"]["backend"]
-        self.assert_rejected(before, missing, "compatibility key is missing: backend")
 
     def test_only_the_named_key_may_differ(self):
         cases = [sentence("a")]
@@ -278,8 +283,17 @@ class CompareInteractionTests(unittest.TestCase):
                  "corrections do not match"),
                 ("median", lambda r: r["summary"].update(corrections_median=1),
                  "corrections_median"),
-                ("time", lambda r: r["summary"].update(sentence_ms_p95=None), "sentence_ms_p95"),
-                ("no time", lambda r: r["summary"].pop("preedit_ms_p95"), "preedit_ms_p95")):
+                ("p50", lambda r: r["summary"].update(sentence_ms_p50=1.0), "sentence_ms_p50"),
+                ("p95", lambda r: r["summary"].update(sentence_ms_p95=None), "sentence_ms_p95"),
+                ("preedit", lambda r: r["by_category"]["general"].update(preedit_ms_p95=0.0),
+                 "preedit_ms_p95"),
+                ("no preedit", lambda r: r["summary"].pop("preedit_ms_p95"), "preedit_ms_p95"),
+                ("case time", lambda r: r["cases"][0].pop("sentence_ms"), "case a: sentence_ms"),
+                ("case keys", lambda r: r["cases"][0].pop("preedit_ms"), "case a: preedit_ms"),
+                ("samples", lambda r: r["cases"][0]["preedit_ms"].append(1.0), "preedit_samples"),
+                # A bench result may leave these out; the driver always writes them.
+                ("nll", lambda r: r["config"].pop("nll"), "config has no nll"),
+                ("backend", lambda r: r["config"].pop("backend"), "config has no backend")):
             with self.subTest(name=name):
                 self.assert_rejected(good, broken(change), message)
 

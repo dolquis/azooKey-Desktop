@@ -1,10 +1,10 @@
 #requires -Version 5.1
 <#
 .SYNOPSIS
-  Functions that vm-verify-session.ps1 -Run executes inside the guest.
+  Functions that vm-verify-session.ps1 and the VM batch run inside the guest.
 
 .DESCRIPTION
-  vm-verify-session.ps1 dot-sources this file and sends each function body to
+  vm-batch-exclusion.ps1 dot-sources this file. Each function body is sent to
   PowerShell Direct Invoke-Command. The same bodies are also written into the
   script for the interactive task. On its own this file executes nothing.
 #>
@@ -106,6 +106,129 @@ function Get-VmVerifyGuestInteractiveUser {
       [Security.Principal.WindowsBuiltInRole]::Administrator)
     Locked = [bool](Get-Process -Name "LogonUI" -ErrorAction SilentlyContinue)
   }
+}
+
+# ---------------------------------------------------------------------------
+# Read-only checks of the VM batch runner and of -Run / -Collect
+# (docs/vm-batch-runner-design.md 5.3, 5.5, and 4.1 stage 5). Each one reports
+# what it could read; an error reaches the host, which then stops.
+# ---------------------------------------------------------------------------
+
+# The stamp of a batch run. Its path is fixed (design 5.3) and does not follow
+# -GuestDestination. Only a file that is not there is reported as absent.
+function Get-VmVerifyGuestBatchStamp {
+  param(
+    [string]$Path = "C:\azookey-verify\batch-owner.json"
+  )
+
+  $state = "present"
+  $text = ""
+  try {
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+    if (-not $item.PSIsContainer -and $item.Length -le 4096) {
+      $text = [string](Get-Content -Raw -LiteralPath $Path -ErrorAction Stop)
+    }
+  } catch [System.Management.Automation.ItemNotFoundException] {
+    $state = "absent"
+  }
+  return [pscustomobject][ordered]@{ State = $state; Text = $text }
+}
+
+# Design 5.5: what an earlier run, whose host process ended, can have left that
+# still types in the guest. Nothing is stopped here. The resident supervisor that
+# bootstrap leaves does not name verify-bootstrap.ps1 and is not listed.
+function Get-VmVerifyGuestResidualRun {
+  param(
+    [int]$RereadMilliseconds = 1000
+  )
+
+  $ErrorActionPreference = "Stop"
+  $found = @()
+  foreach ($task in @(Get-ScheduledTask -ErrorAction Stop)) {
+    $name = [string]$task.TaskName
+    if ($name -like "azooKey-vm-verify-*" -or $name -like "azooKey-vm-batch-*") {
+      $found += "scheduled task $name"
+    }
+  }
+
+  $unreadable = @()
+  foreach ($process in @(Get-CimInstance -ClassName Win32_Process -ErrorAction Stop)) {
+    $name = [string]$process.Name
+    if ($name -ieq "compat_test.exe") {
+      $found += "process compat_test.exe (PID $($process.ProcessId))"
+      continue
+    }
+    if ($name -ine "powershell.exe" -and $name -ine "pwsh.exe") {
+      continue
+    }
+    $line = [string]$process.CommandLine
+    if (-not $line) {
+      $unreadable += $process.ProcessId
+      continue
+    }
+    # -Run starts bootstrap with -EncodedCommand, so the command is decoded first.
+    # PowerShell accepts every prefix of that switch name, and -ec.
+    $texts = @($line)
+    $pattern = '(?i)(?:^|\s)[-/]([a-z]+)\s+"?([A-Za-z0-9+/]+={0,2})"?(?=\s|$)'
+    foreach ($match in [regex]::Matches($line, $pattern)) {
+      $switchName = $match.Groups[1].Value.ToLowerInvariant()
+      if (-not ("encodedcommand".StartsWith($switchName) -or $switchName -eq "ec")) {
+        continue
+      }
+      try {
+        $texts += [System.Text.Encoding]::Unicode.GetString(
+          [Convert]::FromBase64String($match.Groups[2].Value))
+      } catch {
+        $found += "process $name with a command that cannot be decoded (PID $($process.ProcessId))"
+      }
+    }
+    if (@($texts | Where-Object { $_ -like "*verify-bootstrap.ps1*" }).Count -ne 0) {
+      $found += "process $name running verify-bootstrap.ps1 (PID $($process.ProcessId))"
+    }
+  }
+
+  # A process that is ending may not give its command line. Read it once more.
+  if ($unreadable.Count -ne 0) {
+    Start-Sleep -Milliseconds $RereadMilliseconds
+    foreach ($process in @(Get-CimInstance -ClassName Win32_Process -ErrorAction Stop)) {
+      if ($unreadable -contains $process.ProcessId -and
+          ($process.Name -ieq "powershell.exe" -or $process.Name -ieq "pwsh.exe")) {
+        $found += "process $($process.Name) whose command line cannot be read (PID $($process.ProcessId))"
+      }
+    }
+  }
+
+  return [pscustomobject][ordered]@{ Completed = $true; Found = [string[]]$found }
+}
+
+# Lets -Run stop before it records itself on an unfinished batch run.
+function Test-VmVerifyGuestPackageArchive {
+  param(
+    [Parameter(Mandatory = $true)]
+    [string]$ZipPath
+  )
+
+  return Test-Path -LiteralPath $ZipPath -PathType Leaf
+}
+
+# The machine-wide registration that unregister-dev.ps1 removes.
+function Get-VmVerifyGuestTipRegistration {
+  $ErrorActionPreference = "Stop"
+  $clsid = "{71EE04FA-B35D-4EB8-87A1-582D44A9A58C}"
+  $found = @()
+  foreach ($key in @(
+      "HKLM:\Software\Classes\CLSID\$clsid",
+      "HKLM:\Software\Microsoft\CTF\TIP\$clsid",
+      "HKLM:\Software\WOW6432Node\Classes\CLSID\$clsid",
+      "HKLM:\Software\WOW6432Node\Microsoft\CTF\TIP\$clsid")) {
+    try {
+      Get-Item -LiteralPath $key -ErrorAction Stop | Out-Null
+      $found += $key
+    } catch [System.Management.Automation.ItemNotFoundException] {
+      continue
+    }
+  }
+  return [pscustomobject][ordered]@{ Completed = $true; Found = [string[]]$found }
 }
 
 function Invoke-VmVerifyGuestBootstrap {

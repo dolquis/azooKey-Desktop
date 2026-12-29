@@ -174,8 +174,13 @@ function Get-VmVerifyGuestResidualRun {
     foreach ($file in @(Get-ChildItem -LiteralPath (Join-Path $BatchRoot $RunId) -Recurse -File `
           -Filter "diag-process.json" -ErrorAction Stop)) {
       try {
-        $diagRecords += Get-Content -Raw -Encoding UTF8 -LiteralPath $file.FullName -ErrorAction Stop |
+        $record = Get-Content -Raw -Encoding UTF8 -LiteralPath $file.FullName -ErrorAction Stop |
           ConvertFrom-Json
+        # Only a record of two integers identifies a process (design 5.5).
+        if (($record.process_id -is [int] -or $record.process_id -is [long]) -and
+            ($record.started_ticks -is [int] -or $record.started_ticks -is [long])) {
+          $diagRecords += $record
+        }
       } catch {
         Write-Warning "A record of a diagnostics process cannot be read."
       }

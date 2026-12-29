@@ -1197,9 +1197,81 @@ Describe "VM batch runner dry run (vm-batch-runner-design.md 4.1 and 9.2)" {
 
       $script:world.Stage | Should -Be "awaiting_human"
       Get-CallCount "Invoke-VmBatchCase" | Should -Be 1
+      # Step 6 can have changed the default input method before it failed.
+      Get-EventCount -Run $run -Name "input-method-reactivated" | Should -Be 1
+      @((Get-Journal -Run $run).Events | Where-Object { $_.event -ceq "case-not-started" })[-1].data.reason |
+        Should -Be "precondition-not-met"
+    }
+
+    It "does not try step 6 in a guest that stopped answering" {
+      $run = Get-WaitingRun
+      Mock Test-VmBatchPrecondition {
+        [pscustomobject]@{ Ok = $false; InputMethodIsAzooKey = $null; Message = "host-timeout"; GuestLost = $true }
+      }
+
+      (Resume-SyntheticRun -Run $run).Outcome | Should -Be "awaiting-human"
+
+      Get-CallCount "Enable-VmBatchInputMethod" | Should -Be 0
       Get-EventCount -Run $run -Name "input-method-reactivated" | Should -Be 0
       @((Get-Journal -Run $run).Events | Where-Object { $_.event -ceq "case-not-started" })[-1].data.reason |
         Should -Be "precondition-not-met"
+    }
+
+    It "removes control characters from what a failed step or check says" {
+      $script:warnings = New-Object System.Collections.Generic.List[string]
+      Mock Write-Warning { $script:warnings.Add($Message) }
+      $script:world.Precondition = $false
+
+      Mock Invoke-VmBatchPreparationStep { throw "boom$([char]27)[2J`r`n$('x' * 2000)" }
+      Invoke-SyntheticStart -Run (Get-SyntheticRun -Case @("C-002")) | Out-Null
+      Mock Invoke-VmBatchPreparationStep {
+        [pscustomobject]@{ Ok = $false; Skipped = $false; Message = "boom$([char]27)`n$('x' * 2000)"; Record = $null }
+      }
+      Invoke-SyntheticStart -Run (Get-SyntheticRun -Case @("C-002")) | Out-Null
+      Mock Invoke-VmBatchPreparationStep { [pscustomobject]@{ Ok = $true; Skipped = $false; Message = ""; Record = $null } }
+      Mock Test-VmBatchPrecondition {
+        [pscustomobject]@{ Ok = $false; InputMethodIsAzooKey = $false; Message = "boom$([char]27)`n$('x' * 2000)" }
+      }
+      Invoke-SyntheticStart -Run (Get-SyntheticRun -Case @("C-002")) | Out-Null
+      Mock Test-VmBatchPrecondition { throw "boom$([char]27)`n$('x' * 2000)" }
+      Invoke-SyntheticStart -Run (Get-SyntheticRun -Case @("C-002")) | Out-Null
+      Mock Write-VmBatchGuestStamp { throw "boom$([char]27)`n$('x' * 2000)" }
+      Invoke-SyntheticStart -Run (Get-SyntheticRun -Case @("C-002")) | Out-Null
+
+      $shown = @($script:warnings | Where-Object { $_ -like "*boom*" })
+      $shown.Count | Should -Be 5
+      foreach ($text in $shown) {
+        $text | Should -Not -Match "[\x00-\x1f]"
+        $text.Length | Should -BeLessThan 700
+      }
+    }
+
+    It "removes control characters from what a failed check of a resume says" {
+      $run = Get-WaitingRun
+      $script:warnings = New-Object System.Collections.Generic.List[string]
+      Mock Write-Warning { $script:warnings.Add($Message) }
+      Mock Test-VmBatchPrecondition { throw "boom$([char]27)`n$('x' * 2000)" }
+
+      Resume-SyntheticRun -Run $run | Out-Null
+
+      $shown = @($script:warnings | Where-Object { $_ -like "*boom*" })
+      $shown.Count | Should -Be 1
+      $shown[0] | Should -Not -Match "[\x00-\x1f]"
+      $shown[0].Length | Should -BeLessThan 700
+    }
+  }
+
+  Context "the stamp that is read from the guest" {
+    It "removes control characters from why it cannot be read" {
+      $script:warnings = New-Object System.Collections.Generic.List[string]
+      Mock Write-Warning { $script:warnings.Add($Message) }
+      Mock Invoke-VmBatchWithSession { throw "boom$([char]27)`n$('x' * 2000)" }
+
+      Get-VmBatchGuestStamp -StartInput ([pscustomobject]@{}) | Should -BeNullOrEmpty
+
+      $script:warnings.Count | Should -Be 1
+      $script:warnings[0] | Should -Not -Match "[\x00-\x1f]"
+      $script:warnings[0].Length | Should -BeLessThan 700
     }
   }
 
@@ -1207,7 +1279,8 @@ Describe "VM batch runner dry run (vm-batch-runner-design.md 4.1 and 9.2)" {
     It "refuses a package or a fixture with a name that cannot be used" {
       $root = Join-Path $TestDrive ([Guid]::NewGuid().ToString("n"))
       New-Item -ItemType Directory -Path $root | Out-Null
-      $rows = @(@("a b.zip", ""), @("verify.zip", "a&b.json"), @("batch.zip", ""), @("RUNS.zip", ""))
+      $rows = @(@("a b.zip", ""), @("verify.zip", "a&b.json"), @("batch.zip", ""), @("RUNS.zip", ""), @("runs..zip", ""),
+        @("batch..zip", ""))
       foreach ($row in $rows) {
         $fixture = if ($row[1]) { [pscustomobject]@{ Path = (Join-Path $root $row[1]); Sha256 = "cd" * 32 } }
         $plan = [pscustomobject]@{ Cases = @([pscustomobject]@{ Id = "C-002"; Fixture = $fixture }) }
@@ -1229,7 +1302,6 @@ Describe "VM batch runner dry run (vm-batch-runner-design.md 4.1 and 9.2)" {
         "Test-VmBatchAfterCase" = "DEV-2603"
         "Test-VmBatchRecovery" = "DEV-2603"
         "Wait-VmBatchOwnRunProcess" = "DEV-2603"
-        "Export-VmBatchEvidence" = "DEV-2602"
       }
       foreach ($name in $operations.Keys) {
         { & $name } | Should -Throw -ExpectedMessage "*not implemented yet ($($operations[$name]))*"

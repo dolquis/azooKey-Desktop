@@ -1706,6 +1706,10 @@ class TextService final : public ITfTextInputProcessorEx,
   std::string ipc_pending_trace_id_;       // protected by ipc_mtx_
   std::chrono::steady_clock::time_point ipc_pending_trace_start_{};  // ipc_mtx_
   uint64_t ipc_pending_id_{0};
+  // ipc_mtx_; the pending query waits for the worker. Dropping it needs no
+  // Cancel: the worker has not taken it (or the connection it went out on has
+  // died), and on the bounded send queue the Cancel would push out a learning
+  // observation during an outage (DEV-2704). ipc_inflight_id_ still needs one.
   bool ipc_has_request_{false};
   bool ipc_pending_is_batch_{false};
   bool ipc_pending_is_live_conversion_{false};

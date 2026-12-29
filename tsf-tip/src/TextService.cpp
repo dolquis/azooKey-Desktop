@@ -6068,12 +6068,7 @@ void TextService::CancelSegmentQuery() {
 void TextService::CancelOutstandingQueries() {
   std::lock_guard<std::mutex> lock(ipc_mtx_);
   bool need_notify = false;
-  if (ipc_has_request_) {
-    ipc_send_queue_.push_back({ipc::MessageType::Cancel, ipc::BuildCancel({ipc_pending_id_}), false,
-                               ipc_pending_id_, 0, ipc_pending_trace_id_});
-    ipc_has_request_ = false;
-    need_notify = true;
-  }
+  ipc_has_request_ = false;
   if (ipc_inflight_id_ != 0) {
     ipc_send_queue_.push_back({ipc::MessageType::Cancel, ipc::BuildCancel({ipc_inflight_id_}),
                                false, ipc_inflight_id_, 0, ipc_inflight_trace_id_});
@@ -6487,14 +6482,7 @@ void TextService::CancelPendingQueriesForLifecycle() {
   std::lock_guard<std::mutex> lk(ipc_mtx_);
   const bool can_send_cancel = ipc_thread_.joinable() && !ipc_stop_.load();
   bool need_notify = false;
-  if (ipc_has_request_) {
-    if (can_send_cancel) {
-      ipc_send_queue_.push_back({ipc::MessageType::Cancel, ipc::BuildCancel({ipc_pending_id_}),
-                                 false, ipc_pending_id_, 0, ipc_pending_trace_id_});
-      need_notify = true;
-    }
-    ipc_has_request_ = false;
-  }
+  ipc_has_request_ = false;
   if (can_send_cancel && ipc_inflight_id_ != 0) {
     ipc_send_queue_.push_back({ipc::MessageType::Cancel, ipc::BuildCancel({ipc_inflight_id_}),
                                false, ipc_inflight_id_, 0, ipc_inflight_trace_id_});
@@ -7501,12 +7489,7 @@ HRESULT TextService::CommitSelected(ITfContext* context) {
   {
     std::lock_guard<std::mutex> lk(ipc_mtx_);
     bool need_notify = false;
-    if (ipc_has_request_) {
-      ipc_send_queue_.push_back({ipc::MessageType::Cancel, ipc::BuildCancel({ipc_pending_id_}),
-                                 false, ipc_pending_id_, 0, ipc_pending_trace_id_});
-      ipc_has_request_ = false;
-      need_notify = true;
-    }
+    ipc_has_request_ = false;
     if (ipc_inflight_id_ != 0) {
       ipc_send_queue_.push_back({ipc::MessageType::Cancel, ipc::BuildCancel({ipc_inflight_id_}),
                                  false, ipc_inflight_id_, 0, ipc_inflight_trace_id_});
@@ -7659,12 +7642,7 @@ HRESULT TextService::CommitPreeditAsIs(ITfContext* context) {
   {
     std::lock_guard<std::mutex> lk(ipc_mtx_);
     bool need_notify = false;
-    if (ipc_has_request_) {
-      ipc_send_queue_.push_back({ipc::MessageType::Cancel, ipc::BuildCancel({ipc_pending_id_}),
-                                 false, ipc_pending_id_, 0, ipc_pending_trace_id_});
-      ipc_has_request_ = false;
-      need_notify = true;
-    }
+    ipc_has_request_ = false;
     if (ipc_inflight_id_ != 0) {
       ipc_send_queue_.push_back({ipc::MessageType::Cancel, ipc::BuildCancel({ipc_inflight_id_}),
                                  false, ipc_inflight_id_, 0, ipc_inflight_trace_id_});
@@ -7759,12 +7737,7 @@ HRESULT TextService::CommitReadingInForm(ITfContext* context, core::CommitForm f
   {
     std::lock_guard<std::mutex> lk(ipc_mtx_);
     bool need_notify = false;
-    if (ipc_has_request_) {
-      ipc_send_queue_.push_back({ipc::MessageType::Cancel, ipc::BuildCancel({ipc_pending_id_}),
-                                 false, ipc_pending_id_, 0, ipc_pending_trace_id_});
-      ipc_has_request_ = false;
-      need_notify = true;
-    }
+    ipc_has_request_ = false;
     if (ipc_inflight_id_ != 0) {
       ipc_send_queue_.push_back({ipc::MessageType::Cancel, ipc::BuildCancel({ipc_inflight_id_}),
                                  false, ipc_inflight_id_, 0, ipc_inflight_trace_id_});
@@ -11414,19 +11387,14 @@ HRESULT TextService::ApplyInputStateResult(ITfContext* context, core::HandleResu
           if (answered) AdoptLiveCommitObservation(context);
         }
       }
-      // A queued or in-flight query must be cancelled even when no worker has
-      // started yet (the existing M10 commit contract). The text is final, so
-      // no idle expiry may post another request for it.
+      // A queued query is dropped and an in-flight one cancelled even when no
+      // worker has started yet (the existing M10 commit contract). The text is
+      // final, so no idle expiry may post another request for it.
       punctuation_timer_.CancelAll();
       {
         std::lock_guard<std::mutex> lock(ipc_mtx_);
         bool need_notify = false;
-        if (ipc_has_request_) {
-          ipc_send_queue_.push_back({ipc::MessageType::Cancel, ipc::BuildCancel({ipc_pending_id_}),
-                                     false, ipc_pending_id_, 0, ipc_pending_trace_id_});
-          ipc_has_request_ = false;
-          need_notify = true;
-        }
+        ipc_has_request_ = false;
         if (ipc_inflight_id_ != 0) {
           ipc_send_queue_.push_back({ipc::MessageType::Cancel, ipc::BuildCancel({ipc_inflight_id_}),
                                      false, ipc_inflight_id_, 0, ipc_inflight_trace_id_});

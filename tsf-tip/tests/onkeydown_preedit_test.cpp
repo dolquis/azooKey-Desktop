@@ -6261,6 +6261,8 @@ TEST(TsfTipOnKeyDownPreeditTest, CommitSelectedQueuesCancelBeforeCommitObservati
     h.service.set_rewritten_cached_candidates_for_test("か", std::move(host_candidates));
   }));
   h.service.set_selected_candidate_index_for_test(0);
+  // Only a query the worker has sent is cancelled (DEV-2704).
+  h.service.set_ipc_inflight_for_test(41, /*window_query=*/true);
 
   FakeCompositionAttachment attachment(h);
   ASSERT_EQ(h.service.commit_selected_for_test(&h.context), S_OK);
@@ -6269,6 +6271,7 @@ TEST(TsfTipOnKeyDownPreeditTest, CommitSelectedQueuesCancelBeforeCommitObservati
   ASSERT_EQ(types.size(), 2u);
   EXPECT_EQ(types[0], azookey::ipc::MessageType::Cancel);
   EXPECT_EQ(types[1], azookey::ipc::MessageType::CommitObservation);
+  EXPECT_EQ(h.service.queued_cancel_targets_for_test(), std::vector<uint64_t>{41});
 }
 
 TEST(TsfTipOnKeyDownPreeditTest, CommitPreeditAsIsQueuesCancelWithoutObservation) {
@@ -6276,6 +6279,7 @@ TEST(TsfTipOnKeyDownPreeditTest, CommitPreeditAsIsQueuesCancelWithoutObservation
   ASSERT_TRUE(h.Press('K'));
   ASSERT_TRUE(h.Press('A'));
   ASSERT_TRUE(h.service.has_pending_ipc_query_for_test());
+  h.service.set_ipc_inflight_for_test(41, /*window_query=*/false);
 
   FakeCompositionAttachment attachment(h);
   ASSERT_TRUE(h.Press(VK_RETURN));
@@ -23968,6 +23972,9 @@ TEST(TsfTipSegmentEditingTest, BackToTheWholeReadingWhileWaitingCancelsTheQuery)
   ASSERT_TRUE(h.service.input_state_for_test().awaiting_segment_candidates());
   const uint64_t request_id = h.service.pending_ipc_request_id_for_test();
   const uint64_t query_token = h.service.pending_ipc_query_token_for_test();
+  // The worker has sent the query, so there is something to cancel.
+  h.service.mark_pending_ipc_query_sent_for_test();
+  h.service.set_ipc_inflight_for_test(request_id, /*window_query=*/true);
   PressShifted(h, VK_RIGHT);
   EXPECT_FALSE(h.service.input_state_for_test().resizing_segment());
   EXPECT_FALSE(h.service.input_state_for_test().awaiting_segment_candidates());
@@ -25284,6 +25291,9 @@ TEST(TsfTipSegmentEditingTest, ResizeToPunctuationAloneCancelsThePreviousQuery) 
   ASSERT_TRUE(h.service.input_state_for_test().awaiting_segment_candidates());
   ASSERT_EQ(h.service.pending_ipc_reading_for_test(), "、か");
   const uint64_t request_id = h.service.pending_ipc_request_id_for_test();
+  // The worker has sent the query, so there is something to cancel.
+  h.service.mark_pending_ipc_query_sent_for_test();
+  h.service.set_ipc_inflight_for_test(request_id, /*window_query=*/true);
   PressShifted(h, VK_LEFT);
   EXPECT_EQ(h.service.input_state_for_test().segment_end(), 1u);
   EXPECT_FALSE(h.service.input_state_for_test().awaiting_segment_candidates());
@@ -26667,4 +26677,150 @@ TEST(TsfTipProofreadKeyTest, HeldEnterCommitsBeforeTheKeyOpensTheView) {
   EXPECT_EQ(outcome.text, L"蚊");
   EXPECT_FALSE(outcome.composing);
   EXPECT_TRUE(h.service.proofread_capture_for_test());
+}
+
+// DEV-2704: a query the worker has not taken is dropped without a Cancel, on
+// every path that gives a query up. A query in flight is still cancelled.
+TEST(TsfTipUnsentQueryTest, IsDroppedWithoutCancel) {
+  struct Route {
+    const char* name;
+    bool legacy;
+    // Esc cancels through the lifecycle path, which queues nothing while no
+    // worker runs.
+    bool cancels_in_flight;
+    void (*give_up)(DocumentPreeditHarness&);
+  };
+  const Route routes[] = {
+      {"escape", false, false, [](DocumentPreeditHarness& h) { ASSERT_TRUE(h.Press(VK_ESCAPE)); }},
+      {"core commit", false, true,
+       [](DocumentPreeditHarness& h) { ASSERT_TRUE(h.Press(VK_RETURN)); }},
+      {"preedit commit", true, true,
+       [](DocumentPreeditHarness& h) { ASSERT_TRUE(h.Press(VK_RETURN)); }},
+      {"form commit", false, true, [](DocumentPreeditHarness& h) { ASSERT_TRUE(h.Press(VK_F10)); }},
+      {"candidate commit", true, true,
+       [](DocumentPreeditHarness& h) {
+         std::vector<azookey::ipc::CandidateField> candidates(1);
+         candidates[0].reading = "か";
+         candidates[0].surface = "蚊";
+         candidates[0].source = "dictionary";
+         h.service.set_cached_candidates_for_test(std::move(candidates));
+         h.service.set_selected_candidate_index_for_test(0);
+         ASSERT_EQ(h.service.commit_selected_for_test(&h.context), S_OK);
+       }},
+  };
+  for (const Route& route : routes) {
+    for (const bool in_flight : {false, true}) {
+      SCOPED_TRACE(std::string(route.name) + (in_flight ? ", one in flight" : ""));
+      DocumentPreeditHarness h;
+      ConfigureTypoHarness(h, route.legacy);
+      ASSERT_TRUE(h.Press('K'));
+      ASSERT_TRUE(h.Press('A'));
+      ASSERT_TRUE(h.service.has_pending_ipc_query_for_test());
+      if (in_flight) h.service.set_ipc_inflight_for_test(41, /*window_query=*/false);
+
+      ASSERT_NO_FATAL_FAILURE(route.give_up(h));
+
+      EXPECT_FALSE(h.service.has_pending_ipc_query_for_test());
+      EXPECT_EQ(h.service.queued_cancel_targets_for_test(), in_flight && route.cancels_in_flight
+                                                                ? std::vector<uint64_t>{41}
+                                                                : std::vector<uint64_t>{});
+    }
+  }
+}
+
+// DEV-2704: a resize back to the whole reading gives up the first segment's
+// query through CancelOutstandingQueries.
+TEST(TsfTipUnsentQueryTest, IsDroppedWithoutCancelByAResize) {
+  DocumentPreeditHarness h;
+  ConfigureTypoHarness(h);
+  OpenKakiku(h);
+  PressShifted(h, VK_LEFT);
+  ASSERT_TRUE(h.service.input_state_for_test().awaiting_segment_candidates());
+  ASSERT_TRUE(h.service.has_pending_ipc_query_for_test());
+
+  PressShifted(h, VK_RIGHT);
+
+  EXPECT_FALSE(h.service.has_pending_ipc_query_for_test());
+  EXPECT_TRUE(h.service.queued_cancel_targets_for_test().empty());
+}
+
+// DEV-2704: during an outage each commit and Esc used to queue a Cancel for a
+// query that was never sent. The send queue is bounded, so they pushed the
+// observations queued before them out of it.
+TEST(TsfTipUnsentQueryTest, ObservationsSurviveRepeatedCancelsWhileTheHostIsAway) {
+  using namespace azookey::ipc;
+  const std::string pipe_name =
+      "\\\\.\\pipe\\azookey-tip-outage-cancel-test-" + std::to_string(GetCurrentProcessId());
+  std::mutex mutex;
+  std::vector<std::string> received;
+
+  DocumentPreeditHarness h;
+  ConfigureTypoHarness(h);
+  h.service.set_ipc_pipe_name_for_test(pipe_name);
+  h.service.start_ipc_worker_for_test();
+  // No server listens yet: the connect fails and the worker stays in backoff.
+  ASSERT_TRUE(WaitUntil([&] { return h.service.ipc_host_unavailable_for_test(); },
+                        std::chrono::seconds(10)));
+
+  std::vector<std::string> queued;
+  const auto observe = [&] {
+    CandidateField chosen;
+    chosen.reading = "かな";
+    chosen.surface = "仮名" + std::to_string(queued.size());
+    chosen.source = "test";
+    h.service.post_commit_observation_for_test("かな", chosen);
+    const auto observation = h.service.last_queued_commit_observation_for_test();
+    ASSERT_TRUE(observation);
+    queued.push_back(observation->observation_id);
+  };
+  const size_t rounds = kMaxQueuedCommitObservations + 8;
+  const WPARAM endings[] = {VK_ESCAPE, VK_RETURN, VK_F10};
+  for (size_t i = 0; i < rounds; ++i) {
+    if (i % 30 == 0) ASSERT_NO_FATAL_FAILURE(observe());
+    ASSERT_TRUE(h.Press('K'));
+    ASSERT_TRUE(h.Press('A'));
+    ASSERT_TRUE(h.service.has_pending_ipc_query_for_test());
+    ASSERT_TRUE(h.Press(endings[i % std::size(endings)]));
+    ASSERT_TRUE(h.service.preedit_kana_.empty()) << "round " << i;
+    ASSERT_FALSE(h.service.has_pending_ipc_query_for_test()) << "round " << i;
+  }
+  ASSERT_EQ(queued.size(), 3u);
+  EXPECT_TRUE(h.service.queued_cancel_targets_for_test().empty());
+
+  NamedPipeServer server;
+  ASSERT_TRUE(server.Start(pipe_name, [&](const Envelope& request) -> std::optional<Envelope> {
+    auto response = request;
+    if (request.type == MessageType::Handshake) {
+      HandshakeResponse handshake;
+      handshake.accepted = true;
+      response.payload_json = BuildHandshakeResponse(handshake);
+      return response;
+    }
+    if (request.type == MessageType::CommitObservation) {
+      if (const auto payload = ParseCommitObservationRequest(request.payload_json)) {
+        std::lock_guard lock(mutex);
+        received.push_back(payload->observation_id);
+      }
+      CommitObservationResponse ack;
+      ack.ok = true;
+      response.payload_json = BuildCommitObservationResponse(ack);
+      return response;
+    }
+    return std::nullopt;
+  }));
+
+  // The last observation is queued last, so its arrival ends the drain.
+  ASSERT_TRUE(WaitUntil(
+      [&] {
+        std::lock_guard lock(mutex);
+        return !received.empty() && received.back() == queued.back();
+      },
+      std::chrono::seconds(10)));
+  {
+    std::lock_guard lock(mutex);
+    EXPECT_EQ(received, queued);
+  }
+
+  h.service.stop_ipc_worker_for_test();
+  server.Stop();
 }

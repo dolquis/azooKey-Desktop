@@ -34,6 +34,7 @@ function Get-VmBatchJournalEventField {
     "case-ended" = @("case_id", "attempt", "status", "reason")
     "case-not-started" = @("case_id", "status", "reason")
     "checkpoints-added" = @("checkpoint_ids")
+    "host-baseline-changed" = @("host_process_id", "host_started_ticks")
     "run-stopped-by-person" = @()
     "foreign-operation" = @()
     "evidence-failed" = @("detail")
@@ -100,7 +101,11 @@ function Test-VmBatchJournalData {
       return "'$key' is not valid"
     }
   }
-  $ranges = @{ previous_lines = @(1, [long]::MaxValue); attempt = @(1, 1000000); step = @(1, 7) }
+  $ranges = @{
+    previous_lines = @(1, [long]::MaxValue); attempt = @(1, 1000000); step = @(1, 7)
+    host_process_id = @(1, [int]::MaxValue); host_started_ticks = @(1, [long]::MaxValue)
+    target_processes = @(0, 100000)
+  }
   foreach ($key in $ranges.Keys) {
     if ($names -ccontains $key -and
         -not (Test-VmBatchInteger -Value $Data.$key -Minimum $ranges[$key][0] -Maximum $ranges[$key][1])) {

@@ -98,12 +98,18 @@ function Invoke-VmBatchGuestLimited {
   )
 
   $job = Start-VmVerifySessionGuestJob -Session $Session -Name $Name -ArgumentList $ArgumentList
-  if (-not (Wait-Job -Job $job -Timeout $LimitSeconds)) {
+  $answered = $false
+  try {
+    $answered = [bool](Wait-Job -Job $job -Timeout $LimitSeconds)
+  } finally {
     # The job is left as it is: stopping or removing it would wait for the guest
-    # that does not answer. The task in the guest has its own time limit.
-    $Session | Add-Member -NotePropertyName VmBatchNoAnswer -NotePropertyValue $true -Force
-    return [pscustomobject]@{ State = "host-timeout"; Value = $null }
+    # that does not answer. The task in the guest has its own time limit. The same
+    # holds for a stop by a person, whose record comes first (design 4.5).
+    if (-not $answered) {
+      $Session | Add-Member -NotePropertyName VmBatchNoAnswer -NotePropertyValue $true -Force
+    }
   }
+  if (-not $answered) { return [pscustomobject]@{ State = "host-timeout"; Value = $null } }
   try {
     $value = Receive-Job -Job $job -ErrorAction Stop
     return [pscustomobject]@{ State = "ok"; Value = $value }
@@ -393,7 +399,7 @@ function Invoke-VmBatchPreparationStep {
 }
 
 # Design 4.3. Returns Ok, InputMethodIsAzooKey ($null when it could not be read),
-# and Message.
+# Message, HostProcess, and ModifiersDown ($null when it could not be read).
 function Test-VmBatchPrecondition {
   [Diagnostics.CodeAnalysis.SuppressMessageAttribute("PSReviewUnusedParameter", "")]
   param($StartInput, $Plan, [string]$RunId)
@@ -403,6 +409,8 @@ function Test-VmBatchPrecondition {
     param($session)
     $problems = @()
     $inputMethod = $null
+    $hostProcess = $null
+    $modifiers = $null
     try {
       # The console user is checked before the task of the probe is started.
       $probe = Get-VmBatchInteractiveValue -Session $session -StartInput $StartInput -RunId $RunId `
@@ -413,6 +421,10 @@ function Test-VmBatchPrecondition {
         $inputMethod = [string]$probe.active_input_method -eq (Get-VmBatchInputMethodTip)
       }
       if ($inputMethod -ne $true) { $problems += "The active input method is not azooKey." }
+      $hostProcess = [pscustomobject]@{
+        host_process_id = $probe.host_process_id; host_started_ticks = $probe.host_started_ticks
+      }
+      if ($probe.modifiers_down -is [bool]) { $modifiers = $probe.modifiers_down }
       if ($null -eq $probe.host_session_id -or $probe.host_session_id -ne $probe.session_id) {
         $problems += "The inference host does not run in the interactive session."
       }
@@ -431,6 +443,9 @@ function Test-VmBatchPrecondition {
       Ok = $problems.Count -eq 0
       InputMethodIsAzooKey = $inputMethod
       Message = $problems -join " "
+      # For design 4.4 (a restarted Host) and 4.5 (keys left pressed).
+      HostProcess = $hostProcess
+      ModifiersDown = $modifiers
     }
   }
 }
@@ -468,6 +483,11 @@ function Get-VmBatchRunContext {
     Nonce = $Nonce
     Serial = $Serial
     Baseline = $Baseline
+    # The case that this process started and has not ended (design 4.5).
+    OpenCase = $null
+    # Processes of the target before the last started case: $null when no case
+    # has started, -1 when they could not be counted (design 4.5).
+    TargetProcessCount = $null
     CheckpointIds = New-Object System.Collections.Generic.List[string] (, $CheckpointIds)
     # What Find-VmBatchForeignOperation saw, for a resume to record.
     NewCheckpointIds = [string[]]@()

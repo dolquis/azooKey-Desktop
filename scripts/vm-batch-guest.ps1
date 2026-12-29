@@ -261,10 +261,31 @@ function Get-VmBatchGuestSessionProbe {
     Write-Warning "The active input method could not be read: $($_.Exception.Message)"
   }
   $serving = Get-VmBatchGuestHostProcess -PackageRoot $PackageRoot
+  $modifiers = $null
+  try {
+    if (-not ([System.Management.Automation.PSTypeName]"VmBatchKeyState").Type) {
+      Add-Type -TypeDefinition @"
+using System.Runtime.InteropServices;
+
+public static class VmBatchKeyState {
+  [DllImport("user32.dll")]
+  public static extern short GetAsyncKeyState(int virtualKey);
+}
+"@
+    }
+    # Shift, Control, Alt, and the two Windows keys (design 4.5).
+    $modifiers = @(0x10, 0x11, 0x12, 0x5B, 0x5C |
+        Where-Object { [VmBatchKeyState]::GetAsyncKeyState($_) -band 0x8000 }).Count -ne 0
+  } catch {
+    Write-Warning "The state of the modifier keys could not be read: $($_.Exception.Message)"
+  }
   return [pscustomobject][ordered]@{
     session_id = [long](Get-Process -Id $PID).SessionId
     active_input_method = $active
     host_session_id = $serving.session_id
+    host_process_id = $serving.process_id
+    host_started_ticks = $serving.started_ticks
+    modifiers_down = $modifiers
   }
 }
 
@@ -365,4 +386,146 @@ function Get-VmBatchGuestBaseline {
     Write-Warning "The preflight report could not be read: $($_.Exception.Message)"
   }
   return [pscustomobject]$record
+}
+
+# ---------------------------------------------------------------------------
+# One case (design 4.4). The first two run in the interactive task, whose time
+# limit ends them.
+# ---------------------------------------------------------------------------
+
+# compat_test.exe writes into its own empty directory below the attempt, so that
+# its --output names the run (design 5.5).
+function Invoke-VmBatchGuestCompatCase {
+  param(
+    [Parameter(Mandatory = $true)]
+    [string]$PackageRoot,
+    [Parameter(Mandatory = $true)]
+    [string]$AttemptDirectory,
+    [Parameter(Mandatory = $true)]
+    [string]$Target,
+    # One case ID, or the keys and the expected text of a scenario.
+    [string]$CaseId = "",
+    [string]$Keys = "",
+    [string]$Expected = ""
+  )
+
+  $target = Join-Path $PackageRoot "targets\$Target.json"
+  $arguments = "--target `"$target`" --output `"$(Join-Path $AttemptDirectory "compat")`""
+  if ($CaseId) {
+    $arguments += " --cases $CaseId"
+  } else {
+    $arguments += " --scenario `"$Keys`" --expect `"$Expected`""
+  }
+  $process = Start-Process -FilePath (Join-Path $PackageRoot "compat_test.exe") -ArgumentList $arguments `
+    -RedirectStandardOutput (Join-Path $AttemptDirectory "compat.stdout.log") `
+    -RedirectStandardError (Join-Path $AttemptDirectory "compat.stderr.log") `
+    -NoNewWindow -PassThru -ErrorAction Stop
+  $null = $process.Handle
+  # Not -Wait: the target application that the runner started may stay.
+  $process.WaitForExit()
+  return [pscustomobject]@{ exit_code = [int]$process.ExitCode }
+}
+
+function Invoke-VmBatchGuestDiagCase {
+  param(
+    [Parameter(Mandatory = $true)]
+    [string]$PackageRoot,
+    [Parameter(Mandatory = $true)]
+    [string]$AttemptDirectory
+  )
+
+  $process = Start-Process -FilePath (Join-Path $PackageRoot "azookey_diag.exe") -ArgumentList "--json" `
+    -RedirectStandardOutput (Join-Path $AttemptDirectory "diag.json") `
+    -RedirectStandardError (Join-Path $AttemptDirectory "diag.stderr.log") `
+    -NoNewWindow -PassThru -ErrorAction Stop
+  $null = $process.Handle
+  # Design 5.5: this is how a diagnostics process is told to be of this run.
+  try {
+    Set-Content -LiteralPath (Join-Path $AttemptDirectory "diag-process.json") -Encoding UTF8 -Value (
+      ConvertTo-Json -Compress -InputObject @{
+        process_id = $process.Id; started_ticks = $process.StartTime.ToUniversalTime().Ticks
+      })
+  } catch {
+    Write-Warning "The diagnostics process could not be recorded: $($_.Exception.Message)"
+  }
+  $process.WaitForExit()
+  return [pscustomobject]@{ exit_code = [int]$process.ExitCode }
+}
+
+# The files of one attempt and their SHA-256, over PowerShell Direct. The record
+# of the diagnostics process is not an output of the case.
+function Get-VmBatchGuestOutput {
+  param(
+    [Parameter(Mandatory = $true)]
+    [string]$Directory
+  )
+
+  $files = @()
+  if (Test-Path -LiteralPath $Directory -PathType Container) {
+    $root = (Get-Item -LiteralPath $Directory -Force).FullName.TrimEnd("\")
+    $files = @(Get-ChildItem -LiteralPath $root -Recurse -File -Force -ErrorAction Stop |
+        Where-Object { $_.Name -ne "diag-process.json" } | Sort-Object FullName | ForEach-Object {
+          [pscustomobject]@{
+            path = $_.FullName.Substring($root.Length + 1).Replace("\", "/")
+            sha256 = ([string](Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash).ToLowerInvariant()
+          }
+        })
+  }
+  return [pscustomobject]@{ Completed = $true; Files = [object[]]$files }
+}
+
+# Design 4.5: the processes of the target application in the guest.
+function Get-VmBatchGuestTargetProcessCount {
+  param(
+    [Parameter(Mandatory = $true)]
+    [string]$PackageRoot,
+    [Parameter(Mandatory = $true)]
+    [string]$Target
+  )
+
+  $ErrorActionPreference = "Stop"
+  $config = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PackageRoot "targets\$Target.json") |
+    ConvertFrom-Json
+  $name = [System.IO.Path]::GetFileNameWithoutExtension([string]$config.launch.executable)
+  if (-not $name) { throw "The target definition names no executable." }
+  $count = @(Get-Process | Where-Object { $_.ProcessName -eq $name }).Count
+  return [pscustomobject]@{ Completed = $true; Count = [long]$count }
+}
+
+# Stops what Get-VmVerifyGuestResidualRun reported as Own, and nothing else: a
+# task must carry the ID of the run, and a process must still be the one that was
+# seen (its ID can have been reused).
+function Stop-VmBatchGuestRunProcess {
+  [Diagnostics.CodeAnalysis.SuppressMessageAttribute("PSUseShouldProcessForStateChangingFunctions", "")]
+  param(
+    [Parameter(Mandatory = $true)]
+    [string]$RunId,
+    [object[]]$Item = @()
+  )
+
+  $failed = @()
+  # Tasks first, so that none starts its process again.
+  foreach ($entry in @($Item | Where-Object { $_.Type -eq "task" })) {
+    try {
+      $name = [string]$entry.Name
+      if ($name -notlike "azooKey-vm-batch-$RunId-*") { throw "It is not a task of this run." }
+      Stop-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
+      Unregister-ScheduledTask -TaskName $name -Confirm:$false -ErrorAction Stop
+    } catch {
+      $failed += "scheduled task $($entry.Name): $($_.Exception.Message)"
+    }
+  }
+  foreach ($entry in @($Item | Where-Object { $_.Type -eq "process" })) {
+    try {
+      $process = Get-Process -Id $entry.Id -ErrorAction SilentlyContinue
+      if (-not $process) { continue }
+      $ticks = $process.StartTime.ToUniversalTime().Ticks
+      if (($ticks - $ticks % 10) -ne $entry.Ticks) { continue }
+      Stop-Process -Id $entry.Id -Force -ErrorAction Stop
+      $null = $process.WaitForExit(10000)
+    } catch {
+      $failed += "process $($entry.Id): $($_.Exception.Message)"
+    }
+  }
+  return [pscustomobject]@{ Completed = $true; Failed = [string[]]$failed }
 }

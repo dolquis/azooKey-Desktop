@@ -19,6 +19,7 @@ add_executable(core_tests
   m59_input_state_test.cpp
   mixed_romaji_splitter_test.cpp
   number_rewriter_test.cpp
+  onnx_genai_model_test.cpp
   punctuation_conversion_input_state_test.cpp
   punctuation_rules_test.cpp
   qwerty_adjacency_test.cpp

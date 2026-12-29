@@ -7,21 +7,18 @@
 #include <utility>
 
 #include "azookey/core/GgufHeader.h"
+#include "azookey/core/OnnxGenAiModel.h"
 #include "azookey/core/PlatformPaths.h"
 #include "azookey/host/HttpDownloader.h"
 #include "azookey/host/UserDataPaths.h"
-#include "azookey/ipc/Json.h"
 
 namespace azookey::host {
 
 namespace {
 
 namespace fs = std::filesystem;
-namespace j = ::azookey::ipc::json;
 
-constexpr uint64_t kMaxGenAiConfigBytes = 1024 * 1024;
 constexpr char kGenAiConfigName[] = "genai_config.json";
-constexpr char kTokenizerName[] = "tokenizer.json";
 
 bool IsRegularFile(const fs::path& path) {
   std::error_code ec;
@@ -70,28 +67,6 @@ std::string QuantizationName(uint32_t file_type) {
 void MarkInvalid(LocalModelEntry& entry, const char* reason) {
   entry.valid = false;
   entry.invalid_reason = reason;
-}
-
-std::optional<std::string> ReadSmallFile(const fs::path& path, uint64_t max_bytes) {
-  if (!IsRegularFile(path) || FileSize(path) > max_bytes) return std::nullopt;
-  std::ifstream in(path, std::ios::binary);
-  if (!in) return std::nullopt;
-  std::string content;
-  content.resize(static_cast<size_t>(FileSize(path)));
-  in.read(content.data(), static_cast<std::streamsize>(content.size()));
-  if (in.gcount() != static_cast<std::streamsize>(content.size())) return std::nullopt;
-  return content;
-}
-
-// A config-relative file name that stays inside the model directory.
-bool ReferencedFileExists(const fs::path& dir, const std::string& relative) {
-  if (relative.empty()) return false;
-  const auto path = core::Utf8Path(relative);
-  if (path.is_absolute() || path.has_root_name() || path.has_root_directory()) return false;
-  for (const auto& part : path.lexically_normal()) {
-    if (part == "..") return false;
-  }
-  return IsRegularFile(dir / path);
 }
 
 uint64_t DirectorySize(const fs::path& dir) {
@@ -160,45 +135,10 @@ LocalModelEntry InspectOnnxGenAiDirectory(const fs::path& dir) {
   entry.file_name = core::PathToUtf8(dir.filename());
   entry.format = LocalModelFormat::OnnxGenAi;
   entry.size_bytes = DirectorySize(dir);
-  const auto text = ReadSmallFile(dir / kGenAiConfigName, kMaxGenAiConfigBytes);
-  if (!text) {
-    MarkInvalid(entry, "missing_genai_config");
-    return entry;
-  }
-  const auto config = j::Parse(*text);
-  const auto* model = config ? config->Find("model") : nullptr;
-  const auto* decoder = model ? model->Find("decoder") : nullptr;
-  if (!decoder || !decoder->IsObject()) {
-    MarkInvalid(entry, "invalid_genai_config");
-    return entry;
-  }
-  entry.model_family = model->GetString("type").value_or(std::string());
-  const j::Value& decoder_value = *decoder;
-  std::vector<std::string> references;
-  if (auto filename = decoder_value.GetString("filename")) references.push_back(*filename);
-  if (const auto* pipeline = decoder_value.GetArray("pipeline")) {
-    for (const auto& stage_group : *pipeline) {
-      if (!stage_group.IsObject()) continue;
-      for (const auto& [name, stage] : stage_group.AsObject()) {
-        if (auto filename = stage.GetString("filename")) references.push_back(*filename);
-      }
-    }
-  }
-  if (references.empty()) {
-    MarkInvalid(entry, "invalid_genai_config");
-    return entry;
-  }
-  for (const auto& reference : references) {
-    if (!ReferencedFileExists(dir, reference)) {
-      MarkInvalid(entry, "missing_model_file");
-      return entry;
-    }
-  }
-  if (!IsRegularFile(dir / kTokenizerName)) {
-    MarkInvalid(entry, "missing_tokenizer");
-    return entry;
-  }
-  entry.valid = true;
+  auto model = core::InspectOnnxGenAiModel(dir);
+  entry.model_family = std::move(model.model_family);
+  entry.valid = model.invalid_reason.empty();
+  entry.invalid_reason = std::move(model.invalid_reason);
   return entry;
 }
 

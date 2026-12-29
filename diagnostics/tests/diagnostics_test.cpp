@@ -2086,4 +2086,26 @@ TEST(DiagnosticsTest, SelectedModelLinkIsJudgedByItsTarget) {
   std::filesystem::remove(target);
 }
 
+TEST(DiagnosticsTest, OnnxModelVerdictMatchesTheModelListing) {
+  const auto root = TempPath("azookey-diag-onnx");
+  const auto link = TempPath("azookey-diag-onnx-link");
+  std::filesystem::remove_all(root);
+  std::filesystem::remove(link);
+  std::filesystem::create_directories(root);
+  std::ofstream(root / "genai_config.json") << R"({"model":{"decoder":{"filename":"model.onnx"}}})";
+  std::ofstream(root / "model.onnx") << "onnx";
+  EXPECT_FALSE(diag::ProbeModelPath(root));  // missing_tokenizer
+  std::ofstream(root / "tokenizer.json") << "{}";
+  EXPECT_TRUE(diag::ProbeModelPath(root));
+
+  std::error_code ec;
+  std::filesystem::create_directory_symlink(root, link, ec);
+  if (!ec) {
+    EXPECT_TRUE(diag::ProbeModelPath(link));  // A selected link is followed.
+    std::filesystem::remove(link);
+  }
+  std::filesystem::remove_all(root);
+  if (ec) GTEST_SKIP() << "cannot create a symbolic link: " << ec.message();
+}
+
 }  // namespace

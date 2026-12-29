@@ -4277,6 +4277,8 @@ bool InferenceEngine::CompleteLearningSave(PendingLearningSave& save,
     saved = false;
   }
   save.timings_.End();
+  // Freed here, since the flush worker takes state_mutex_ again before `save` goes.
+  save.copy_.reset();
   {
     std::lock_guard<std::mutex> lock(state_mutex_);
     store_->EndSaveOfCopy(saved);

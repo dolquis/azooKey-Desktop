@@ -2047,7 +2047,7 @@ STDMETHODIMP TextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, DWORD d
 STDMETHODIMP TextService::Deactivate() try {
   AZOOKEY_ASSERT_UI_THREAD();
   ++activation_epoch_;
-  proofread_key_held_ = false;
+  proofread_press_ = ProofreadPress::None;
   InvalidateCandidateExposure();
   ResetTypoTracking();
   // The forget record never crosses a focus or activation (legacy-parity-spec §7.2),
@@ -3153,7 +3153,7 @@ HRESULT TextService::HandleOpenCloseKey(OpenCloseKeyAction action, WPARAM key,
 STDMETHODIMP TextService::OnSetFocus(BOOL foreground) try {
   StateAfter state_after{*this};
   AZOOKEY_ASSERT_UI_THREAD();
-  proofread_key_held_ = false;
+  proofread_press_ = ProofreadPress::None;
   if (!foreground) {
     ReleaseProofreadRange();
     ResetTypoTracking();
@@ -3180,7 +3180,7 @@ STDMETHODIMP TextService::OnSetFocus(BOOL foreground) try {
 STDMETHODIMP TextService::OnKillThreadFocus() try {
   StateAfter state_after{*this};
   AZOOKEY_ASSERT_UI_THREAD();
-  proofread_key_held_ = false;
+  proofread_press_ = ProofreadPress::None;
   InvalidateCandidateExposure();
   if (!std::exchange(thread_focus_lost_, true))
     RuntimeLog(azookey::logging::RuntimeLogLevel::Info, "thread_focus_changed",
@@ -3445,7 +3445,7 @@ STDMETHODIMP TextService::OnTestKeyDown(ITfContext* context, WPARAM wParam, LPAR
   // A key between the two presses of a double tap breaks it, even one a host
   // never delivers to OnKeyDown because the probe left it to the app.
   ForgetDoubleTapUnless(wParam);
-  if (wParam != VK_SPACE) proofread_key_held_ = false;
+  if (wParam != VK_SPACE) proofread_press_ = ProofreadPress::None;
   // DEV-1637: the answer this key leaves with, on every return path.
   struct KeyPathRecord {
     TextService& service;
@@ -3462,6 +3462,7 @@ STDMETHODIMP TextService::OnTestKeyDown(ITfContext* context, WPARAM wParam, LPAR
         }
       }
       service.NoteKeyLeftToApp(context, key, *eaten);
+      if (!*eaten) service.NoteProofreadPress(key, ProofreadPress::Left);
       service.LogKeyPath("test", context, key, *eaten);
     }
   } key_path_record{*this, context, wParam, eaten};
@@ -3470,7 +3471,6 @@ STDMETHODIMP TextService::OnTestKeyDown(ITfContext* context, WPARAM wParam, LPAR
   app_edit_key_passed_ = false;
   tip_edit_session_ran_ = false;
   bracket_test_context_ = nullptr;
-  proofread_key_left_context_ = nullptr;
   // Read before this key ends any input below; the held Enter is already pressed.
   const bool input_at_press = !final_punctuation_hold_ && ShowsInputOrCandidates();
   try {
@@ -3536,18 +3536,16 @@ STDMETHODIMP TextService::OnTestKeyDown(ITfContext* context, WPARAM wParam, LPAR
     const OpenCloseKeyAction open_close = ClassifyOpenCloseKey(
         static_cast<uint32_t>(wParam), modifiers, local_settings_.ConvertKeysActionSnapshot());
     const bool toggle_open = open_close != OpenCloseKeyAction::None;
+    const bool takes_proofread_key =
+        IsProofreadKey(wParam, modifiers) && TakesProofreadKey(context, input_at_press);
     if ((!keyboard_open_ && !toggle_open) ||
         (alnum_mode_ && !toggle_open && wParam != VK_OEM_ATTN)) {
       LogKeyPassthroughOnce();
       return S_OK;
     }
-    if (IsProofreadKey(wParam, modifiers)) {
-      if (!input_at_press && ClaimsProofreadKey(context)) {
-        *eaten = TRUE;
-        return S_OK;
-      }
-      // This probe may end the input, and OnKeyDown must still leave the key.
-      proofread_key_left_context_ = context;
+    if (takes_proofread_key) {
+      *eaten = TRUE;
+      return S_OK;
     }
     if (candidate_ui_.IsShowingPredictions() && SameComIdentity(context, active_context_) &&
         (modifiers & (core::kModifierCtrl | core::kModifierAlt | core::kModifierWin)) == 0 &&
@@ -3769,7 +3767,7 @@ STDMETHODIMP TextService::OnTestKeyUp(ITfContext* context, WPARAM wParam, LPARAM
   UNREFERENCED_PARAMETER(context);
   UNREFERENCED_PARAMETER(lParam);
   if (!eaten) return E_INVALIDARG;
-  if (wParam == VK_SPACE) proofread_key_held_ = false;
+  if (wParam == VK_SPACE) proofread_press_ = ProofreadPress::None;
   *eaten = FALSE;
   return S_OK;
 }
@@ -3780,7 +3778,7 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM l
   if (!eaten) return E_INVALIDARG;
   *eaten = FALSE;
   ForgetDoubleTapUnless(wParam);
-  if (wParam != VK_SPACE) proofread_key_held_ = false;
+  if (wParam != VK_SPACE) proofread_press_ = ProofreadPress::None;
   struct TraceReset {
     TextService& service;
     std::string previous_id;
@@ -3806,6 +3804,7 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM l
     ~KeyPathRecord() {
       if (skip) return;
       service.NoteKeyLeftToApp(context, key, *eaten);
+      service.NoteProofreadPress(key, *eaten ? ProofreadPress::Taken : ProofreadPress::Left);
       service.LogKeyPath("key", context, key, *eaten);
       if (service.state_log_) service.LogState(context);
     }
@@ -3840,8 +3839,6 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM l
   const bool bracket_claimed =
       bracket_test_context_ == context && bracket_test_context_ && bracket_test_key_ == wParam;
   bracket_test_context_ = nullptr;
-  const bool proofread_key_left =
-      std::exchange(proofread_key_left_context_, nullptr) == context && context;
   const bool input_at_press = !final_punctuation_hold_ && ShowsInputOrCandidates();
   try {
     // DEV-2733: as in OnTestKeyDown, for a host that did not probe this key.
@@ -3931,15 +3928,17 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM l
     const OpenCloseKeyAction open_close = ClassifyOpenCloseKey(
         static_cast<uint32_t>(wParam), modifiers, local_settings_.ConvertKeysActionSnapshot());
     const bool toggle_open = open_close != OpenCloseKeyAction::None;
+    const bool takes_proofread_key =
+        IsProofreadKey(wParam, modifiers) && TakesProofreadKey(context, input_at_press);
     if ((!keyboard_open_ && !toggle_open) ||
         (alnum_mode_ && !toggle_open && wParam != VK_OEM_ATTN)) {
       LogKeyPassthroughOnce();
       return S_OK;
     }
-    if (IsProofreadKey(wParam, modifiers) && !proofread_key_left && !input_at_press &&
-        ClaimsProofreadKey(context)) {
+    if (takes_proofread_key) {
       // A held key is consumed without opening a session for each repeat.
-      if (!std::exchange(proofread_key_held_, true) && (lParam & kKeyWasDown) == 0)
+      if (std::exchange(proofread_press_, ProofreadPress::Taken) == ProofreadPress::None &&
+          (lParam & kKeyWasDown) == 0)
         StartProofreadSession(context);
       *eaten = TRUE;
       return S_OK;
@@ -5233,7 +5232,7 @@ STDMETHODIMP TextService::OnKeyUp(ITfContext* context, WPARAM wParam, LPARAM lPa
   UNREFERENCED_PARAMETER(context);
   UNREFERENCED_PARAMETER(lParam);
   if (!eaten) return E_INVALIDARG;
-  if (wParam == VK_SPACE) proofread_key_held_ = false;
+  if (wParam == VK_SPACE) proofread_press_ = ProofreadPress::None;
   *eaten = FALSE;
   return S_OK;
 }
@@ -5302,7 +5301,7 @@ STDMETHODIMP TextService::OnUninitDocumentMgr(ITfDocumentMgr* pdim) try {
 STDMETHODIMP TextService::OnSetFocus(ITfDocumentMgr* pdimFocus, ITfDocumentMgr* pdimPrevFocus) try {
   AZOOKEY_ASSERT_UI_THREAD();
   const bool document_changed = !SameComIdentity(pdimFocus, pdimPrevFocus);
-  if (document_changed) proofread_key_held_ = false;
+  if (document_changed) proofread_press_ = ProofreadPress::None;
   if (state_log_ && document_changed) state_log_->secure = false;
   // M67 (app-profile-spec §13.4): the previous field ends before the initial
   // open of the new document can act on it. Its mode returns after the input
@@ -6330,7 +6329,10 @@ HRESULT TextService::ReplayWindowWaitingKeys(ITfContext* context) {
         typo_test_key_context_ = context;
         typo_test_key_ = waiting.key;
       }
+      // Typed before the key that is down now, so it does not end that press.
+      const auto proofread_press = proofread_press_;
       hr = OnKeyDown(context, waiting.key, waiting.key_data, &replay_eaten);
+      proofread_press_ = proofread_press;
     } catch (...) {
       (void)TipSetKeyboardState(current_state.data());
       throw;
@@ -6369,7 +6371,10 @@ HRESULT TextService::ReplayRetryWaitingKeys(ITfContext* context, WPARAM retry_ke
       // The key was tracked for typo and undo when it was pressed.
       typo_test_key_context_ = context;
       typo_test_key_ = waiting.key;
+      // Typed before the key that is down now, so it does not end that press.
+      const auto proofread_press = proofread_press_;
       hr = OnKeyDown(context, waiting.key, waiting.key_data, &replay_eaten);
+      proofread_press_ = proofread_press;
     } catch (...) {
       (void)TipSetKeyboardState(current_state.data());
       throw;
@@ -10551,6 +10556,18 @@ bool TextService::ClaimsProofreadKey(ITfContext* context) const {
   // the IME closed or in alphanumeric mode, and in a disabled context.
   return context && ProofreadEnabled() && keyboard_open_ && !alnum_mode_ &&
          !ShowsInputOrCandidates() && !azookey::tsf::IsContextKeyboardDisabled(context);
+}
+
+bool TextService::TakesProofreadKey(ITfContext* context, bool input_at_press) {
+  if (proofread_press_ != ProofreadPress::Left && !input_at_press && ClaimsProofreadKey(context))
+    return true;
+  if (proofread_press_ == ProofreadPress::None) proofread_press_ = ProofreadPress::Left;
+  return false;
+}
+
+void TextService::NoteProofreadPress(WPARAM key, ProofreadPress answer) {
+  if (proofread_press_ == ProofreadPress::None && IsProofreadKey(key, CurrentKeyModifiers()))
+    proofread_press_ = answer;
 }
 
 ProofreadCapture TextService::CaptureProofreadDocument(ITfContext* context) {

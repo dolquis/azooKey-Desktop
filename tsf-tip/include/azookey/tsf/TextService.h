@@ -1174,13 +1174,12 @@ class TextService final : public ITfTextInputProcessorEx,
   // Borrowed identity only, never dereferenced; cleared at the next key or cleanup.
   ITfContext* bracket_test_context_{nullptr};
   WPARAM bracket_test_key_{};
-  // The context whose Ctrl+Shift+Space the probe left to the application.
-  // Compared only, never dereferenced; every key clears it.
-  ITfContext* proofread_key_left_context_{nullptr};
-  // Ctrl+Shift+Space was taken and Space is still down. WPF marks no repeat in
-  // the key data. A key up may go to the settings app instead, so another key
-  // and a focus change end it too.
-  bool proofread_key_held_{false};
+  // What the TIP answered to the Ctrl+Shift+Space that is still down. The probe
+  // or the key itself may end the input that decided it, and WPF marks no
+  // repeat in the key data, so the answer stands until the key up. That may go
+  // to another window, so another key and a focus change end it too.
+  enum class ProofreadPress { None, Taken, Left };
+  ProofreadPress proofread_press_{ProofreadPress::None};
   // `kana`: the kana a key of the kana table types (input-style-spec §4.4).
   // Only 「 and 」 count as brackets then, never the layout's character.
   HRESULT HandleBracketKey(ITfContext* context, WPARAM key, LPARAM key_data, BOOL* eaten,
@@ -2453,6 +2452,11 @@ class TextService final : public ITfTextInputProcessorEx,
   // Ctrl+Shift+Space (proofread-view-spec §2). Taken only with the IME open
   // in kana mode, no reading in progress, and a context that accepts keys.
   bool ClaimsProofreadKey(ITfContext* context) const;
+  // Whether this press or repeat of the key is the TIP's. One it leaves stays
+  // the application's while it is held.
+  bool TakesProofreadKey(ITfContext* context, bool input_at_press);
+  // Records the answer of a press that returned before TakesProofreadKey.
+  void NoteProofreadPress(WPARAM key, ProofreadPress answer);
   ProofreadCapture CaptureProofreadDocument(ITfContext* context);
   // Replaces any session: captures the document, serves it on a new session
   // pipe and asks for the settings app, which another thread starts on it.

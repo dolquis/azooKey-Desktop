@@ -381,7 +381,9 @@ TIP もスレッドごとにあるので番号が重なりうる。session の t
   取ったか。取った押下では `sink=key` が `eaten=true` になる。`sink=test` は、メモ帳や Edge のように
   `OnTestKeyDown` を呼ばないアプリでは出ない。どちらも無ければ、アプリがキーを TIP へ渡していない。押し続けた分は
   `eaten=true` だけで、下の記録は出ない。secure な欄、IME Off、英数、キーボードが無効な文脈では、記録は文書と
-  `reason` ごとに 1 回だけなので、2 回目からの押下は記録では分からない。
+  `reason` ごとに、すべてのキーと 2 つの `sink` を合わせて 1 回だけで、キーの種類も持たない。先に押した Ctrl や
+  Shift で 1 回を使うと、Ctrl+Shift+Space は 1 回目の押下から出ない。これらの場面でアプリへ渡したかは、
+  この記録では確かめられないので、アプリに届いたキーを見る。
 - `event=proofread_launch`: 設定アプリの起動。`stage` = `requested`（session を保存し、起動を依頼した）/
   `started`（起動のスレッドが起動の API を呼ぶ）/ `finished`（API が戻った。`hr` がその結果）。
   - `requested` も無い: `proofread_session_token_failed` か `proofread_session_start_failed`（どちらも warn）を見る。

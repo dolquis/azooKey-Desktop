@@ -41,10 +41,11 @@ inline constexpr size_t kMaxTransformSelectionUnits = 4096;
 // Reads the default selection of `context` in a synchronous read-only edit
 // session, as at most `max_units` UTF-16 code units. Call on the TSF owner
 // thread during key handling. `capture` is filled only on Ok. `tip_selection`
-// is the range the TIP last selected by itself, or null.
+// is the range the TIP last selected by itself, or null. A caret at the end of
+// `left_range`, if given, stands for that range.
 SelectedTextRead ReadSelectedText(ITfContext* context, TfClientId client_id, size_t max_units,
-                                  SelectedTextCapture& capture,
-                                  ITfRange* tip_selection = nullptr) noexcept;
+                                  SelectedTextCapture& capture, ITfRange* tip_selection = nullptr,
+                                  ITfRange* left_range = nullptr) noexcept;
 
 // Replaces `range` with `replacement` in a read-write edit session, granted
 // now or later by the application. The session first checks that the range

@@ -34,6 +34,8 @@
 #include "azookey/core/AiPrivacy.h"
 #include "azookey/core/AppProfileResolver.h"
 #include "azookey/core/CrashRetention.h"
+#include "azookey/core/GgufHeader.h"
+#include "azookey/core/OnnxGenAiModel.h"
 #include "azookey/core/PlatformPaths.h"
 #include "azookey/core/Redaction.h"
 #include "azookey/core/UtcTimestamp.h"
@@ -529,54 +531,22 @@ bool PathsEquivalent(const std::string& left, const std::string& right) {
 #endif
 }
 
-bool ValidateGguf(const std::filesystem::path& path) {
-  std::ifstream input(path, std::ios::binary);
-  std::array<unsigned char, 8> header{};
-  if (!input.read(reinterpret_cast<char*>(header.data()), header.size())) return false;
-  if (header[0] != 'G' || header[1] != 'G' || header[2] != 'U' || header[3] != 'F') return false;
-  const uint32_t version =
-      static_cast<uint32_t>(header[4]) | (static_cast<uint32_t>(header[5]) << 8) |
-      (static_cast<uint32_t>(header[6]) << 16) | (static_cast<uint32_t>(header[7]) << 24);
-  return version >= 1 && version <= 3;
-}
-
-void CollectOnnxReferences(const j::Value& value, std::vector<std::filesystem::path>& paths) {
-  if (value.IsString()) {
-    const auto path = core::Utf8Path(value.AsString());
-    if (LowerAscii(core::PathToUtf8(path.extension())) == ".onnx") paths.push_back(path);
-    return;
-  }
-  if (value.IsArray()) {
-    for (const auto& child : value.AsArray()) CollectOnnxReferences(child, paths);
-    return;
-  }
-  if (value.IsObject()) {
-    for (const auto& [_, child] : value.AsObject()) CollectOnnxReferences(child, paths);
-  }
-}
-
-bool ValidateOnnxGenAi(const std::filesystem::path& directory) {
-  const auto config_path = directory / "genai_config.json";
-  const auto text = ReadTextFile(config_path);
-  const auto config = text ? j::Parse(*text) : std::nullopt;
-  if (!config || !config->IsObject()) return false;
-  std::vector<std::filesystem::path> references;
-  CollectOnnxReferences(*config, references);
-  if (references.empty()) return false;
-  for (const auto& reference : references) {
-    std::error_code ec;
-    if (!std::filesystem::is_regular_file(directory / reference, ec) || ec) return false;
-  }
-  return true;
-}
-
 bool ValidateModel(const std::filesystem::path& path) {
   std::error_code ec;
   if (std::filesystem::is_regular_file(path, ec) && !ec) {
-    return LowerAscii(core::PathToUtf8(path.extension())) == ".gguf" && ValidateGguf(path);
+    if (LowerAscii(core::PathToUtf8(path.extension())) != ".gguf") return false;
+    // The Host loads through a selected link, so judge its target. The listing
+    // skips links only to bound its directory walk.
+    auto target = path;
+    if (std::filesystem::is_symlink(std::filesystem::symlink_status(path, ec))) {
+      target = std::filesystem::canonical(path, ec);
+      if (ec) return false;
+    }
+    return core::InspectGgufHeader(target).invalid_reason.empty();
   }
   ec.clear();
-  return std::filesystem::is_directory(path, ec) && !ec && ValidateOnnxGenAi(path);
+  return std::filesystem::is_directory(path, ec) && !ec &&
+         core::InspectOnnxGenAiModel(path).invalid_reason.empty();
 }
 
 bool ProbeLearningStore(const std::filesystem::path& path, uint64_t* entries,
@@ -1280,6 +1250,8 @@ DpapiState ProbeDpapiSettingsJson(std::string_view settings_json,
     return DpapiState::Unavailable;
   return ProbeDpapiSettings(*settings, crypto);
 }
+
+bool ProbeModelPath(const std::filesystem::path& path) { return ValidateModel(path); }
 
 bool ProbeLearningStoreFile(const std::filesystem::path& path, uint64_t* entries,
                             bool* migration_available, bool* legacy_retained) {

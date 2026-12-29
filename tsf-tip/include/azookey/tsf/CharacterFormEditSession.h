@@ -28,6 +28,8 @@ struct CharacterFormRecentCommit {
   core::CharacterFormCycle cycle;
   std::wstring surface;
   size_t next_index{core::CharacterFormCycle::kHiragana};
+  // RecentCommitOver's: no commit, so it goes with what the caret stands for.
+  bool from_mark{false};
 };
 
 struct CharacterFormCycleResult {
@@ -80,6 +82,12 @@ class CharacterFormEditSession {
   static std::optional<CharacterFormRecentCommit> CaptureRecentCommit(
       ITfContext* context, TfClientId client_id, std::string_view reading,
       std::string_view committed_surface, std::optional<size_t> committed_form = std::nullopt);
+
+  // The text of `range`, a caret at its end, as a recent commit: the cycle goes
+  // on from the first form a selection of it would take. Call inside a session.
+  static std::optional<CharacterFormRecentCommit> RecentCommitOver(ITfContext* context,
+                                                                   ITfRange* range,
+                                                                   TfEditCookie cookie);
 
   // Safely rewrites the last committed surface when there is no selection and
   // the caret/context/text still match the captured commit.

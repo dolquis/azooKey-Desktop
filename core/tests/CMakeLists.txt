@@ -10,6 +10,7 @@ add_executable(core_tests
   custom_romaji_test.cpp
   date_time_rewriter_test.cpp
   etw_logger_test.cpp
+  gguf_header_test.cpp
   homophone_notes_test.cpp
   input_state_test.cpp
   kana_input_test.cpp
@@ -18,6 +19,7 @@ add_executable(core_tests
   m59_input_state_test.cpp
   mixed_romaji_splitter_test.cpp
   number_rewriter_test.cpp
+  onnx_genai_model_test.cpp
   punctuation_conversion_input_state_test.cpp
   punctuation_rules_test.cpp
   qwerty_adjacency_test.cpp

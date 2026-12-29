@@ -15,6 +15,7 @@ add_library(azookey_core STATIC
   src/DateTimeRewriter.cpp
   src/DoubleArrayTrie.cpp
   src/EtwLogger.cpp
+  src/GgufHeader.cpp
   src/HomophoneNotes.cpp
   src/InputState.cpp
   src/KanaInput.cpp
@@ -26,6 +27,7 @@ add_library(azookey_core STATIC
   src/LiveConversionChunker.cpp
   src/MixedRomajiSplitter.cpp
   src/NumberRewriter.cpp
+  src/OnnxGenAiModel.cpp
   src/PlatformPaths.cpp
   src/PunctuationRules.cpp
   src/QwertyAdjacency.cpp

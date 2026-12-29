@@ -515,6 +515,14 @@ ctest --preset windows-debug --no-tests=error
   分かるプロセスだけを停止する。
   各 GoogleTest case には CTest `TIMEOUT` が設定されているため、停止は無限待ちではなく
   timeout failure として扱う。
+- **候補窓を描いて fake Host を待つ TIP の試験が、間欠的に遅れて打ち切りになる**:
+  試験の process が console につながっているかを見る。候補窓を描くと display driver が
+  約 20 本の thread を起こす。console につながった process では、thread の開始ごとに
+  loader lock を持ったまま console host の応答を待つため、fake Host の thread が進まない。
+  TIP の単体試験は stdout と stderr のどちらも console でなければ（CTest は pipe で受ける）
+  開始時に console から切り離す。端末から試験の exe を出力の redirect なしで起動すると
+  console につながったままになる。stdout と stderr を両方とも pipe かファイルへ送れば
+  切り離されるが、その process には Ctrl+C が届かない。
 - **`.ninja_lock` が残る**: 関連する `ninja`、`cmake`、`cl`、`link`、`ctest` の
   プロセスを確認し、対象 repo の実行が残っていないと判断するまで削除しない。
 - **`CreateProcessAsUserW failed: 5`**: PowerShell や対象ツールが存在しないと断定する前に、

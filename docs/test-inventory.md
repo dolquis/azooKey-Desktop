@@ -23,6 +23,10 @@ GoogleTest はまず `find_package` でシステムインストール版を探�
 エントリへ展開される。
 共通ヘルパはケース単位の `TIMEOUT` と `LABELS` も付与でき、TSF/COM 境界に触る
 テストは `tsf-com` label で診断用に抽出できる。
+`add_tsf_tip_unit_test` で作る TIP の単体試験は `tsf-tip/tests/DetachConsoleEnvironment.cpp`
+を含む。stdout と stderr のどちらも console でなければ、試験の開始時に console から切り離す
+（理由と端末から直接起動する場合の扱いは
+[`debugging.md`](./debugging.md) の「典型トラブル」を参照）。
 現行 preset では `ctest --preset windows-debug` または
 `ctest --preset windows-release` で一括実行する。
 
@@ -318,6 +322,7 @@ GoogleTest はまず `find_package` でシステムインストール版を探�
 | `tsf_tip_onkeydown_preedit_tests` | `tsf-tip/tests/onkeydown_preedit_test.cpp` (`TsfTipCandidateAnchorTest`) | DEV-2104（`docs/native-ui-spec.md` §4.1）: core の経路と TIP の前処理の経路で、`caret_gap` より高い composition の行の text extent を受けた候補窓が、上へ反転すると下端を composition の上辺にそろえて重ならないこと、text extent が無いときは anchor 点から上へ 16 論理 px のキャレット矩形の上辺に下端をそろえること |
 | `tsf_tip_onkeydown_preedit_tests` | `tsf-tip/tests/onkeydown_preedit_test.cpp` (`TsfTipPredictionModeTest`) | DEV-1949（`docs/native-ui-spec.md` §4.2・§5.2）: 予測モードの描画に失敗している間は Tab・Esc をアプリへ渡し、描けた予測では Esc が窓を閉じること、UI-less の環境でも予測を TIP が描くこと、predictionEnabled を OFF にすると予測モードだけが消えて候補窓は残り変換に使えること、候補選択から読みへ戻ると窓をいったん隠してから予測モードで現れること、TIP のスレッドが UI のフォーカスを失うと予測の窓を隠して待ちの照会を捨て、composition は残し、設定の再読込でも照会せず、フォーカスが戻った後の再読込で照会すること（DEV-2094） |
 | `tsf_tip_onkeydown_preedit_tests` | `tsf-tip/tests/onkeydown_preedit_test.cpp` (`TsfTipCandidateExposureTest`、`TsfTipOnKeyDownPreeditTest.CommitObservationIsResentAfterHostDiesBeforeAck`、`TsfTipOnKeyDownPreeditTest.CandidateObservationPostsAfterQueuedCommitRetrySucceeds`、`TsfTipCommitCorrectionTest.BackspaceRightAfterCommitSendsUndoOnce`、`TsfTipCommitUndoTest.ChoosingAnotherSurfaceSendsUndoForTheCommitTakenBack`、`TsfTipMixedEnglishTest.CandidateSegmentsFallBackToOneObservationEach`、`TsfTipPunctuationConversionTest.CommitsTheCachedFirstCandidateWithTheMark`) | M56（DEV-2152）。描画済みの候補位置と時刻、ローカル候補・無描画・複数文節・英語・混在英語・候補窓を開かない句読点確定の除外、旧 Host・privacy・フォーカスとコンテキストの切替・ライフサイクル終了時の失効、確定の再試行と IPC 再送での値の保持、undo と Ctrl+Backspace 後の訂正 ID の失効、選択変更と本文変更を区別する再変換の元確定 ID |
+| `tsf_tip_onkeydown_preedit_tests` | `tsf-tip/tests/onkeydown_preedit_test.cpp` (`TsfTipUnsentQueryTest`) | DEV-2704（`docs/learning-data-management-spec.md` §12.4）。IPC worker が取り出していない候補要求の取り下げが `Cancel` を積まず、送信中の要求の取り消しは残ること（Esc、core と TIP の前処理の経路の確定、F10、候補の確定、文節の伸縮を戻す操作）。接続が無い間に送信キューの上限を超える回数の確定と取り消しを重ねても、先に積んだ観測が再接続の後に全部、元の順で届くこと |
 | `tsf_tip_onkeydown_preedit_tests` | `tsf-tip/tests/onkeydown_preedit_test.cpp` (`TsfTipFullWidthSpaceTest`、`TsfTipHiraganaKeyTest`) | DEV-1814（`docs/tsf-deep-integration-spec.md` §3.7）: 読みが無いときの Space が全角空白を composition なしで入れて学習観測を送らないこと、Shift+Space はアプリへ渡ること、`fullWidthSpace = false` で逆になること、読みがあれば変換すること、英数モード・IME Off・Ctrl / Alt / Win 付き・キーボード入力が無効な文脈では渡すこと、secure の文脈でも入れること、Unicode 入力を終えた Space が既定では全角空白を入れること、状態が読み取り専用の文書では Space を渡すこと、書けない文脈（`TS_E_READONLY`・`SetText` の失敗）では空白を捨てて後のキーを渡すこと、ロックが得られなかった挿入（`TF_E_SYNCHRONOUS` と実行されなかった session）を次のキー（probe を含む）で 1 回だけ入れ直してからそのキーを通常どおり処理し、probe と `OnKeyDown` を通しても 1 回だけ入ること、`TF_S_ASYNC` は入れ直さないこと、入れ直しの失敗・別の context のキー・キーボード入力が無効な context のキー・フォーカス喪失で捨てること。DEV-1816（同 §3.1）: ひらがなキーが Off→On と英数モードの解除をしてアプリへ渡らないこと、修飾付きとカタカナキーは渡ること |
 | `tsf_tip_keyboard_state_guard_tests` | `tsf-tip/tests/keyboard_state_guard_test.cpp` | 所有スレッド以外でのキー状態フック、ガードの操作・生成・破棄が非致命の失敗として記録されること、生成を拒否したガードは無効であり、破棄後のフックは生存中の外側のガードを使うこと（DEV-2184） |
 | `tsf_tip_live_carry_tests` | `tsf-tip/tests/live_carry_test.cpp` | DEV-1806（`docs/legacy-parity-spec.md` §2.3.1）: ライブ変換の応答を区切りに分ける規則（読みと共通するかなで分け、当て方が 1 通りに決まらない文節は分けない、カタカナと長音符はかなとして比べ、`ヶ` は前後の並びに含める）と、現在の読みに残す変換済みの先頭（かなで終わる区切りか文節の末尾まで、送り仮名を落とした語幹は残さない、自動句読点は残した区切りの間だけ残す、読みと表層に一致する `segments[]` を持たない句読点付き応答は区切らない、64 文字を超える文節は区切らない、不正な UTF-8 は前後の並びに含める） |

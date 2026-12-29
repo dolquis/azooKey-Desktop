@@ -6068,12 +6068,7 @@ void TextService::CancelSegmentQuery() {
 void TextService::CancelOutstandingQueries() {
   std::lock_guard<std::mutex> lock(ipc_mtx_);
   bool need_notify = false;
-  if (ipc_has_request_) {
-    ipc_send_queue_.push_back({ipc::MessageType::Cancel, ipc::BuildCancel({ipc_pending_id_}), false,
-                               ipc_pending_id_, 0, ipc_pending_trace_id_});
-    ipc_has_request_ = false;
-    need_notify = true;
-  }
+  ipc_has_request_ = false;
   if (ipc_inflight_id_ != 0) {
     ipc_send_queue_.push_back({ipc::MessageType::Cancel, ipc::BuildCancel({ipc_inflight_id_}),
                                false, ipc_inflight_id_, 0, ipc_inflight_trace_id_});
@@ -6487,14 +6482,7 @@ void TextService::CancelPendingQueriesForLifecycle() {
   std::lock_guard<std::mutex> lk(ipc_mtx_);
   const bool can_send_cancel = ipc_thread_.joinable() && !ipc_stop_.load();
   bool need_notify = false;
-  if (ipc_has_request_) {
-    if (can_send_cancel) {
-      ipc_send_queue_.push_back({ipc::MessageType::Cancel, ipc::BuildCancel({ipc_pending_id_}),
-                                 false, ipc_pending_id_, 0, ipc_pending_trace_id_});
-      need_notify = true;
-    }
-    ipc_has_request_ = false;
-  }
+  ipc_has_request_ = false;
   if (can_send_cancel && ipc_inflight_id_ != 0) {
     ipc_send_queue_.push_back({ipc::MessageType::Cancel, ipc::BuildCancel({ipc_inflight_id_}),
                                false, ipc_inflight_id_, 0, ipc_inflight_trace_id_});
@@ -7494,19 +7482,15 @@ HRESULT TextService::CommitSelected(ITfContext* context) {
   candidate_ui_.EndUI();
   selected_candidate_idx_ = 0;
 
-  // M10: cancel queued AND in-flight QC so the host can abort early.
+  // M10: drop the queued QC and cancel the in-flight one so the host can abort
+  // early.
   // Also bump ipc_pending_id_ so any response already en-route fails the
   // staleness check (req_id == ipc_pending_id_) even if no new request is
   // queued after this commit.
   {
     std::lock_guard<std::mutex> lk(ipc_mtx_);
     bool need_notify = false;
-    if (ipc_has_request_) {
-      ipc_send_queue_.push_back({ipc::MessageType::Cancel, ipc::BuildCancel({ipc_pending_id_}),
-                                 false, ipc_pending_id_, 0, ipc_pending_trace_id_});
-      ipc_has_request_ = false;
-      need_notify = true;
-    }
+    ipc_has_request_ = false;
     if (ipc_inflight_id_ != 0) {
       ipc_send_queue_.push_back({ipc::MessageType::Cancel, ipc::BuildCancel({ipc_inflight_id_}),
                                  false, ipc_inflight_id_, 0, ipc_inflight_trace_id_});
@@ -7654,17 +7638,12 @@ HRESULT TextService::CommitPreeditAsIs(ITfContext* context) {
     candidate_window_show_pending_ = false;
   }
 
-  // M10: cancel queued AND in-flight QC; bump pending_id to invalidate
-  // any response already en-route (mirrors CommitSelected logic).
+  // M10: drop the queued QC and cancel the in-flight one; bump pending_id to
+  // invalidate any response already en-route (mirrors CommitSelected logic).
   {
     std::lock_guard<std::mutex> lk(ipc_mtx_);
     bool need_notify = false;
-    if (ipc_has_request_) {
-      ipc_send_queue_.push_back({ipc::MessageType::Cancel, ipc::BuildCancel({ipc_pending_id_}),
-                                 false, ipc_pending_id_, 0, ipc_pending_trace_id_});
-      ipc_has_request_ = false;
-      need_notify = true;
-    }
+    ipc_has_request_ = false;
     if (ipc_inflight_id_ != 0) {
       ipc_send_queue_.push_back({ipc::MessageType::Cancel, ipc::BuildCancel({ipc_inflight_id_}),
                                  false, ipc_inflight_id_, 0, ipc_inflight_trace_id_});
@@ -7755,16 +7734,12 @@ HRESULT TextService::CommitReadingInForm(ITfContext* context, core::CommitForm f
     candidates_.clear();
     candidate_window_show_pending_ = false;
   }
-  // M10: cancel queued and in-flight queries like the other commits.
+  // M10: drop the queued query and cancel the in-flight one like the other
+  // commits.
   {
     std::lock_guard<std::mutex> lk(ipc_mtx_);
     bool need_notify = false;
-    if (ipc_has_request_) {
-      ipc_send_queue_.push_back({ipc::MessageType::Cancel, ipc::BuildCancel({ipc_pending_id_}),
-                                 false, ipc_pending_id_, 0, ipc_pending_trace_id_});
-      ipc_has_request_ = false;
-      need_notify = true;
-    }
+    ipc_has_request_ = false;
     if (ipc_inflight_id_ != 0) {
       ipc_send_queue_.push_back({ipc::MessageType::Cancel, ipc::BuildCancel({ipc_inflight_id_}),
                                  false, ipc_inflight_id_, 0, ipc_inflight_trace_id_});
@@ -11414,19 +11389,14 @@ HRESULT TextService::ApplyInputStateResult(ITfContext* context, core::HandleResu
           if (answered) AdoptLiveCommitObservation(context);
         }
       }
-      // A queued or in-flight query must be cancelled even when no worker has
-      // started yet (the existing M10 commit contract). The text is final, so
-      // no idle expiry may post another request for it.
+      // A queued query is dropped and an in-flight one cancelled even when no
+      // worker has started yet (the existing M10 commit contract). The text is
+      // final, so no idle expiry may post another request for it.
       punctuation_timer_.CancelAll();
       {
         std::lock_guard<std::mutex> lock(ipc_mtx_);
         bool need_notify = false;
-        if (ipc_has_request_) {
-          ipc_send_queue_.push_back({ipc::MessageType::Cancel, ipc::BuildCancel({ipc_pending_id_}),
-                                     false, ipc_pending_id_, 0, ipc_pending_trace_id_});
-          ipc_has_request_ = false;
-          need_notify = true;
-        }
+        ipc_has_request_ = false;
         if (ipc_inflight_id_ != 0) {
           ipc_send_queue_.push_back({ipc::MessageType::Cancel, ipc::BuildCancel({ipc_inflight_id_}),
                                      false, ipc_inflight_id_, 0, ipc_inflight_trace_id_});

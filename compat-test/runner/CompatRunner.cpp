@@ -15,6 +15,7 @@
 
 #include "runner/CaseSelection.h"
 #include "runner/CompatTypes.h"
+#include "runner/EditorFocus.h"
 #include "runner/ReportWriter.h"
 #include "runner/Scenario.h"
 #include "runner/ScreenshotCapture.h"
@@ -549,11 +550,12 @@ bool AutomationSession::FocusEditor() {
   }
   ShowWindow(window_, SW_RESTORE);
   SetForegroundWindow(window_);
-  editor_->SetFocus();
+  if (!target_.refocus_with_tab) editor_->SetFocus();
   for (int attempt = 0; attempt < 20; ++attempt) {
     if (IsTargetForeground() &&
         (!owns_document_tab_ ||
          TemporaryDocumentIsSelected(automation_, window_, temporary_document_))) {
+      if (target_.refocus_with_tab && !RefocusEditorWithTab()) break;
       focus_lost_ = false;
       return true;
     }
@@ -578,8 +580,12 @@ bool AutomationSession::IsScenarioEditorActive() const {
        !TemporaryDocumentIsSelected(automation_, window_, temporary_document_))) {
     return false;
   }
+  return EditorHasKeyboardFocus().value_or(false);
+}
+
+std::optional<bool> AutomationSession::EditorHasKeyboardFocus() const {
   IUIAutomationElement* focused = nullptr;
-  if (FAILED(automation_->GetFocusedElement(&focused)) || !focused) return false;
+  if (FAILED(automation_->GetFocusedElement(&focused)) || !focused) return std::nullopt;
   IUIAutomationTreeWalker* walker = nullptr;
   automation_->get_RawViewWalker(&walker);
   bool matches = false;
@@ -597,6 +603,25 @@ bool AutomationSession::IsScenarioEditorActive() const {
   SafeRelease(focused);
   SafeRelease(walker);
   return matches;
+}
+
+bool AutomationSession::RefocusEditorWithTab() {
+  const EditorFocusActions actions{
+      [this] { return EditorHasKeyboardFocus(); },
+      [this] { editor_->SetFocus(); },
+      [this] { return SendVirtualKey(VK_TAB); },
+      [this] { return SendModifiedKey({VK_SHIFT}, VK_TAB); },
+      [] { std::this_thread::sleep_for(std::chrono::milliseconds(50)); },
+  };
+  const RefocusOutcome outcome = RefocusEditor(actions, editor_refocused_);
+  editor_refocused_ = IsRefocused(outcome);
+  if (outcome == RefocusOutcome::Refocused) {
+    std::cout << "Editor refocused with Tab and Shift+Tab (" << target_.id << ")\n";
+  } else if (!editor_refocused_) {
+    std::cerr << "Editor refocus failed (" << target_.id << "): " << RefocusOutcomeText(outcome)
+              << "\n";
+  }
+  return editor_refocused_;
 }
 
 bool AutomationSession::SendKeyInputs(const std::vector<INPUT>& inputs) {

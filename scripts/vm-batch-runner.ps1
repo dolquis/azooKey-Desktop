@@ -16,7 +16,7 @@
 
 $ErrorActionPreference = "Stop"
 
-. (Join-Path $PSScriptRoot "vm-batch-exclusion.ps1")
+. (Join-Path $PSScriptRoot "vm-batch-operations.ps1")
 
 # The locks that this process holds, by VM ID.
 $script:VmBatchLocks = @{}
@@ -42,23 +42,6 @@ function Invoke-VmBatchUnimplemented {
 # (Write-VmBatchActiveRun, Write-VmBatchActiveRunStage, and
 # Clear-VmBatchActiveRun) is in vm-batch-exclusion.ps1.
 # ---------------------------------------------------------------------------
-
-# Runs Action with a guest session and always closes it.
-function Invoke-VmBatchWithSession {
-  param(
-    [Parameter(Mandatory = $true)]
-    $StartInput,
-    [Parameter(Mandatory = $true)]
-    [scriptblock]$Action
-  )
-
-  $session = Open-VmVerifySessionGuestSession -VMName $StartInput.VMName -Credential $StartInput.Credential
-  try {
-    return & $Action $session
-  } finally {
-    Close-VmVerifySessionGuestSession -Session $session
-  }
-}
 
 # Design 4.1 stage 1. Returns Ok and Message.
 function Invoke-VmBatchPermissionCheck {
@@ -133,6 +116,13 @@ function Test-VmBatchArtifact {
   try {
     Add-Type -AssemblyName System.IO.Compression
     $path = Get-VmBatchAbsolutePath -Path $StartInput.PackagePath
+    $names = @($Plan.Cases | Where-Object { $_.Fixture } |
+        ForEach-Object { [System.IO.Path]::GetFileName($_.Fixture.Path) })
+    if (-not (Test-VmBatchPackageName -Name ([System.IO.Path]::GetFileName($path))) -or
+        @($names | Where-Object { -not (Test-VmBatchGuestFileName -Name $_) }).Count -ne 0) {
+      throw ("The file names of the package and of the fixtures may hold only letters, digits, '.', '_', and '-', " +
+        "and the package may not be named batch.zip or runs.zip.")
+    }
     $stream = New-Object System.IO.FileStream(
       $path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
     try {
@@ -249,7 +239,7 @@ function Get-VmBatchGuestStamp {
     }
     return $read.Stamp
   } catch {
-    Write-Warning "The stamp could not be read: $($_.Exception.Message)"
+    Write-Warning "The stamp could not be read: $(ConvertTo-VmBatchShownText -Text $_.Exception.Message -Limit 500)"
     return $null
   }
 }
@@ -279,37 +269,9 @@ function Restore-VmBatchCheckpoint {
 }
 
 # ---------------------------------------------------------------------------
-# Operations of stage 3 of design 10 (DEV-2603): guest preparation, case
-# execution, placing the stamp, and the guest checks of a run.
+# Operations of stage 3 of design 10 (DEV-2603) that run the cases. Those of the
+# guest preparation and of the guest checks are in vm-batch-operations.ps1.
 # ---------------------------------------------------------------------------
-
-function Write-VmBatchGuestStamp {
-  [Diagnostics.CodeAnalysis.SuppressMessageAttribute("PSReviewUnusedParameter", "")]
-  param($StartInput, [string]$RunId, [string]$Nonce, [long]$Serial)
-  Invoke-VmBatchUnimplemented -Operation "Write-VmBatchGuestStamp" -Issue "DEV-2603"
-}
-
-# Step 1 to 7 of design 4.2. Returns Ok, Skipped, Message, and optionally
-# Record, a value that is kept in the step-ended line (the baseline of step 7).
-function Invoke-VmBatchPreparationStep {
-  [Diagnostics.CodeAnalysis.SuppressMessageAttribute("PSReviewUnusedParameter", "")]
-  param($StartInput, $Plan, [string]$RunId, [int]$Step)
-  Invoke-VmBatchUnimplemented -Operation "Invoke-VmBatchPreparationStep" -Issue "DEV-2603"
-}
-
-# Design 4.3. Returns Ok, InputMethodIsAzooKey, and Message.
-function Test-VmBatchPrecondition {
-  [Diagnostics.CodeAnalysis.SuppressMessageAttribute("PSReviewUnusedParameter", "")]
-  param($StartInput, $Plan)
-  Invoke-VmBatchUnimplemented -Operation "Test-VmBatchPrecondition" -Issue "DEV-2603"
-}
-
-# Step 1 of design 4.4. Returns ForeignOperationDetected.
-function Test-VmBatchBeforeCase {
-  [Diagnostics.CodeAnalysis.SuppressMessageAttribute("PSReviewUnusedParameter", "")]
-  param($StartInput, [string]$RunId)
-  Invoke-VmBatchUnimplemented -Operation "Test-VmBatchBeforeCase" -Issue "DEV-2603"
-}
 
 # True only when the target application of a scenario has no process.
 function Test-VmBatchTargetAbsent {
@@ -330,7 +292,7 @@ function Invoke-VmBatchCase {
 # ForeignOperationDetected, and HostRestarted.
 function Test-VmBatchAfterCase {
   [Diagnostics.CodeAnalysis.SuppressMessageAttribute("PSReviewUnusedParameter", "")]
-  param($StartInput, [string]$RunId, $Case)
+  param($StartInput, $Context, $Case)
   Invoke-VmBatchUnimplemented -Operation "Test-VmBatchAfterCase" -Issue "DEV-2603"
 }
 
@@ -348,20 +310,6 @@ function Wait-VmBatchOwnRunProcess {
   [Diagnostics.CodeAnalysis.SuppressMessageAttribute("PSReviewUnusedParameter", "")]
   param($StartInput, [string]$RunId, [int]$TimeLimitSeconds)
   Invoke-VmBatchUnimplemented -Operation "Wait-VmBatchOwnRunProcess" -Issue "DEV-2603"
-}
-
-# Design 5.4. Returns $true or $false, or $null when the guest cannot be checked.
-function Find-VmBatchForeignOperation {
-  [Diagnostics.CodeAnalysis.SuppressMessageAttribute("PSReviewUnusedParameter", "")]
-  param($StartInput, [string]$RunId)
-  Invoke-VmBatchUnimplemented -Operation "Find-VmBatchForeignOperation" -Issue "DEV-2603"
-}
-
-# Step 6 of design 4.2, the only preparation step a resume may repeat.
-function Enable-VmBatchInputMethod {
-  [Diagnostics.CodeAnalysis.SuppressMessageAttribute("PSReviewUnusedParameter", "")]
-  param($StartInput)
-  Invoke-VmBatchUnimplemented -Operation "Enable-VmBatchInputMethod" -Issue "DEV-2603"
 }
 
 # ---------------------------------------------------------------------------
@@ -405,6 +353,49 @@ function Write-VmBatchCaseNotStarted {
     -Data @{ case_id = $Case.Id; status = $status; reason = $word } | Out-Null
 }
 
+# Records the checkpoints that appeared during the run (design 5.4). They do not
+# stop it.
+function Write-VmBatchNewCheckpoint {
+  param(
+    [Parameter(Mandatory = $true)]
+    $Writer,
+    [Parameter(Mandatory = $true)]
+    $Context,
+    [AllowNull()]
+    $Observation
+  )
+
+  $new = [string[]]@($Observation.NewCheckpointIds | Where-Object { $_ })
+  if ($new.Count -eq 0) { return }
+  Write-VmBatchJournalEvent -Writer $Writer -Name "checkpoints-added" -Data @{ checkpoint_ids = $new } | Out-Null
+  foreach ($id in $new) { $Context.CheckpointIds.Add($id) }
+}
+
+# The context of a resumed run, as its journal gives it (design 5.3 and 5.4).
+function Get-VmBatchResumeContext {
+  param(
+    [Parameter(Mandatory = $true)]
+    $Journal,
+    [Parameter(Mandatory = $true)]
+    [string]$RunId
+  )
+
+  $ids = [string[]]@($Journal.Header.checkpoint_ids_at_start)
+  $serial = 0
+  $baseline = $null
+  foreach ($entry in $Journal.Events) {
+    if (@("stamp-placed", "case-started") -ccontains $entry.event) {
+      $serial = $entry.seq
+    } elseif ($entry.event -ceq "step-ended" -and $entry.data.step -eq 7 -and $entry.data.outcome -ceq "ok") {
+      $baseline = $entry.data.record
+    } elseif ($entry.event -ceq "checkpoints-added") {
+      $ids += [string[]]@($entry.data.checkpoint_ids)
+    }
+  }
+  return Get-VmBatchRunContext -RunId $RunId -Nonce $Journal.Header.stamp_nonce -CheckpointIds $ids `
+    -Serial $serial -Baseline $baseline
+}
+
 # Stage 8: runs the cases in the order of the plan. BlockReason, once set, keeps
 # every remaining case from starting.
 function Invoke-VmBatchCaseSequence {
@@ -414,7 +405,7 @@ function Invoke-VmBatchCaseSequence {
     [Parameter(Mandatory = $true)]
     $Plan,
     [Parameter(Mandatory = $true)]
-    [string]$RunId,
+    $Context,
     [Parameter(Mandatory = $true)]
     $Writer,
     [Parameter(Mandatory = $true)]
@@ -425,6 +416,7 @@ function Invoke-VmBatchCaseSequence {
     [string]$BlockReason = ""
   )
 
+  $runId = $Context.RunId
   foreach ($case in $Plan.Cases) {
     $state = if ($States) { $States[$case.Id] } else { $null }
     if ($state -and -not (Test-VmBatchCaseRunsOnResume -State $state)) {
@@ -439,7 +431,8 @@ function Invoke-VmBatchCaseSequence {
       continue
     }
 
-    $before = Test-VmBatchBeforeCase -StartInput $StartInput -RunId $RunId
+    $before = Test-VmBatchBeforeCase -StartInput $StartInput -Context $Context
+    Write-VmBatchNewCheckpoint -Writer $Writer -Context $Context -Observation $before
     if ($before.ForeignOperationDetected -ne $false) {
       # Only a detection is recorded: it forbids any resume (design 7.3).
       if ($before.ForeignOperationDetected -eq $true) {
@@ -463,15 +456,17 @@ function Invoke-VmBatchCaseSequence {
     New-Item -ItemType Directory -Path $output -Force | Out-Null
     $sequence = Write-VmBatchJournalEvent -Writer $Writer -Name "case-started" `
       -Data @{ case_id = $case.Id; attempt = $attempt }
-    Write-VmBatchGuestStamp -StartInput $StartInput -RunId $RunId -Nonce $Writer.StampNonce -Serial $sequence
+    Write-VmBatchGuestStamp -StartInput $StartInput -RunId $runId -Nonce $Context.Nonce -Serial $sequence
+    $Context.Serial = $sequence
 
-    $observation = Invoke-VmBatchCase -StartInput $StartInput -Plan $Plan -RunId $RunId `
+    $observation = Invoke-VmBatchCase -StartInput $StartInput -Plan $Plan -RunId $runId `
       -Case $case -Attempt $attempt -OutputDirectory $output
     # A guest that does not answer cannot be checked either, and after a stop by a
     # person the record comes first (design 4.5).
     $after = $null
     if (@("host-timeout", "connection-lost", "stopped-by-person") -cnotcontains $observation.Completion) {
-      $after = Test-VmBatchAfterCase -StartInput $StartInput -RunId $RunId -Case $case
+      $after = Test-VmBatchAfterCase -StartInput $StartInput -Context $Context -Case $case
+      Write-VmBatchNewCheckpoint -Writer $Writer -Context $Context -Observation $after
     }
     $data = Resolve-VmBatchCaseResult -Case $case -Target $Plan.Target `
       -Observation $observation -AfterCase $after
@@ -499,7 +494,7 @@ function Invoke-VmBatchCaseSequence {
         $after.ForeignOperationDetected -ne $false) {
       $BlockReason = "precondition-not-met"
     } elseif (($data.status -ceq "timeout" -or $data.status -ceq "error") -and
-        (Test-VmBatchRecovery -StartInput $StartInput -RunId $RunId) -ne $true) {
+        (Test-VmBatchRecovery -StartInput $StartInput -RunId $runId) -ne $true) {
       $BlockReason = "recovery-check-failed"
     }
   }
@@ -511,6 +506,8 @@ function Invoke-VmBatchHandover {
   param(
     [Parameter(Mandatory = $true)]
     $StartInput,
+    [Parameter(Mandatory = $true)]
+    $Plan,
     [Parameter(Mandatory = $true)]
     [string]$RunId,
     [Parameter(Mandatory = $true)]
@@ -527,6 +524,10 @@ function Invoke-VmBatchHandover {
   }
   Write-VmBatchJournalEvent -Writer $Writer -Name "awaiting-human" | Out-Null
   Write-VmBatchActiveRunStage -VMId $StartInput.VMId -RunId $RunId -Stage "awaiting_human"
+  if ($Plan.HasScenario) {
+    Write-Warning ("The guest keeps the TIP log settings (AZOOKEY_LOG). What is typed there during the check " +
+      "is logged until the checkpoint is restored.")
+  }
   return Get-VmBatchOutcome -Outcome "awaiting-human" -Stage 10 -RunId $RunId -RunDirectory $RunDirectory
 }
 
@@ -607,7 +608,7 @@ function Invoke-VmBatchStart {
       plan_sha256 = $plan.Sha256
       stamp_nonce = $nonce
     }
-    $writer | Add-Member -NotePropertyName StampNonce -NotePropertyValue $nonce
+    $context = Get-VmBatchRunContext -RunId $runId -Nonce $nonce -CheckpointIds $checkpointIds
     Write-VmBatchActiveRun -VMId $StartInput.VMId -RunId $runId -Stage "running" `
       -CheckpointId $checkpointId -CheckpointIdsAtStart $checkpointIds `
       -RunDirectory $runDirectory
@@ -616,8 +617,10 @@ function Invoke-VmBatchStart {
     $block = ""
     try {
       Write-VmBatchGuestStamp -StartInput $StartInput -RunId $runId -Nonce $nonce -Serial $writer.NextSequence
+      $context.Serial = $writer.NextSequence
     } catch {
-      Write-Warning "The stamp could not be placed: $($_.Exception.Message)"
+      $why = ConvertTo-VmBatchShownText -Text $_.Exception.Message -Limit 500
+      Write-Warning "The stamp could not be placed: $why"
       $block = "preparation-failed"
     }
     if (-not $block) {
@@ -635,12 +638,17 @@ function Invoke-VmBatchStart {
             $outcome = "ok"
           }
           $record = $result.Record
-          if ($outcome -ceq "failed") { Write-Warning "Preparation step $step failed: $($result.Message)" }
+          if ($outcome -ceq "failed") {
+            $why = ConvertTo-VmBatchShownText -Text $result.Message -Limit 500
+            Write-Warning "Preparation step $step failed: $why"
+          }
         } catch {
-          Write-Warning "Preparation step $step failed: $($_.Exception.Message)"
+          $why = ConvertTo-VmBatchShownText -Text $_.Exception.Message -Limit 500
+          Write-Warning "Preparation step $step failed: $why"
         }
         $ended = @{ step = $step; outcome = $outcome }
         if ($null -ne $record) { $ended.record = $record }
+        if ($step -eq 7) { $context.Baseline = $record }
         Write-VmBatchJournalEvent -Writer $writer -Name "step-ended" -Data $ended | Out-Null
         if ($outcome -ceq "failed") {
           $block = "preparation-failed"
@@ -650,18 +658,22 @@ function Invoke-VmBatchStart {
     }
     if (-not $block) {
       try {
-        if ((Test-VmBatchPrecondition -StartInput $StartInput -Plan $plan).Ok -ne $true) {
+        $met = Test-VmBatchPrecondition -StartInput $StartInput -Plan $plan -RunId $runId
+        if ($met.Ok -ne $true) {
+          $why = ConvertTo-VmBatchShownText -Text $met.Message -Limit 500
+          Write-Warning "The guest is not ready for the cases: $why"
           $block = "precondition-not-met"
         }
       } catch {
-        Write-Warning "The check before the cases failed: $($_.Exception.Message)"
+        $why = ConvertTo-VmBatchShownText -Text $_.Exception.Message -Limit 500
+        Write-Warning "The check before the cases failed: $why"
         $block = "precondition-not-met"
       }
     }
 
-    Invoke-VmBatchCaseSequence -StartInput $StartInput -Plan $plan -RunId $runId -Writer $writer `
+    Invoke-VmBatchCaseSequence -StartInput $StartInput -Plan $plan -Context $context -Writer $writer `
       -RunResultsDirectory $runResults -BlockReason $block
-    return Invoke-VmBatchHandover -StartInput $StartInput -RunId $runId -Writer $writer `
+    return Invoke-VmBatchHandover -StartInput $StartInput -Plan $plan -RunId $runId -Writer $writer `
       -RunDirectory $runDirectory -RunResultsDirectory $runResults
   } finally {
     Exit-VmBatchExclusion -VMId $StartInput.VMId
@@ -731,11 +743,12 @@ function Invoke-VmBatchResume {
     }
     $settle = Wait-VmBatchOwnRunProcess -StartInput $StartInput -RunId $runId -TimeLimitSeconds $limit
     # What the wait saw is recorded at once: it may leave no trace to find again.
+    $context = Get-VmBatchResumeContext -Journal $journal -RunId $runId
     $foreign = $null
     if ($settle.ForeignOperationDetected -eq $true) {
       $foreign = $true
     } else {
-      $found = Find-VmBatchForeignOperation -StartInput $StartInput -RunId $runId
+      $found = Find-VmBatchForeignOperation -StartInput $StartInput -Context $context
       if ($found -eq $true) {
         $foreign = $true
       } elseif ($settle.ForeignOperationDetected -is [bool] -and $found -is [bool]) {
@@ -753,8 +766,9 @@ function Invoke-VmBatchResume {
     }
 
     $writer = Add-VmBatchJournalFile -RunDirectory $runDirectory -Journal $journal
-    $writer | Add-Member -NotePropertyName StampNonce -NotePropertyValue $journal.Header.stamp_nonce
     Write-VmBatchJournalEvent -Writer $writer -Name "run-resumed" | Out-Null
+    # Recorded here too: a resume in which no case starts looks at nothing else.
+    Write-VmBatchNewCheckpoint -Writer $writer -Context $context -Observation $context
     Write-VmBatchActiveRunStage -VMId $StartInput.VMId -RunId $runId -Stage "running"
     $states = Get-VmBatchCaseState -Events $journal.Events -Plan $plan
     foreach ($state in $states.Values) {
@@ -766,11 +780,20 @@ function Invoke-VmBatchResume {
       }
     }
 
-    $precondition = Test-VmBatchPrecondition -StartInput $StartInput -Plan $plan
-    if ($precondition.InputMethodIsAzooKey -ne $true) {
-      Enable-VmBatchInputMethod -StartInput $StartInput
-      Write-VmBatchJournalEvent -Writer $writer -Name "input-method-reactivated" | Out-Null
-      $precondition = Test-VmBatchPrecondition -StartInput $StartInput -Plan $plan
+    $precondition = $null
+    try {
+      $precondition = Test-VmBatchPrecondition -StartInput $StartInput -Plan $plan -RunId $runId
+      # Nothing more is tried in a guest that stopped answering.
+      if ($precondition.GuestLost -ne $true -and $precondition.InputMethodIsAzooKey -ne $true) {
+        # Written first: step 6 can change the default input method and then fail.
+        Write-VmBatchJournalEvent -Writer $writer -Name "input-method-reactivated" | Out-Null
+        Enable-VmBatchInputMethod -StartInput $StartInput -RunId $runId
+        $precondition = Test-VmBatchPrecondition -StartInput $StartInput -Plan $plan -RunId $runId
+      }
+    } catch {
+      $why = ConvertTo-VmBatchShownText -Text $_.Exception.Message -Limit 500
+      Write-Warning "The check before the cases failed: $why"
+      $precondition = $null
     }
     $block = ""
     if ($precondition.Ok -ne $true) {
@@ -779,9 +802,9 @@ function Invoke-VmBatchResume {
       $block = "recovery-check-failed"
     }
 
-    Invoke-VmBatchCaseSequence -StartInput $StartInput -Plan $plan -RunId $runId -Writer $writer `
+    Invoke-VmBatchCaseSequence -StartInput $StartInput -Plan $plan -Context $context -Writer $writer `
       -RunResultsDirectory $runResults -States $states -BlockReason $block
-    return Invoke-VmBatchHandover -StartInput $StartInput -RunId $runId -Writer $writer `
+    return Invoke-VmBatchHandover -StartInput $StartInput -Plan $plan -RunId $runId -Writer $writer `
       -RunDirectory $runDirectory -RunResultsDirectory $runResults
   } finally {
     Exit-VmBatchExclusion -VMId $StartInput.VMId

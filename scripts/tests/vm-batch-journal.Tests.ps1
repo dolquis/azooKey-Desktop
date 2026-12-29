@@ -96,6 +96,21 @@ Describe "VM batch journal (vm-batch-runner-design.md 7.1 and 7.2)" {
       (Read-VmBatchJournal -RunDirectory $run.Directory).Events.Count | Should -Be 3
     }
 
+    It "keeps the checkpoints that appeared during a run as GUIDs (design 5.4)" {
+      $run = Get-SampleRun
+      foreach ($ids in @("not-a-guid", $null)) {
+        { Write-VmBatchJournalEvent -Writer $run.Writer -Name "checkpoints-added" -Data @{ checkpoint_ids = $ids } } |
+          Should -Throw -ExpectedMessage "*'checkpoint_ids' is not valid*"
+      }
+
+      Write-VmBatchJournalEvent -Writer $run.Writer -Name "checkpoints-added" `
+        -Data @{ checkpoint_ids = [string[]]@($VmBatchSyntheticCheckpointId) } | Out-Null
+
+      $journal = Read-VmBatchJournal -RunDirectory $run.Directory
+      $journal.Decidable | Should -Be $true
+      $journal.Events[-1].data.checkpoint_ids | Should -Be $VmBatchSyntheticCheckpointId
+    }
+
     It "refuses artifact paths that leave their directory" {
       foreach ($path in @("a.json", "sub/a.json")) { Test-VmBatchRelativePath -Path $path | Should -Be $true }
       foreach ($path in @("..", "../a", "a/../b", "C:\a", "\a", "/a", "a:stream", "a.", "a b", "")) {

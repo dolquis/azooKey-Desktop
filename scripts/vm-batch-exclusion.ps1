@@ -307,6 +307,19 @@ function Get-VmBatchSessionStamp {
   return Get-StampResult -State "present" -Stamp $stamp
 }
 
+# Text from the guest, without control characters and cut, before it is shown.
+function ConvertTo-VmBatchShownText {
+  param(
+    [AllowNull()]
+    [AllowEmptyString()]
+    [string]$Text,
+    [int]$Limit = 200
+  )
+
+  $shown = $Text -replace "[\x00-\x1f\x7f]", " "
+  return $shown.Substring(0, [Math]::Min($Limit, $shown.Length))
+}
+
 # Returns why the guest must not be changed or typed into, or an empty string
 # (design 5.5). A guest that cannot be checked is not taken as clear.
 function Get-VmBatchResidualRunProblem {
@@ -324,10 +337,7 @@ function Get-VmBatchResidualRunProblem {
     return "It could not be checked whether an earlier run is left in the guest."
   }
   # Names come from the guest, so control characters are removed before display.
-  $found = @($answer.Found | Where-Object { $_ } | ForEach-Object {
-      $text = ([string]$_) -replace "[\x00-\x1f\x7f]", " "
-      $text.Substring(0, [Math]::Min(200, $text.Length))
-    })
+  $found = @($answer.Found | Where-Object { $_ } | ForEach-Object { ConvertTo-VmBatchShownText -Text $_ })
   if ($found.Count -eq 0) { return "" }
   return ((@("An earlier run is left in the guest. Nothing was stopped. Wait for it to end or restore.") +
       @($found | ForEach-Object { "  $_" })) -join [Environment]::NewLine)

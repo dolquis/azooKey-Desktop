@@ -524,7 +524,7 @@ Describe "VM batch exclusion (vm-batch-runner-design.md 5, 6, and 7.2)" {
       $run = Initialize-TestRun -PackageSha256 (Get-FileHash -LiteralPath $script:zip -Algorithm SHA256).Hash
 
       { Invoke-TestGuestRun -RunId $run.RunId -CompatCases "C-999" } |
-        Should -Throw -ExpectedMessage "*does not define C-999*"
+        Should -Throw -ExpectedMessage "*No target defines C-999*"
       $script:archiveInGuest = $false
       { Invoke-TestGuestRun -RunId $run.RunId } | Should -Throw -ExpectedMessage "*not in the guest*"
 

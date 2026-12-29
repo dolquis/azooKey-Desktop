@@ -6910,7 +6910,6 @@ void TextService::ClearTextStateForLifecycle() {
   bracket_composition_ = false;
   preedit_kana_.clear();
   romaji_.Reset();
-  input_state_ = input_state_.Reset();
   core_marked_surface_.clear();
   live_display_reading_.clear();
   live_display_surface_.clear();
@@ -6928,6 +6927,9 @@ void TextService::ClearTextStateForLifecycle() {
   whole_reading_candidates_.clear();
   partial_commit_.reset();
   completed_partial_commit_.reset();
+  // Last, as it copies the state and may throw: no text is left to be written
+  // back by then (DEV-2721).
+  input_state_ = input_state_.Reset();
 }
 
 namespace {
@@ -12990,9 +12992,24 @@ void TextService::DiscardPromptInput() {
     return;
   }
   if (!prompt_dialog_.Contains(window)) return;
-  ClearCandidateStateForLifecycle();
-  CancelPendingQueriesForLifecycle();
-  if (composition_ && !DiscardShownFirstKey(active_context_)) {
+  // A step that throws is logged and passed over: the composition is still let
+  // go, the text still dropped, and the rest of Deactivate still runs. The
+  // queries are left to the lifecycle cleanup, which cancels them once the
+  // worker has stopped.
+  const auto guarded = [](auto&& step) noexcept {
+    try {
+      step();
+    } catch (const std::bad_alloc&) {
+      LogComBoundaryException("TextService::DiscardPromptInput", E_OUTOFMEMORY);
+    } catch (...) {
+      LogComBoundaryException("TextService::DiscardPromptInput", E_FAIL);
+    }
+  };
+  guarded([&] { ClearCandidateStateForLifecycle(); });
+  bool ended = composition_ == nullptr;
+  if (!ended) guarded([&] { ended = DiscardShownFirstKey(active_context_); });
+  discarding_first_key_composition_ = false;
+  if (!ended) {
     // The field gave no lock, or did not end the composition. The host ends it
     // with the window; detached here, its text is not taken for input to put back.
     warn("prompt_input_discard_incomplete");
@@ -13003,7 +13020,7 @@ void TextService::DiscardPromptInput() {
       UnadviseCompositionMouseSink();
     }
   }
-  ClearTextStateForLifecycle();
+  guarded([&] { ClearTextStateForLifecycle(); });
 }
 
 bool TextService::SendTransformSelectedText(const TransformRequest& request, uint64_t& next_id) {

@@ -20613,6 +20613,46 @@ TEST(TsfTipMagicConversionTest, DeactivateLeavesThePromptInputTheFieldWillNotGiv
   }
 }
 
+// DEV-2721: a commit the field refused is still waiting, with its observation,
+// when the input method is switched. It goes with the window too, whether or not
+// the field gives its lock by then, and the session queued for it writes nothing.
+TEST(TsfTipMagicConversionTest, DeactivateDropsTheCommitThePromptFieldRefused) {
+  for (const bool refuses_at_switch : {false, true}) {
+    SCOPED_TRACE(refuses_at_switch);
+    PromptFieldHarness p;
+    ASSERT_NO_FATAL_FAILURE(TypeIntoPrompt(p.h, PromptInput::Candidate));
+    p.h.context.refuse_sync_write = true;
+    ASSERT_TRUE(p.h.Press(VK_RETURN));
+    ASSERT_TRUE(p.h.service.committing_);
+    ASSERT_TRUE(p.h.service.has_pending_commit_observation_for_test());
+    ASSERT_FALSE(p.h.context.deferred_writes.empty()) << "the commit must be queued";
+    p.h.context.refuse_sync_write = refuses_at_switch;
+    p.host.on_destroy = [&] { p.h.context.refuse_sync_write = false; };
+
+    ASSERT_NO_FATAL_FAILURE(p.Deactivate());
+    p.ExpectNothingLeft();
+    EXPECT_EQ(p.h.context.RunDeferredWrites(), S_OK);
+    p.ExpectNothingLeft();
+  }
+}
+
+// DEV-2721: an exception while the input is dropped neither leaves the input to
+// be written back nor stops the rest of Deactivate.
+TEST(TsfTipMagicConversionTest, DeactivateGoesOnWhenDroppingThePromptInputThrows) {
+  for (const auto& [input, name] : kPromptInputs) {
+    SCOPED_TRACE(name);
+    PromptFieldHarness p;
+    ASSERT_NO_FATAL_FAILURE(TypeIntoPrompt(p.h, input));
+    ASSERT_NE(p.h.service.composition_, nullptr);
+    p.h.context.before_write = [] { throw std::bad_alloc(); };
+    ASSERT_NO_FATAL_FAILURE(p.Deactivate());
+    EXPECT_FALSE(p.h.context.before_write) << "the exception was never thrown";
+    p.ExpectNothingLeft();
+    EXPECT_FALSE(p.h.service.discarding_first_key_composition_);
+    EXPECT_FALSE(p.h.service.has_active_context_for_test()) << "Deactivate stopped halfway";
+  }
+}
+
 // DEV-2721: input the field has not shown, and input the host already ended in
 // the field (the focus went to a button), are dropped as well.
 TEST(TsfTipMagicConversionTest, DeactivateDropsPromptInputWithoutAComposition) {
@@ -20673,10 +20713,14 @@ TEST(TsfTipMagicConversionTest, DeactivateStillCommitsTheApplicationsInput) {
       p.view.get_wnd_result = window_result;
       ASSERT_NO_FATAL_FAILURE(TypeIntoPrompt(p.h, input));
       const std::wstring shown = p.h.context.document->text;
+      const auto& calls = p.h.context.document->reading_order;
+      ASSERT_EQ(std::count(calls.begin(), calls.end(), "end"), 0);
       ASSERT_EQ(p.h.service.Deactivate(), S_OK);
       EXPECT_EQ(p.host.destroyed, 1);
       EXPECT_EQ(p.h.context.document->text, shown);
       EXPECT_EQ(p.h.service.composition_, nullptr);
+      EXPECT_EQ(std::count(calls.begin(), calls.end(), "end"), 1)
+          << "the composition must be ended, not only let go";
     }
   }
 }

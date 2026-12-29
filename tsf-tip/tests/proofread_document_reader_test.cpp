@@ -2,6 +2,7 @@
 #include <gtest/gtest.h>
 #include <inputscope.h>
 #include <msctf.h>
+#include <wrl/client.h>
 
 #include <algorithm>
 #include <atomic>
@@ -9,6 +10,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <initializer_list>
 #include <iterator>
 #include <memory>
 #include <new>
@@ -219,6 +221,37 @@ class TestRange final : public ITfRange {
   std::shared_ptr<Document> document_;
   size_t start_;
   size_t end_;
+  ULONG refs_{1};
+};
+
+// Another document of the thread; only its identity is used.
+class TestDocumentMgr final : public ITfDocumentMgr {
+ public:
+  STDMETHODIMP QueryInterface(REFIID iid, void** out) override {
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    if (iid != IID_IUnknown && iid != IID_ITfDocumentMgr) return E_NOINTERFACE;
+    *out = static_cast<ITfDocumentMgr*>(this);
+    AddRef();
+    return S_OK;
+  }
+  STDMETHODIMP_(ULONG) AddRef() override { return ++refs_; }
+  STDMETHODIMP_(ULONG) Release() override {
+    const ULONG refs = --refs_;
+    if (!refs) delete this;
+    return refs;
+  }
+  STDMETHODIMP CreateContext(TfClientId, DWORD, IUnknown*, ITfContext**, TfEditCookie*) override {
+    return E_NOTIMPL;
+  }
+  STDMETHODIMP Push(ITfContext*) override { return E_NOTIMPL; }
+  STDMETHODIMP Pop(DWORD) override { return E_NOTIMPL; }
+  STDMETHODIMP GetTop(ITfContext**) override { return E_NOTIMPL; }
+  STDMETHODIMP GetBase(ITfContext**) override { return E_NOTIMPL; }
+  STDMETHODIMP EnumContexts(IEnumTfContexts**) override { return E_NOTIMPL; }
+
+ private:
+  ~TestDocumentMgr() = default;
   ULONG refs_{1};
 };
 
@@ -510,7 +543,7 @@ bool AcceptAnyClient(HANDLE) noexcept { return true; }
 
 namespace proofread = azookey::ipc::proofread;
 
-// The hotkey (OnPreservedKey with kProofreadPreservedKeyGuid) reads nothing
+// The hotkey (Ctrl+Shift+Space through the key sinks) reads nothing
 // from a context whose text may not leave the TIP (DEV-1532 contract), and
 // opens the settings app on a session pipe.
 class ProofreadHotkeyTest : public ::testing::Test {
@@ -572,10 +605,27 @@ class ProofreadHotkeyTest : public ::testing::Test {
     return run;
   }
 
-  BOOL Press(ITfContext* context) {
+  // Probes the key and delivers it, even one the probe left to the
+  // application: the two answers must agree. A repeat leaves the key down.
+  BOOL Press(ITfContext* context, LPARAM key_data = 0,
+             std::initializer_list<int> modifiers = {VK_CONTROL, VK_SHIFT}) {
+    const BOOL eaten = Hold(context, key_data, modifiers);
+    BOOL up = TRUE;
+    EXPECT_EQ(service_.OnKeyUp(context, VK_SPACE, 0, &up), S_OK);
+    EXPECT_FALSE(up);
+    return eaten;
+  }
+
+  BOOL Hold(ITfContext* context, LPARAM key_data = 0,
+            std::initializer_list<int> modifiers = {VK_CONTROL, VK_SHIFT}) {
+    azookey::tsf::test::KeyboardStateGuard keyboard_state;
+    for (const int modifier : modifiers) keyboard_state.SetDown(modifier, true);
+    keyboard_state.Reapply();
+    BOOL probed = FALSE;
+    EXPECT_EQ(service_.OnTestKeyDown(context, VK_SPACE, key_data, &probed), S_OK);
     BOOL eaten = FALSE;
-    EXPECT_EQ(service_.OnPreservedKey(context, azookey::tsf::kProofreadPreservedKeyGuid, &eaten),
-              S_OK);
+    EXPECT_EQ(service_.OnKeyDown(context, VK_SPACE, key_data, &eaten), S_OK);
+    EXPECT_EQ(probed, eaten);
     return eaten;
   }
 
@@ -816,6 +866,99 @@ TEST_F(ProofreadHotkeyTest, PressingAgainReplacesTheSession) {
   azookey::tsf::test::ProofreadPipeClient stale;
   EXPECT_FALSE(stale.Connect(first));
   EXPECT_TRUE(service_.proofread_session_active_for_test());
+}
+
+// The repeats of a held key stay the TIP's, and the session of the first press
+// goes on.
+TEST_F(ProofreadHotkeyTest, HoldingTheKeyOpensOneSession) {
+  auto document = MakeDocument(L"本文");
+  auto& context = NewContext(document);
+  context.selection = 0;
+  // Space already down when the modifiers join is no press of the chord.
+  EXPECT_TRUE(Press(&context, LPARAM{1} << 30));
+  EXPECT_EQ(g_launches, 0);
+  int launches = 0;
+  // WPF leaves the bit clear on a repeat.
+  for (const LPARAM repeat : {LPARAM{1} << 30, LPARAM{0}}) {
+    SCOPED_TRACE(repeat);
+    EXPECT_TRUE(Hold(&context));
+    const auto token = LaunchedToken();
+    const int reads = document->get_text_calls;
+    for (int i = 0; i < 3; ++i) EXPECT_TRUE(Hold(&context, repeat));
+    EXPECT_EQ(g_launches, ++launches);
+    EXPECT_EQ(LaunchedToken(), token);
+    EXPECT_EQ(document->get_text_calls, reads);
+    EXPECT_TRUE(service_.proofread_session_active_for_test());
+    // The next press after a release is a new one.
+    BOOL eaten = TRUE;
+    ASSERT_EQ(service_.OnTestKeyUp(&context, VK_SPACE, 0, &eaten), S_OK);
+    EXPECT_FALSE(eaten);
+    EXPECT_TRUE(Press(&context));
+    EXPECT_EQ(g_launches, ++launches);
+  }
+}
+
+// The settings app may take the focus, and the key up with it.
+TEST_F(ProofreadHotkeyTest, PressAfterAMissedKeyUpIsANewOne) {
+  auto& context = NewContext(MakeDocument(L"本文"));
+  context.selection = 0;
+  Microsoft::WRL::ComPtr<ITfDocumentMgr> other;
+  other.Attach(new TestDocumentMgr);
+  const std::function<void()> missed[] = {
+      [&] { EXPECT_EQ(service_.OnKillThreadFocus(), S_OK); },
+      [&] { EXPECT_EQ(service_.OnSetFocus(FALSE), S_OK); },
+      [&] { EXPECT_EQ(service_.OnSetFocus(other.Get(), nullptr), S_OK); },
+      [&] { EXPECT_EQ(service_.Deactivate(), S_OK); },
+      // The modifiers of the next chord come first.
+      [&] {
+        BOOL eaten = TRUE;
+        EXPECT_EQ(service_.OnTestKeyDown(&context, VK_CONTROL, 0, &eaten), S_OK);
+        EXPECT_FALSE(eaten);
+      },
+      [&] {
+        BOOL eaten = TRUE;
+        EXPECT_EQ(service_.OnKeyDown(&context, VK_CONTROL, 0, &eaten), S_OK);
+        EXPECT_FALSE(eaten);
+      }};
+  int launches = 0;
+  for (const auto& event : missed) {
+    SCOPED_TRACE(launches);
+    EXPECT_TRUE(Hold(&context));
+    EXPECT_EQ(g_launches, ++launches);
+    event();
+    EXPECT_TRUE(Press(&context));
+    EXPECT_EQ(g_launches, ++launches);
+  }
+}
+
+// Turning the IME off gives the held key to the application. Turning it on
+// again makes no press of the key that is still down.
+TEST_F(ProofreadHotkeyTest, TurningTheImeOffWhileTheKeyIsHeldOpensNoOtherSession) {
+  auto& context = NewContext(MakeDocument(L"本文"));
+  context.selection = 0;
+  EXPECT_TRUE(Hold(&context));
+  service_.set_keyboard_open_for_test(false);
+  EXPECT_FALSE(Hold(&context));
+  service_.set_keyboard_open_for_test(true);
+  EXPECT_TRUE(Hold(&context));
+  EXPECT_EQ(g_launches, 1);
+  service_.set_keyboard_open_for_test(false);
+  EXPECT_FALSE(Press(&context));
+  service_.set_keyboard_open_for_test(true);
+  EXPECT_TRUE(Press(&context));
+  EXPECT_EQ(g_launches, 2);
+}
+
+TEST_F(ProofreadHotkeyTest, OtherSpaceChordsOpenNothing) {
+  service_.set_full_width_space_for_test(false);
+  auto& context = NewContext(MakeDocument(L"本文"));
+  context.selection = 0;
+  EXPECT_FALSE(Press(&context, 0, {}));
+  EXPECT_FALSE(Press(&context, 0, {VK_CONTROL}));
+  EXPECT_FALSE(Press(&context, 0, {VK_CONTROL, VK_SHIFT, VK_MENU}));
+  EXPECT_FALSE(Press(&context, 0, {VK_CONTROL, VK_SHIFT, VK_LWIN}));
+  EXPECT_FALSE(service_.proofread_capture_for_test());
+  EXPECT_EQ(g_launches, 0);
 }
 
 TEST_F(ProofreadHotkeyTest, PoppingTheContextEndsItsSession) {

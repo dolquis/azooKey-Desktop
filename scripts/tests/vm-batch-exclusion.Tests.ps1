@@ -94,7 +94,7 @@ Describe "VM batch exclusion (vm-batch-runner-design.md 5, 6, and 7.2)" {
       $lock = Enter-VmBatchLock -VMId $script:vmId
 
       $lock.Acquired | Should -BeFalse
-      $lock.Message | Should -BeLike "*not treated as free*Hyper-V Manager*"
+      $lock.Message | Should -BeLike "*not treated as free*with the same rights*Hyper-V Manager*"
     }
 
     It "refuses a VM ID that could name another directory" {
@@ -601,7 +601,8 @@ Describe "VM batch exclusion (vm-batch-runner-design.md 5, 6, and 7.2)" {
       $credential = [System.Management.Automation.PSCredential]::new("VM\verifier", $secret)
 
       { Invoke-VmVerifyMsiPrepare -RepositoryRoot $TestDrive -VMName "azooKey-VM" -PackagePath $msi `
-          -CleanCheckpointName "clean" -GuestDestination "C:\azookey-verify" } |
+          -CleanCheckpointName "clean" -GuestDestination "C:\azookey-verify" -VMId $script:vmId `
+          -ExpectedSha256 (Get-FileHash -LiteralPath $msi -Algorithm SHA256).Hash } |
         Should -Throw -ExpectedMessage "*unfinished*"
       { Invoke-VmVerifyMsiCollect -RepositoryRoot $TestDrive -VMName "azooKey-VM" -PackagePath $msi `
           -GuestDestination "C:\azookey-verify" -Credential $credential } |
@@ -825,6 +826,113 @@ Describe "VM batch exclusion (vm-batch-runner-design.md 5, 6, and 7.2)" {
     }
   }
 
+  Context "the entry point of vm-verify-session.ps1" {
+    BeforeAll {
+      $script:entryRoot = Join-Path $PSScriptRoot "fixtures"
+    }
+
+    BeforeEach {
+      $script:programData = Join-Path $TestDrive ("entry-" + [guid]::NewGuid().ToString("N"))
+      New-Item -ItemType Directory -Path $script:programData -Force | Out-Null
+      $script:restoreLog = Join-Path $script:programData "restored.txt"
+
+      # The record that the child process reads under its own %ProgramData%.
+      function Initialize-EntryRecord {
+        param([string]$Content = "")
+        $state = Join-Path (Join-Path $script:programData "azookey-vm-verify") $script:vmId
+        New-Item -ItemType Directory -Path $state -Force | Out-Null
+        if (-not $Content) {
+          $Content = @{
+            run_id = "vm-20261229-11111111"; stage = "awaiting_human"; checkpoint_id = $script:runCheckpoint
+            checkpoint_ids_at_start = @($script:runCheckpoint)
+            run_directory = Join-Path (Join-Path $state "runs") "vm-20261229-11111111"
+          } | ConvertTo-Json
+        }
+        Set-Content -LiteralPath (Join-Path $state "active-run.json") -Value $Content -Encoding ASCII
+      }
+
+      function Invoke-TestEntry {
+        param([string[]]$Arguments)
+        $env:AZOOKEY_TEST_SCRIPT = Join-Path (Join-Path $script:entryRoot "..") "..\vm-verify-session.ps1"
+        $env:AZOOKEY_TEST_PROGRAMDATA = $script:programData
+        $env:AZOOKEY_TEST_VMID = $script:vmId
+        try {
+          $hostExe = (Get-Process -Id $PID).Path
+          $output = & $hostExe -NoProfile -NonInteractive -ExecutionPolicy Bypass `
+            -File (Join-Path $script:entryRoot "vm-entrypoint-host.ps1") @Arguments
+          return [pscustomobject]@{ ExitCode = $LASTEXITCODE; Text = @($output) -join "`n" }
+        } finally {
+          Remove-Item Env:AZOOKEY_TEST_SCRIPT, Env:AZOOKEY_TEST_PROGRAMDATA, Env:AZOOKEY_TEST_VMID
+        }
+      }
+    }
+
+    It "refuses <Case> before any VM operation" -TestCases @(
+      @{ Case = "a -VMId that is not a GUID"; Arguments = @("-Restore", "-VMId", "abc"); Expected = "must be a GUID" }
+      @{ Case = "-RunId with -Prepare"; Arguments = @("-Prepare", "-RunId", "vm-20261229-11111111")
+        Expected = "-RunId applies only to -Run and -Restore" }
+      @{ Case = "-DiscardAwaitingRun without -Restore"; Arguments = @("-Prepare", "-DiscardAwaitingRun")
+        Expected = "-DiscardAwaitingRun applies only to -Restore" }
+      @{ Case = "-ExpectedSha256 outside MSI -Prepare"; Arguments = @("-Restore", "-ExpectedSha256", "ab")
+        Expected = "-ExpectedSha256 applies only to -Prepare" }
+    ) {
+      $result = Invoke-TestEntry -Arguments (@("-VMName", "azooKey-VM", "-CheckpointName", "checkpoint") + $Arguments)
+
+      $result.ExitCode | Should -Not -Be 0
+      $result.Text | Should -Match $Expected
+      Test-Path -LiteralPath $script:restoreLog | Should -BeFalse
+    }
+
+    It "hands -VMId, -RunId, and -DiscardAwaitingRun to the restore of <Kind>" -TestCases @(
+      @{ Kind = "a zip" }
+      @{ Kind = "an MSI" }
+    ) {
+      $arguments = @("-Restore", "-VMName", "azooKey-VM", "-CheckpointName", "checkpoint")
+      if ($Kind -eq "an MSI") { $arguments += @("-PackagePath", (Join-Path $script:programData "azooKey.msi")) }
+
+      (Invoke-TestEntry -Arguments ($arguments + @("-VMId", $script:olderCheckpoint))).Text |
+        Should -Match "has the ID"
+
+      Initialize-EntryRecord
+      (Invoke-TestEntry -Arguments ($arguments + @("-RunId", "vm-20261229-22222222"))).Text |
+        Should -Match "not vm-20261229-22222222"
+
+      Initialize-EntryRecord -Content "{broken"
+      (Invoke-TestEntry -Arguments $arguments).Text | Should -Match "empty or damaged"
+      Test-Path -LiteralPath $script:restoreLog | Should -BeFalse
+
+      $result = Invoke-TestEntry -Arguments ($arguments + "-DiscardAwaitingRun")
+      $result.ExitCode | Should -Be 0
+      Test-Path -LiteralPath $script:restoreLog | Should -BeTrue
+    }
+
+    It "hands -ExpectedSha256 and -VMId to MSI -Prepare" {
+      $msi = Join-Path $script:programData "azooKey.msi"
+      Set-Content -LiteralPath $msi -Value "msi" -Encoding ASCII
+      $sha = (Get-FileHash -LiteralPath $msi -Algorithm SHA256).Hash
+      $arguments = @("-Prepare", "-VMName", "azooKey-VM", "-PackagePath", $msi, "-CleanCheckpointName", "clean")
+
+      (Invoke-TestEntry -Arguments ($arguments + @("-VMId", $script:vmId, "-ExpectedSha256", ("ab" * 32)))).Text |
+        Should -Match "not the expected"
+      (Invoke-TestEntry -Arguments ($arguments + @("-VMId", $script:olderCheckpoint, "-ExpectedSha256", $sha))).Text |
+        Should -Match "has the ID"
+    }
+  }
+
+  Context "the Hyper-V wrappers" {
+    It "hands the checkpoint object itself to Restore-VMSnapshot" {
+      Mock Restore-VMSnapshot {}
+      $script:checkpoint = [pscustomobject]@{ Name = "checkpoint"; Id = $script:runCheckpoint }
+
+      Invoke-VmVerifySessionCheckpointRestore -Checkpoint $script:checkpoint
+
+      Should -Invoke Restore-VMSnapshot -Times 1 -Exactly -ParameterFilter {
+        [object]::ReferenceEquals($VMSnapshot, $script:checkpoint) -and
+          $PesterBoundParameters.ContainsKey("Confirm") -and -not $Confirm
+      }
+    }
+  }
+
   Context "the read-only checks in the guest" {
     It "reports a stamp as absent only when the file is not there" {
       $path = Join-Path $TestDrive ("stamp-" + [guid]::NewGuid().ToString("N"))
@@ -867,6 +975,19 @@ Describe "VM batch exclusion (vm-batch-runner-design.md 5, 6, and 7.2)" {
       ($answer.Found -join "; ") | Should -BeLike ("*vm-verify-20260101*vm-batch-vm-1*compat_test.exe (PID 1)*" +
         "verify-bootstrap.ps1 (PID 2)*cannot be read (PID 4)*")
       Should -Invoke Get-CimInstance -Times 2 -Exactly
+    }
+
+    It "finds the interactive runner of -Run after its task is gone" {
+      $runner = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes(
+          "& 'C:\azookey-verify\interactive-runner.ps1' -Root 'C:\azookey-verify'"))
+      Mock Get-ScheduledTask {}
+      Mock Get-CimInstance {
+        [pscustomobject]@{ Name = "powershell.exe"; ProcessId = 7; CommandLine = "powershell -EncodedCommand $runner" }
+      }
+
+      $answer = Get-VmVerifyGuestResidualRun
+
+      ($answer.Found -join "; ") | Should -Be "process powershell.exe running interactive-runner.ps1 (PID 7)"
     }
 
     It "reports the registration keys that exist, and fails when one cannot be read" {

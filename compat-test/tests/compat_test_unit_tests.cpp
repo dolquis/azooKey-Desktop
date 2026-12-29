@@ -19,6 +19,7 @@
 #include "runner/CaseSelection.h"
 #include "runner/CaseSupport.h"
 #include "runner/ClipboardIsolation.h"
+#include "runner/EditorFocus.h"
 #include "runner/ReadObservation.h"
 #include "runner/ReportWriter.h"
 #include "runner/Scenario.h"
@@ -613,6 +614,16 @@ TEST(TargetConfigFilesTest, VerifiedTargetsKeepTheDefaultOwnershipAndClearing) {
   }
 }
 
+TEST(TargetConfigFilesTest, OnlyEdgeRefocusesWithTab) {
+  for (const auto* id : {"notepad", "vscode", "chrome", "edge", "unverified/windows-terminal"}) {
+    SCOPED_TRACE(id);
+    const auto config = LoadTargetConfig(std::filesystem::path(AZOOKEY_COMPAT_TARGETS_DIR) /
+                                         (std::string(id) + ".json"));
+    ASSERT_TRUE(config.has_value());
+    EXPECT_EQ(config->refocus_with_tab, std::string_view(id) == "edge");
+  }
+}
+
 TEST(TargetConfigFilesTest, UnverifiedWindowsTerminalOwnsOnlyItsTitledWindow) {
   const auto config = LoadTargetConfig(std::filesystem::path(AZOOKEY_COMPAT_TARGETS_DIR) /
                                        "unverified" / "windows-terminal.json");
@@ -679,9 +690,113 @@ TEST(TargetConfigLoaderTest, RejectsUnusableOwnershipAndClearingSettings) {
     EXPECT_FALSE(load(window_extra, "")) << window_extra;
   }
   for (const auto* workarounds : {R"("clear_method":"keyboard")", R"("clear_method":true)",
-                                  R"("clear_method":"escape","clear_with_keyboard":true)"}) {
+                                  R"("clear_method":"escape","clear_with_keyboard":true)",
+                                  R"("refocus_with_tab":"true")", R"("refocus_with_tab":1)"}) {
     EXPECT_FALSE(load("", workarounds)) << workarounds;
   }
+}
+
+// Plays the editor focus for RefocusEditor. Each action records itself and may change
+// where the focus is.
+struct FakeEditorFocus {
+  bool focused{false};
+  bool set_focus_works{true};
+  bool tab_sent{true};
+  bool tab_leaves{true};
+  bool shift_tab_sent{true};
+  bool shift_tab_returns{true};
+  // Polls before a change made by an action becomes visible.
+  int delay{0};
+  std::vector<std::string> steps;
+
+  EditorFocusActions Actions() {
+    return {
+        [this] {
+          if (pending_ && remaining_-- <= 0) {
+            focused = next_;
+            pending_ = false;
+          }
+          return focused;
+        },
+        [this] {
+          steps.emplace_back("set_focus");
+          if (set_focus_works) Change(true);
+        },
+        [this] {
+          steps.emplace_back("tab");
+          if (tab_sent && tab_leaves) Change(false);
+          return tab_sent;
+        },
+        [this] {
+          steps.emplace_back("shift_tab");
+          if (shift_tab_sent && shift_tab_returns) Change(true);
+          return shift_tab_sent;
+        },
+        [] {},
+    };
+  }
+
+ private:
+  void Change(bool value) {
+    pending_ = true;
+    next_ = value;
+    remaining_ = delay;
+  }
+  bool pending_{false};
+  bool next_{false};
+  int remaining_{0};
+};
+
+const std::vector<std::string> kRoundTrip{"set_focus", "tab", "shift_tab"};
+
+TEST(EditorFocusTest, LeavesTheEditorAndComesBackAfterSetFocus) {
+  for (const int delay : {0, kEditorFocusPolls - 1}) {
+    SCOPED_TRACE(delay);
+    FakeEditorFocus fake;
+    fake.delay = delay;
+    EXPECT_EQ(RefocusEditor(fake.Actions(), false), RefocusOutcome::Refocused);
+    EXPECT_EQ(fake.steps, kRoundTrip);
+    EXPECT_TRUE(fake.focused);
+  }
+  // An editor that already had the focus still makes the round trip the first time.
+  FakeEditorFocus focused;
+  focused.focused = true;
+  EXPECT_EQ(RefocusEditor(focused.Actions(), false), RefocusOutcome::Refocused);
+  EXPECT_EQ(focused.steps, kRoundTrip);
+}
+
+TEST(EditorFocusTest, SendsNothingToAnEditorThatKeptTheFocus) {
+  FakeEditorFocus kept;
+  kept.focused = true;
+  EXPECT_EQ(RefocusEditor(kept.Actions(), true), RefocusOutcome::Kept);
+  EXPECT_TRUE(kept.steps.empty());
+
+  FakeEditorFocus moved;
+  EXPECT_EQ(RefocusEditor(moved.Actions(), true), RefocusOutcome::Refocused);
+  EXPECT_EQ(moved.steps, kRoundTrip);
+}
+
+TEST(EditorFocusTest, StopsBeforeTheNextKeyWhenTheFocusIsNotWhereItShouldBe) {
+  const auto run = [](auto configure) {
+    FakeEditorFocus fake;
+    configure(fake);
+    const RefocusOutcome outcome = RefocusEditor(fake.Actions(), false);
+    EXPECT_FALSE(IsRefocused(outcome));
+    return std::pair{outcome, fake.steps};
+  };
+  using Steps = std::vector<std::string>;
+  EXPECT_EQ(run([](FakeEditorFocus& f) { f.set_focus_works = false; }),
+            (std::pair{RefocusOutcome::EditorNotFocused, Steps{"set_focus"}}));
+  EXPECT_EQ(run([](FakeEditorFocus& f) { f.tab_sent = false; }),
+            (std::pair{RefocusOutcome::TabNotSent, Steps{"set_focus", "tab"}}));
+  EXPECT_EQ(run([](FakeEditorFocus& f) { f.tab_leaves = false; }),
+            (std::pair{RefocusOutcome::TabStayed, Steps{"set_focus", "tab"}}));
+  EXPECT_EQ(run([](FakeEditorFocus& f) { f.shift_tab_sent = false; }),
+            (std::pair{RefocusOutcome::ShiftTabNotSent, kRoundTrip}));
+  EXPECT_EQ(run([](FakeEditorFocus& f) { f.shift_tab_returns = false; }),
+            (std::pair{RefocusOutcome::NotReturned, kRoundTrip}));
+  EXPECT_EQ(run([](FakeEditorFocus& f) { f.delay = kEditorFocusPolls; }).first,
+            RefocusOutcome::EditorNotFocused);
 }
 
 TEST(TargetConfigLoaderTest, LoadsTemporaryDocumentEditorIdentityAndCloseGracePeriod) {

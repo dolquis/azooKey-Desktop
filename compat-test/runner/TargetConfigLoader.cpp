@@ -192,6 +192,11 @@ std::optional<TargetConfig> LoadTargetConfig(const std::filesystem::path& path) 
       }
       config.clear_method = ClearMethod::EscapeOnly;
     }
+    if (workaround_value.Find("refocus_with_tab")) {
+      const auto refocus = workaround_value.GetBool("refocus_with_tab");
+      if (!refocus) return std::nullopt;
+      config.refocus_with_tab = *refocus;
+    }
   }
   if (const auto* temporary_document = launch_value.FindObject("temporary_document")) {
     const azookey::ipc::json::Value temporary_document_value(*temporary_document);

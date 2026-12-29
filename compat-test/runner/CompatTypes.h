@@ -75,6 +75,8 @@ struct TargetConfig {
   ReadSourcePolicy read_source_policy{ReadSourcePolicy::Auto};
   bool clear_with_keyboard{false};
   ClearMethod clear_method{ClearMethod::Default};
+  // Send Tab and Shift+Tab after UIA SetFocus (runner/EditorFocus.h).
+  bool refocus_with_tab{false};
 };
 
 class AutomationSession {
@@ -122,6 +124,9 @@ class AutomationSession {
  private:
   bool FindEditorElement();
   bool IsTargetForeground() const;
+  bool EditorHasKeyboardFocus() const;
+  // Focuses the editor of a refocus_with_tab target. False leaves it unsafe to type.
+  bool RefocusEditorWithTab();
   bool IsScenarioEditorActive() const;
   bool SendKeyInputs(const std::vector<INPUT>& inputs);
   bool SendKeyChord(std::span<const WORD> modifiers, WORD virtual_key);
@@ -144,6 +149,7 @@ class AutomationSession {
   bool baseline_verified_{false};
   bool focus_lost_{false};
   bool prediction_window_remained_{false};
+  bool editor_refocused_{false};
   uint64_t editor_discovery_duration_ms_{0};
   bool settle_reads_{false};
   ReadTrace read_trace_;

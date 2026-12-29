@@ -200,7 +200,8 @@ CaseDefinition MakeC013HostHangCase() {
                                            &response) != 0;
           std::this_thread::sleep_for(std::chrono::milliseconds(1200));
           const auto preedit = session.ReadEditorText();
-          const bool committed = session.SendVirtualKey(VK_RETURN);
+          // A failed SendAscii can leave the focus elsewhere in the window, so send nothing more.
+          const bool committed = sent && session.SendVirtualKey(VK_RETURN);
           const auto text = session.ReadEditorText();
           degraded_input = sent && committed && preedit && text &&
                            preedit->find(L"にほんご") != std::wstring::npos &&

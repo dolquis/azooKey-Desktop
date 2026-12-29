@@ -1106,7 +1106,6 @@ Describe "VM batch runner dry run (vm-batch-runner-design.md 4.1 and 9.2)" {
         "Write-VmBatchGuestStamp" = "DEV-2603"
         "Invoke-VmBatchCase" = "DEV-2603"
         "Find-VmBatchForeignOperation" = "DEV-2603"
-        "Export-VmBatchEvidence" = "DEV-2602"
       }
       foreach ($name in $operations.Keys) {
         { & $name } | Should -Throw -ExpectedMessage "*not implemented yet ($($operations[$name]))*"

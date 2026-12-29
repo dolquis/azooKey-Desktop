@@ -711,6 +711,8 @@ TIP 登録の round-trip を自動で実行する試験は、登録そのもの�
 - 判定できない条件では、理由の語を付けて `failing-skip` にする。`pass` に寄せない。
 - 終わるまでの時間に上限がある。
 
-条件を満たせないケースは compat に置いてよいが、バッチの計画には入れない。Office のように自動化しない対象は、[`diagnostics-compat-spec.md`](diagnostics-compat-spec.md) §13.3.1 のチェックリストで扱う。
+条件を満たせないケースは compat に置いてよいが、バッチの計画には入れない。
 
-ケース、理由の語、`diag` のチェックを足すときは、`scripts/vm-batch-catalog.ps1` の一覧も同じ PR で直す。`scripts/tests/vm-batch-plan.Tests.ps1` が、一覧を `compat-test/cases/`、`compat-test/runner/`、`diagnostics/Diagnostics.cpp` に突き合わせる。
+計画の `target` は `compat-test/targets/` 直下の定義に限る。実機で未確認の定義は `compat-test/targets/unverified/` に置き、バッチの計画には入れない。Office のように自動化しない対象は、[`diagnostics-compat-spec.md`](diagnostics-compat-spec.md) §13.3.1 のチェックリストで扱う。
+
+ケース、理由の語、`diag` のチェックを足すときは、`scripts/vm-batch-catalog.ps1` の一覧も同じ PR で直す。`scripts/tests/vm-batch-plan.Tests.ps1` が、一覧を `compat-test/targets/`、`compat-test/cases/`、`compat-test/runner/`、`diagnostics/Diagnostics.cpp` に突き合わせる。

@@ -563,7 +563,8 @@ WordPad は Windows 11 バージョン 24H2 と Windows Server 2025 以降の Wi
 確認できるのは、それより前のバージョンに限る。
 
 自動化する target の定義は次のとおりとする。M50 完了ゲートの必須対象は §13.3 が定める。
-runner は target ごとに新規ウィンドウと一時文書を作り、既存の文書やタブを操作しない。
+下の表の target では、runner は target ごとに新規ウィンドウと一時文書を作り、既存の文書やタブを操作しない。
+`compat-test/targets/unverified/` の定義は実機で未確認で、この表に含めない（扱いは `compat-test/README.md`）。
 
 | target | AppId | トップレベル window class | 優先する UI Automation control |
 |---|---|---|---|
@@ -698,6 +699,8 @@ runner は起動前後のトップレベルウィンドウを比較し、起動�
 この判定では、`CreateProcessW` が返した PID のウィンドウを優先し、対象 executable と
 同名の既存 process が新しいウィンドウを生成した場合も、その新規ウィンドウを選択する。
 runner 所有の新規ウィンドウは `WM_CLOSE` の対象にできるが、既存 process 自体は終了しない。
+target が `window.process_executable` を指定した場合、同名かの照合には `launch.executable` でなくその名前を使う。
+`window.title_contains` を指定した target は、title にその文字列を含むウィンドウだけを所有する。
 一時 document を編集した場合は、保存結果を確認できたときだけ新規ウィンドウを閉じる。
 
 Modern Notepad は設定に応じて、指定された一時 document を既存ウィンドウの新規 tab として

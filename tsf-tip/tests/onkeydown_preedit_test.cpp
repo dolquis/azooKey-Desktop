@@ -20466,6 +20466,223 @@ TEST(TsfTipMagicConversionTest, CancelDropsTheQueuedRequest) {
 
 namespace {
 
+// DEV-2721: what the host does with the prompt field when its window is
+// destroyed, as real msctf does: a composition still there is ended with its
+// range emptied, and the field's context then writes to the window that has the
+// focus back, the application's. So text in the context after the window is
+// gone is text the application got in place of its selection.
+struct PromptFieldHost {
+  DocumentContext* context{nullptr};
+  Microsoft::WRL::ComPtr<ITfComposition> composition;
+  azookey::tsf::TextService* service{nullptr};
+  std::function<void()> on_destroy;
+  std::wstring text_at_destroy;
+  bool composing_at_destroy{false};
+  int destroyed{0};
+};
+PromptFieldHost* g_prompt_field_host = nullptr;
+
+LRESULT CALLBACK EndPromptFieldOnDestroy(int code, WPARAM wparam, LPARAM lparam) {
+  if (code == HC_ACTION && g_prompt_field_host) {
+    const auto* message = reinterpret_cast<const CWPSTRUCT*>(lparam);
+    wchar_t name[32]{};
+    if (message->message == WM_DESTROY && GetClassNameW(message->hwnd, name, 32) > 0 &&
+        std::wstring_view(name) == L"AzooKeyPromptDialog") {
+      auto& host = *g_prompt_field_host;
+      ++host.destroyed;
+      host.text_at_destroy = host.context->document->text;
+      host.composing_at_destroy = host.service->composition_ != nullptr;
+      if (host.on_destroy) host.on_destroy();
+      auto* composition = static_cast<DocumentComposition*>(host.composition.Get());
+      if (composition && (!host.text_at_destroy.empty() || FAILED(composition->end_result))) {
+        ITfRange* range = nullptr;
+        if (SUCCEEDED(composition->GetRange(&range)) && range) {
+          (void)range->SetText(1, 0, L"", 0);
+          range->Release();
+        }
+        composition->get_range_result = E_UNEXPECTED;
+        (void)host.service->OnCompositionTerminated(1, composition);
+      }
+    }
+  }
+  return CallNextHookEx(nullptr, code, wparam, lparam);
+}
+
+// The prompt window open and hidden, with `h.context` as the context of its
+// prompt field.
+struct PromptFieldHarness {
+  DocumentPreeditHarness h;
+  FakeContextView view;
+  PromptFieldHost host;
+  HHOOK hook{nullptr};
+
+  PromptFieldHarness() {
+    ConfigureTypoHarness(h);
+    h.service.set_prompt_dialog_hidden_for_test(true);
+    h.service.open_prompt_notice_for_test(nullptr);
+    EXPECT_TRUE(h.service.prompt_dialog_for_test().IsOpen());
+    view.get_wnd_result = S_OK;
+    view.text_window = GetDlgItem(h.service.prompt_dialog_for_test().hwnd(),
+                                  azookey::tsf::PromptDialog::kIdPrompt);
+    EXPECT_NE(view.text_window, nullptr);
+    h.context.active_view = &view;
+    host.context = &h.context;
+    host.service = &h.service;
+    g_prompt_field_host = &host;
+    hook =
+        SetWindowsHookExW(WH_CALLWNDPROC, &EndPromptFieldOnDestroy, nullptr, GetCurrentThreadId());
+    EXPECT_NE(hook, nullptr);
+  }
+  ~PromptFieldHarness() {
+    // The service may still read the view, which goes before it.
+    h.service.Deactivate();
+    if (hook) UnhookWindowsHookEx(hook);
+    g_prompt_field_host = nullptr;
+    h.context.active_view = nullptr;
+  }
+  void Deactivate() {
+    host.composition = h.service.composition_;
+    ASSERT_EQ(h.service.Deactivate(), S_OK);
+    ASSERT_EQ(host.destroyed, 1);
+    EXPECT_FALSE(h.service.prompt_dialog_for_test().IsOpen());
+  }
+  void ExpectNothingLeft() {
+    EXPECT_FALSE(host.composing_at_destroy);
+    EXPECT_EQ(h.context.document->text, L"");
+    EXPECT_EQ(h.service.composition_, nullptr);
+    EXPECT_TRUE(h.service.terminated_composition_surface_.empty());
+    EXPECT_FALSE(h.service.committing_);
+    EXPECT_FALSE(h.service.has_pending_commit_observation_for_test());
+    EXPECT_FALSE(h.service.last_queued_commit_observation_for_test());
+  }
+};
+
+enum class PromptInput { Reading, Candidate, Romaji };
+
+void TypeIntoPrompt(DocumentPreeditHarness& h, PromptInput input) {
+  if (input == PromptInput::Candidate) return OpenTenkiCandidates(h);
+  TypeTypoRomaji(h, input == PromptInput::Reading ? "TENKI" : "K");
+  ASSERT_EQ(h.context.document->text, input == PromptInput::Reading ? L"てんき" : L"k");
+}
+
+constexpr std::pair<PromptInput, const char*> kPromptInputs[] = {
+    {PromptInput::Reading, "reading"},
+    {PromptInput::Candidate, "candidate"},
+    {PromptInput::Romaji, "romaji"}};
+
+}  // namespace
+
+// DEV-2721: input left in the prompt field goes with the window. It is removed
+// while the window is still there, so the host has no composition to end and
+// nothing is written once the application has the focus back.
+TEST(TsfTipMagicConversionTest, DeactivateDropsTheInputLeftInThePromptField) {
+  for (const auto& [input, name] : kPromptInputs) {
+    SCOPED_TRACE(name);
+    PromptFieldHarness p;
+    ASSERT_NO_FATAL_FAILURE(TypeIntoPrompt(p.h, input));
+    ASSERT_NE(p.h.service.composition_, nullptr);
+    ASSERT_NO_FATAL_FAILURE(p.Deactivate());
+    EXPECT_EQ(p.host.text_at_destroy, L"");
+    p.ExpectNothingLeft();
+  }
+}
+
+// DEV-2721: a field that gives no lock, or fails the session, leaves the text
+// to the host, which ends it with the window; the TIP does not write it back.
+TEST(TsfTipMagicConversionTest, DeactivateLeavesThePromptInputTheFieldWillNotGiveUp) {
+  enum class Refusal { Lock, Session, End };
+  for (const auto& [input, name] : kPromptInputs) {
+    for (const Refusal refusal : {Refusal::Lock, Refusal::Session, Refusal::End}) {
+      SCOPED_TRACE(testing::Message() << name << " refusal=" << static_cast<int>(refusal));
+      PromptFieldHarness p;
+      ASSERT_NO_FATAL_FAILURE(TypeIntoPrompt(p.h, input));
+      ASSERT_NE(p.h.service.composition_, nullptr);
+      if (refusal == Refusal::Lock) p.h.context.lock_write = true;
+      if (refusal == Refusal::Session) p.h.context.reject_write = true;
+      if (refusal == Refusal::End)
+        static_cast<DocumentComposition*>(p.h.service.composition_)->end_result = E_FAIL;
+      // The field is usable again once the window is gone, as the default
+      // context the application's window then shares.
+      p.host.on_destroy = [&] {
+        p.h.context.lock_write = false;
+        p.h.context.reject_write = false;
+      };
+      ASSERT_NO_FATAL_FAILURE(p.Deactivate());
+      p.ExpectNothingLeft();
+    }
+  }
+}
+
+// DEV-2721: input the field has not shown, and input the host already ended in
+// the field (the focus went to a button), are dropped as well.
+TEST(TsfTipMagicConversionTest, DeactivateDropsPromptInputWithoutAComposition) {
+  {
+    SCOPED_TRACE("not shown");
+    PromptFieldHarness p;
+    p.h.context.lock_write = true;
+    TypeTypoRomaji(p.h, "KA");
+    ASSERT_EQ(p.h.service.composition_, nullptr);
+    ASSERT_EQ(p.h.service.preedit_kana_, "か");
+    p.h.context.lock_write = false;
+    ASSERT_NO_FATAL_FAILURE(p.Deactivate());
+    p.ExpectNothingLeft();
+  }
+  {
+    SCOPED_TRACE("ended by the host");
+    PromptFieldHarness p;
+    ASSERT_NO_FATAL_FAILURE(TypeIntoPrompt(p.h, PromptInput::Reading));
+    ASSERT_EQ(p.h.ExternallyTerminate(L""), S_OK);
+    ASSERT_FALSE(p.h.service.terminated_composition_surface_.empty());
+    ASSERT_NO_FATAL_FAILURE(p.Deactivate());
+    p.ExpectNothingLeft();
+  }
+}
+
+// DEV-2721: a first key typed in the application and moved to the prompt field,
+// which has not shown it, still goes back to the application (DEV-1928).
+TEST(TsfTipMagicConversionTest, DeactivateReturnsTheFirstKeyThePromptFieldNeverShowed) {
+  FakeContextView view;
+  DocumentSwitch s(/*batch_romaji=*/false);
+  FixDocumentSwitchHarness(s);
+  s.h.service.set_prompt_dialog_hidden_for_test(true);
+  s.h.service.open_prompt_notice_for_test(nullptr);
+  view.get_wnd_result = S_OK;
+  view.text_window = GetDlgItem(s.h.service.prompt_dialog_for_test().hwnd(),
+                                azookey::tsf::PromptDialog::kIdPrompt);
+  ASSERT_NE(view.text_window, nullptr);
+  s.cell.active_view = &view;
+  TypeShownFirstKey(s);
+  s.Switch(&s.cell_document, &s.grid_document, &s.cell);
+  ASSERT_NE(s.h.service.carried_input_document_, nullptr) << "the key must be carried";
+
+  EXPECT_EQ(s.h.service.Deactivate(), S_OK);
+
+  EXPECT_EQ(s.h.context.document->text, L"k");
+  EXPECT_EQ(s.cell.document->text, L"");
+}
+
+// DEV-2721: only the prompt field's input is dropped. With the window open but
+// the input in the application's field, or in one whose window is unknown,
+// Deactivate commits it as before.
+TEST(TsfTipMagicConversionTest, DeactivateStillCommitsTheApplicationsInput) {
+  for (const auto& [input, name] : kPromptInputs) {
+    for (const HRESULT window_result : {S_OK, E_FAIL}) {
+      SCOPED_TRACE(testing::Message() << name << " window_result=" << window_result);
+      PromptFieldHarness p;
+      p.view.text_window = GetDesktopWindow();
+      p.view.get_wnd_result = window_result;
+      ASSERT_NO_FATAL_FAILURE(TypeIntoPrompt(p.h, input));
+      const std::wstring shown = p.h.context.document->text;
+      ASSERT_EQ(p.h.service.Deactivate(), S_OK);
+      EXPECT_EQ(p.host.destroyed, 1);
+      EXPECT_EQ(p.h.context.document->text, shown);
+      EXPECT_EQ(p.h.service.composition_, nullptr);
+    }
+  }
+}
+
+namespace {
+
 // DEV-2084: holds the IPC worker in its next Connecting once armed, until
 // released, so a test acts while the TIP reconnects after the connection
 // dropped. The Host is flagged absent by then (Disconnected came first). It

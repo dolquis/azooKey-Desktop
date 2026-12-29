@@ -2067,7 +2067,10 @@ STDMETHODIMP TextService::Deactivate() try {
   // The prompt window and its request end with the activation (M16). An active
   // window gives the focus back as it is destroyed, and msctf tells the
   // thread-manager sink before DestroyWindow returns, so it goes only after
-  // the sinks are unadvised (DEV-2084).
+  // the sinks are unadvised (DEV-2084). The input left in its prompt field goes
+  // first: the host would end it with the window, and the cleanup below would
+  // write it back to the application (DEV-2721).
+  DiscardPromptInput();
   CancelMagicConversion();
   // M67: the mode a field chose does not outlive the activation that chose it;
   // an IME that is off restores nothing (app-profile-spec §13.4).
@@ -12960,6 +12963,47 @@ void TextService::CancelMagicConversion() {
     magic_session_.reset();
   }
   prompt_dialog_.Close();
+}
+
+void TextService::DiscardPromptInput() {
+  if (!prompt_dialog_.IsOpen()) return;
+  // Input carried from the application's field and not shown here yet goes back
+  // to that field, which the lifecycle cleanup does (DEV-1928).
+  if (CarriesUnshownInput()) return;
+  // The window the context writes to tells whose input this is. The identity of
+  // the context does not: an application without TSF support shares the
+  // thread's default context with the prompt field.
+  Microsoft::WRL::ComPtr<ITfContextView> view;
+  HWND window = nullptr;
+  if (!active_context_) return;
+  // A failed log must not stop the rest of Deactivate.
+  const auto warn = [](const char* event) noexcept {
+    try {
+      RuntimeLog(azookey::logging::RuntimeLogLevel::Warn, event);
+    } catch (...) {
+    }
+  };
+  if (FAILED(active_context_->GetActiveView(&view)) || !view || FAILED(view->GetWnd(&window)) ||
+      !window) {
+    // Whose input it is stays unknown, so it is kept as the application's.
+    warn("prompt_input_window_unknown");
+    return;
+  }
+  if (!prompt_dialog_.Contains(window)) return;
+  ClearCandidateStateForLifecycle();
+  CancelPendingQueriesForLifecycle();
+  if (composition_ && !DiscardShownFirstKey(active_context_)) {
+    // The field gave no lock, or did not end the composition. The host ends it
+    // with the window; detached here, its text is not taken for input to put back.
+    warn("prompt_input_discard_incomplete");
+    if (composition_) {
+      core::EtwLogger::LogCompositionEnd(etw_composition_length_, false);
+      composition_->Release();
+      composition_ = nullptr;
+      UnadviseCompositionMouseSink();
+    }
+  }
+  ClearTextStateForLifecycle();
 }
 
 bool TextService::SendTransformSelectedText(const TransformRequest& request, uint64_t& next_id) {

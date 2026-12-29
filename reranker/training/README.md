@@ -40,9 +40,34 @@ holdout は作品単位で固定する（Tatoeba は 1 文を 1 作品と数え�
 学習分割で値が一定の入力列は、v1 の第 1 層の重みを 0 にする（仕様 §5.4）。receipt には、その列と値
 （`zeroed_inputs`）、v0 の feature importance（`v0_importance`）、`synthesis.json` の内容を記録する。
 commit するのは `models/` の v1、receipt（`tiny_reranker.receipt.json`）、Tatoeba の寄稿者一覧
-（`tiny_reranker.tatoeba-contributors.tsv`）である。v0 は比較用で commit しないので、`verify` は v0 が無ければ v1 だけを検査する。
+（`tiny_reranker.tatoeba-contributors.tsv`）と、学習時の除外 `m52_training_exclusions.json`（次節）である。
+v0 は比較用で commit しないので、`verify` は v0 が無ければ v1 だけを検査する。
 ツールの出力名は `receipt.json` と `tatoeba-contributors.tsv` で、`tiny_reranker.` を付けて `models/` に置く。
 コーパスの帰属表記はルートの `THIRD_PARTY_LICENSES` にある。
+
+## 学習時の除外と評価データ
+
+commit 済みのモデルは、`m52_training_exclusions.json` の照合キーに当たる変換機会を除いて学習した。
+このファイルは学習時の `m52-exclusions.json` で、本文を含まない SHA256 だけを持つ。
+その後に `bench/data/` へ足した文は除外に入っていない。学習データは repo に無いので、重なるかは分からない。
+`scripts/check_reranker_m52_exclusions.py` は、今の `bench/data/` の行のうち除外に無いキーを持つものを、
+ファイル名と件数で示す。`m52_known_gaps.json` に理由つきで登録したファイルは警告になり、
+未登録のファイルと、登録した内容から変わったファイルは失敗になる。Tiny Reranker の評価値を読むときは、
+示された件数のケースを学習に含まれた可能性があるものとして扱う。
+
+評価データを足すか変えて検査が失敗したら、`m52_known_gaps.json` の項目を足すか置き換え、`reason` に
+追加した PR や Issue を書く。学習し直しは要らない。今のデータに合わせた内容は次で出る。
+
+```powershell
+python -B scripts/check_reranker_m52_exclusions.py --print-known-gaps
+```
+
+検査は、学習時の一覧の SHA256 が receipt の `m52_exclusions_sha256` と一致することも確かめる。
+モデルと receipt を学習し直して差し替えるときは、その dataset の `m52-exclusions.json` を
+`m52_training_exclusions.json` に置き、`m52_known_gaps.json` を今のデータに合わせる。
+
+除外は `bench/data/` 直下の `*.jsonl` だけを読む。検査は、サブディレクトリと、それ以外の拡張子で
+評価データでないと登録していないファイルを失敗にする。
 
 ## 公開コーパスの入力
 
@@ -88,10 +113,12 @@ uv run --no-config --locked --script $trainer select --list <list_person_all_ext
 
 `synthesize` の候補は、Host の変換エンジンを既定設定で呼ぶ `dumper/` のツールで作る。
 製品のビルドとは別に configure し、llama.cpp が要る。同梱辞書は `dictbuild/build_bundled.py` で作る。
+Host の API の変更で壊れたことに気づくため、root の構成でも
+`-DAZOOKEY_BUILD_RERANKER_DUMPER=ON`（既定 OFF。llama.cpp が要る）で target `azookey_reranker_dump` を build できる。
 
 ```powershell
 python dictbuild/build_bundled.py --output <dict> --cache <dict-cache>
-cmake -S reranker/training/dumper -B build/reranker-dumper -G Ninja -DCMAKE_BUILD_TYPE=Release -DAZOOKEY_FETCH_LLAMA_CPP=ON
+cmake -S reranker/training/dumper -B build/reranker-dumper -G Ninja -DCMAKE_BUILD_TYPE=Release -DAZOOKEY_FETCH_LLAMA_CPP=ON -DAZOOKEY_FETCH_WIL=ON
 cmake --build build/reranker-dumper --target azookey_reranker_dump
 build/reranker-dumper/azookey_reranker_dump.exe --queries <queries.jsonl> --output <candidates.jsonl> --model <zenz の GGUF> --dict-dir <dict>
 ```
@@ -127,7 +154,10 @@ top-1 と MRR で比べる。正解が 9 件から外れた query は、順位�
 uv run --no-config --locked --script reranker/training/tiny_reranker.py test
 uv run --no-config --locked --script reranker/training/tiny_reranker.py typecheck
 python -B scripts/tests/test_tiny_reranker.py
+python -B scripts/tests/test_check_reranker_m52_exclusions.py
+python -B scripts/check_reranker_m52_exclusions.py
 ```
 
 標準ライブラリで実行した場合は、学習依存が欠けていればモデル検証を理由付きで skip する。
+`python -B` の 3 行は CTest にも登録してあり、学習依存を入れずに走る。
 Sudachi のテストには人工の辞書と tokenizer の mock を使う。

@@ -88,6 +88,8 @@ option(AZOOKEY_BUILD_TESTS "Build unit tests" ON)
 option(AZOOKEY_BUILD_DICT_TOOLS "Enable offline dictionary build tools" OFF)
 option(AZOOKEY_BUILD_BENCH "Build bench tools" ON)
 option(AZOOKEY_BUILD_TSF_TIP "Build the Windows TSF TIP and its tests" ON)
+option(AZOOKEY_BUILD_RERANKER_DUMPER
+       "Build the offline Tiny Reranker candidate dumper (needs llama.cpp)" OFF)
 option(AZOOKEY_BUILD_FUZZERS "Build Clang/libFuzzer targets" OFF)
 # MSIX Option A（external-location / identity package, M28）では、実行体に
 # side-by-side manifest の <msix> 要素を埋め込まないと Add-AppxPackage
@@ -506,6 +508,9 @@ add_subdirectory(ipc)
 add_subdirectory(learning)
 add_subdirectory(reranker)
 add_subdirectory(inference-host)
+if(AZOOKEY_BUILD_RERANKER_DUMPER)
+  add_subdirectory(reranker/training/dumper)
+endif()
 if(AZOOKEY_BUILD_DICT_TOOLS OR AZOOKEY_BUILD_TESTS)
   add_subdirectory(dictbuild)
 endif()

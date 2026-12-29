@@ -12,3 +12,18 @@ if(AZOOKEY_ONNXRUNTIME_DIR)
   target_include_directories(azookey_reranker SYSTEM PRIVATE "${AZOOKEY_ONNXRUNTIME_DIR}/include")
   target_compile_definitions(azookey_reranker PRIVATE AZOOKEY_WITH_ONNXRUNTIME=1)
 endif()
+
+# The M56 training tools. Their model tests need the locked dependencies of
+# reranker/training and are always skipped here.
+if(AZOOKEY_BUILD_TESTS)
+  find_package(Python3 3.10 REQUIRED COMPONENTS Interpreter)
+  add_test(NAME reranker_m52_exclusion_check
+    COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/scripts/check_reranker_m52_exclusions.py")
+  add_test(NAME reranker_m52_exclusion_check_tests
+    COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/scripts/tests/test_check_reranker_m52_exclusions.py")
+  add_test(NAME tiny_reranker_training_python_tests
+    COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/scripts/tests/test_tiny_reranker.py")
+  set_tests_properties(tiny_reranker_training_python_tests PROPERTIES
+    ENVIRONMENT "AZOOKEY_SKIP_MODEL_TESTS=1")
+endif()

@@ -6,6 +6,7 @@
 |---|---|---|---|
 | 学習データの保存、読込、破損復旧 | `docs/learning-data-management-spec.md`, `docs/user-learning-enhancement-spec.md` | `learning/src/LearningStore.cpp` | `learning_tests`, `store_load_retry_tests` |
 | atomic write と file lock | `docs/learning-data-management-spec.md` §13・§14 | `learning/src/AtomicFile.h`, `learning/include/azookey/learning/FileLock.h` | `atomic_file_tests` |
+| 暗号化の読み書き（DPAPI） | `docs/learning-data-management-spec.md` §14、`docs/sideload-packaging-spec.md` §9 | `learning/src/DpapiCrypto.cpp` | `dpapi_crypto_tests` |
 | ユーザー辞書、import/export、CLI | `docs/learning-data-management-spec.md` §13・§14 | `learning/src/UserDictionary.cpp`, `learning/src/UserDictionaryTextImport.cpp`, `inference-host/src/UserDictCli.cpp` | `user_dictionary_tests`, `user_dictionary_text_import_tests`, `host_userdict_cli_tests` |
 | ユーザー辞書の品詞と活用の展開（`user_dict.json` version 2、品詞 ID、展開形） | `docs/user-dictionary-pos-spec.md` §2〜§4 | `learning/src/UserDictionaryPos.cpp`、`learning/src/UserDictionary.cpp` | `user_dictionary_tests`（`UserDictionaryPosTest`） |
 | reranker と候補順位への学習反映 | `docs/user-learning-enhancement-spec.md` | `learning/src/Reranker.cpp` | `reranker_tests` |
@@ -17,7 +18,7 @@
 
 ## 検証コマンドの選び方
 
-- 学習ライブラリ: `learning_tests`, `user_dictionary_tests`, `user_dictionary_text_import_tests`, `reranker_tests`, `atomic_file_tests`, `typo_learning_store_tests`
+- 学習ライブラリ: `learning_tests`, `user_dictionary_tests`, `user_dictionary_text_import_tests`, `reranker_tests`, `atomic_file_tests`, `typo_learning_store_tests`, `dpapi_crypto_tests`
 - Host 経由の辞書操作: `host_userdict_cli_tests`
 - secure input や request lifecycle: `host_engine_tests`, `host_dispatcher_tests`
 - 辞書レイヤと自動単語: `dictionary_tests`

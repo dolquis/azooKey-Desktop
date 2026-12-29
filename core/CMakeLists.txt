@@ -15,6 +15,7 @@ add_library(azookey_core STATIC
   src/DateTimeRewriter.cpp
   src/DoubleArrayTrie.cpp
   src/EtwLogger.cpp
+  src/GgufHeader.cpp
   src/HomophoneNotes.cpp
   src/InputState.cpp
   src/KanaInput.cpp

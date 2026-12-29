@@ -201,6 +201,8 @@ std::string RepairStatusName(RepairStatus status);
 bool RepairReportSucceeded(const RepairReport& report);
 
 bool ProbeSettingsFile(const std::filesystem::path& path);
+// The D-008 verdict for a selected model file or directory.
+bool ProbeModelPath(const std::filesystem::path& path);
 DpapiState ProbeDpapiSettingsJson(std::string_view settings_json,
                                   const learning::ByteCrypto& crypto);
 bool ProbeLearningStoreFile(const std::filesystem::path& path, uint64_t* entries,

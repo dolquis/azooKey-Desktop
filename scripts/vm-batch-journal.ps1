@@ -302,6 +302,18 @@ function ConvertFrom-VmBatchJournalLine {
   }
 }
 
+# Opens a journal file for reading while it may be appended to. A reader that
+# shares only reading would refuse the writer, and a failed append ends a run.
+function Open-VmBatchJournalReader {
+  param(
+    [Parameter(Mandatory = $true)]
+    [string]$Path
+  )
+
+  return New-Object System.IO.FileStream(
+    $Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+}
+
 # Splits a journal file into its complete lines and notes a half-written tail: a
 # last line without a newline, or a last line that is not JSON.
 function Read-VmBatchJournalFile {
@@ -310,7 +322,14 @@ function Read-VmBatchJournalFile {
     [string]$Path
   )
 
-  $bytes = [System.IO.File]::ReadAllBytes($Path)
+  $stream = Open-VmBatchJournalReader -Path $Path
+  try {
+    $copy = New-Object System.IO.MemoryStream
+    $stream.CopyTo($copy)
+    $bytes = $copy.ToArray()
+  } finally {
+    $stream.Dispose()
+  }
   $segments = @()
   $start = 0
   for ($index = 0; $index -lt $bytes.Length; $index++) {

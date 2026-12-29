@@ -202,6 +202,18 @@ Describe "VM batch plan and start inputs (vm-batch-runner-design.md 3 and 8.3)" 
       Get-PlanError -Name "empty" -Case @() | Should -BeLike "*1 to 200 cases*"
     }
 
+    It "refuses a machine_ref that the evidence checker would read as unknown" {
+      foreach ($word in @("unknown", "Unknown-vm", "vm_unknown", "tbd", "TBD", "na", "N-A", "not-available",
+          "notknown", "null", "unavailable", "undefined", "unspecified")) {
+        $path = Write-VmBatchSyntheticPlan -Path (Join-Path $TestDrive "plan.json") -Change @{ machine_ref = $word }
+        { Read-VmBatchPlan -Path $path } | Should -Throw -ExpectedMessage "*word for unknown*"
+      }
+      foreach ($word in @("vm-reference-1", "banana", "nas-1", "unknowns")) {
+        $path = Write-VmBatchSyntheticPlan -Path (Join-Path $TestDrive "plan.json") -Change @{ machine_ref = $word }
+        { Read-VmBatchPlan -Path $path } | Should -Not -Throw
+      }
+    }
+
     It "refuses scenario keys that are not key names, and missing TIP events" {
       foreach ($keys in @("", "a `"b`"", "a;b", "Ctrl+Ctrl+Shift+Alt+a", "VK_ZZ")) {
         $case = Get-VmBatchSyntheticCase -Id "scenario.nihongo" -Change @{ keys = $keys }

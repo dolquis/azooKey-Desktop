@@ -102,6 +102,17 @@ void LogBusinessOutcome(azookey::logging::RuntimeLogger& logger,
   }
 }
 
+// Logs what store.Load() returned. It returns false both when nothing has been written yet and when
+// a file could not be read; only the latter blocks the saves.
+void LogLearningLoad(azookey::logging::RuntimeLogger& logger, std::string_view event,
+                     const azookey::learning::LearningStore& store, bool loaded) {
+  const bool failed = !loaded && store.save_blocked();
+  LogBusinessOutcome(
+      logger,
+      failed ? azookey::logging::RuntimeLogLevel::Warn : azookey::logging::RuntimeLogLevel::Info,
+      event, loaded ? "ok" : (failed ? "error" : "missing"));
+}
+
 // Shares the engine and log with the neologd pack worker until main leaves scope on any
 // return path. The worker is detached so a slow download never delays shutdown.
 struct NeologdPackSink {
@@ -926,18 +937,9 @@ int main(int argc, char** argv) {
   // Shared by the five loads below, so held files delay the start once
   // (learning-data-management-spec section 11.1).
   azookey::learning::TransientReadRetry load_retry;
-  std::error_code learning_path_error;
-  const bool learning_file_existed =
-      std::filesystem::exists(user_paths->learning_path, learning_path_error) &&
-      !learning_path_error;
   azookey::learning::LearningStore store(user_paths->learning_path);
   const bool learning_loaded = store.Load(&load_retry);
-  const bool learning_load_failed = learning_file_existed && !learning_loaded;
-  LogBusinessOutcome(runtime_log,
-                     learning_load_failed ? azookey::logging::RuntimeLogLevel::Warn
-                                          : azookey::logging::RuntimeLogLevel::Info,
-                     "learning_load",
-                     learning_loaded ? "ok" : (learning_file_existed ? "error" : "missing"));
+  LogLearningLoad(runtime_log, "learning_load", store, learning_loaded);
 
   azookey::learning::UserDictionary user_dict(user_paths->user_dict_path);
   const bool user_dict_loaded = user_dict.Load(&load_retry);
@@ -1025,35 +1027,24 @@ int main(int argc, char** argv) {
 
   // M60: English commits learn here, never in the kana-kanji store above.
   // The store saves to the v2 file beside the M7 path, encrypted (.enc).
-  bool english_file_existed = false;
-  for (const auto& base :
-       {azookey::learning::LearningStoreV2PathFor(user_paths->english_learning_path),
-        user_paths->english_learning_path}) {
-    for (const auto& candidate : {azookey::learning::EncryptedPathFor(base), base}) {
-      std::error_code english_path_error;
-      english_file_existed =
-          english_file_existed ||
-          (std::filesystem::exists(candidate, english_path_error) && !english_path_error);
-    }
-  }
   azookey::learning::LearningStore english_store(user_paths->english_learning_path);
   const bool english_store_loaded = english_store.Load(&load_retry);
-  LogBusinessOutcome(runtime_log,
-                     english_file_existed && !english_store_loaded
-                         ? azookey::logging::RuntimeLogLevel::Warn
-                         : azookey::logging::RuntimeLogLevel::Info,
-                     "english_learning_load",
-                     english_store_loaded ? "ok" : (english_file_existed ? "error" : "missing"));
+  LogLearningLoad(runtime_log, "english_learning_load", english_store, english_store_loaded);
   // Spec section 3-3: sweep pending words that were never confirmed, once per
   // start rather than on every observation.
   const auto now_epoch_sec =
       static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(
                                 std::chrono::system_clock::now().time_since_epoch())
                                 .count());
-  if (auto_word_store.PrunePending(now_epoch_sec,
-                                   azookey::learning::kAutoWordDefaultPendingMaxAgeSec) > 0) {
-    (void)auto_word_store.Save();
-  }
+  const bool auto_words_pruned =
+      auto_word_store.PrunePending(now_epoch_sec,
+                                   azookey::learning::kAutoWordDefaultPendingMaxAgeSec) > 0;
+  // Called once this Host is known to be the one that serves. Another Host may be running until
+  // the pipe is taken, and may have saved words since the load above. A stdio Host takes no pipe,
+  // so nothing keeps it from running, and saving, beside the Host that serves the pipe.
+  const auto save_pruned_auto_words = [&auto_word_store, auto_words_pruned] {
+    if (auto_words_pruned) (void)auto_word_store.Save();
+  };
 
   auto converter = std::make_unique<azookey::core::SimpleConverter>();
   if (!mock_dict_path.empty()) {
@@ -1620,6 +1611,7 @@ int main(int argc, char** argv) {
     runtime_log.Log(azookey::logging::RuntimeLogLevel::Info, "pipe_listening",
                     {{"result", SafeLogText("ok")}});
     std::cerr << "named pipe listening: " << pipe_name << std::endl;
+    save_pruned_auto_words();
     start_neologd_pack();
     start_english_backfill();
     trending_fetcher.Start();
@@ -1655,6 +1647,7 @@ int main(int argc, char** argv) {
     return wait_failed ? 3 : 0;
   }
 
+  save_pruned_auto_words();
   start_neologd_pack();
   start_english_backfill();
   trending_fetcher.Start();

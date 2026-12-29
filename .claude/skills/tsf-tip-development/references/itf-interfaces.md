@@ -144,13 +144,16 @@ TSF/COM object ではないが、thread 境界と責務境界を持つため変�
 - `DelayedActionTimer` (`DelayedActionTimer.h`)、`TypoCorrectionTracker` (`TypoCorrectionTracker.h`)、
   `CharacterFormEditSession` (`CharacterFormEditSession.h`)、`ProofreadSessionServer`
   (`ProofreadSessionServer.h`) — 遅延実行、タイプミス学習の観測、字形の切り替え、校正ビューとの往復。
+- `ProofreadLauncher` (`ProofreadLauncher.h`) — 校正ビューの設定アプリの起動を、キー処理の外の専用スレッドで
+  行う。スレッドは TSF/COM object に触らず、失敗だけを UI thread へ返し、終わるまで DLL の参照を持つ。
 - `TipLocalSettings` (`TipLocalSettings.h`) — Host に依存せず共有 `settings.json` を読み、
   directory watch worker で再読込する。worker は TSF/COM object に触らず、`Snapshot` /
   `RewriterSnapshot` の値型だけを UI thread へ渡す。
 - `ForegroundAppDetector` (`ForegroundAppDetector.h`) — アプリ別プロファイル解決のための
   前面プロセス判定。owner thread 専用で、window title を読まず、identity を IPC へ送らない。
 - `SettingsLauncher` (`SettingsLauncher.h`) — `ITfFnConfigure::Show` と、入力インジケーターのメニューの「設定を開く」の実体。`--langid` と `--profile` は常に渡し、
-  `--pane` はメニューからの起動だけが渡す（`Show` は渡さない）。
+  `--pane` はメニューからの起動だけが渡す（`Show` は渡さない）。校正の起動
+  （`LaunchSettingsApplicationForProofread`）は `--proofread-session` だけを渡す。
   テスト用 hook は `AZOOKEY_TSF_TESTING` 時のみ公開する。
 - `TipSettingsWriter` (`TipSettingsWriter.h`) — メニューからの切り替えで settings.json の 1 キーだけを、
   設定アプリと Host と同じファイルロックの下で atomic に書く。読めないファイルは書き換えない。

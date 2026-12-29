@@ -43,6 +43,7 @@
 #include "azookey/tsf/PromptDialog.h"
 #include "azookey/tsf/PromptDialogModel.h"
 #include "azookey/tsf/ProofreadDocumentReader.h"
+#include "azookey/tsf/ProofreadLauncher.h"
 #include "azookey/tsf/ProofreadSessionServer.h"
 #include "azookey/tsf/ReconversionFunction.h"
 #include "azookey/tsf/SelectedTextEditSession.h"
@@ -343,6 +344,10 @@ class TextService final : public ITfTextInputProcessorEx,
   // typed and already showed. Set by a key that starts the input, cleared by
   // the next key, an input that ends and any document switch.
   std::optional<std::chrono::steady_clock::time_point> first_key_carry_deadline_;
+  // DEV-2733: armed while a switch to no document leaves that input in the old
+  // document, until the next document takes it or the window ends. A timer of
+  // its own, as the end of a composition cancels every punctuation timer.
+  DelayedActionTimer first_key_hold_timer_;
   // Set while the edit session that removes that input from the old document
   // runs, so the session ends the composition without committing its text.
   bool discarding_first_key_composition_{false};
@@ -535,14 +540,19 @@ class TextService final : public ITfTextInputProcessorEx,
   // pipe or the settings app.
   void begin_proofread_session_for_test(ITfContext* context, ITfRange* range,
                                         std::wstring_view text) {
-    EndProofreadSession();
+    EndProofreadSession("test");
     ++proofread_generation_;
     proofread_context_ = context;
     proofread_range_ = range;
     proofread_hash_ = ProofreadTextHash(text);
     proofread_length_ = text.size();
   }
-  void end_proofread_session_for_test() { EndProofreadSession(); }
+  void end_proofread_session_for_test() { EndProofreadSession("test"); }
+  // Leaves the pipe serving while this object no longer holds the session.
+  std::unique_ptr<ProofreadSessionServer> detach_proofread_session_for_test() {
+    return std::move(proofread_session_);
+  }
+  bool proofread_launcher_idle_for_test() const { return proofread_launcher_.idle_for_test(); }
   void apply_proofread_selection_for_test(ipc::proofread::SelectRequest request) {
     ApplyProofreadSelection(request);
   }
@@ -703,6 +713,14 @@ class TextService final : public ITfTextInputProcessorEx,
   bool commit_undo_target_for_test() const { return commit_undo_target_.has_value(); }
   bool pending_undo_correction_for_test() const { return pending_undo_correction_.has_value(); }
   bool first_key_carry_open_for_test() const { return first_key_carry_deadline_.has_value(); }
+  bool first_key_held_for_test() const { return HoldsShownFirstKey(); }
+  uint32_t first_key_hold_delay_for_test() const {
+    return first_key_hold_timer_.ArmedDelayMs(kFirstKeyHoldSlot);
+  }
+  // Runs the handler the expired timer would, without waiting.
+  void fire_first_key_hold_timer_for_test() {
+    first_key_hold_timer_.FireForTest(kFirstKeyHoldSlot);
+  }
   // A live conversion answer for `reading`, as the IPC worker leaves it.
   void set_live_display_for_test(std::string reading, std::string surface) {
     live_display_reading_ = std::move(reading);
@@ -1524,10 +1542,12 @@ class TextService final : public ITfTextInputProcessorEx,
   // The batch correction session (proofread-view-spec §2). The TIP keeps the window range and
   // its hash, not the text, to place the selection the settings app asks for.
   std::unique_ptr<ProofreadSessionServer> proofread_session_;
+  ProofreadLauncher proofread_launcher_;
   Microsoft::WRL::ComPtr<ITfContext> proofread_context_;
   Microsoft::WRL::ComPtr<ITfRange> proofread_range_;
   uint64_t proofread_hash_{0};
   size_t proofread_length_{0};
+  // The id of the current session; an ended or replaced one never matches it.
   uint64_t proofread_generation_{0};
   // Candidates for the range a select placed. The reconversion path takes its
   // own edit sessions, so it runs on the UI thread after the select session.
@@ -2185,6 +2205,7 @@ class TextService final : public ITfTextInputProcessorEx,
   void SyncEnglishRawRomaji();
   std::string BatchPreviewSurface() const;
   std::string BatchReadingForConversion() const;
+  std::string PendingReadingToCommit() const;
   void RefreshBatchPreeditSurface();
   void ClearBatchState();
   enum class LifecycleCleanupFailurePolicy {
@@ -2329,7 +2350,14 @@ class TextService final : public ITfTextInputProcessorEx,
                                bool keep_unshown_input = false);
   bool CanCarryUnshownInput(ITfDocumentMgr* focus) const;
   bool HasCarryableInput() const;
+  std::string_view ShownFirstKeyBlocker() const;
   std::string_view ShownFirstKeyCarryBlocker(ITfDocumentMgr* focus) const;
+  // DEV-2733: the shown first key waiting in the old document for the next one.
+  static constexpr DelayedActionTimer::Slot kFirstKeyHoldSlot = DelayedActionTimer::kIdle;
+  bool HoldsShownFirstKey() const { return first_key_hold_timer_.IsArmed(kFirstKeyHoldSlot); }
+  bool HoldShownFirstKey();
+  void CommitHeldFirstKey();
+  static void FirstKeyHoldTrampoline(void* context, DelayedActionTimer::Slot slot) noexcept;
   std::string_view CarriedInputMoveBlocker(ITfDocumentMgr* focus);
   bool FocusedDocumentKeepsCarriedInput(ITfDocumentMgr* focus);
   bool DiscardShownFirstKey(ITfContext* context);
@@ -2391,11 +2419,14 @@ class TextService final : public ITfTextInputProcessorEx,
   bool ClaimsProofreadKey(ITfContext* context) const;
   ProofreadCapture CaptureProofreadDocument(ITfContext* context);
   // Replaces any session: captures the document, serves it on a new session
-  // pipe and opens the settings app on it.
+  // pipe and asks for the settings app, which another thread starts on it.
   void StartProofreadSession(ITfContext* context);
-  void EndProofreadSession();
-  static void OnProofreadSelect(void* context, ipc::proofread::SelectRequest request) noexcept;
-  static void OnProofreadEnd(void* context) noexcept;
+  // `reason` is a fixed word for the log.
+  void EndProofreadSession(std::string_view reason);
+  static bool OnProofreadSelect(void* context, uint64_t session_id,
+                                ipc::proofread::SelectRequest request) noexcept;
+  static void OnProofreadEnd(void* context, uint64_t session_id) noexcept;
+  static void OnProofreadLaunchFailed(void* context, uint64_t session_id) noexcept;
   // With `request.reconvert`, a placed selection also opens reconversion candidates.
   void ApplyProofreadSelection(ipc::proofread::SelectRequest request);
   void CompleteProofreadSelection(uint64_t generation, ipc::proofread::SelectResult result);

@@ -254,7 +254,10 @@ TIP は環境変数を TIP の生成時に読むので、設定より前から�
     （`no_context`）、context がある（`context`）。
   - `carry`: 持ち越したときは、その種類（`unshown` = どの document にも出ていない入力、
     `shown_first_key` = 表示済みの最初の 1 打を旧 document から取り消した、`carried_on` = 持ち越し中の入力を
-    新しい切替先へ持ち越し直した）。持ち越さなかったときは、最初に外れた条件（`no_focus` = 切替先の
+    新しい切替先へ持ち越し直した）。`held` は、切替先の document manager が無いので、表示済みの最初の 1 打を
+    旧 document に残して次の切替を待ち始めたことを表す（`carried=false`、`composition_after=true`）。
+    待ちが次の切替で終わるときは、その切替の `carry` が結果を持つ。その前に上限や打鍵などで確定したときは、
+    `key_path_focus` に結果は出ない。それ以外で持ち越さなかったときは、最初に外れた条件（`no_focus` = 切替先の
     document manager が無い、`not_shown` = 表示中の composition が無い（入力が無いときを含む）、
     `busy` = 確定待ちかカッコのペア、`window_closed` = 最初の 1 打から上限を過ぎた（表示済みの入力では、
     2 打目の後と、一度持ち越して表示された後も含む）、`same_document`、
@@ -356,6 +359,35 @@ TIP は環境変数を TIP の生成時に読むので、設定より前から�
 要求できなかったことを表す（`hr` が理由）。`ended` の後の `failed` では、キャレットが動くので候補 UI は閉じる。
 
 本文・読み・候補の文字列は出力しない。
+
+### 校正の session を調べる
+
+校正ビュー（`proofread-view-spec.md` §2）で、設定アプリが開かない、「該当箇所を選択」に応答しない、アプリの
+画面が止まるときは、`AZOOKEY_LOG=1` の `tip-YYYYMMDD.jsonl` で次を順に見る。下の 4 つの記録は `session`（TIP ごとの番号）と
+`process_id` を持ち、合わせて 1 回の押下を追う。入力のスレッドが複数あるアプリでは、TIP もスレッドごとにあるので
+番号が重なりうる。session の token と本文は出力しない。
+
+- `event=proofread_launch`: 設定アプリの起動。`stage` = `requested`（session を保存し、起動を依頼した）/
+  `started`（起動のスレッドが起動の API を呼ぶ）/ `finished`（API が戻った。`hr` がその結果）。
+  - `requested` も無い: `proofread_session_token_failed` か `proofread_session_start_failed`（どちらも warn）を見る。
+    warn も無ければ、起動を依頼する前の UI スレッドで止まっている。`proofread_captured` / `proofread_blocked` /
+    `proofread_unavailable` のどれも無ければ、前の session の終了か本文の読み取りの途中、どれかがあれば読み取りの
+    後である。止まっている間にアプリのフルダンプを採り、UI スレッドのスタックを見る。
+  - `requested` だけで `started` が無い: 前の起動が戻っていないか、起動の前に session が終わったか、起動の
+    スレッドを作れなかった（`proofread_settings_launch_failed` が出る）。COM の初期化に失敗したときも `started` は
+    出ないが、`finished` が出る。
+  - `started` だけで `finished` が無い: 起動の API が戻っていない。その間の後の押下は起動されない。
+- `event=proofread_settings_launch_failed`（warn）: 起動の失敗。ダイアログは出ないので、`hr` で原因を見る。
+- `event=proofread_session_end`: session の終わり。`reason` = `replaced`（押し直した）/ `context_pop` /
+  `document_uninit`（文書が閉じられた）/ `deactivate`（TIP が無効化された）/ `server_end`（設定アプリが
+  切断した、時間切れ、契約外の要求、pipe の入出力の失敗、`proofread_client_rejected`（warn）が 8 回に達した）/
+  `launch_failed`。
+- `event=proofread_select`: `select` への結果（`result`）。`session_lost` は、TIP がもう持っていない session に
+  `select` が届き、設定アプリへ `context_gone` を返したこと。session が終わるときは pipe も切断するので、
+  通常は出ない。出たら実装の不整合である。
+
+`requested` と `finished` があるのに画面が止まったままなら、止まっているのは起動の経路ではない。止まっている間に
+アプリのフルダンプを採り、UI スレッドのスタックを見る。
 
 ### 候補 UI の `pbShow` を収集する
 

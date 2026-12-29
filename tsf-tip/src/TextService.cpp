@@ -2089,6 +2089,7 @@ STDMETHODIMP TextService::Deactivate() try {
   UnadviseCompositionMouseSink();
   candidate_ui_.Destroy();
   punctuation_timer_.Destroy();
+  first_key_hold_timer_.Destroy();
 
   if (active_context_) {
     active_context_->Release();
@@ -2184,7 +2185,8 @@ HRESULT TextService::UnadviseTextServiceSinks() {
 
   UnregisterProofreadPreservedKey();
   UnregisterDebugPreservedKey();
-  EndProofreadSession();
+  EndProofreadSession("deactivate");
+  proofread_launcher_.Destroy();
   proofread_selection_.Reset();
   if (thread_mgr_ && key_event_sink_advised_) {
     ITfKeystrokeMgr* key_mgr = nullptr;
@@ -3140,8 +3142,11 @@ STDMETHODIMP TextService::OnSetFocus(BOOL foreground) try {
   AZOOKEY_ASSERT_UI_THREAD();
   if (!foreground) {
     ResetTypoTracking();
-    CleanupForLifecycleLoss(active_context_, /*release_active_context=*/true,
-                            LifecycleCleanupFailurePolicy::PreserveComposition);
+    if (HoldsShownFirstKey())
+      CommitHeldFirstKey();  // DEV-2733: as in OnKillThreadFocus.
+    else
+      CleanupForLifecycleLoss(active_context_, /*release_active_context=*/true,
+                              LifecycleCleanupFailurePolicy::PreserveComposition);
   }
   return S_OK;
 } catch (const std::bad_alloc&) {
@@ -3165,6 +3170,8 @@ STDMETHODIMP TextService::OnKillThreadFocus() try {
     RuntimeLog(azookey::logging::RuntimeLogLevel::Info, "thread_focus_changed",
                {{"focus", SafeLogText("lost")}});
   ClearPrediction();
+  // DEV-2733: no document of this app comes next, so the held key commits now.
+  if (HoldsShownFirstKey()) CommitHeldFirstKey();
   return S_OK;
 } catch (...) {
   LogComBoundaryException("TextService::OnKillThreadFocus", E_FAIL);
@@ -3438,6 +3445,8 @@ STDMETHODIMP TextService::OnTestKeyDown(ITfContext* context, WPARAM wParam, LPAR
   tip_edit_session_ran_ = false;
   bracket_test_context_ = nullptr;
   try {
+    // DEV-2733: a key without a document switch ends the hold; it starts anew.
+    if (HoldsShownFirstKey()) CommitHeldFirstKey();
     // TSF probes every key before OnKeyDown, and the probe tracks the key for
     // typo and undo learning. A held Enter commits first so that tracking, and
     // the eaten answer below, see the state after the commit (section 7.3).
@@ -3792,6 +3801,12 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM l
       bracket_test_context_ == context && bracket_test_context_ && bracket_test_key_ == wParam;
   bracket_test_context_ = nullptr;
   try {
+    // DEV-2733: as in OnTestKeyDown, for a host that did not probe this key.
+    if (HoldsShownFirstKey()) {
+      CommitHeldFirstKey();
+      first_key_carry_record.had_input =
+          !batch_raw_romaji_.empty() || !preedit_kana_.empty() || romaji_.HasPending();
+    }
     // Section 7.3: another key ends the wait for the final request; the held
     // Enter commits the surface shown now, before this key is tracked (so a
     // Backspace right after it still finds the commit's undo window) and handled.
@@ -5204,7 +5219,7 @@ STDMETHODIMP TextService::OnUninitDocumentMgr(ITfDocumentMgr* pdim) try {
     if (SUCCEEDED(proofread_context_->GetDocumentMgr(&document_mgr)) && document_mgr) {
       const bool owns_session = SameComIdentity(document_mgr, pdim);
       document_mgr->Release();
-      if (owns_session) EndProofreadSession();
+      if (owns_session) EndProofreadSession("document_uninit");
     }
   }
   return S_OK;
@@ -5264,6 +5279,13 @@ STDMETHODIMP TextService::OnSetFocus(ITfDocumentMgr* pdimFocus, ITfDocumentMgr* 
     // When it cannot, the composition commits there as before.
     ITfContext* shown_origin = nullptr;
     if (!carry_input && !carrying) carry = ShownFirstKeyCarryBlocker(pdimFocus);
+    // DEV-2733: Excel focuses no document for a moment between the two. The
+    // composition stays in the old document until the next one or the end of
+    // the first key's window. A mode the left field gives back (§13.4) would
+    // drop the input, so that switch commits as before.
+    const bool hold =
+        !pdimFocus && !carrying && !restore_alnum.value_or(false) && HoldShownFirstKey();
+    if (hold) carry = "held";
     if (!carry_input && !carrying && carry.empty()) {
       if (EvaluateInputGate(active_context_, client_id_, std::nullopt, true).secure) {
         carry = "origin_secure";
@@ -5278,11 +5300,13 @@ STDMETHODIMP TextService::OnSetFocus(ITfDocumentMgr* pdimFocus, ITfDocumentMgr* 
         shown_origin->AddRef();
       }
     }
-    const auto first_key_deadline = std::exchange(first_key_carry_deadline_, std::nullopt);
+    const auto first_key_deadline =
+        hold ? std::nullopt : std::exchange(first_key_carry_deadline_, std::nullopt);
     const void* carried_from = ComIdentity(active_context_);
     carried_input_returned_ = false;
-    CleanupForLifecycleLoss(active_context_, /*release_active_context=*/true,
-                            LifecycleCleanupFailurePolicy::PreserveComposition, carry_input);
+    if (!hold)
+      CleanupForLifecycleLoss(active_context_, /*release_active_context=*/true,
+                              LifecycleCleanupFailurePolicy::PreserveComposition, carry_input);
     if (drop_input) {
       ClearTextStateForLifecycle();
       carry_input = false;
@@ -5410,7 +5434,7 @@ STDMETHODIMP TextService::OnPopContext(ITfContext* pic) try {
   }
   // The document may already be off its manager when OnUninitDocumentMgr runs.
   if (pic && proofread_context_ && SameComIdentity(pic, proofread_context_.Get()))
-    EndProofreadSession();
+    EndProofreadSession("context_pop");
   if (pic && proofread_selection_) {
     Microsoft::WRL::ComPtr<ITfContext> selected;
     if (FAILED(proofread_selection_->GetContext(&selected)) || SameComIdentity(pic, selected.Get()))
@@ -6889,6 +6913,17 @@ void TextService::CaptureBatchReadings() {
   }
 }
 
+// The reading a lifecycle commit writes, pending romaji included.
+std::string TextService::PendingReadingToCommit() const {
+  if (!batch_raw_romaji_.empty()) return BatchReadingForConversion();
+  std::string reading = preedit_kana_;
+  if (romaji_.HasPending()) {
+    auto romaji_preview = romaji_;
+    reading += romaji_preview.Flush();
+  }
+  return reading;
+}
+
 bool TextService::RequestLifecycleCommitOrEndComposition(ITfContext* context,
                                                          const std::string& shown_surface) {
   if (bracket_composition_) {
@@ -6904,14 +6939,8 @@ bool TextService::RequestLifecycleCommitOrEndComposition(ITfContext* context,
     pending_surface = terminated_composition_surface_;
   } else if (!shown_surface.empty()) {
     pending_surface = shown_surface;
-  } else if (!batch_raw_romaji_.empty()) {
-    pending_surface = BatchReadingForConversion();
   } else {
-    pending_surface = preedit_kana_;
-    if (romaji_.HasPending()) {
-      auto romaji_preview = romaji_;
-      pending_surface += romaji_preview.Flush();
-    }
+    pending_surface = PendingReadingToCommit();
   }
   const bool has_lifecycle_commit_surface = committing_ || !pending_surface.empty();
   if (!composition_ && !has_lifecycle_commit_surface) return true;
@@ -6977,6 +7006,8 @@ bool TextService::RequestLifecycleCommitOrEndComposition(ITfContext* context,
 void TextService::CleanupForLifecycleLoss(ITfContext* context, bool release_active_context,
                                           LifecycleCleanupFailurePolicy failure_policy,
                                           bool keep_unshown_input) {
+  // DEV-2733: the held first key is committed or carried below.
+  first_key_hold_timer_.Cancel(kFirstKeyHoldSlot);
   InvalidateCandidateExposure();
   ResetTypoTracking();
   // Taken before the candidate state and the final punctuation hold are
@@ -7042,7 +7073,11 @@ void TextService::CleanupForLifecycleLoss(ITfContext* context, bool release_acti
   ITfContext* cleanup_context = context ? context : active_context_;
   if (keep_unshown_input) {
     // The caller carries the input to the next document (DEV-1637), or on to
-    // another one before it shows (DEV-2353).
+    // another one before it shows (DEV-2353). The window query cancelled above
+    // brings no answer, so the input stops waiting for it, or every later key
+    // would wait too (DEV-2733).
+    if (input_state_.awaiting_candidates())
+      input_state_ = input_state_.HandleCandidatesArrived({}).next;
   } else if (CarriesUnshownInput()) {
     // Input carried over a document switch is still not shown anywhere, so a
     // second loss drops it instead of committing it.
@@ -7091,7 +7126,13 @@ bool TextService::HasCarryableInput() const {
       batch_query_in_progress_ || !shown_batch_segments_.empty() || candidate_ui_.IsShowing())
     return false;
   const auto kind = input_state_.kind();
-  if (kind != core::InputStateKind::Idle && kind != core::InputStateKind::Composing) return false;
+  // DEV-2733: with live conversion on, input is Previewing from its first key.
+  // It is plain as long as no answer replaced the reading.
+  const bool shows_reading = kind == core::InputStateKind::Previewing &&
+                             CurrentDisplayedPreeditSurface() == CurrentPreeditSurface();
+  if (kind != core::InputStateKind::Idle && kind != core::InputStateKind::Composing &&
+      !shows_reading)
+    return false;
   return !batch_raw_romaji_.empty() || !preedit_kana_.empty() || romaji_.HasPending();
 }
 
@@ -7103,15 +7144,71 @@ bool TextService::HasCarryableInput() const {
 // why it does not carry, as key_path_focus records it (DEV-2353), or nothing.
 std::string_view TextService::ShownFirstKeyCarryBlocker(ITfDocumentMgr* focus) const {
   if (!focus) return "no_focus";
+  if (const auto blocker = ShownFirstKeyBlocker(); !blocker.empty()) return blocker;
+  if (ContextBelongsToDocumentMgr(active_context_, focus)) return "same_document";
+  return {};
+}
+
+// The conditions that do not depend on the document focused next.
+std::string_view TextService::ShownFirstKeyBlocker() const {
   if (!composition_ || !active_context_) return "not_shown";
   if (committing_ || bracket_composition_ || carried_input_document_) return "busy";
   if (!first_key_carry_deadline_ || std::chrono::steady_clock::now() > *first_key_carry_deadline_)
     return "window_closed";
-  if (ContextBelongsToDocumentMgr(active_context_, focus)) return "same_document";
   if (candidate_ui_.IsShowingPredictions() || !LifecycleShownSurface().empty() ||
       !HasCarryableInput())
     return "shown_other";
   return {};
+}
+
+// DEV-2733: Excel focuses no document for a few milliseconds before the cell
+// editor's. The shown first key then stays where it is, still a composition,
+// so nothing is lost and nothing is written twice whatever comes next: the
+// next document takes it like a direct switch, and every other end (the
+// window, a key, the focus leaving the thread, Deactivate, the document going
+// away) commits it there as before. Without a timer to end it, no hold starts.
+bool TextService::HoldShownFirstKey() {
+  if (thread_focus_lost_ || !keyboard_open_ || alnum_mode_ || !ShownFirstKeyBlocker().empty() ||
+      EvaluateInputGate(active_context_, client_id_, std::nullopt, true).secure)
+    return false;
+  const auto left = std::chrono::ceil<std::chrono::milliseconds>(*first_key_carry_deadline_ -
+                                                                 std::chrono::steady_clock::now());
+  if (!first_key_hold_timer_.Create(&TextService::FirstKeyHoldTrampoline, this) ||
+      !first_key_hold_timer_.Arm(kFirstKeyHoldSlot,
+                                 static_cast<uint32_t>(std::max<int64_t>(left.count(), 1))))
+    return false;
+  // Nothing asked for with the focus may show without it.
+  ClearCandidateStateForLifecycle();
+  CancelPendingQueriesForLifecycle();
+  return true;
+}
+
+void TextService::FirstKeyHoldTrampoline(void* context, DelayedActionTimer::Slot) noexcept {
+  try {
+    if (!context) return;
+    auto& service = *static_cast<TextService*>(context);
+    StateAfter state_after{service};
+    service.CommitHeldFirstKey();
+  } catch (...) {
+    LogComBoundaryException("TextService::FirstKeyHoldTrampoline", E_FAIL);
+  }
+}
+
+// The end of a hold without a document switch. It may run outside the focus
+// change and the key callback, where Word grants no sync lock (spec §2.4.1), so
+// a refused commit then waits for an async session or the next key, as the
+// user's own does. It is observed nowhere (DEV-1743). A switch that ends the
+// hold leaves a refused composition as a direct switch does.
+void TextService::CommitHeldFirstKey() {
+  first_key_carry_deadline_.reset();
+  CleanupForLifecycleLoss(active_context_, /*release_active_context=*/true,
+                          LifecycleCleanupFailurePolicy::PreserveComposition);
+  if (!composition_ || !active_context_ || committing_) return;
+  committing_ = true;
+  commit_surface_ = PendingReadingToCommit();
+  pending_commit_observation_.reset();
+  SetCommitContext(active_context_);
+  (void)RequestCommitEditSession(active_context_);
 }
 
 // DEV-2353: Excel may move focus twice for the first key, through a document
@@ -10407,6 +10504,19 @@ std::optional<std::string> ProofreadTextToUtf8(const std::wstring& text) {
   return result;
 }
 
+// The session number and a fixed word: neither the token nor the text.
+void LogProofreadSession(std::string_view event, const char* name, std::string_view value,
+                         uint64_t session_id) noexcept {
+  try {
+    RuntimeLog(azookey::logging::RuntimeLogLevel::Info, event,
+               {{name, SafeLogText(std::string(value))},
+                {"session", static_cast<int64_t>(session_id)},
+                {"process_id", static_cast<int64_t>(GetCurrentProcessId())}});
+  } catch (...) {
+    // Diagnostics are best-effort; the session goes on.
+  }
+}
+
 HWND ContextWindow(ITfContext* context) {
   ITfContextView* view = nullptr;
   HWND window = nullptr;
@@ -10553,7 +10663,7 @@ class ProofreadSelectSession final : public ITfEditSession {
 
 void TextService::StartProofreadSession(ITfContext* context) {
   AZOOKEY_ASSERT_UI_THREAD();
-  EndProofreadSession();
+  EndProofreadSession("replaced");
   auto capture = CaptureProofreadDocument(context);
 #ifdef AZOOKEY_TSF_TESTING
   proofread_capture_for_test_ = capture;
@@ -10584,9 +10694,10 @@ void TextService::StartProofreadSession(ITfContext* context) {
   if (g_proofread_idle_timeout_for_test) options.idle_timeout = *g_proofread_idle_timeout_for_test;
 #endif
   auto server = std::make_unique<ProofreadSessionServer>();
-  const bool started =
-      server->Start(*token, ipc::proofread::BuildDocumentMessage(message),
-                    {this, &TextService::OnProofreadSelect, &TextService::OnProofreadEnd}, options);
+  const uint64_t session_id = ++proofread_generation_;
+  const bool started = server->Start(
+      *token, ipc::proofread::BuildDocumentMessage(message),
+      {this, session_id, &TextService::OnProofreadSelect, &TextService::OnProofreadEnd}, options);
   // Only the server keeps the text, until it is sent.
   SecureZeroMemory(message.text.data(), message.text.size());
   const auto length = capture.document.text.size();
@@ -10596,27 +10707,35 @@ void TextService::StartProofreadSession(ITfContext* context) {
     RuntimeLog(azookey::logging::RuntimeLogLevel::Warn, "proofread_session_start_failed");
     return;
   }
-  if (const HRESULT launch_hr = LaunchSettingsApplicationForProofread(window, *token);
-      FAILED(launch_hr)) {
-    RuntimeLog(azookey::logging::RuntimeLogLevel::Warn, "proofread_settings_launch_failed",
-               {{"hr", static_cast<int64_t>(launch_hr)}});
-    return;
-  }
+  // Everything a select needs is in place before the settings app can ask for it.
   proofread_session_ = std::move(server);
-  ++proofread_generation_;
   if (message.status == ipc::proofread::DocumentStatus::Captured) {
     proofread_context_ = context;
     proofread_range_ = std::move(capture.document.range);
     proofread_hash_ = hash;
     proofread_length_ = length;
   }
+  LogProofreadSession("proofread_launch", "stage", "requested", session_id);
+  if (const HRESULT launch_hr = proofread_launcher_.Request(
+          session_id, *token, &TextService::OnProofreadLaunchFailed, this);
+      FAILED(launch_hr)) {
+    EndProofreadSession("launch_failed");
+    RuntimeLog(azookey::logging::RuntimeLogLevel::Warn, "proofread_settings_launch_failed",
+               {{"session", static_cast<int64_t>(session_id)},
+                {"process_id", static_cast<int64_t>(GetCurrentProcessId())},
+                {"hr", static_cast<int64_t>(launch_hr)}});
+  }
 }
 
-void TextService::EndProofreadSession() {
-  ++proofread_generation_;
+void TextService::EndProofreadSession(std::string_view reason) {
+  const uint64_t session_id = proofread_generation_++;
+  proofread_launcher_.CancelPending();
   // Moved out first: this may run inside the server's own end callback.
   auto session = std::move(proofread_session_);
-  if (session) session->Stop();
+  if (session) {
+    session->Stop();
+    LogProofreadSession("proofread_session_end", "reason", reason, session_id);
+  }
   pending_proofread_reconversion_.reset();
   proofread_context_.Reset();
   proofread_range_.Reset();
@@ -10624,16 +10743,32 @@ void TextService::EndProofreadSession() {
   proofread_length_ = 0;
 }
 
-void TextService::OnProofreadSelect(void* context, ipc::proofread::SelectRequest request) noexcept {
+bool TextService::OnProofreadSelect(void* context, uint64_t session_id,
+                                    ipc::proofread::SelectRequest request) noexcept {
+  auto* self = static_cast<TextService*>(context);
+  if (!self->proofread_session_ || session_id != self->proofread_generation_) {
+    LogProofreadSession("proofread_select", "result", "session_lost", session_id);
+    return false;
+  }
   try {
-    static_cast<TextService*>(context)->ApplyProofreadSelection(request);
+    self->ApplyProofreadSelection(request);
   } catch (...) {
     LogComBoundaryException("TextService::OnProofreadSelect", E_FAIL);
+    // Without an answer the settings app waits for its own timeout.
+    if (self->proofread_session_ && session_id == self->proofread_generation_)
+      self->proofread_session_->CompleteSelection(ipc::proofread::SelectResult::Failed);
   }
+  return true;
 }
 
-void TextService::OnProofreadEnd(void* context) noexcept {
-  static_cast<TextService*>(context)->EndProofreadSession();
+void TextService::OnProofreadEnd(void* context, uint64_t session_id) noexcept {
+  auto* self = static_cast<TextService*>(context);
+  if (session_id == self->proofread_generation_) self->EndProofreadSession("server_end");
+}
+
+void TextService::OnProofreadLaunchFailed(void* context, uint64_t session_id) noexcept {
+  auto* self = static_cast<TextService*>(context);
+  if (session_id == self->proofread_generation_) self->EndProofreadSession("launch_failed");
 }
 
 void TextService::ApplyProofreadSelection(ipc::proofread::SelectRequest request) {
@@ -10670,8 +10805,8 @@ void TextService::ApplyProofreadSelection(ipc::proofread::SelectRequest request)
 
 void TextService::CompleteProofreadSelection(uint64_t generation,
                                              ipc::proofread::SelectResult result) {
-  RuntimeLog(azookey::logging::RuntimeLogLevel::Info, "proofread_select",
-             {{"result", SafeLogText(std::string(ipc::proofread::SelectResultName(result)))}});
+  LogProofreadSession("proofread_select", "result", ipc::proofread::SelectResultName(result),
+                      generation);
 #ifdef AZOOKEY_TSF_TESTING
   if (generation == proofread_generation_) last_proofread_select_result_for_test_ = result;
 #endif
@@ -11673,6 +11808,12 @@ void TextService::RefreshPrediction(ITfContext* context) {
   // nothing (tsf-deep-integration-spec section 4.5, DEV-2094).
   if (thread_focus_lost_) {
     LogPredictionOnce(PredictionLogReason::ThreadFocusLost);
+    ClearPrediction();
+    return;
+  }
+  // Nor while the first key waits in the old document for the next one
+  // (section 4.3, DEV-2733); the next key asks.
+  if (HoldsShownFirstKey()) {
     ClearPrediction();
     return;
   }

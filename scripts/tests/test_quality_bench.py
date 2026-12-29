@@ -12,6 +12,7 @@ import unittest
 from unittest.mock import patch
 
 # CI runs this file by name; unittest.main() below also runs the imported comparison tests.
+from test_compare_interaction import CompareInteractionTests  # noqa: F401
 from test_compare_quality import CompareQualityTests  # noqa: F401
 
 

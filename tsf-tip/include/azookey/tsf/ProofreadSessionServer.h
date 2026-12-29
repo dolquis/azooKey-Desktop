@@ -45,11 +45,17 @@ class ProofreadSessionServer final {
  public:
   struct Callbacks {
     void* context{nullptr};
-    // A select request; answer it with CompleteSelection.
-    void (*on_select)(void* context, ipc::proofread::SelectRequest request) noexcept {nullptr};
+    // Handed back to both callbacks, so that the owner can tell its current
+    // session from one it no longer holds.
+    uint64_t session_id{0};
+    // A select request. True: the owner answers it with CompleteSelection, now
+    // or later, and may already have destroyed the server. False: the owner
+    // does not hold this session, and the server answers context_gone.
+    bool (*on_select)(void* context, uint64_t session_id,
+                      ipc::proofread::SelectRequest request) noexcept {nullptr};
     // The session ended on its own (client gone, idle, or a protocol error).
     // The server may be destroyed from inside this callback.
-    void (*on_end)(void* context) noexcept {nullptr};
+    void (*on_end)(void* context, uint64_t session_id) noexcept {nullptr};
   };
   // Decides whether the connected client may receive the document.
   using ClientVerifier = bool (*)(HANDLE pipe) noexcept;
@@ -71,7 +77,7 @@ class ProofreadSessionServer final {
   // launched right after. False when the pipe, window or thread is missing.
   bool Start(std::string_view token, std::string document_json, Callbacks callbacks,
              Options options);
-  // The answer to the latest select request.
+  // The answer to the latest select request. Only the first one counts.
   void CompleteSelection(ipc::proofread::SelectResult result);
   // Ends the session. No callback runs after this returns.
   void Stop();
@@ -104,6 +110,7 @@ class ProofreadSessionServer final {
   Options options_;
   std::mutex mutex_;
   std::optional<ipc::proofread::SelectRequest> pending_request_;
+  bool awaiting_answer_{false};
   std::optional<ipc::proofread::SelectResult> result_;
 };
 

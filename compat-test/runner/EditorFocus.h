@@ -1,6 +1,7 @@
 #pragma once
 
 #include <functional>
+#include <optional>
 
 namespace azookey::compat_test {
 
@@ -8,7 +9,8 @@ namespace azookey::compat_test {
 // composition text. Leaving it with Tab and coming back with Shift+Tab restores the
 // composition (workarounds.refocus_with_tab).
 struct EditorFocusActions {
-  std::function<bool()> editor_has_focus;
+  // nullopt when the focus cannot be read. That confirms neither leaving nor returning.
+  std::function<std::optional<bool>()> editor_has_focus;
   std::function<void()> set_focus;
   std::function<bool()> press_tab;
   std::function<bool()> press_shift_tab;

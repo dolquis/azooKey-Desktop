@@ -124,7 +124,7 @@ class AutomationSession {
  private:
   bool FindEditorElement();
   bool IsTargetForeground() const;
-  bool EditorHasKeyboardFocus() const;
+  std::optional<bool> EditorHasKeyboardFocus() const;
   // Focuses the editor of a refocus_with_tab target. False leaves it unsafe to type.
   bool RefocusEditorWithTab();
   bool IsScenarioEditorActive() const;

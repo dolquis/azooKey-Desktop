@@ -580,12 +580,12 @@ bool AutomationSession::IsScenarioEditorActive() const {
        !TemporaryDocumentIsSelected(automation_, window_, temporary_document_))) {
     return false;
   }
-  return EditorHasKeyboardFocus();
+  return EditorHasKeyboardFocus().value_or(false);
 }
 
-bool AutomationSession::EditorHasKeyboardFocus() const {
+std::optional<bool> AutomationSession::EditorHasKeyboardFocus() const {
   IUIAutomationElement* focused = nullptr;
-  if (FAILED(automation_->GetFocusedElement(&focused)) || !focused) return false;
+  if (FAILED(automation_->GetFocusedElement(&focused)) || !focused) return std::nullopt;
   IUIAutomationTreeWalker* walker = nullptr;
   automation_->get_RawViewWalker(&walker);
   bool matches = false;

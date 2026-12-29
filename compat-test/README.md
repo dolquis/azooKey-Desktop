@@ -66,7 +66,8 @@ Edge の textarea は、UIA の `SetFocus` でフォーカスを置くと、確�
 ページに届かない。Edge の target は `refocus_with_tab: true` で、`SetFocus` の後に Tab →
 Shift+Tab で欄を出て戻り、欄にフォーカスが戻ったことを確かめてから打鍵する。欄がフォーカスを
 保っている間は、`SetFocus` も Tab も送らない。出て戻れないときは打鍵せず、起動時なら
-`editor-focus-failed`、ケースの途中なら `focus-lost` にする。どの段で止まったかは標準エラーに出す。
+`editor-focus-failed`、ケースの途中なら `focus-lost` にする。ただし C-009・C-010・C-013 は、欄への復帰や
+入力の失敗を、従来どおりそのケースの fail の理由にすることがある。どの段で止まったかは標準エラーに出す。
 
 次の設定は任意で、省略した target の判定は変わらない。
 

@@ -705,13 +705,15 @@ struct FakeEditorFocus {
   bool tab_leaves{true};
   bool shift_tab_sent{true};
   bool shift_tab_returns{true};
+  bool query_fails_after_tab{false};
   // Polls before a change made by an action becomes visible.
   int delay{0};
   std::vector<std::string> steps;
 
   EditorFocusActions Actions() {
     return {
-        [this] {
+        [this]() -> std::optional<bool> {
+          if (query_fails_after_tab && !steps.empty() && steps.back() == "tab") return std::nullopt;
           if (pending_ && remaining_-- <= 0) {
             focused = next_;
             pending_ = false;
@@ -789,6 +791,8 @@ TEST(EditorFocusTest, StopsBeforeTheNextKeyWhenTheFocusIsNotWhereItShouldBe) {
             (std::pair{RefocusOutcome::EditorNotFocused, Steps{"set_focus"}}));
   EXPECT_EQ(run([](FakeEditorFocus& f) { f.tab_sent = false; }),
             (std::pair{RefocusOutcome::TabNotSent, Steps{"set_focus", "tab"}}));
+  EXPECT_EQ(run([](FakeEditorFocus& f) { f.query_fails_after_tab = true; }).first,
+            RefocusOutcome::TabStayed);
   EXPECT_EQ(run([](FakeEditorFocus& f) { f.tab_leaves = false; }),
             (std::pair{RefocusOutcome::TabStayed, Steps{"set_focus", "tab"}}));
   EXPECT_EQ(run([](FakeEditorFocus& f) { f.shift_tab_sent = false; }),

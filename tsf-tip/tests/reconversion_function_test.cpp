@@ -1825,7 +1825,8 @@ class ProofreadReconversion {
     return tested && eaten;
   }
   // M16: selects, then opens the prompt window on that selection and submits.
-  void OpenPrompt(azookey::ipc::proofread::SelectRequest request) {
+  // `chosen`, if any, is what the user selects after the TIP's select.
+  void OpenPrompt(azookey::ipc::proofread::SelectRequest request, ITfRange* chosen = nullptr) {
     service.set_privacy_settings_for_test(
         R"({"privacy":{"mode":"normal","externalAiConsent":true}})");
     service.set_magic_conversion_for_test(true, "openai");
@@ -1833,6 +1834,7 @@ class ProofreadReconversion {
     service.set_prompt_dialog_headless_for_test(true);
     ASSERT_TRUE(service.create_candidate_window_for_test());
     ASSERT_EQ(Select(std::move(request)), azookey::ipc::proofread::SelectResult::Ok);
+    if (chosen) context.selection = chosen;
     KeyboardStateGuard keyboard_state;
     for (const uint64_t at_ms : {1000, 1200}) {
       service.set_double_tap_now_for_test(at_ms);
@@ -2307,6 +2309,17 @@ TEST(ProofreadReconversionTest, PromptResultReplacesThePlacedRangeWhereverThePag
       EXPECT_EQ(test.context.composition, nullptr);
     }
   }
+}
+
+TEST(ProofreadReconversionTest, PromptResultOnTheUsersSelectionUsesNoComposition) {
+  ProofreadReconversion test(L"明日は明日の天気");
+  const azookey::tsf::ScopedFocusClassificationForTest focus(azookey::tsf::InputScopeClass::Normal);
+  TestRange chosen(&test.context, test.text, 0, 2);
+  test.OpenPrompt({3, 2, false, {}}, &chosen);
+  test.service.deliver_transform_answer_for_test("tomorrow");
+  test.service.apply_magic_conversion_for_test();
+  EXPECT_EQ(*test.text, L"tomorrowは明日の天気");
+  EXPECT_EQ(test.context.compositions_started, 0);
 }
 
 TEST(ProofreadReconversionTest, WithoutHostCandidatesOnlySuggestionsOpen) {

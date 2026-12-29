@@ -21,6 +21,8 @@ struct SelectedTextCapture {
   // replacement finds the same text.
   Microsoft::WRL::ComPtr<ITfRange> range;
   std::wstring text;
+  // The selection was the range the TIP last selected by itself.
+  bool tip_selected{false};
 };
 
 enum class SelectedTextRead {
@@ -38,9 +40,11 @@ inline constexpr size_t kMaxTransformSelectionUnits = 4096;
 
 // Reads the default selection of `context` in a synchronous read-only edit
 // session, as at most `max_units` UTF-16 code units. Call on the TSF owner
-// thread during key handling. `capture` is filled only on Ok.
+// thread during key handling. `capture` is filled only on Ok. `tip_selection`
+// is the range the TIP last selected by itself, or null.
 SelectedTextRead ReadSelectedText(ITfContext* context, TfClientId client_id, size_t max_units,
-                                  SelectedTextCapture& capture) noexcept;
+                                  SelectedTextCapture& capture,
+                                  ITfRange* tip_selection = nullptr) noexcept;
 
 // Replaces `range` with `replacement` in a read-write edit session, granted
 // now or later by the application. The session first checks that the range

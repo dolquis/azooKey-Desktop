@@ -20,14 +20,6 @@ struct CharacterFormCycleState {
   size_t index{core::CharacterFormCycle::kHiragana};
 };
 
-struct CharacterFormCycleResult {
-  // True once text was replaced, even if restoring the selection then failed.
-  // The caller must consume the key in that case to avoid a second edit.
-  bool applied{false};
-  HRESULT status{S_FALSE};
-  std::optional<CharacterFormCycleState> state;
-};
-
 // A verified, collapsed caret immediately after our last committed surface.
 // Range anchors follow document edits, but are revalidated before every write.
 struct CharacterFormRecentCommit {
@@ -36,6 +28,22 @@ struct CharacterFormRecentCommit {
   core::CharacterFormCycle cycle;
   std::wstring surface;
   size_t next_index{core::CharacterFormCycle::kHiragana};
+};
+
+struct CharacterFormCycleResult {
+  // True once text was replaced, even if restoring the selection then failed.
+  // The caller must consume the key in that case to avoid a second edit.
+  bool applied{false};
+  // True for the range the TIP selected, replaced or not: the application may
+  // hold a composition over it, and its own caret is elsewhere.
+  bool consume_key{false};
+  HRESULT status{S_FALSE};
+  std::optional<CharacterFormCycleState> state;
+  // Once the range the TIP selected was replaced: that range over the new text,
+  // and the same text as a recent commit. Chromium reports the caret at its end
+  // instead of the selection, and the next press goes on from there.
+  Microsoft::WRL::ComPtr<ITfRange> tip_selection;
+  std::optional<CharacterFormRecentCommit> recent;
 };
 
 struct CharacterFormRecentCommitResult {
@@ -57,9 +65,12 @@ class CharacterFormEditSession {
 
   // Call on the TSF owner thread during key handling. No selection, unsupported
   // text, or a refused edit leaves the document untouched and returns !applied.
+  // A selection equal to `tip_selection`, the range the TIP last selected by
+  // itself, is replaced through a composition in two synchronous sessions, for
+  // an application that keeps its own caret elsewhere (proofread-view-spec §2.6).
   static CharacterFormCycleResult CycleSelection(
       ITfContext* context, TfClientId client_id,
-      const std::optional<CharacterFormCycleState>& previous);
+      const std::optional<CharacterFormCycleState>& previous, ITfRange* tip_selection = nullptr);
 
   // Call only after a commit edit session actually completed. The returned
   // anchor is absent unless the caret is collapsed immediately after exactly

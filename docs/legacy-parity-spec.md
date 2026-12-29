@@ -255,7 +255,7 @@ TSF 操作に対応付ける。
 | `hideCandidateWindow()` | `CandidateWindow::Hide()` |
 | `showPredictionWindow(list)` | `CandidateWindow::ShowPredictions(anchor, list)`（候補窓の予測モード） |
 | `hidePredictionWindow()` | 予測モードの `CandidateWindow::Hide()` |
-| `replaceSelectedText(s)` | selection range に `SetText(s)`、composition 無し |
+| `replaceSelectedText(s)` | selection range に `SetText(s)`、composition 無し（§4.6 の例外を除く） |
 | `playBeep()` | `MessageBeep(MB_OK)` |
 
 M3〜M10 の通常入力では、`TextService::ApplyInputStateResult` が `InputState` の返す
@@ -1228,7 +1228,8 @@ Host の `AiBackend`（`inference-host/src/AiBackend.cpp`）が担う。エン�
 ### 4.6 結果反映
 
 [適用] で窓を先に閉じ、アプリへフォーカスが戻ってから、保持した選択の範囲に結果を書く。書き込みは
-アプリが今か後で許す読み書きの EditSession で行い（`TF_ES_ASYNCDONTCARE`）、composition を作らない。書く前に、
+アプリが今か後で許す読み書きの EditSession で行い（`TF_ES_ASYNCDONTCARE`）、composition を作らない。例外として、
+校正ビューから TIP が選択した範囲と同じときだけ、`docs/proofread-view-spec.md` §2.6 の手順で書く。書く前に、
 範囲の文字列が窓を開いたときの原文と同じかを照合し、違えば書かずに警告音を鳴らす。EditSession が許されない
 ときも原文のままにする。置換は確定ではないので、学習の観測（`ObserveCommit`・`CommitCorrection`）を送らない。
 core の `ReplaceSelectedText` はこの経路では使わない。

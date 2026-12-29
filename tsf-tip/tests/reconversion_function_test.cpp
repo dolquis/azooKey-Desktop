@@ -21,6 +21,7 @@
 #include "KeyboardStateGuard.h"
 #include "azookey/ipc/NamedPipeTransport.h"
 #include "azookey/ipc/Payloads.h"
+#include "azookey/tsf/AiInputGuard.h"
 #include "azookey/tsf/CandidateWindow.h"
 #include "azookey/tsf/DpiScaling.h"
 #include "azookey/tsf/ReconversionFunction.h"
@@ -30,7 +31,9 @@ namespace {
 
 using azookey::tsf::test::KeyboardStateGuard;
 
-class TestContext final : public ITfContext, public ITfContextComposition {
+class TestContext final : public ITfContext,
+                          public ITfContextComposition,
+                          public ITfInsertAtSelection {
  public:
   explicit TestContext(bool heap = false) : heap_(heap) {}
   TestContext(const TestContext&) = delete;
@@ -44,6 +47,8 @@ class TestContext final : public ITfContext, public ITfContextComposition {
     *out = nullptr;
     if (iid == IID_ITfContextComposition && composable) {
       *out = static_cast<ITfContextComposition*>(this);
+    } else if (iid == IID_ITfInsertAtSelection && selectable) {
+      *out = static_cast<ITfInsertAtSelection*>(this);
     } else if (iid == IID_IUnknown || iid == IID_ITfContext) {
       *out = static_cast<ITfContext*>(this);
     } else {
@@ -107,6 +112,14 @@ class TestContext final : public ITfContext, public ITfContextComposition {
                              ITfComposition**) override {
     return E_NOTIMPL;
   }
+  STDMETHODIMP InsertTextAtSelection(TfEditCookie, DWORD, const WCHAR* value, LONG length,
+                                     ITfRange** out) override;
+  STDMETHODIMP InsertEmbeddedAtSelection(TfEditCookie, DWORD, IDataObject*, ITfRange**) override {
+    return E_NOTIMPL;
+  }
+  // The page's caret goes behind the text an ended composition leaves. The
+  // selection follows at once, or when the application reports it.
+  void ReportPageCaret();
   // Whether text written now replaces its range.
   bool WritesInPlace() const { return !page_caret || (composition && composition_lock != lock); }
   STDMETHODIMP InWriteSession(TfClientId, BOOL* out) override {
@@ -174,9 +187,13 @@ class TestContext final : public ITfContext, public ITfContextComposition {
   // never reaches the page, so text goes in at the page's own caret unless a
   // composition stood before the lock.
   std::optional<size_t> page_caret;
+  // Chromium reports the caret an ended composition leaves only later.
+  bool report_page_caret_later{false};
   int lock{0};
   int compositions_started{0};
   int composition_lock{0};
+  size_t composition_end{0};
+  std::shared_ptr<std::wstring> composition_text;
   ITfComposition* composition{nullptr};
   ITfCompositionSink* composition_sink{nullptr};
 
@@ -272,6 +289,7 @@ class TestRange final : public ITfRange {
     }
     text_->replace(start_, end_ - start_, value, length);
     end_ = start_ + length;
+    if (context_->composition) context_->composition_end = end_;
     return S_OK;
   }
   STDMETHODIMP GetFormattedText(TfEditCookie, IDataObject**) override { return E_NOTIMPL; }
@@ -343,6 +361,7 @@ class TestRange final : public ITfRange {
   }
 
   int set_text_calls() const { return *set_text_calls_; }
+  const std::shared_ptr<std::wstring>& text() const { return text_; }
   size_t start() const { return start_; }
   size_t end() const { return end_; }
 
@@ -390,6 +409,10 @@ class TestComposition final : public ITfComposition {
   STDMETHODIMP EndComposition(TfEditCookie) override {
     if (context_->composition != this) return E_UNEXPECTED;
     context_->composition = nullptr;
+    if (context_->page_caret) {
+      context_->page_caret = context_->composition_end;
+      if (!context_->report_page_caret_later) context_->ReportPageCaret();
+    }
     return S_OK;
   }
 
@@ -408,7 +431,33 @@ STDMETHODIMP TestContext::StartComposition(TfEditCookie, ITfRange* range, ITfCom
   if (refuse_composition) return S_OK;
   ++compositions_started;
   composition_lock = lock;
+  composition_text = static_cast<TestRange*>(range)->text();
+  composition_end = static_cast<TestRange*>(range)->end();
   *out = new TestComposition(this, range, sink);
+  return S_OK;
+}
+
+void TestContext::ReportPageCaret() {
+  if (placed) placed->Release();
+  placed = new TestRange(this, composition_text, *page_caret, *page_caret, true);
+  selection = placed;
+}
+
+// Chromium deletes back from the page's caret, so a selection that ends there
+// is replaced in place without a composition too.
+STDMETHODIMP TestContext::InsertTextAtSelection(TfEditCookie, DWORD, const WCHAR* value,
+                                                LONG length, ITfRange** out) {
+  if (!out || !value || length < 0 || !selection) return E_INVALIDARG;
+  auto* selected = static_cast<TestRange*>(selection);
+  const auto text = selected->text();
+  const size_t start = selected->start();
+  if (page_caret && *page_caret != selected->end()) {
+    text->insert(*page_caret, value, length);
+  } else {
+    text->replace(start, selected->end() - start, value, length);
+    if (page_caret) page_caret = start + length;
+  }
+  *out = new TestRange(this, text, start, start + length, true);
   return S_OK;
 }
 
@@ -1765,6 +1814,39 @@ class ProofreadReconversion {
     return service.last_proofread_select_result_for_test();
   }
 
+  // Whether both key callbacks kept the key from the application.
+  bool PressNonConvert(TestContext* target = nullptr) {
+    if (!target) target = &context;
+    KeyboardStateGuard keyboard_state;
+    BOOL tested = FALSE;
+    BOOL eaten = FALSE;
+    EXPECT_EQ(service.OnTestKeyDown(target, VK_NONCONVERT, 0, &tested), S_OK);
+    EXPECT_EQ(service.OnKeyDown(target, VK_NONCONVERT, 0, &eaten), S_OK);
+    return tested && eaten;
+  }
+  // M16: selects, then opens the prompt window on that selection and submits.
+  // `chosen`, if any, is what the user selects after the TIP's select.
+  void OpenPrompt(azookey::ipc::proofread::SelectRequest request, ITfRange* chosen = nullptr) {
+    service.set_privacy_settings_for_test(
+        R"({"privacy":{"mode":"normal","externalAiConsent":true}})");
+    service.set_magic_conversion_for_test(true, "openai");
+    service.set_host_transform_capability_for_test(true);
+    service.set_prompt_dialog_headless_for_test(true);
+    ASSERT_TRUE(service.create_candidate_window_for_test());
+    ASSERT_EQ(Select(std::move(request)), azookey::ipc::proofread::SelectResult::Ok);
+    if (chosen) context.selection = chosen;
+    KeyboardStateGuard keyboard_state;
+    for (const uint64_t at_ms : {1000, 1200}) {
+      service.set_double_tap_now_for_test(at_ms);
+      BOOL eaten = FALSE;
+      ASSERT_EQ(service.OnKeyDown(&context, VK_OEM_ATTN, 0, &eaten), S_OK);
+      ASSERT_TRUE(eaten);
+    }
+    service.process_candidates_ready_for_test();
+    ASSERT_TRUE(service.magic_conversion_open_for_test());
+    service.submit_magic_conversion_for_test(L"英語に翻訳");
+  }
+
   static inline const azookey::ipc::proofread::SelectRequest kToday{0, 2, true, {}};
   static inline const azookey::ipc::proofread::SelectRequest kTomorrow{3, 2, true, {}};
   TestContext context;
@@ -2080,6 +2162,166 @@ TEST(ProofreadReconversionTest, ChosenCandidateReplacesTheRangeWhereverThePagesC
   }
 }
 
+// DEV-2752: NonConvert switches the form of the range the select placed, not of
+// the text at the page's caret, however often it is pressed.
+TEST(ProofreadReconversionTest, NonConvertCyclesThePlacedRangeWhereverThePagesCaretIs) {
+  enum class App { KeepsSelection, Chromium, ChromiumReportsLater };
+  for (const auto app : {App::KeepsSelection, App::Chromium, App::ChromiumReportsLater}) {
+    for (const size_t page_caret : {size_t{0}, size_t{3}, size_t{8}}) {
+      for (const bool candidates : {false, true}) {
+        SCOPED_TRACE(::testing::Message() << static_cast<int>(app) << " caret " << page_caret
+                                          << (candidates ? " candidates" : ""));
+        ProofreadReconversion test(L"今日はあしたの天気");
+        if (app != App::KeepsSelection) test.context.page_caret = page_caret;
+        test.context.report_page_caret_later = app == App::ChromiumReportsLater;
+        if (candidates)
+          test.service.set_reconversion_cache_for_test(&test.context, L"あした", {L"明日"});
+        ASSERT_EQ(test.Select({3, 3, candidates, {}}), SelectResult::Ok);
+        test.service.run_pending_proofread_reconversion_for_test();
+        ASSERT_EQ(test.service.has_reconversion_ui_for_test(), candidates);
+        KeyboardStateGuard keyboard_state;
+        int presses = 0;
+        for (const wchar_t* form :
+             {L"アシタ", L"ｱｼﾀ", L"ＡＳＨＩＴＡ", L"ASHITA", L"あした", L"アシタ"}) {
+          EXPECT_TRUE(test.PressNonConvert());
+          EXPECT_EQ(*test.text, std::wstring(L"今日は") + form + L"の天気");
+          EXPECT_EQ(test.context.composition, nullptr);
+          ++presses;
+          const auto* selected = static_cast<TestRange*>(test.context.selection);
+          if (app == App::KeepsSelection || (app == App::ChromiumReportsLater && presses <= 4)) {
+            EXPECT_EQ(selected->start(), 3u);
+            EXPECT_EQ(selected->end(), 3u + std::wstring(form).size());
+          }
+          // The report comes between two presses of the same cycle, after a form
+          // that differs in length from the range the select placed.
+          if (presses == 4 && app == App::ChromiumReportsLater) test.context.ReportPageCaret();
+        }
+        EXPECT_FALSE(test.service.has_reconversion_ui_for_test());
+      }
+    }
+  }
+}
+
+// Whatever stops the second session, the key stays with the TIP, the text is as
+// it was and no composition is left. A range still selected can be switched then.
+TEST(ProofreadReconversionTest, UnfinishedNonConvertKeepsTheTextAndLeavesNoComposition) {
+  enum class Case { Refused, Terminated, Changed, NoSecondLock, SecondLockLater };
+  for (const auto reason : {Case::Refused, Case::Terminated, Case::Changed, Case::NoSecondLock,
+                            Case::SecondLockLater}) {
+    SCOPED_TRACE(static_cast<int>(reason));
+    ProofreadReconversion test(L"今日はあしたの天気");
+    test.context.page_caret = 0;
+    ASSERT_EQ(test.Select({3, 3, false, {}}), SelectResult::Ok);
+    std::wstring expected = *test.text;
+    KeyboardStateGuard keyboard_state;
+    BOOL eaten = FALSE;
+    ASSERT_EQ(test.service.OnTestKeyDown(&test.context, VK_NONCONVERT, 0, &eaten), S_OK);
+    ASSERT_TRUE(eaten);
+    test.context.refuse_composition = reason == Case::Refused;
+    if (reason != Case::Refused) {
+      test.context.after_lock = [&] {
+        ASSERT_NE(test.context.composition, nullptr);
+        if (reason == Case::Terminated) {
+          (void)test.context.composition_sink->OnCompositionTerminated(1, test.context.composition);
+          test.context.composition = nullptr;
+        } else if (reason == Case::Changed) {
+          expected[3] = (*test.text)[3] = L'い';
+        } else if (reason == Case::NoSecondLock) {
+          test.context.refused_requests = 1;
+        } else {
+          test.context.refuse_sync = true;
+        }
+      };
+    }
+    eaten = FALSE;
+    EXPECT_EQ(test.service.OnKeyDown(&test.context, VK_NONCONVERT, 0, &eaten), S_OK);
+    EXPECT_TRUE(eaten);
+    test.context.refuse_sync = false;
+    test.context.RunDeferred();
+    EXPECT_EQ(*test.text, expected);
+    EXPECT_EQ(test.context.composition, nullptr);
+    test.context.refuse_composition = false;
+    if (reason == Case::Refused || reason == Case::Terminated) {
+      EXPECT_TRUE(test.PressNonConvert());
+      EXPECT_EQ(*test.text, L"今日はアシタの天気");
+    }
+  }
+}
+
+// A range the user selected, and the placed one's twin in another document, are
+// switched in one session as before.
+TEST(ProofreadReconversionTest, NonConvertOnOtherSelectionsUsesNoComposition) {
+  ProofreadReconversion test(L"あしたはあしたの天気");
+  ASSERT_EQ(test.Select({4, 3, false, {}}), SelectResult::Ok);
+  TestRange chosen(&test.context, test.text, 0, 3);
+  test.context.selection = &chosen;
+  EXPECT_TRUE(test.PressNonConvert());
+  EXPECT_EQ(*test.text, L"アシタはあしたの天気");
+  EXPECT_EQ(test.context.compositions_started, 0);
+
+  ASSERT_TRUE(test.service.has_proofread_selection_for_test());
+  Microsoft::WRL::ComPtr<TestContext> other;
+  other.Attach(new TestContext(true));
+  other->selectable = true;
+  other->composable = true;
+  auto text = std::make_shared<std::wstring>(L"あしたはあしたの天気");
+  TestRange twin(other.Get(), text, 4, 7);
+  other->selection = &twin;
+  EXPECT_TRUE(test.PressNonConvert(other.Get()));
+  EXPECT_EQ(*text, L"あしたはアシタの天気");
+  EXPECT_EQ(other->compositions_started, 0);
+}
+
+// The range a press put back goes with the document and with the TIP.
+TEST(ProofreadReconversionTest, SwitchedRangeIsDroppedWithItsContextAndTheTip) {
+  for (const bool pop : {false, true}) {
+    SCOPED_TRACE(pop ? "pop" : "deactivate");
+    ProofreadReconversion test(L"今日はあしたの天気");
+    ASSERT_EQ(test.Select({3, 3, false, {}}), SelectResult::Ok);
+    ASSERT_TRUE(test.PressNonConvert());
+    ASSERT_EQ(*test.text, L"今日はアシタの天気");
+    ASSERT_TRUE(test.service.has_proofread_selection_for_test());
+    if (pop) {
+      EXPECT_EQ(test.service.OnPopContext(&test.context), S_OK);
+    } else {
+      test.service.Deactivate();
+    }
+    EXPECT_FALSE(test.service.has_proofread_selection_for_test());
+  }
+}
+
+// M16 (DEV-2752): the prompt window's result replaces the range the select
+// placed, though the window took the focus in between.
+TEST(ProofreadReconversionTest, PromptResultReplacesThePlacedRangeWhereverThePagesCaretIs) {
+  // The second is longer than a reconversion takes.
+  for (const std::wstring& word : {std::wstring(L"明日"), std::wstring(300, L'明')}) {
+    for (const size_t page_caret : {size_t{0}, 3 + word.size() + 3}) {
+      SCOPED_TRACE(::testing::Message() << word.size() << " caret " << page_caret);
+      ProofreadReconversion test(L"今日は" + word + L"の天気");
+      const azookey::tsf::ScopedFocusClassificationForTest focus(
+          azookey::tsf::InputScopeClass::Normal);
+      test.context.page_caret = page_caret;
+      test.OpenPrompt({3, word.size(), false, {}});
+      ASSERT_EQ(test.service.magic_conversion_selection_for_test(), word);
+      test.service.deliver_transform_answer_for_test("tomorrow");
+      test.service.apply_magic_conversion_for_test();
+      EXPECT_EQ(*test.text, L"今日はtomorrowの天気");
+      EXPECT_EQ(test.context.composition, nullptr);
+    }
+  }
+}
+
+TEST(ProofreadReconversionTest, PromptResultOnTheUsersSelectionUsesNoComposition) {
+  ProofreadReconversion test(L"明日は明日の天気");
+  const azookey::tsf::ScopedFocusClassificationForTest focus(azookey::tsf::InputScopeClass::Normal);
+  TestRange chosen(&test.context, test.text, 0, 2);
+  test.OpenPrompt({3, 2, false, {}}, &chosen);
+  test.service.deliver_transform_answer_for_test("tomorrow");
+  test.service.apply_magic_conversion_for_test();
+  EXPECT_EQ(*test.text, L"tomorrowは明日の天気");
+  EXPECT_EQ(test.context.compositions_started, 0);
+}
+
 TEST(ProofreadReconversionTest, WithoutHostCandidatesOnlySuggestionsOpen) {
   {
     ProofreadReconversion test;
@@ -2235,6 +2477,25 @@ TEST(CandidateReplacementTest, QueuedReplacementTakesOneSessionWithoutACompositi
   EXPECT_EQ(*test.text, L"今日は明晩の天気");
   EXPECT_EQ(test.context->compositions_started, 0);
   EXPECT_TRUE(test.context->deferred.empty());
+}
+
+// The prompt window passes its own limit; a candidate's stays as it was.
+TEST(CandidateReplacementTest, LongerOriginalNeedsTheCallersLimit) {
+  for (const size_t max_units : {azookey::tsf::kMaxReconversionUnits, size_t{4096}}) {
+    SCOPED_TRACE(max_units);
+    TipSelectedReplacement test;
+    const std::wstring original(azookey::tsf::kMaxReconversionUnits + 1, L'明');
+    *test.text = original;
+    const auto range = test.Range(0, original.size());
+    HRESULT outcome = E_PENDING;
+    EXPECT_EQ(azookey::tsf::RequestCandidateReplacement(
+                  range.Get(), 1, original, L"晩", [] { return true; },
+                  [&](HRESULT hr, TfEditCookie) { outcome = hr; }, range.Get(), max_units),
+              S_OK);
+    const bool replaced = max_units > original.size();
+    EXPECT_EQ(outcome, replaced ? S_OK : TF_E_NOCONVERSION);
+    EXPECT_EQ(*test.text, replaced ? L"晩" : original);
+  }
 }
 
 TEST(CandidateReplacementTest, UnfinishedReplacementKeepsTheTextAndLeavesNoComposition) {

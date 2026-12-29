@@ -559,6 +559,7 @@ class TextService final : public ITfTextInputProcessorEx,
   std::optional<ipc::proofread::SelectResult> last_proofread_select_result_for_test() const {
     return last_proofread_select_result_for_test_;
   }
+  bool has_proofread_selection_for_test() const { return proofread_selection_ != nullptr; }
   bool has_pending_proofread_reconversion_for_test() const {
     return pending_proofread_reconversion_.has_value();
   }
@@ -941,6 +942,17 @@ class TextService final : public ITfTextInputProcessorEx,
   }
   void submit_magic_conversion_for_test(std::wstring prompt) {
     SubmitMagicConversion(std::move(prompt));
+  }
+  // The Host's answer to the submitted request, as the IPC worker posts it, then shown.
+  void deliver_transform_answer_for_test(std::string result) {
+    if (!magic_session_) return;
+    {
+      std::lock_guard<std::mutex> lock(candidates_mtx_);
+      transform_outcome_ =
+          TransformOutcome{magic_session_->generation, ipc::TransformSelectedTextResponse{}, {}};
+      transform_outcome_->response->result = std::move(result);
+    }
+    ApplyTransformOutcome();
   }
   void apply_magic_conversion_for_test() { ApplyMagicConversion(); }
   void cancel_magic_conversion_for_test() { CancelMagicConversion(); }
@@ -1791,6 +1803,7 @@ class TextService final : public ITfTextInputProcessorEx,
     Microsoft::WRL::ComPtr<ITfContext> context;
     Microsoft::WRL::ComPtr<ITfRange> range;
     std::wstring original;
+    bool tip_selected{false};  // `range` is the one a proofread select placed.
     ipc::TransformSelectedTextRequest request;
     int wait_ms{0};
     std::chrono::steady_clock::time_point deadline;  // Of the request sent last.

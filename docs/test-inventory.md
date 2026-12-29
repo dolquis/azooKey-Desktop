@@ -440,9 +440,11 @@ CTest に載らない検査と、CTest を走らせる CI ジョブが CTest 以
 | `scripts/tests/vm-batch-plan.Tests.ps1` | Pester（CI） | VM バッチランナーの開始の入力と計画の検査（`docs/vm-batch-runner-design.md` §3）。ケースの ID、C-001 の前提の有無、`diag` のチェック ID の一覧が、`compat-test/cases/` と `diagnostics/Diagnostics.cpp` の定義と一致し、ケースが書く理由の語が一覧にあることも確かめる |
 | `scripts/tests/vm-batch-journal.Tests.ps1` | Pester（CI） | バッチの記録の追記と、途中で切れた記録・未完了の記録の判定（同 §7.1、§7.2） |
 | `scripts/tests/vm-batch-judge.Tests.ps1` | Pester（CI） | ケースの状態の判定、格下げ、再開の判定、復元で閉じる行（同 §6.2、§7.3、§8.1、§8.2） |
-| `scripts/tests/vm-batch-runner.Tests.ps1` | Pester（CI） | VM、ゲスト、対象アプリの操作を差し替えた dry-run で、段階の進み方、途中の失敗と中断、再開、復元を確かめる（同 §4、§9.2） |
+| `scripts/tests/vm-batch-runner.Tests.ps1` | Pester（CI） | VM、ゲスト、対象アプリの操作を差し替えた dry-run で、段階の進み方、途中の失敗と中断、再開、復元を確かめる。入口 `scripts/vm-batch.ps1` の引数と結果の扱い、runbook の計画例が読めることも確かめる（同 §4、§9.2） |
 | `scripts/tests/vm-batch-exclusion.Tests.ps1` | Pester（CI） | VM の lock、未完了の記録、VM・checkpoint・成果物の照合、ゲストに残った実行と印の確認、バッチとセッションスクリプトの操作の拒否と復元を、Hyper-V とゲストの操作を差し替えて確かめる（同 §4.1、§5、§6） |
 | `scripts/tests/vm-batch-operations.Tests.ps1` | Pester（CI） | バッチのゲストの準備、対話タスクの上限時間、ホスト側の待ちの打ち切り、打鍵の前の確認、外部の操作の検出を、タスク、入力方式、PowerShell Direct、ファイル転送を差し替えて確かめる（同 §4.2、§4.3、§5.3〜§5.5） |
+| `scripts/tests/vm-batch-case.Tests.ps1` | Pester（CI） | バッチの 1 ケースの実行、上限時間の後の停止、成果物の回収、ケースの後と失敗の後の確認、自分の run の残りの待機と停止を、PowerShell Direct、ファイル転送、タスク、プロセスを差し替えて確かめる（同 §4.4、§4.5、§5.5、§7.3） |
+| `scripts/tests/vm-batch-stop.Tests.ps1` | Pester（CI） | 人がバッチを止めたときの記録、段階、ゲストの停止の順を、別の PowerShell で実際にパイプラインを止めて確かめる（同 §4.5） |
 | `scripts/tests/vm-batch-evidence.Tests.ps1` | Pester（CI） | バッチの記録から作る証跡 JSON（`docs/vm-batch-runner-design.md` §8.3、§8.4）。状態の対応、固定した検査器の通過、識別子と入力の本文が共有用に出ないこと、固定値と違う検査器の拒否、上書きと書き込み途中の失敗。検査器は Python で動かす |
 | `scripts/tests/powershell-quality.Tests.ps1` | Pester（CI / 手動、PowerShell quality wrapper） | 指定版の3要素比較、プレリリース除外、指定版不在の拒否、版未指定時の既存選択を検証 |
 | `scripts/tests/test_english_words_porter.py` | Python unittest（Build の `linux-build` ジョブ / 手動） | 英単語辞書 porter の hunspell 展開、linguist の技術語抽出、頻度の写像と並び、同梱 `data/english-words.tsv` の形式・件数・ヘッダ、`THIRD_PARTY_LICENSES` への全文集約を検証 |

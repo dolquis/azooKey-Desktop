@@ -33,7 +33,8 @@ function Get-VmBatchTargetProcessCount {
     }
     Write-Warning "The processes of the target could not be counted."
   } catch {
-    Write-Warning "The processes of the target could not be counted: $($_.Exception.Message)"
+    $why = ConvertTo-VmBatchShownText -Text $_.Exception.Message -Limit 500
+    Write-Warning "The processes of the target could not be counted: $why"
   }
   return $null
 }
@@ -74,8 +75,7 @@ function Stop-VmBatchRunProcess {
   $stopped = Invoke-VmVerifySessionGuestStep -Session $Session -Name "Stop-VmBatchGuestRunProcess" `
     -ArgumentList @($RunId, [object[]]$Item)
   foreach ($failure in @($stopped.Failed | Where-Object { $_ })) {
-    $text = ([string]$failure) -replace "[\x00-\x1f\x7f]", " "
-    Write-Warning "It could not be stopped: $($text.Substring(0, [Math]::Min(200, $text.Length)))"
+    Write-Warning "It could not be stopped: $(ConvertTo-VmBatchShownText -Text $failure)"
   }
 }
 
@@ -86,8 +86,12 @@ function Stop-VmBatchOwnRunProcess {
   param($StartInput, [string]$RunId)
 
   try {
+    $paths = Get-VmBatchGuestPath -StartInput $StartInput -RunId $RunId
     return [bool](Invoke-VmBatchWithSession -StartInput $StartInput -Action {
         param($session)
+        # Before the list: a task that is not registered yet is not in it.
+        Invoke-VmVerifySessionGuestStep -Session $session -Name "Set-VmBatchGuestStopRequest" `
+          -ArgumentList @($paths.RunRoot) | Out-Null
         $seen = Get-VmBatchRunProcess -Session $session -RunId $RunId
         if (-not $seen) { return $false }
         if ($seen.Own.Count -eq 0) { return $true }
@@ -96,7 +100,8 @@ function Stop-VmBatchOwnRunProcess {
         return [bool]($seen -and $seen.Own.Count -eq 0)
       })
   } catch {
-    Write-Warning "The processes of this run could not be stopped: $($_.Exception.Message)"
+    $why = ConvertTo-VmBatchShownText -Text $_.Exception.Message -Limit 500
+    Write-Warning "The processes of this run could not be stopped: $why"
     return $false
   }
 }
@@ -145,7 +150,8 @@ function Wait-VmBatchOwnRunProcess {
       }
     } | Out-Null
   } catch {
-    Write-Warning "What is left of this run could not be settled: $($_.Exception.Message)"
+    $why = ConvertTo-VmBatchShownText -Text $_.Exception.Message -Limit 500
+    Write-Warning "What is left of this run could not be settled: $why"
   }
   return $result
 }
@@ -190,7 +196,8 @@ function Copy-VmBatchCaseOutput {
       } catch [System.Management.Automation.Remoting.PSRemotingTransportException] {
         throw
       } catch {
-        Write-Warning "A file of the attempt was not collected: $($_.Exception.Message)"
+        $why = ConvertTo-VmBatchShownText -Text $_.Exception.Message -Limit 500
+        Write-Warning "A file of the attempt was not collected: $why"
       }
     } else {
       Write-Warning "A file of the attempt has a name that is not collected."
@@ -257,11 +264,13 @@ function Invoke-VmBatchCase {
       }
     }
   } catch [System.Management.Automation.Remoting.PSRemotingTransportException] {
-    Write-Warning "The connection to the guest was lost: $($_.Exception.Message)"
+    $why = ConvertTo-VmBatchShownText -Text $_.Exception.Message -Limit 500
+    Write-Warning "The connection to the guest was lost: $why"
     $observation.Completion = "connection-lost"
   } catch {
     # The case ends without a result; the checks after it decide whether to go on.
-    Write-Warning "The case could not be run: $($_.Exception.Message)"
+    $why = ConvertTo-VmBatchShownText -Text $_.Exception.Message -Limit 500
+    Write-Warning "The case could not be run: $why"
   }
   return $observation
 }
@@ -276,9 +285,15 @@ function Test-VmBatchAfterCase {
     $precondition = Test-VmBatchPrecondition -StartInput $StartInput -Plan $Plan -RunId $Context.RunId
     if ($precondition.Ok -ne $true) { Write-Warning "After the case: $($precondition.Message)" }
   } catch {
-    Write-Warning "The check after the case failed: $($_.Exception.Message)"
+    $why = ConvertTo-VmBatchShownText -Text $_.Exception.Message -Limit 500
+    Write-Warning "The check after the case failed: $why"
   }
-  $seen = Get-VmBatchGuestObservation -StartInput $StartInput -Context $Context
+  # Nothing more is tried in a guest that stopped answering.
+  $seen = if ($precondition.GuestLost -eq $true) {
+    [pscustomobject]@{ ForeignOperationDetected = $null; NewCheckpointIds = @() }
+  } else {
+    Get-VmBatchGuestObservation -StartInput $StartInput -Context $Context
+  }
 
   # The Host also restarts on a fault of the product, so this is no operation from
   # outside (design 4.4).
@@ -316,17 +331,20 @@ function Test-VmBatchRecovery {
     if (-not $left -or $left.Own.Count -ne 0) {
       $problems += "A process or task of this run is left, or it could not be checked."
     }
-    # With no started case there is nothing to compare with.
+    # With no started case there is nothing to compare with. When those before it
+    # were not counted (-1), only a guest without any is known to be back.
     if ($null -ne $Context.TargetProcessCount) {
       $count = Get-VmBatchTargetProcessCount -StartInput $StartInput -Plan $Plan -RunId $Context.RunId
-      if ($Context.TargetProcessCount -lt 0 -or $null -eq $count -or $count -gt $Context.TargetProcessCount) {
+      $allowed = [Math]::Max([long]0, [long]$Context.TargetProcessCount)
+      if ($null -eq $count -or $count -gt $allowed) {
         $problems += "The target application has more processes than before the case, or they were not counted."
       }
     }
     if ($problems.Count -eq 0) { return $true }
     Write-Warning "The guest is not back to a state for the next case: $($problems -join ' ')"
   } catch {
-    Write-Warning "The check after the failure could not be made: $($_.Exception.Message)"
+    $why = ConvertTo-VmBatchShownText -Text $_.Exception.Message -Limit 500
+    Write-Warning "The check after the failure could not be made: $why"
   }
   return $false
 }

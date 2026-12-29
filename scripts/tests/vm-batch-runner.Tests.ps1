@@ -18,12 +18,13 @@ Describe "VM batch runner dry run (vm-batch-runner-design.md 4.1 and 9.2)" {
     function Get-SyntheticWorld {
       return @{
         Log = New-Object System.Collections.Generic.List[string]
+        BaselineSeen = @()
         Refuse = ""
         Step = @{}
         Precondition = $true
         InputMethod = $true
         Before = @{}
-        TargetAbsent = $true
+        TargetCount = 0
         Crash = ""
         # Case ID to a list of observation changes, one per attempt.
         Observation = @{}
@@ -133,9 +134,12 @@ Describe "VM batch runner dry run (vm-batch-runner-design.md 4.1 and 9.2)" {
         if ($script:world.Crash -eq "before $(Get-CallCount 'Invoke-VmBatchCase')") { throw "the host process ended" }
         [pscustomobject]@{ ForeignOperationDetected = $foreign }
       }
-      Mock Test-VmBatchTargetAbsent { $script:world.TargetAbsent }
+      Mock Get-VmBatchTargetProcessCount { $script:world.TargetCount }
+      Mock Get-VmBatchOwnActiveRun { [pscustomobject]@{ stage = $script:world.Stage } }
+      Mock Stop-VmBatchOwnRunProcess { $true }
       Mock Invoke-VmBatchCase {
         Add-Call "Invoke-VmBatchCase $($Case.Id) $Attempt"
+        $script:lastCase = $Case.Id
         if ($script:world.Crash -eq "case $($Case.Id)") { throw "the host process ended" }
         $changes = @($script:world.Observation[$Case.Id])
         $change = if ($Attempt -le $changes.Count) { $changes[$Attempt - 1] } else { $null }
@@ -167,18 +171,20 @@ Describe "VM batch runner dry run (vm-batch-runner-design.md 4.1 and 9.2)" {
         [pscustomobject]$observation
       }
       Mock Test-VmBatchAfterCase {
-        Add-Call "Test-VmBatchAfterCase $($Case.Id)"
+        Add-Call "Test-VmBatchAfterCase $script:lastCase"
+        $script:world.BaselineSeen += @($Context.Baseline.host_process_id)
         $after = @{
           InputMethodIsAzooKey = $true; PreconditionsMet = $true
           ForeignOperationDetected = $false; HostRestarted = $false
         }
-        if ($script:world.After.ContainsKey($Case.Id)) {
-          foreach ($entry in $script:world.After[$Case.Id].GetEnumerator()) { $after[$entry.Key] = $entry.Value }
+        if ($script:world.After.ContainsKey($script:lastCase)) {
+          foreach ($entry in $script:world.After[$script:lastCase].GetEnumerator()) { $after[$entry.Key] = $entry.Value }
         }
         [pscustomobject]$after
       }
       Mock Test-VmBatchRecovery {
         Add-Call "Test-VmBatchRecovery"
+        $script:world.TargetBefore = $Context.TargetProcessCount
         $script:world.Recovery
       }
       Mock Wait-VmBatchOwnRunProcess {
@@ -304,10 +310,13 @@ Describe "VM batch runner dry run (vm-batch-runner-design.md 4.1 and 9.2)" {
 
     It "runs every case, waits for a person, and closes on restore" {
       $run = Get-SyntheticRun
+      Mock Write-Host {}
 
       $outcome = Invoke-SyntheticStart -Run $run
 
       "$($outcome.Outcome) $($outcome.Stage)" | Should -Be "awaiting-human 10"
+      # A stop by a person shows no outcome, and a resume needs the run ID.
+      Should -Invoke Write-Host -Exactly -Times 1 -ParameterFilter { $Object -ceq "Run $($outcome.RunId)" }
       $script:world.Stage | Should -Be "awaiting_human"
       Get-Summary -Run $run | Should -Be (
         "diag completed 1; scenario.nihongo pass expected-commit-observed 1; " +
@@ -455,14 +464,56 @@ Describe "VM batch runner dry run (vm-batch-runner-design.md 4.1 and 9.2)" {
       Register-SyntheticOperation
     }
 
-    It "blocks only the scenario whose target is already running" {
-      $script:world.TargetAbsent = $false
-      $run = Get-SyntheticRun -Case @("scenario.nihongo", "C-002")
+    It "blocks only the scenario whose target is running, or was not counted" {
+      foreach ($row in @(@(2, "target-already-running"), @($null, "precondition-not-met"))) {
+        $script:world = Get-SyntheticWorld
+        $script:world.TargetCount = $row[0]
+        $run = Get-SyntheticRun -Case @("scenario.nihongo", "C-002")
+
+        Invoke-SyntheticStart -Run $run | Out-Null
+
+        Get-Summary -Run $run |
+          Should -Be "scenario.nihongo blocked $($row[1]) 0; C-002 pass expected-commit-observed 1"
+      }
+    }
+
+    It "records the processes of the target before a case, for the check after a failure" {
+      foreach ($row in @(@(3, "3 3"), @($null, " -1"))) {
+        $script:world = Get-SyntheticWorld
+        $script:world.TargetCount = $row[0]
+        $script:world.Observation["C-002"] = @(@{ Completion = "guest-timeout" })
+        $run = Get-SyntheticRun -Case @("C-002")
+
+        Invoke-SyntheticStart -Run $run | Out-Null
+
+        $started = @((Get-Journal -Run $run).Events | Where-Object { $_.event -ceq "case-started" })[0]
+        "$($started.data.target_processes) $($script:world.TargetBefore)" | Should -Be $row[1]
+        $context = Get-VmBatchResumeContext -Journal (Get-Journal -Run $run) -RunId (Get-RunId -Run $run)
+        $context.TargetProcessCount | Should -Be ([int]($row[1] -split " ")[1])
+      }
+    }
+
+    It "takes a restarted Host as the new baseline, also in a resume" {
+      $script:world.Record[7] = [pscustomobject]@{
+        runs = @(); host_process_id = 100; host_started_ticks = 1000
+      }
+      $script:world.After["C-002"] = @{
+        HostRestarted = $true
+        HostProcess = [pscustomobject]@{ host_process_id = 200; host_started_ticks = 2000 }
+      }
+      $run = Get-SyntheticRun -Case @("C-002", "C-003")
 
       Invoke-SyntheticStart -Run $run | Out-Null
 
-      Get-Summary -Run $run |
-        Should -Be "scenario.nihongo blocked target-already-running 0; C-002 pass expected-commit-observed 1"
+      $events = (Get-Journal -Run $run).Events
+      $first = @($events | Where-Object { $_.event -ceq "case-ended" })[0]
+      $first.data.observations.host_restarted | Should -BeTrue
+      @($events | Where-Object { $_.event -ceq "host-baseline-changed" })[0].data.host_process_id |
+        Should -Be 200
+      # The case after the restart is compared with the Host that serves now.
+      $script:world.BaselineSeen -join " " | Should -Be "100 200"
+      $context = Get-VmBatchResumeContext -Journal (Get-Journal -Run $run) -RunId (Get-RunId -Run $run)
+      "$($context.Baseline.host_process_id) $($context.Baseline.host_started_ticks)" | Should -Be "200 2000"
     }
 
     It "goes on after a timeout or an error only when the recovery checks pass" {
@@ -1275,6 +1326,104 @@ Describe "VM batch runner dry run (vm-batch-runner-design.md 4.1 and 9.2)" {
     }
   }
 
+  Context "the entry script" {
+    BeforeAll {
+      $script:entry = Join-Path $repoRoot "scripts\vm-batch.ps1"
+      . $script:entry
+    }
+
+    BeforeEach {
+      $script:called = $null
+      $script:outcome = "awaiting-human"
+      Mock Get-VmVerifySessionCredential {
+        New-Object System.Management.Automation.PSCredential("asked", (New-Object System.Security.SecureString))
+      }
+      foreach ($name in @("Invoke-VmBatchStart", "Invoke-VmBatchResume", "Invoke-VmBatchRestore")) {
+        Mock $name {
+          $script:called = [pscustomobject]@{
+            StartInput = $StartInput; RunsRoot = $RunsRoot; Results = $ResultsDirectory; RunId = $RunId
+          }
+          Get-VmBatchOutcome -Outcome $script:outcome -Stage 2 -Message "why" `
+            -Failures @([pscustomobject]@{ Condition = 3; Message = "the stamp" })
+        }
+      }
+
+      function Get-TestEntryInput {
+        return @{
+          VMName = "verify-vm"; VMId = $VmBatchSyntheticVMId.ToUpperInvariant(); PackagePath = "C:\host\verify.zip"
+          PackageSha256 = $VmBatchSyntheticSha; CheckpointName = "pre-run"; PlanPath = "plan.json"
+          ResultsDirectory = "C:\host\results"
+        }
+      }
+    }
+
+    It "asks for the credential and starts with the records of the VM" {
+      $inputs = Get-TestEntryInput
+
+      (Invoke-VmBatchEntry -Operation "start" @inputs).Outcome | Should -Be "awaiting-human"
+
+      Should -Invoke Invoke-VmBatchStart -Times 1 -Exactly
+      $script:called.StartInput.Credential.UserName | Should -Be "asked"
+      $script:called.StartInput.VMId | Should -Be $VmBatchSyntheticVMId
+      [System.IO.Path]::IsPathRooted($script:called.StartInput.PlanPath) | Should -BeTrue
+      $script:called.RunsRoot | Should -Be (Get-VmBatchRunsRoot -VMId $VmBatchSyntheticVMId)
+      $script:called.Results | Should -Be "C:\host\results"
+    }
+
+    It "resumes and restores the run it is given" {
+      $inputs = Get-TestEntryInput
+      Invoke-VmBatchEntry -Operation "resume" -RunId "vm-20260101-0000abcd" @inputs | Out-Null
+      $script:called.StartInput.RunId | Should -Be "vm-20260101-0000abcd"
+
+      $script:outcome = "restored"
+      Invoke-VmBatchEntry -Operation "restore" -VMName "verify-vm" -VMId $VmBatchSyntheticVMId `
+        -RunId "vm-20260101-0000abcd" | Out-Null
+      Should -Invoke Invoke-VmBatchRestore -Times 1 -Exactly
+      $script:called.RunId | Should -Be "vm-20260101-0000abcd"
+      Should -Invoke Get-VmVerifySessionCredential -Times 1 -Exactly
+    }
+
+    It "returns the outcome and then fails when the batch did not get through" {
+      foreach ($name in @("stopped", "resume-refused", "restore-failed", "restore-not-closable")) {
+        $script:outcome = $name
+        $returned = New-Object System.Collections.Generic.List[object]
+        $inputs = Get-TestEntryInput
+
+        { Invoke-VmBatchEntry -Operation "start" @inputs | ForEach-Object { $returned.Add($_) } } |
+          Should -Throw -ExpectedMessage "*$name. why condition 3: the stamp*"
+
+        $returned[0].Outcome | Should -Be $name
+      }
+    }
+
+    It "takes the example plan of the runbook" {
+      $runbook = [System.IO.File]::ReadAllText((Join-Path $repoRoot "docs\handoff\hyper-v-tip-verification.md"),
+        [System.Text.Encoding]::UTF8)
+      $found = [regex]::Match($runbook, '(?s)## VM [^\r\n]*vm-batch\.ps1.*?```json\r?\n(.*?)```')
+      $path = Join-Path $TestDrive "runbook-plan.json"
+      [System.IO.File]::WriteAllText($path, $found.Groups[1].Value, (New-Object System.Text.UTF8Encoding($false)))
+
+      $plan = Read-VmBatchPlan -Path $path
+
+      ($plan.Cases | ForEach-Object { $_.Id }) -join " " |
+        Should -Be "diag scenario.nihongo C-001 C-002 human.candidate-window"
+    }
+
+    It "refuses inputs before anything is called" {
+      $inputs = Get-TestEntryInput
+      $inputs.VMName = "verify*"
+      { Invoke-VmBatchEntry -Operation "start" @inputs } | Should -Throw -ExpectedMessage "*-VMName*"
+      $inputs = Get-TestEntryInput
+      { Invoke-VmBatchEntry -Operation "restore" -RunId "vm-20260101-0000abcd" @inputs } |
+        Should -Throw -ExpectedMessage "*-Restore takes only*"
+      { & $script:entry } | Should -Throw -ExpectedMessage "*exactly one of*"
+      { & $script:entry -Start -Restore } | Should -Throw -ExpectedMessage "*exactly one of*"
+
+      Should -Invoke Invoke-VmBatchStart -Times 0 -Exactly
+      Should -Invoke Invoke-VmBatchRestore -Times 0 -Exactly
+    }
+  }
+
   Context "the names that become guest paths" {
     It "refuses a package or a fixture with a name that cannot be used" {
       $root = Join-Path $TestDrive ([Guid]::NewGuid().ToString("n"))
@@ -1294,18 +1443,4 @@ Describe "VM batch runner dry run (vm-batch-runner-design.md 4.1 and 9.2)" {
     }
   }
 
-  Context "operations that later stages add" {
-    It "cannot report success while an operation is not implemented" {
-      $operations = @{
-        "Test-VmBatchTargetAbsent" = "DEV-2603"
-        "Invoke-VmBatchCase" = "DEV-2603"
-        "Test-VmBatchAfterCase" = "DEV-2603"
-        "Test-VmBatchRecovery" = "DEV-2603"
-        "Wait-VmBatchOwnRunProcess" = "DEV-2603"
-      }
-      foreach ($name in $operations.Keys) {
-        { & $name } | Should -Throw -ExpectedMessage "*not implemented yet ($($operations[$name]))*"
-      }
-    }
-  }
 }

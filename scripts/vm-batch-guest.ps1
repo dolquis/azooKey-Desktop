@@ -100,6 +100,9 @@ function Invoke-VmBatchGuestTask {
   )
 
   $ErrorActionPreference = "Stop"
+  $entered = [DateTime]::UtcNow
+  # <run>\tasks\<purpose>: Set-VmBatchGuestStopRequest writes into <run>.
+  $stopRequest = Join-Path (Split-Path -Parent (Split-Path -Parent $Directory)) "stop-requested"
   New-Item -ItemType Directory -Path $Directory -Force | Out-Null
   $script = Join-Path $Directory "interactive-runner.ps1"
   $resultPath = Join-Path $Directory "result.json"
@@ -118,6 +121,12 @@ function Invoke-VmBatchGuestTask {
 
   $state = "exited"
   try {
+    # A stop by a person can come before the task is registered, and then finds
+    # nothing to stop. A request of an earlier process does not count.
+    if ((Test-Path -LiteralPath $stopRequest) -and
+        (Get-Item -LiteralPath $stopRequest).LastWriteTimeUtc -ge $entered) {
+      return [pscustomobject]@{ State = "not-started"; Text = "" }
+    }
     $previousRun = (Get-ScheduledTaskInfo -TaskName $TaskName).LastRunTime
     $limit = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
     Start-ScheduledTask -TaskName $TaskName -ErrorAction Stop
@@ -490,6 +499,20 @@ function Get-VmBatchGuestTargetProcessCount {
   if (-not $name) { throw "The target definition names no executable." }
   $count = @(Get-Process | Where-Object { $_.ProcessName -eq $name }).Count
   return [pscustomobject]@{ Completed = $true; Count = [long]$count }
+}
+
+# Keeps a task that is about to start from starting (design 4.5).
+function Set-VmBatchGuestStopRequest {
+  [Diagnostics.CodeAnalysis.SuppressMessageAttribute("PSUseShouldProcessForStateChangingFunctions", "")]
+  param(
+    [Parameter(Mandatory = $true)]
+    [string]$RunRoot
+  )
+
+  $ErrorActionPreference = "Stop"
+  New-Item -ItemType Directory -Path $RunRoot -Force | Out-Null
+  Set-Content -LiteralPath (Join-Path $RunRoot "stop-requested") -Value "" -Encoding ASCII
+  return [pscustomobject]@{ Completed = $true }
 }
 
 # Stops what Get-VmVerifyGuestResidualRun reported as Own, and nothing else: a

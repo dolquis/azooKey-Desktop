@@ -178,6 +178,26 @@ Describe "VM batch runner guest operations (vm-batch-runner-design.md 4.2, 4.3, 
       Should -Invoke Unregister-ScheduledTask -Times 1 -Exactly
     }
 
+    It "does not start a task after a stop request of this call" {
+      $script:directory = Join-Path $TestDrive "$([Guid]::NewGuid().ToString("n"))\tasks\case-C-002-1"
+      $run = Split-Path -Parent (Split-Path -Parent $script:directory)
+      # A request of an earlier process does not count.
+      Set-VmBatchGuestStopRequest -RunRoot $run | Out-Null
+      (Get-Item -LiteralPath (Join-Path $run "stop-requested")).LastWriteTimeUtc = [DateTime]::UtcNow.AddMinutes(-5)
+      (Invoke-TestTask).State | Should -Be "exited"
+      Should -Invoke Start-ScheduledTask -Times 1 -Exactly
+
+      Mock Register-ScheduledTask {
+        Set-VmBatchGuestStopRequest -RunRoot $run | Out-Null
+        (Get-Item -LiteralPath (Join-Path $run "stop-requested")).LastWriteTimeUtc = [DateTime]::UtcNow.AddSeconds(1)
+      }
+
+      (Invoke-TestTask).State | Should -Be "not-started"
+
+      Should -Invoke Start-ScheduledTask -Times 1 -Exactly
+      Should -Invoke Unregister-ScheduledTask -Times 2 -Exactly
+    }
+
     It "does not read the result of an earlier attempt" {
       New-Item -ItemType Directory -Path $script:directory | Out-Null
       Set-Content -LiteralPath (Join-Path $script:directory "result.json") -Value '{"ok":true}' -Encoding UTF8
@@ -515,6 +535,11 @@ Describe "VM batch runner guest operations (vm-batch-runner-design.md 4.2, 4.3, 
         "process compat_test.exe (PID 2); process compat_test.exe (PID 3); " +
         "process powershell.exe running interactive-runner.ps1 (PID 5); " +
         "process powershell.exe running verify-bootstrap.ps1 (PID 6)")
+      # What a stop goes by: the task, and the processes of this run.
+      (@($answer.Own | ForEach-Object { "$($_.Type) $($_.Id) $($_.Name)" }) -join "; ") | Should -Be (
+        "task 0 azooKey-vm-batch-$runId-probe; process 1 compat_test.exe; process 4 powershell.exe")
+      @($answer.Own | Where-Object { $_.Type -ceq "process" -and
+          $_.Ticks -eq $script:created.ToUniversalTime().Ticks }).Count | Should -Be 2
     }
 
     It "takes an azookey_diag.exe as its own only when the recorded ID and start time both match" {
@@ -644,6 +669,15 @@ Describe "VM batch runner guest operations (vm-batch-runner-design.md 4.2, 4.3, 
         param($session)
         Invoke-VmBatchGuestLimited -Session $session -Name "Get-Something" -LimitSeconds 30
       } | Out-Null
+      Should -Invoke Close-VmVerifySessionGuestSession -Times 1 -Exactly
+    }
+
+    It "closes the session when what ran in it fails" {
+      Mock Open-VmVerifySessionGuestSession { $script:session }
+
+      { Invoke-VmBatchWithSession -StartInput (Get-TestStartInput) -Action { throw "broken" } } |
+        Should -Throw -ExpectedMessage "*broken*"
+
       Should -Invoke Close-VmVerifySessionGuestSession -Times 1 -Exactly
     }
 

@@ -23,7 +23,9 @@ function Get-VmBatchInputMethodTip {
 }
 
 # Runs Action with a guest session and closes it. A session whose guest stopped
-# answering is left open: closing it would wait for that guest.
+# answering is left open: closing it would wait for that guest. So is one of a
+# stop by a person, which may have been made for such a guest, so that the record
+# of the stop does not wait for it (design 4.5).
 function Invoke-VmBatchWithSession {
   param(
     [Parameter(Mandatory = $true)]
@@ -33,10 +35,19 @@ function Invoke-VmBatchWithSession {
   )
 
   $session = Open-VmVerifySessionGuestSession -VMName $StartInput.VMName -Credential $StartInput.Credential
+  # The name is long because Action can read the variables of this function.
+  $vmBatchActionEnded = $false
   try {
-    return & $Action $session
+    & $Action $session
+    $vmBatchActionEnded = $true
+  } catch {
+    $vmBatchActionEnded = $true
+    throw
   } finally {
-    if (-not $session.VmBatchNoAnswer) { Close-VmVerifySessionGuestSession -Session $session }
+    # A stop by a person runs no catch.
+    if ($vmBatchActionEnded -and -not $session.VmBatchNoAnswer) {
+      Close-VmVerifySessionGuestSession -Session $session
+    }
   }
 }
 
@@ -495,8 +506,6 @@ function Get-VmBatchRunContext {
     Nonce = $Nonce
     Serial = $Serial
     Baseline = $Baseline
-    # The case that this process started and has not ended (design 4.5).
-    OpenCase = $null
     # Processes of the target before the last started case: $null when no case
     # has started, -1 when they could not be counted (design 4.5).
     TargetProcessCount = $null

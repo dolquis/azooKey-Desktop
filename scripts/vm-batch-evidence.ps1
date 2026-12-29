@@ -218,7 +218,7 @@ function Get-VmBatchEvidenceCase {
         }
         [void]$cases.Add([ordered]@{
             id = "diag.$($check.id)"; status = $checkStatus; reason = $checkReason; attempts = $state.Attempts
-            observations = [object[]]$flags; evidence = [object[]]$references
+            observations = [object[]](@($observations) + @($flags)); evidence = [object[]]$references
           })
       }
       continue
@@ -463,6 +463,9 @@ function Export-VmBatchEvidenceFile {
       -OutputPath $pendingShared -DenyTerm (Get-VmBatchEvidenceDenyTerm -VMName $VMName `
         -GuestUserName $GuestUserName -Header $journal.Header)
     if (-not $share.Ok) { return Get-ExportResult -Ok $false -Message $share.Message -Local $localPath }
+    # The checker does not flush, and the name must not outlive its content.
+    $stream = [System.IO.File]::Open($pendingShared, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite)
+    try { $stream.Flush($true) } finally { $stream.Dispose() }
     $sharedPath = Move-VmBatchEvidenceFile -PendingPath $pendingShared -Directory $results -Suffix ".json"
     return Get-ExportResult -Ok $true -Message "" -Local $localPath -Shared $sharedPath
   } catch {

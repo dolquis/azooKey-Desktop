@@ -81,6 +81,7 @@ Describe "VM batch evidence JSON (vm-batch-runner-design.md 8.3 and 8.4)" {
       $events += Get-Attempt -CaseId "diag" -Data @{
         status = "completed"; reason = $null
         artifacts = @((Get-Artifact -Format "diag_report.1" -Name "diag.json"))
+        observations = @{ host_restarted = $true }
         diag_checks = @(
           @{ id = "D-001"; status = "ok" }, @{ id = "D-002"; status = "error" },
           @{ id = "D-003"; status = "warning" }, @{ id = "D-004"; status = "brand_new" })
@@ -198,7 +199,9 @@ Describe "VM batch evidence JSON (vm-batch-runner-design.md 8.3 and 8.4)" {
     $points.expected.value | Should -Be 3
     @($scenario.evidence).Count | Should -Be 2
     @((Get-CaseOf $shared "C-001").observations)[0].name | Should -Be "host_restarted"
-    @((Get-CaseOf $shared "diag.D-003").observations)[0].name | Should -Be "warning"
+    @((Get-CaseOf $shared "diag.D-003").observations | ForEach-Object { $_.name }) -join "," |
+      Should -Be "host_restarted,warning"
+    @((Get-CaseOf $shared "diag.D-001").observations)[0].name | Should -Be "host_restarted"
 
     # Only the reports keep a SHA-256, and the checker accepts null for the rest.
     $hashed = @($shared.evidence | Where-Object { $_.sha256 })

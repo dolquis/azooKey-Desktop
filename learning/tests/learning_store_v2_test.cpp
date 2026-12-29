@@ -112,7 +112,8 @@ TEST(LearningStoreV2Test, SaveChargesEachStageForItsOwnTime) {
   ASSERT_TRUE(store.Save());
 
   store.Observe("こうしょう", "交渉", 1.0, kNow + 1);
-  learning::SaveStageTimings timings;
+  learning::SaveProgress progress;
+  learning::SaveStageTimings timings(&progress);
   std::promise<void> locked;
   std::promise<void> release;
   std::thread holder([&] {
@@ -124,13 +125,14 @@ TEST(LearningStoreV2Test, SaveChargesEachStageForItsOwnTime) {
     release.get_future().wait();
   });
   locked.get_future().wait();
-  std::promise<void> started;
-  auto save = std::async(std::launch::async, [&] {
-    started.set_value();
-    return store.Save(learning::kTransientFileRetryBudget, &timings);
-  });
-  started.get_future().wait();
-  EXPECT_EQ(save.wait_for(milliseconds(100)), std::future_status::timeout);
+  auto save = std::async(std::launch::async,
+                         [&] { return store.Save(learning::kTransientFileRetryBudget, &timings); });
+  // However long the save takes to get there, it then waits for the lock for 60 ms.
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  while (progress.stage() != SaveStage::LockWait && std::chrono::steady_clock::now() < deadline)
+    std::this_thread::sleep_for(milliseconds(1));
+  EXPECT_EQ(progress.stage(), SaveStage::LockWait);
+  std::this_thread::sleep_for(milliseconds(60));
   release.set_value();
   holder.join();
   ASSERT_TRUE(save.get());
@@ -981,6 +983,51 @@ TEST(LearningStoreV2Test, MalformedV2RowsAreKeptAsideBeforeTheNextSave) {
     after += entry.path().filename().string().find(".corrupt-") != std::string::npos ? 1 : 0;
   }
   EXPECT_EQ(after, 1u);
+}
+
+// A save of a copy: the store counts as saved from the copy on, a failure makes it unsaved again,
+// and only a save that succeeded ends the duty to keep the malformed file aside.
+TEST(LearningStoreV2Test, TheResultOfASavedCopyGoesBackToTheStore) {
+  ScopedLearningDirectory directory("azookey_learning_v2_saved_copy");
+  const auto path = directory.LegacyPath();
+  const auto v2_path = learning::LearningStoreV2PathFor(path);
+  ASSERT_TRUE(learning::WriteProtectedText(v2_path,
+                                           "# azookey-learning-tsv escaped=1 version=2\n"
+                                           "ok\tOK\t1\t100\t1\t0\t0\t\tcommit\t\n"
+                                           "broken row\n",
+                                           learning::test::Crypto()));
+  const auto take_corrupt_copies = [&] {
+    std::vector<std::filesystem::path> copies;
+    for (const auto& entry : std::filesystem::directory_iterator(v2_path.parent_path())) {
+      if (entry.path().filename().string().find(".corrupt-") != std::string::npos)
+        copies.push_back(entry.path());
+    }
+    for (const auto& copy : copies) std::filesystem::remove(copy);
+    return copies.size();
+  };
+  LearningStore store(path, &learning::test::Crypto());
+  ASSERT_TRUE(store.Load());
+
+  store.Observe("新", "規", 1.0, kNow);
+  {
+    const LearningStore copy(store);
+    store.BeginSaveOfCopy();
+    EXPECT_FALSE(store.dirty());
+    EXPECT_TRUE(copy.dirty());
+    store.EndSaveOfCopy(false);
+    EXPECT_TRUE(store.dirty());
+  }
+  {
+    const LearningStore copy(store);
+    store.BeginSaveOfCopy();
+    ASSERT_TRUE(copy.Save());
+    EXPECT_EQ(take_corrupt_copies(), 1u) << "the failed save did not drop the duty";
+    store.Observe("後", "続", 1.0, kNow);
+    store.EndSaveOfCopy(true);
+    EXPECT_TRUE(store.dirty()) << "observed after the copy";
+  }
+  ASSERT_TRUE(store.Save());
+  EXPECT_EQ(take_corrupt_copies(), 0u);
 }
 
 TEST(LearningStoreV2Test, UnreadableLegacyFileBlocksSaveDuringMigration) {

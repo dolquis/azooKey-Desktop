@@ -312,8 +312,11 @@ app profile の `privacyMode = normal` でも解除できない。
 `docs/typo-correction-learning-spec.md` §12.13 と payload 定義を参照する。
 
 Host は `SettingsStore::LockPrivacyPolicy()` の `PrivacyGuard` を学習判定から
-ストア書込みまで保持する。同じ専用 mutex を使う `PublishPrivacyPolicy()` と直列化し、
-判定直後の設定変更で学習許可がすり抜けることを防ぐ。この mutex はモデル再ロードの
+メモリ上の学習ストアへの記録まで保持する。同じ専用 mutex を使う `PublishPrivacyPolicy()` と直列化し、
+判定直後の設定変更で学習許可がすり抜けることを防ぐ。`learning.tsv` への書き出しは guard を放してから行う。
+そのため、書き出しの間に学習をオフにしても、その前に許可されて記録した観測は後でディスクに書かれうる
+（`docs/learning-data-management-spec.md` §11.1）。英語の学習、新語候補、typo の観測の保存は、確定の経路では
+guard を保持したまま行う。guard の mutex はモデル再ロードの
 `update_config_mutex` と分離し、学習要求をモデル再ロード完了待ちにしない。
 
 これは protocol v1 の加算的拡張である。古い TIP と新しい Host の組合せでは

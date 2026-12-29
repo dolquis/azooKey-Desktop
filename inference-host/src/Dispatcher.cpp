@@ -788,6 +788,8 @@ std::optional<ipc::Envelope> Dispatcher::Dispatch(const ipc::Envelope& req) {
     case ipc::MessageType::CommitCorrection:
       return HandleCommitCorrection(req);
     case ipc::MessageType::CommitSegmentsObservation: {
+      // Written before the reply is sent, once `privacy` is gone: declared first, it goes last.
+      InferenceEngine::PendingLearningSave save;
       auto privacy =
           settings_store_ ? std::optional{settings_store_->LockPrivacyPolicy()} : std::nullopt;
       ipc::CommitObservationResponse response;
@@ -795,7 +797,7 @@ std::optional<ipc::Envelope> Dispatcher::Dispatch(const ipc::Envelope& req) {
         if (LearningAllowed(parsed->secure, parsed->learning_allowed,
                             HostLearningBlocked(privacy))) {
           engine_->CommitSegmentsObservation(*parsed, NowSec(), this,
-                                             !privacy || privacy->typo_learning);
+                                             !privacy || privacy->typo_learning, &save);
           response.ok = true;
         } else {
           engine_->NoteUnlearnedTypoCommit(this, parsed->observation_id);
@@ -2548,6 +2550,8 @@ void Dispatcher::HandleCancel(const ipc::Envelope& req) {
 }
 
 std::optional<ipc::Envelope> Dispatcher::HandleCommitObservation(const ipc::Envelope& req) {
+  // Written before the reply is sent, once `privacy` is gone: declared first, it goes last.
+  InferenceEngine::PendingLearningSave save;
   auto privacy =
       settings_store_ ? std::optional{settings_store_->LockPrivacyPolicy()} : std::nullopt;
   ipc::CommitObservationResponse res;
@@ -2565,7 +2569,7 @@ std::optional<ipc::Envelope> Dispatcher::HandleCommitObservation(const ipc::Enve
                    parsed->app ? parsed->app->process_name : std::string(), parsed->left_context,
                    !privacy || privacy->exposure_trace_enabled ? &*parsed : nullptr,
                    &req.payload_json, client_id_, this, &*parsed,
-                   !privacy || privacy->typo_learning)) {
+                   !privacy || privacy->typo_learning, &save)) {
       // M63-B (mixed-english-auto-conversion-spec section 11): the English the
       // composition was shown first, turned down.
       engine_->RecordRejectedEnglish(parsed->shown, parsed->chosen.surface, NowSec());
@@ -2579,6 +2583,8 @@ std::optional<ipc::Envelope> Dispatcher::HandleCommitObservation(const ipc::Enve
 }
 
 std::optional<ipc::Envelope> Dispatcher::HandleCommitCorrection(const ipc::Envelope& req) {
+  // Written before the reply is sent, once `privacy` is gone: declared first, it goes last.
+  InferenceEngine::PendingLearningSave save;
   auto privacy =
       settings_store_ ? std::optional{settings_store_->LockPrivacyPolicy()} : std::nullopt;
   ipc::CommitObservationResponse res;
@@ -2591,7 +2597,7 @@ std::optional<ipc::Envelope> Dispatcher::HandleCommitCorrection(const ipc::Envel
         parsed->reading, parsed->rejected_surface, parsed->selected_surface, NowSec(),
         parsed->observation_id, parsed->app ? parsed->app->process_name : std::string(),
         parsed->left_context, !privacy || privacy->exposure_trace_enabled ? &*parsed : nullptr,
-        this, parsed->target_observation_id, !privacy || privacy->typo_learning);
+        this, parsed->target_observation_id, !privacy || privacy->typo_learning, &save);
     res.ok = true;
   }
   return MakeResponse(req, ipc::BuildCommitObservationResponse(res));

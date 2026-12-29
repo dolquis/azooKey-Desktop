@@ -862,9 +862,9 @@ TEST(InferenceEngineTest, ObservationFlushDoesNotWaitOutReplaceBlocker) {
   testing::internal::CaptureStderr();
   engine->CommitObservation("pending", "observation", kNowBase + 2);
   (void)testing::internal::GetCapturedStderr();
-  // The flush runs under the lock queries wait on, so it must not spend the
-  // 500 ms retry budget that shutdown and explicit flushes use: one attempt,
-  // and the blocked save stays dirty for the next flush.
+  // The commit is answered after the flush, within the TIP's time limit, so it
+  // must not spend the 500 ms retry budget that shutdown and explicit flushes
+  // use: one attempt, and the blocked save stays dirty for the next flush.
   EXPECT_EQ(save_budgets,
             std::vector<std::chrono::milliseconds>(2, std::chrono::milliseconds::zero()));
   EXPECT_TRUE(store.dirty());
@@ -929,7 +929,8 @@ TEST(InferenceEngineTest, OnlyASlowLearningSaveLogsItsStages) {
     const auto at = line.find(key);
     return at == std::string::npos ? -1.0 : std::stod(line.substr(at + key.size()));
   };
-  for (const char* stage : {"prune_ms", "prepare_ms", "serialize_ms", "lock_wait_ms", "verify_ms"})
+  for (const char* stage :
+       {"prune_ms", "copy_ms", "prepare_ms", "serialize_ms", "lock_wait_ms", "verify_ms"})
     EXPECT_GE(field(stage), 0.0) << stage;
   EXPECT_GE(field("encrypt_ms"), 50.0) << line;
   EXPECT_GE(field("latency_ms"), field("encrypt_ms")) << line;

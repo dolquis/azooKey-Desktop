@@ -605,6 +605,14 @@ bool LearningStore::Save(std::chrono::milliseconds retry_budget, SaveStageTiming
   return saved;
 }
 
+void LearningStore::EndSaveOfCopy(bool saved) {
+  if (saved) {
+    preserve_before_save_ = false;
+  } else {
+    dirty_ = true;
+  }
+}
+
 void LearningStore::RemoveVerifiedLegacyFile(std::string_view saved_text,
                                              std::chrono::milliseconds lock_timeout) const {
   const auto legacy_file = EncryptedPathFor(path_);

@@ -944,6 +944,22 @@ Describe "VM batch runner guest operations (vm-batch-runner-design.md 4.2, 4.3, 
       $message | Should -BeLike "bad*"
     }
 
+    It "hands on the Host that serves and whether a modifier key is down" {
+      # $null when the probe could not tell.
+      $rows = @(@($false, "False"), @($true, "True"), @($null, ""), @("no", ""))
+      foreach ($row in $rows) {
+        $script:probe = [pscustomobject]@{
+          session_id = 2; active_input_method = $tip; host_session_id = 2
+          host_process_id = 100; host_started_ticks = 1000; modifiers_down = $row[0]
+        }
+
+        $result = Invoke-TestPrecondition
+
+        "$($result.ModifiersDown)" | Should -Be $row[1]
+        "$($result.HostProcess.host_process_id) $($result.HostProcess.host_started_ticks)" | Should -Be "100 1000"
+      }
+    }
+
     It "says when the guest stopped answering, so that nothing more is tried in it" {
       (Invoke-TestPrecondition).GuestLost | Should -Be $false
 

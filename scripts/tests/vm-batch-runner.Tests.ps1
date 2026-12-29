@@ -1414,6 +1414,10 @@ Describe "VM batch runner dry run (vm-batch-runner-design.md 4.1 and 9.2)" {
       $inputs.VMName = "verify*"
       { Invoke-VmBatchEntry -Operation "start" @inputs } | Should -Throw -ExpectedMessage "*-VMName*"
       $inputs = Get-TestEntryInput
+      $inputs.VMId = "not-a-guid"
+      { Invoke-VmBatchEntry -Operation "restore" -RunId "vm-20260101-0000abcd" @inputs } |
+        Should -Throw -ExpectedMessage "*-VMId is required*"
+      $inputs = Get-TestEntryInput
       { Invoke-VmBatchEntry -Operation "restore" -RunId "vm-20260101-0000abcd" @inputs } |
         Should -Throw -ExpectedMessage "*-Restore takes only*"
       { & $script:entry } | Should -Throw -ExpectedMessage "*exactly one of*"

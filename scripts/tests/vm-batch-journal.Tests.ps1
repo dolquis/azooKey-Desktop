@@ -111,6 +111,20 @@ Describe "VM batch journal (vm-batch-runner-design.md 7.1 and 7.2)" {
       $journal.Events[-1].data.checkpoint_ids | Should -Be $VmBatchSyntheticCheckpointId
     }
 
+    It "keeps the counted processes and the restarted Host within their ranges (design 7.1)" {
+      $run = Get-SampleRun
+      foreach ($count in @(-1, 100001, "1")) {
+        { Write-VmBatchJournalEvent -Writer $run.Writer -Name "case-started" `
+            -Data @{ case_id = "C-001"; attempt = 1; target_processes = $count } } |
+          Should -Throw -ExpectedMessage "*'target_processes' is not valid*"
+      }
+      foreach ($data in @(@{ host_process_id = 0; host_started_ticks = 1 },
+          @{ host_process_id = 1; host_started_ticks = 0 })) {
+        { Write-VmBatchJournalEvent -Writer $run.Writer -Name "host-baseline-changed" -Data $data } |
+          Should -Throw -ExpectedMessage "*is not valid*"
+      }
+    }
+
     It "refuses artifact paths that leave their directory" {
       foreach ($path in @("a.json", "sub/a.json")) { Test-VmBatchRelativePath -Path $path | Should -Be $true }
       foreach ($path in @("..", "../a", "a/../b", "C:\a", "\a", "/a", "a:stream", "a.", "a b", "")) {

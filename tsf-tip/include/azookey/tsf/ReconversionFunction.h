@@ -3,8 +3,10 @@
 #include <Windows.h>
 #include <ctffunc.h>
 #include <msctf.h>
+#include <wrl/client.h>
 
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -36,6 +38,43 @@ using CandidateReplacementCallback = std::function<void(HRESULT hr, TfEditCookie
 // Asked first inside the session: false when the request went stale.
 using CandidateReplacementGuard = std::function<bool()>;
 
+// UTF-16 code units of the longest text reconversion takes.
+inline constexpr size_t kMaxReconversionUnits = 256;
+
+// Whether `range` is exactly `tip_selection`, the range the TIP last selected by
+// itself, or null. Ranges of different contexts do not compare, so they do not
+// match either.
+bool IsTipSelection(ITfRange* range, ITfRange* tip_selection, TfEditCookie cookie);
+
+// The composition one edit session starts over a range the TIP selected, for a
+// later one to replace the text in and end (proofread-view-spec §2.6). Chromium
+// applies a lock's edits when it ends, and only a composition that stood before
+// the lock is replaced in place, so the second session is requested after the
+// first returned, never inside it.
+class TipRangeComposition {
+ public:
+  // What stays selected once the composition ended.
+  enum class Leave { CaretAtEnd, Range };
+  explicit TipRangeComposition(Leave leave) : leave_(leave) {}
+
+  // Writes no text. Fails when the application starts no composition.
+  HRESULT Start(ITfContext* context, ITfRange* range, TfEditCookie cookie);
+  bool standing() const { return composition_ != nullptr; }
+  // Runs `write`, if any, on the composition's range and ends the composition
+  // whatever comes of it. Returns the outcome of `write`, or E_ABORT without
+  // one. Writes nothing once the application ended the composition itself.
+  HRESULT Finish(TfEditCookie cookie, const std::function<HRESULT(ITfRange*)>& write);
+  // Ends `composition` without writing, when no second session could be had.
+  static void RequestEnd(std::shared_ptr<TipRangeComposition> composition,
+                         TfClientId client_id) noexcept;
+
+ private:
+  Leave leave_;
+  Microsoft::WRL::ComPtr<ITfContext> context_;
+  Microsoft::WRL::ComPtr<ITfComposition> composition_;
+  std::shared_ptr<bool> terminated_;
+};
+
 // Replaces `original` in `range` with `replacement` for the TIP's own candidate
 // UI (Enter, digit or click). A click arrives outside any application callback,
 // where Word refuses a synchronous lock (DEV-1926), so the session is
@@ -50,11 +89,14 @@ using CandidateReplacementGuard = std::function<bool()>;
 // composition: one session starts it and the next replaces the text and ends it
 // (proofread-view-spec §2.6). An application that starts none keeps its text.
 // When the first session is queued, it replaces the text by itself.
+//
+// An `original` longer than `max_units` UTF-16 code units is not replaced.
 HRESULT RequestCandidateReplacement(ITfRange* range, TfClientId client_id, std::wstring original,
                                     std::wstring replacement,
                                     CandidateReplacementGuard still_wanted,
                                     CandidateReplacementCallback done,
-                                    ITfRange* tip_selection = nullptr);
+                                    ITfRange* tip_selection = nullptr,
+                                    size_t max_units = kMaxReconversionUnits);
 
 class ReconversionFunction final : public ITfFnReconversion {
  public:

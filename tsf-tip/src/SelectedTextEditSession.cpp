@@ -5,6 +5,7 @@
 #include <new>
 #include <utility>
 
+#include "azookey/tsf/ReconversionFunction.h"
 #include "azookey/tsf/TipRuntimeLog.h"
 
 namespace azookey::tsf {
@@ -73,12 +74,13 @@ HRESULT ReadRange(ITfRange* range, TfEditCookie cookie, size_t max_units, std::w
 }  // namespace
 
 SelectedTextRead ReadSelectedText(ITfContext* context, TfClientId client_id, size_t max_units,
-                                  SelectedTextCapture& capture) noexcept {
+                                  SelectedTextCapture& capture, ITfRange* tip_selection) noexcept {
   if (!context) return SelectedTextRead::Failed;
   try {
     SelectedTextRead outcome = SelectedTextRead::Failed;
     Microsoft::WRL::ComPtr<ITfRange> selected;
     std::wstring text;
+    bool tip_selected = false;
     auto* session = new (std::nothrow) ActionEditSession([&](TfEditCookie cookie) -> HRESULT {
       TF_SELECTION selection{};
       ULONG fetched = 0;
@@ -101,6 +103,7 @@ SelectedTextRead ReadSelectedText(ITfContext* context, TfClientId client_id, siz
       outcome = hr == S_FALSE || text.size() > max_units ? SelectedTextRead::TooLong
                 : text.empty()                           ? SelectedTextRead::Empty
                                                          : SelectedTextRead::Ok;
+      tip_selected = IsTipSelection(selected.Get(), tip_selection, cookie);
       return S_OK;
     });
     if (!session) return SelectedTextRead::Failed;
@@ -112,6 +115,7 @@ SelectedTextRead ReadSelectedText(ITfContext* context, TfClientId client_id, siz
     if (outcome == SelectedTextRead::Ok) {
       capture.range = std::move(selected);
       capture.text = std::move(text);
+      capture.tip_selected = tip_selected;
     }
     return outcome;
   } catch (...) {

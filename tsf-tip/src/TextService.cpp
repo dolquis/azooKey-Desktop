@@ -4121,11 +4121,15 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM l
       return S_OK;
     }
     if (IsActionKey(mode_key, core::UserAction::ToggleHiraKata)) {
-      const auto cycle = CharacterFormEditSession::CycleSelection(context, client_id_,
-                                                                  character_form_cycle_state_);
+      const auto tip_selection = proofread_selection_;
+      const auto cycle = CharacterFormEditSession::CycleSelection(
+          context, client_id_, character_form_cycle_state_, tip_selection.Get());
       character_form_cycle_state_ = cycle.state;
-      if (cycle.applied) {
-        recent_character_form_commit_.reset();
+      if (cycle.applied || cycle.consume_key) {
+        recent_character_form_commit_ = cycle.recent;
+        // Unless the application's calls meanwhile dropped or replaced it.
+        if (cycle.tip_selection && proofread_selection_ == tip_selection)
+          proofread_selection_ = cycle.tip_selection;
         *eaten = TRUE;
         return S_OK;
       }
@@ -12555,7 +12559,8 @@ void TextService::BeginMagicConversion(ITfContext* context, core::UserAction dou
     return LogMagicConversion("ai_not_allowed");
   }
   SelectedTextCapture capture;
-  switch (ReadSelectedText(context, client_id_, kMaxTransformSelectionUnits, capture)) {
+  switch (ReadSelectedText(context, client_id_, kMaxTransformSelectionUnits, capture,
+                           proofread_selection_.Get())) {
     case SelectedTextRead::Ok:
       break;
     case SelectedTextRead::TooLong:
@@ -12581,6 +12586,7 @@ void TextService::BeginMagicConversion(ITfContext* context, core::UserAction dou
 #endif
   session.range = std::move(capture.range);
   session.original = std::move(capture.text);
+  session.tip_selected = capture.tip_selected;
   // The app's promptPrefix (app-profile-spec §4.1), resolved while the app's
   // field has the focus: the window's own focus would change the window class.
   std::string prompt_prefix;
@@ -12697,21 +12703,31 @@ void TextService::ApplyMagicConversion() {
   if (!magic_session_ || !magic_session_->range || !magic_session_->model.CanApply()) return;
   Microsoft::WRL::ComPtr<ITfRange> range = magic_session_->range;
   std::wstring original = magic_session_->original;
+  const bool tip_selected = magic_session_->tip_selected;
   std::wstring replacement = Utf8ToWide(magic_session_->model.result_utf8());
   // The window goes first, so the application has the focus back when the
   // replacement runs (legacy-parity-spec §4.6).
   CancelMagicConversion();
   if (replacement.empty()) return LogMagicConversion("encode_failed");
   // The session may run after this service is gone: it captures nothing of it.
-  const HRESULT hr = RequestSelectedTextReplacement(
-      range.Get(), client_id_, std::move(original), std::move(replacement), [](HRESULT result) {
-        LogMagicConversion(SUCCEEDED(result)             ? "applied"
-                           : result == TF_E_NOCONVERSION ? "text_changed"
-                                                         : "apply_failed",
-                           result);
-        // The selection is left as it was; a beep says nothing was replaced.
-        if (FAILED(result)) MessageBeep(MB_OK);
-      });
+  const auto done = [](HRESULT result) {
+    LogMagicConversion(SUCCEEDED(result)             ? "applied"
+                       : result == TF_E_NOCONVERSION ? "text_changed"
+                                                     : "apply_failed",
+                       result);
+    // The text is left as it was; a beep says nothing was replaced.
+    if (FAILED(result)) MessageBeep(MB_OK);
+  };
+  // Chromium would write to the page's caret instead of a range the TIP
+  // selected (proofread-view-spec §2.6).
+  const HRESULT hr =
+      tip_selected
+          ? RequestCandidateReplacement(
+                range.Get(), client_id_, std::move(original), std::move(replacement),
+                [] { return true; }, [done](HRESULT result, TfEditCookie) { done(result); },
+                range.Get(), kMaxTransformSelectionUnits)
+          : RequestSelectedTextReplacement(range.Get(), client_id_, std::move(original),
+                                           std::move(replacement), done);
   if (FAILED(hr)) {
     LogMagicConversion("apply_failed", hr);
     MessageBeep(MB_OK);

@@ -155,6 +155,15 @@ Describe "WiX MSI package consistency" {
     $script:releaseWorkflow | Should -Match '-PackagePath "\$\{\{ github\.workspace \}\}\\pkg\\msi\\Package\.wxs"'
   }
 
+  It "requires onnxruntime.dll beside the host in both import checks" {
+    $script:releaseWorkflow |
+      Should -Match '-RequireOnnxRuntimeBeside "\$\{\{ github\.workspace \}\}\\build\\windows-release\\inference-host'
+    $windows = Get-Content -Raw -LiteralPath (Join-Path $script:repoRoot ".github\workflows\windows.yml")
+    $windows | Should -Match '-RequireOnnxRuntimeBeside \$onnxRuntimeHost'
+    $windows | Should -Match 'AZOOKEY_FETCH_ONNXRUNTIME=\$env:FETCH_ONNXRUNTIME'
+    $windows | Should -Match 'cmake/OnnxRuntime\.cmake'
+  }
+
   It "keeps the SBOM and release workflow runtime lists equal to the packaged files" {
     # 同梱一覧は Package.wxs / release.yml / complete-release-sbom.py の三箇所に
     # 手書きされる。片方だけ増やすと SBOM が出荷物を過少報告する。

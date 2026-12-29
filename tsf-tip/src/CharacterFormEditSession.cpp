@@ -6,10 +6,12 @@
 #include <array>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <new>
 #include <string>
 #include <utility>
 
+#include "azookey/tsf/ReconversionFunction.h"
 #include "azookey/tsf/TipRuntimeLog.h"
 
 namespace azookey::tsf {
@@ -145,9 +147,19 @@ std::optional<std::wstring> ToWide(const std::string& utf8) {
   return result;
 }
 
-HRESULT CycleAtCookie(ITfContext* context, TfEditCookie cookie,
-                      const std::optional<CharacterFormCycleState>& previous,
-                      CharacterFormCycleResult& result) {
+// What the next form of the selected text replaces.
+struct FormChange {
+  ComPtr<ITfRange> range;
+  TF_SELECTIONSTYLE style{};
+  std::wstring original;
+  std::wstring replacement;
+  CharacterFormCycleState next;
+};
+
+// Reads the selection and picks its next form, writing nothing. S_OK only when
+// `change` was filled.
+HRESULT PlanFormChange(ITfContext* context, TfEditCookie cookie,
+                       const std::optional<CharacterFormCycleState>& previous, FormChange& change) {
   TF_SELECTION selection{};
   ULONG fetched = 0;
   HRESULT hr = context->GetSelection(cookie, TF_DEFAULT_SELECTION, 1, &selection, &fetched);
@@ -181,15 +193,24 @@ HRESULT CycleAtCookie(ITfContext* context, TfEditCookie cookie,
   const auto replacement = ToWide(next.cycle.forms[next.index]);
   if (!replacement || replacement->size() > static_cast<size_t>((std::numeric_limits<LONG>::max)()))
     return E_FAIL;
+  change.range = std::move(range);
+  change.style = selection.style;
+  change.original = std::move(selected);
+  change.replacement = *replacement;
+  change.next = std::move(next);
+  return S_OK;
+}
 
+HRESULT ReplaceSelectedForm(ITfContext* context, TfEditCookie cookie, FormChange& change,
+                            CharacterFormCycleResult& result) {
   // Query before writing. InsertTextAtSelection replaces the current selection
   // and returns the inserted range, independent of how SetText moves its input.
   ComPtr<ITfInsertAtSelection> insert;
-  hr = context->QueryInterface(IID_PPV_ARGS(&insert));
+  HRESULT hr = context->QueryInterface(IID_PPV_ARGS(&insert));
   if (FAILED(hr) || !insert) return FAILED(hr) ? hr : E_NOINTERFACE;
   ComPtr<ITfRange> inserted;
-  hr = insert->InsertTextAtSelection(cookie, 0, replacement->data(),
-                                     static_cast<LONG>(replacement->size()), &inserted);
+  hr = insert->InsertTextAtSelection(cookie, 0, change.replacement.data(),
+                                     static_cast<LONG>(change.replacement.size()), &inserted);
   if (FAILED(hr)) return hr;
   result.applied = true;
   if (!inserted) return E_FAIL;
@@ -200,11 +221,38 @@ HRESULT CycleAtCookie(ITfContext* context, TfEditCookie cookie,
   if (inserted_empty) return E_FAIL;
   TF_SELECTION restored{};
   restored.range = inserted.Get();
-  restored.style = selection.style;
+  restored.style = change.style;
   restored.style.fInterimChar = FALSE;
   hr = context->SetSelection(cookie, 1, &restored);
   if (FAILED(hr)) return hr;
-  result.state = std::move(next);
+  result.state = std::move(change.next);
+  return S_OK;
+}
+
+// Runs in the composition over the range the TIP selected.
+HRESULT ReplaceComposedForm(ITfContext* context, ITfRange* range, TfEditCookie cookie,
+                            const FormChange& change, CharacterFormCycleResult& result) {
+  std::wstring current;
+  HRESULT hr = ReadSelectedText(range, cookie, current);
+  if (FAILED(hr)) return hr;
+  if (current != change.original) return TF_E_NOCONVERSION;
+  hr = range->SetText(cookie, 0, change.replacement.data(),
+                      static_cast<LONG>(change.replacement.size()));
+  if (FAILED(hr)) return hr;
+  result.applied = true;
+  result.tip_selection = range;
+  result.state = change.next;
+  ComPtr<ITfRange> caret;
+  if (SUCCEEDED(range->Clone(&caret)) && caret &&
+      SUCCEEDED(caret->Collapse(cookie, TF_ANCHOR_END))) {
+    CharacterFormRecentCommit recent;
+    recent.context = context;
+    recent.caret = caret;
+    recent.cycle = change.next.cycle;
+    recent.surface = change.replacement;
+    recent.next_index = (change.next.index + 1) % change.next.cycle.forms.size();
+    result.recent = std::move(recent);
+  }
   return S_OK;
 }
 
@@ -245,21 +293,38 @@ bool CharacterFormEditSession::CanCycleSelection(
 
 CharacterFormCycleResult CharacterFormEditSession::CycleSelection(
     ITfContext* context, TfClientId client_id,
-    const std::optional<CharacterFormCycleState>& previous) {
+    const std::optional<CharacterFormCycleState>& previous, ITfRange* tip_selection) {
   CharacterFormCycleResult result;
   if (!context) {
     result.status = E_INVALIDARG;
     return result;
   }
+  std::shared_ptr<TipRangeComposition> composition;
   try {
+    FormChange change;
     result.status = RunSync(context, client_id, TF_ES_READWRITE, [&](TfEditCookie cookie) {
-      return CycleAtCookie(context, cookie, previous, result);
+      const HRESULT hr = PlanFormChange(context, cookie, previous, change);
+      if (hr != S_OK) return hr;
+      if (!IsTipSelection(change.range.Get(), tip_selection, cookie))
+        return ReplaceSelectedForm(context, cookie, change, result);
+      result.consume_key = true;
+      composition = std::make_shared<TipRangeComposition>(TipRangeComposition::Leave::Range);
+      return composition->Start(context, change.range.Get(), cookie);
     });
+    if (composition && composition->standing()) {
+      result.status = RunSync(context, client_id, TF_ES_READWRITE, [&](TfEditCookie cookie) {
+        return composition->Finish(cookie, [&](ITfRange* range) {
+          return ReplaceComposedForm(context, range, cookie, change, result);
+        });
+      });
+    }
   } catch (const std::bad_alloc&) {
     result.status = E_OUTOFMEMORY;
   } catch (...) {
     result.status = E_FAIL;
   }
+  // The second session never ran: the text stays, and so must no composition.
+  TipRangeComposition::RequestEnd(std::move(composition), client_id);
   return result;
 }
 

@@ -70,15 +70,6 @@ LearningDataStores InferenceEngine::LearningDataStoresLocked() {
   return stores;
 }
 
-bool InferenceEngine::SaveLearningDataLocked() {
-  bool saved = true;
-  if (store_ && store_->dirty()) {
-    saved = FlushLearningStoreLocked(learning::kTransientFileRetryBudget) && saved;
-  }
-  saved = SaveEnglishStoreLocked(learning::kTransientFileRetryBudget) && saved;
-  return saved;
-}
-
 LearningDataPage InferenceEngine::ListLearningEntries(LearningDataStore store,
                                                       const std::string& query, size_t offset,
                                                       size_t limit) {
@@ -88,7 +79,7 @@ LearningDataPage InferenceEngine::ListLearningEntries(LearningDataStore store,
 
 InferenceEngine::ForgetOutcome InferenceEngine::ForgetLearningEntry(LearningDataStore store,
                                                                     const std::string& id) {
-  std::unique_lock history_lock(learning_history_mutex_);
+  auto history_lock = LockHistoryWithoutLearningSave();
   LearningDataStores stores;
   std::optional<LearningDataEntry> entry;
   {
@@ -232,7 +223,7 @@ learning::TypoForgetResult InferenceEngine::DeleteTypoV2(std::unique_lock<std::m
 InferenceEngine::ForgetOutcome InferenceEngine::ForgetLearningPair(const std::string& reading,
                                                                    const std::string& surface,
                                                                    const Dispatcher* connection) {
-  std::lock_guard history_lock(learning_history_mutex_);
+  const auto history_lock = LockHistoryWithoutLearningSave();
   if (!store_) return ForgetOutcome::NotFound;
   std::string corrected;
   uint64_t generation = 0;
@@ -281,6 +272,7 @@ bool InferenceEngine::SaveLearningSnapshots(LearningSnapshots& snapshots) {
     if (!snapshot.dirty()) continue;
     learning::SaveStageTimings timings(target == store_ ? &learning_save_progress_ : nullptr);
     const bool ok = snapshot.Save(learning::kTransientFileRetryBudget, &timings);
+    timings.End();
     if (target == store_) LogSlowLearningSave(timings, ok);
     if (ok) continue;
     saved = false;
@@ -300,9 +292,9 @@ void InferenceEngine::PublishLearningSnapshotsLocked(LearningSnapshots& snapshot
   // A forget or a reset may have removed M63-B negative observations.
   ClearEnglishSuppressedCache();
   learning_erasure_in_progress_ = false;
-  // A successful snapshot save already cleared dirty: this only clears the
-  // burst counters, and performs no I/O. A failed save retains its retry state.
-  if (store_ && !store_->dirty()) (void)FlushLearningStoreLocked(std::chrono::milliseconds::zero());
+  // A successful snapshot save cleared dirty, and nothing was observed since. A failed save
+  // retains its retry state.
+  if (store_ && !store_->dirty()) ClearUnsavedObservationsLocked();
   learning_flush_cv_.notify_all();
 }
 
@@ -318,7 +310,7 @@ InferenceEngine::ForgetOutcome InferenceEngine::ForgetPairSnapshot(
   learning::RerankerTraceStore* exposure_trace = nullptr;
   bool in_store = false;
   {
-    std::scoped_lock lock(state_mutex_, english_mutex_);
+    const auto lock = LockWithoutLearningSave(english_mutex_);
     snapshots = SnapshotLearningStoresLocked();
     InvalidateExposuresLocked();
     exposure_trace = exposure_trace_store_;
@@ -418,7 +410,7 @@ InferenceEngine::TrendingIngestOutcome InferenceEngine::IngestTrendingWords(
 }
 
 InferenceEngine::ResetOutcome InferenceEngine::ResetLearningStore(LearningDataStore store) {
-  std::unique_lock history_lock(learning_history_mutex_);
+  auto history_lock = LockHistoryWithoutLearningSave();
   ClearTypoLearning();
   if (store == LearningDataStore::Learning) {
     const auto outcome = ResetLearningChannels();
@@ -513,7 +505,7 @@ InferenceEngine::ResetOutcome InferenceEngine::ResetLearningChannels() {
   LearningSnapshots snapshots;
   learning::RerankerTraceStore* exposure_trace = nullptr;
   {
-    std::scoped_lock lock(state_mutex_, english_mutex_);
+    const auto lock = LockWithoutLearningSave(english_mutex_);
     for (auto* store : {store_, english_store_}) {
       if (store && store->save_blocked()) return ResetOutcome::SaveFailed;
     }
@@ -639,7 +631,8 @@ LearningExportResult InferenceEngine::ExportLearningData(
 LearningImportResult InferenceEngine::ImportLearningData(
     const std::vector<LearningDataStore>& selected, const std::filesystem::path& source,
     learning::ImportConflictPolicy policy) {
-  std::lock_guard history_lock(learning_history_mutex_);
+  PendingLearningSave learning_save;
+  auto history_lock = LockHistoryWithoutLearningSave();
   // Read, verify and decrypt the archive outside the store locks; only the
   // parse and merge below hold them.
   const learning::ByteCrypto* crypto = nullptr;
@@ -701,7 +694,7 @@ LearningImportResult InferenceEngine::ImportLearningData(
   bool saved = true;
   bool typo_pending = false;
   {
-    std::scoped_lock lock(state_mutex_, english_mutex_, typo_store_mutex_);
+    const auto lock = LockWithoutLearningSave(english_mutex_, typo_store_mutex_);
     auto stores = LearningDataStoresLocked();
     if (user_dict_copy) stores.user_dictionary = &*user_dict_copy;
     // Before the merge, which may throw after a typo item is in the store.
@@ -724,7 +717,9 @@ LearningImportResult InferenceEngine::ImportLearningData(
         RefreshPersonaLocked();
       }
 
-      saved = SaveLearningDataLocked();
+      // The merged rows of the learning store are written at the end, without the locks.
+      (void)BeginLearningSaveLocked(learning_save);
+      saved = SaveEnglishStoreLocked(learning::kTransientFileRetryBudget);
       if (typo_merged) {
         saved = SaveTypoStoreLocked() && saved;
       }
@@ -749,6 +744,10 @@ LearningImportResult InferenceEngine::ImportLearningData(
       saved = false;
     }
   }
+  user_dict_lock.reset();
+  if (user_dict_writer.owns_lock()) user_dict_writer.unlock();
+  history_lock.unlock();
+  saved = CompleteLearningSave(learning_save, learning::kTransientFileRetryBudget) && saved;
   // A store that failed to save keeps the merge in memory and retries it at
   // the next flush (the user dictionary keeps its state before the import);
   // the response says "io" so the settings app reports that the import is not

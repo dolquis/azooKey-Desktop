@@ -129,6 +129,11 @@ class LearningStore {
   // `timings`, when given, is charged for each step; its last one is left running.
   bool Save(std::chrono::milliseconds retry_budget = kTransientFileRetryBudget,
             SaveStageTimings* timings = nullptr) const;
+  // For an owner that copies this store under its lock and saves the copy without it. Begin, right
+  // after the copy, counts this store as saved, so dirty() then tells what came later. End takes
+  // the result of the copy's Save: a failure makes this store dirty again.
+  void BeginSaveOfCopy() { dirty_ = false; }
+  void EndSaveOfCopy(bool saved);
   void Reset();
   // A full erasure saves even a clean, empty table and discards malformed rows.
   void PrepareFullReset();

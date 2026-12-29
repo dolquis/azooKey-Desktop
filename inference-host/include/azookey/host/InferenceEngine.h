@@ -15,6 +15,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -398,6 +399,27 @@ struct EngineHealthSnapshot {
 
 class InferenceEngine {
  public:
+  // A learning store save that has started: the copy to write, with the unsaved counts it covers.
+  // Destroying it writes the copy, unless that is done, so declare it before the locks that must
+  // not be held for the write.
+  class PendingLearningSave {
+   public:
+    PendingLearningSave() = default;
+    ~PendingLearningSave();
+    PendingLearningSave(const PendingLearningSave&) = delete;
+    PendingLearningSave& operator=(const PendingLearningSave&) = delete;
+
+   private:
+    friend class InferenceEngine;
+    InferenceEngine* engine_{nullptr};  // Set from the start of the save to its end.
+    std::optional<learning::LearningStore> copy_;
+    learning::SaveStageTimings timings_;
+    std::function<void(std::chrono::milliseconds)> before_write_for_tests_;
+    size_t observations_{0};
+    std::optional<uint64_t> first_epoch_sec_;
+    std::optional<uint64_t> last_epoch_sec_;
+  };
+
   InferenceEngine(std::unique_ptr<core::IConverter> converter, learning::LearningStore* store,
                   EngineConfig config, logging::RuntimeLogger* runtime_logger = nullptr);
   ~InferenceEngine();
@@ -543,9 +565,9 @@ class InferenceEngine {
   void SetUserDictionaryTextImportWordLimitForTests(size_t limit) {
     user_dict_import_word_limit_ = limit;
   }
-  // Test-only: runs under state_mutex_ just before each learning store save,
+  // Test-only: runs without any engine lock just before each learning store save,
   // with the transient-conflict retry budget that save is given. Set it before
-  // any observation is committed.
+  // any observation is committed. One that throws fails the save.
   void SetBeforeLearningSaveForTests(std::function<void(std::chrono::milliseconds)> hook);
   // Test-only: the time from which a learning store save is logged as slow, in place of
   // 200 ms (learning-data-management-spec section 11.1). Set it before any observation is
@@ -553,9 +575,9 @@ class InferenceEngine {
   void SetSlowLearningSaveThresholdForTests(std::chrono::milliseconds threshold) {
     slow_learning_save_threshold_ = threshold;
   }
-  // Logs learning_save_stalled with the stage a learning store save is in, once per save, when
-  // the save has been running for a second. Takes no engine lock, so a request may call it
-  // before it waits for that save.
+  // Logs learning_save_stalled with the stage a learning store save is in, when its part under
+  // state_mutex_ or its part without has been running for a second, once for each. Takes no
+  // engine lock, so a request may call it before it waits for that save.
   void LogStalledLearningSave();
   // Test-only: that second. Set it from the thread that calls LogStalledLearningSave.
   void SetStalledLearningSaveThresholdForTests(std::chrono::milliseconds threshold) {
@@ -745,6 +767,9 @@ class InferenceEngine {
   // app_name is the foreground process (normalized by the store) and
   // left_context the committed text before it; both feed the M54 app row and
   // context hash and may be empty (global row, empty-context hash).
+  // A commit that starts a learning store save leaves the write to `save` when given, so that the
+  // caller lets go of its own locks first; otherwise it writes before it returns. The same goes
+  // for the two commits below.
   bool CommitObservation(const std::string& reading, const std::string& surface,
                          uint64_t now_epoch_sec, const std::string& observation_id = {},
                          const std::string& app_name = {}, const std::string& left_context = {},
@@ -752,10 +777,11 @@ class InferenceEngine {
                          const std::string* payload = nullptr, std::string_view client_id = {},
                          const Dispatcher* connection = nullptr,
                          const ipc::CommitObservationRequest* observation = nullptr,
-                         bool record_typo_patterns = true);
+                         bool record_typo_patterns = true, PendingLearningSave* save = nullptr);
   bool CommitSegmentsObservation(const ipc::CommitSegmentsObservationRequest& request,
                                  uint64_t now_epoch_sec, const Dispatcher* connection = nullptr,
-                                 bool record_typo_patterns = true);
+                                 bool record_typo_patterns = true,
+                                 PendingLearningSave* save = nullptr);
   // M35: records one observed (mistyped reading -> retyped reading) pair.
   // Saved by count and time like the learning store (section 12.8 and
   // user-learning-enhancement-spec section 3.1.1). Returns false when there is
@@ -776,7 +802,7 @@ class InferenceEngine {
                         const ipc::CommitCorrectionRequest* exposure = nullptr,
                         const Dispatcher* connection = nullptr,
                         const std::optional<std::string>& target_observation_id = {},
-                        bool record_typo_patterns = true);
+                        bool record_typo_patterns = true, PendingLearningSave* save = nullptr);
   bool FlushLearningStore();
 
   // M49 learning data management (DEV-1190, learning-data-management-spec
@@ -910,7 +936,9 @@ class InferenceEngine {
   // whether a committed (reading, surface) pair is an unknown word worth mining.
   // Holds state_mutex_ for the dictionary lookups.
   bool IsMiningCandidateLocked(const std::string& reading, const std::string& surface) const;
-  void NoteLearningMutationLocked(uint64_t now_epoch_sec);
+  // Counts the observation and, when a save is due, starts it into `save`. While another save runs
+  // or is waited for, the flush worker is asked for it instead.
+  void NoteLearningMutationLocked(uint64_t now_epoch_sec, PendingLearningSave& save);
   bool NoteObservationIdLocked(const std::string& observation_id);
   // The dictionary store for the path; it reloads when its files change.
   std::shared_ptr<EnglishDictionaryStore> EnglishDictionaryFor(const std::string& utf8_path);
@@ -1019,9 +1047,6 @@ class InferenceEngine {
                           const UserDictionaryEditOptions& options);
   // The learning data view over every store; callers hold all store locks.
   LearningDataStores LearningDataStoresLocked();
-  // Persists what a learning data operation may have changed. Holds every
-  // store lock; false when any store failed to save.
-  bool SaveLearningDataLocked();
   using LearningSnapshots =
       std::vector<std::pair<learning::LearningStore*, learning::LearningStore>>;
   LearningSnapshots SnapshotLearningStoresLocked();
@@ -1031,12 +1056,34 @@ class InferenceEngine {
                                    const std::string& surface,
                                    std::optional<std::string_view> exposure_reading = {});
   bool ShouldFlushLearningStoreLocked(uint64_t now_epoch_sec) const;
-  // Flushes reached while queries wait on state_mutex_ pass zero: they try once
-  // and keep the store dirty. Shutdown and explicit flushes retry conflicts.
-  bool FlushLearningStoreLocked(std::chrono::milliseconds retry_budget);
+  // One save of the learning store (learning-data-management-spec section 11.1): Begin copies the
+  // store under state_mutex_ and returns false when nothing is unsaved; Complete writes the copy,
+  // takes state_mutex_ only to put the result back, and returns false when the save failed. The
+  // caller of Begin checked that no save runs and no erasure holds the stores, and the caller of
+  // Complete holds no engine mutex.
+  bool BeginLearningSaveLocked(PendingLearningSave& save);
+  bool CompleteLearningSave(PendingLearningSave& save, std::chrono::milliseconds retry_budget);
+  // Whether a commit and the flush worker have to leave a save for later.
+  bool LearningSaveBlockedLocked() const;
+  std::optional<std::chrono::steady_clock::time_point> LearningFlushDueLocked() const;
+  void ClearUnsavedObservationsLocked();
+  // Saves what is unsaved, after the save that runs now if any. Requests with a time limit pass
+  // zero: they try once and keep the store dirty. Shutdown and explicit flushes retry conflicts.
+  // False when the save failed or an erasure is writing. The caller holds no engine mutex.
+  bool SaveLearningStore(std::chrono::milliseconds retry_budget);
+  // Takes state_mutex_ and `others` once no learning save runs. Commits and the flush worker start
+  // none while this waits, so a run of commits cannot keep it from getting there.
+  template <typename... Mutexes>
+  std::tuple<std::unique_lock<std::mutex>, std::unique_lock<Mutexes>...> LockWithoutLearningSave(
+      Mutexes&... others);
+  // The same for learning_history_mutex_, for a caller that will wait for a save with it held. A
+  // commit may take that mutex again before it writes the save it started, so waiting for that save
+  // with the mutex held would never end; commits start none once this returns.
+  std::unique_lock<std::mutex> LockHistoryWithoutLearningSave();
+  void LiftLearningSaveBarLocked();
   void RecordLearningSaveFailureLocked();
   // Logs learning_save_slow with the time of each stage when the save took too long.
-  void LogSlowLearningSave(learning::SaveStageTimings& timings, bool saved) const;
+  void LogSlowLearningSave(const learning::SaveStageTimings& timings, bool saved) const;
   void RecordUserDictionaryFailureLocked(const char* error);
   void LearningFlushWorker();
   // The typo store's share of the flush rules. The Locked one expects
@@ -1086,8 +1133,8 @@ class InferenceEngine {
   learning::AutoWordStore* auto_word_store_{nullptr};
   const learning::ByteCrypto* backup_crypto_{nullptr};
   // Guards the English store and the English dictionary cache. Only the
-  // learning data operations hold it together with state_mutex_ (through one
-  // std::scoped_lock); the conversion path takes it alone.
+  // learning data operations hold it together with state_mutex_ (taken at
+  // once, without an order); the conversion path takes it alone.
   mutable std::mutex english_mutex_;
   learning::LearningStore* english_store_{nullptr};
   // M63-B: the keys IsEnglishSuppressed last found suppressed, for the
@@ -1151,7 +1198,8 @@ class InferenceEngine {
   std::function<void(std::chrono::milliseconds)> before_learning_save_for_tests_;
   std::chrono::milliseconds slow_learning_save_threshold_{200};
   std::chrono::milliseconds stalled_learning_save_threshold_{1000};
-  // Saves do not overlap: a flush holds state_mutex_, and none starts during an erasure.
+  // Saves do not overlap: one starts only while learning_save_running_ is down, and an erasure
+  // waits for that and keeps new ones from starting until it is done.
   learning::SaveProgress learning_save_progress_;
   std::function<void(const core::ConversionContext&)> nll_context_observer_for_tests_;
   NllRerankForTests nll_rerank_for_tests_;
@@ -1188,6 +1236,14 @@ class InferenceEngine {
   // docs/learning-data-management-spec.md, at-least-once section).
   std::deque<std::string> applied_observation_ids_;
   std::unordered_set<std::string> applied_observation_id_set_;
+  // Guarded by state_mutex_. A save runs from BeginLearningSaveLocked, which takes the unsaved
+  // counts above with it, to the end of CompleteLearningSave, which signals learning_save_cv_.
+  bool learning_save_running_{false};
+  // How many callers wait in LockWithoutLearningSave or LockHistoryWithoutLearningSave.
+  size_t learning_save_bars_{0};
+  // A save came due while it was blocked: the flush worker starts it as soon as it may.
+  bool learning_save_requested_{false};
+  std::condition_variable learning_save_cv_;
   std::optional<PersonaSnapshot> persona_;
   std::optional<std::chrono::steady_clock::time_point> persona_computed_steady_;
   std::condition_variable learning_flush_cv_;
@@ -1197,5 +1253,29 @@ class InferenceEngine {
   // Guarded by state_mutex_: when the flush worker saves the typo store.
   std::optional<std::chrono::steady_clock::time_point> typo_flush_due_steady_;
 };
+
+template <typename... Mutexes>
+std::tuple<std::unique_lock<std::mutex>, std::unique_lock<Mutexes>...>
+InferenceEngine::LockWithoutLearningSave(Mutexes&... others) {
+  std::tuple locks{std::unique_lock(state_mutex_, std::defer_lock),
+                   std::unique_lock(others, std::defer_lock)...};
+  auto& state_lock = std::get<0>(locks);
+  bool barred = false;
+  while (true) {
+    if constexpr (sizeof...(others) == 0) {
+      state_lock.lock();
+    } else {
+      std::apply([](auto&... each) { std::lock(each...); }, locks);
+    }
+    if (!learning_save_running_) break;
+    if (!barred) ++learning_save_bars_;
+    barred = true;
+    std::apply([](auto&, auto&... rest) { (rest.unlock(), ...); }, locks);
+    learning_save_cv_.wait(state_lock, [this] { return !learning_save_running_; });
+    state_lock.unlock();
+  }
+  if (barred) LiftLearningSaveBarLocked();
+  return locks;
+}
 
 }  // namespace azookey::host

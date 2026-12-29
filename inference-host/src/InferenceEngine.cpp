@@ -357,10 +357,7 @@ InferenceEngine::~InferenceEngine() {
   if (flush_thread.joinable()) flush_thread.join();
   // Give a transient save failure two bounded retries before shutdown ends.
   for (int attempt = 0; attempt < 3; ++attempt) {
-    {
-      std::lock_guard<std::mutex> lock(state_mutex_);
-      if (FlushLearningStoreLocked(learning::kTransientFileRetryBudget)) break;
-    }
+    if (SaveLearningStore(learning::kTransientFileRetryBudget)) break;
     if (attempt < 2) std::this_thread::sleep_for(std::chrono::milliseconds(50));
   }
   // The typo store's unsaved observations get the same bounded retries.
@@ -1689,12 +1686,12 @@ ModelLoadResult InferenceEngine::LoadModelWithResult(const ModelLoadOptions& opt
       next_config.inference_threads = config_.inference_threads;
     }
   };
-  // The model load boundary saves the typo store too (learning-data-management-
-  // spec section 11), under typo_store_mutex_ alone before state_mutex_.
+  // The model load boundary saves the learning stores (learning-data-management-
+  // spec section 11), before state_mutex_.
   (void)FlushTypoStore();
+  (void)SaveLearningStore(std::chrono::milliseconds::zero());
   {
     std::lock_guard<std::mutex> lock(state_mutex_);
-    (void)FlushLearningStoreLocked(std::chrono::milliseconds::zero());
     // Section 8.5.3: checked again under the load lock, so a SafeMode entered
     // after the Dispatcher's own check still stops the load.
     if (!options.path.empty() && health_.state() == HealthState::SafeMode) {
@@ -3522,7 +3519,8 @@ AiTransformResult InferenceEngine::TransformLocal(const AiTransformRequest& requ
 
 bool InferenceEngine::CommitSegmentsObservation(
     const ipc::CommitSegmentsObservationRequest& request, uint64_t now_epoch_sec,
-    const Dispatcher* connection, bool record_typo_patterns) {
+    const Dispatcher* connection, bool record_typo_patterns, PendingLearningSave* save) {
+  PendingLearningSave own_save;
   const auto english = [](const ipc::ObservedSegment& segment) {
     return IsEnglishObservation(segment.reading, segment.chosen.tag);
   };
@@ -3594,7 +3592,7 @@ bool InferenceEngine::CommitSegmentsObservation(
     converter = active_converter_;
     const auto finish_observation = [&] {
       converter_lock.unlock();
-      if (store_) NoteLearningMutationLocked(now_epoch_sec);
+      if (store_) NoteLearningMutationLocked(now_epoch_sec, save ? *save : own_save);
     };
     try {
       core::ConversionContext context;
@@ -3686,12 +3684,16 @@ bool InferenceEngine::IsMiningCandidateLocked(const std::string& reading,
   return true;
 }
 
-bool InferenceEngine::CommitObservation(
-    const std::string& reading, const std::string& surface, uint64_t now_epoch_sec,
-    const std::string& observation_id, const std::string& app_name, const std::string& left_context,
-    const ipc::CommitObservationRequest* exposure, const std::string* payload,
-    std::string_view client_id, const Dispatcher* connection,
-    const ipc::CommitObservationRequest* observation, bool record_typo_patterns) {
+bool InferenceEngine::CommitObservation(const std::string& reading, const std::string& surface,
+                                        uint64_t now_epoch_sec, const std::string& observation_id,
+                                        const std::string& app_name,
+                                        const std::string& left_context,
+                                        const ipc::CommitObservationRequest* exposure,
+                                        const std::string* payload, std::string_view client_id,
+                                        const Dispatcher* connection,
+                                        const ipc::CommitObservationRequest* observation,
+                                        bool record_typo_patterns, PendingLearningSave* save) {
+  PendingLearningSave own_save;
   std::unique_lock history_lock(learning_history_mutex_);
   const auto context_hash = learning::ContextHash(left_context);
   std::shared_ptr<core::IConverter> converter;
@@ -3746,7 +3748,7 @@ bool InferenceEngine::CommitObservation(
     // asking afterwards would report every committed word as already known.
     const auto finish_observation = [&] {
       converter_lock.unlock();
-      if (store_) NoteLearningMutationLocked(now_epoch_sec);
+      if (store_) NoteLearningMutationLocked(now_epoch_sec, save ? *save : own_save);
     };
     try {
       if (auto_word_store && converter->Contains(effective_reading, surface))
@@ -4034,12 +4036,16 @@ std::string InferenceEngine::MatchTypoCorrectionLocked(
   return reading;
 }
 
-bool InferenceEngine::CommitCorrection(
-    const std::string& reading, const std::string& rejected_surface,
-    const std::optional<std::string>& selected_surface, uint64_t now_epoch_sec,
-    const std::string& observation_id, const std::string& app_name, const std::string& left_context,
-    const ipc::CommitCorrectionRequest* exposure, const Dispatcher* connection,
-    const std::optional<std::string>& target_observation_id, bool record_typo_patterns) {
+bool InferenceEngine::CommitCorrection(const std::string& reading,
+                                       const std::string& rejected_surface,
+                                       const std::optional<std::string>& selected_surface,
+                                       uint64_t now_epoch_sec, const std::string& observation_id,
+                                       const std::string& app_name, const std::string& left_context,
+                                       const ipc::CommitCorrectionRequest* exposure,
+                                       const Dispatcher* connection,
+                                       const std::optional<std::string>& target_observation_id,
+                                       bool record_typo_patterns, PendingLearningSave* save) {
+  PendingLearningSave own_save;
   std::lock_guard history_lock(learning_history_mutex_);
   const auto context_hash = learning::ContextHash(left_context);
   std::shared_ptr<core::IConverter> converter;
@@ -4075,7 +4081,7 @@ bool InferenceEngine::CommitCorrection(
     converter = active_converter_;
     const auto finish_observation = [&] {
       converter_lock.unlock();
-      if (store_) NoteLearningMutationLocked(now_epoch_sec);
+      if (store_) NoteLearningMutationLocked(now_epoch_sec, save ? *save : own_save);
     };
     try {
       // An undo accepts nothing, but still persists its rejection above.
@@ -4100,12 +4106,18 @@ bool InferenceEngine::CommitCorrection(
 }
 
 bool InferenceEngine::FlushLearningStore() {
-  std::lock_guard history_lock(learning_history_mutex_);
-  bool ok = false;
+  bool ok = true;
   {
-    std::lock_guard<std::mutex> lock(state_mutex_);
-    ok = FlushLearningStoreLocked(learning::kTransientFileRetryBudget);
+    PendingLearningSave save;
+    {
+      // An erasure that is running ends first.
+      const auto history_lock = LockHistoryWithoutLearningSave();
+      const auto lock = LockWithoutLearningSave();
+      (void)BeginLearningSaveLocked(save);
+    }
+    ok = CompleteLearningSave(save, learning::kTransientFileRetryBudget);
   }
+  std::lock_guard history_lock(learning_history_mutex_);
   ok = FlushTypoStore() && ok;
   std::lock_guard<std::mutex> lock(english_mutex_);
   return SaveEnglishStoreLocked(learning::kTransientFileRetryBudget) && ok;
@@ -4162,7 +4174,8 @@ void InferenceEngine::ScheduleTypoFlush() {
   learning_flush_cv_.notify_all();
 }
 
-void InferenceEngine::NoteLearningMutationLocked(uint64_t now_epoch_sec) {
+void InferenceEngine::NoteLearningMutationLocked(uint64_t now_epoch_sec,
+                                                 PendingLearningSave& save) {
   if (!store_) {
     return;
   }
@@ -4182,8 +4195,13 @@ void InferenceEngine::NoteLearningMutationLocked(uint64_t now_epoch_sec) {
   last_unsaved_observation_epoch_sec_ = now_epoch_sec;
   learning_flush_cv_.notify_all();
 
-  if (burst_start_flush_due || ShouldFlushLearningStoreLocked(now_epoch_sec)) {
-    (void)FlushLearningStoreLocked(std::chrono::milliseconds::zero());
+  const bool flush_due = ShouldFlushLearningStoreLocked(now_epoch_sec);
+  if (!LearningSaveBlockedLocked()) {
+    if (burst_start_flush_due || flush_due) (void)BeginLearningSaveLocked(save);
+  } else if (flush_due || (burst_start_flush_due && !learning_save_running_)) {
+    // An observation that comes during a save continues that burst, so by itself it waits for
+    // the interval.
+    learning_save_requested_ = true;
   }
 }
 
@@ -4204,45 +4222,123 @@ bool InferenceEngine::ShouldFlushLearningStoreLocked(uint64_t now_epoch_sec) con
              config_.learning_flush_interval_sec;
 }
 
-bool InferenceEngine::FlushLearningStoreLocked(std::chrono::milliseconds retry_budget) {
-  if (learning_erasure_in_progress_) return false;
-  if (!store_) {
-    return true;
-  }
-  if (!store_->dirty()) {
-    unsaved_observations_ = 0;
-    first_unsaved_observation_epoch_sec_.reset();
-    last_unsaved_observation_epoch_sec_.reset();
-    first_unsaved_observation_steady_.reset();
-    return true;
-  }
-  learning::SaveStageTimings timings(&learning_save_progress_);
-  if (last_unsaved_observation_epoch_sec_.has_value() ||
-      first_unsaved_observation_epoch_sec_.has_value()) {
-    timings.Begin(learning::SaveStage::Prune);
-    const uint64_t prune_epoch_sec = last_unsaved_observation_epoch_sec_.value_or(
-        first_unsaved_observation_epoch_sec_.value_or(0));
-    store_->Prune(config_.learning_max_records, config_.learning_min_weight, prune_epoch_sec);
-  }
-  timings.Begin(learning::SaveStage::Prepare);
-  if (before_learning_save_for_tests_) before_learning_save_for_tests_(retry_budget);
-  const bool saved = store_->Save(retry_budget, &timings);
-  LogSlowLearningSave(timings, saved);
-  if (!saved) {
-    RecordLearningSaveFailureLocked();
-    first_unsaved_observation_steady_ = std::chrono::steady_clock::now();
-    return false;
-  }
-  last_successful_learning_save_steady_ = std::chrono::steady_clock::now();
+bool InferenceEngine::LearningSaveBlockedLocked() const {
+  return learning_erasure_in_progress_ || learning_save_running_ || learning_save_bars_ > 0;
+}
+
+void InferenceEngine::ClearUnsavedObservationsLocked() {
   unsaved_observations_ = 0;
   first_unsaved_observation_epoch_sec_.reset();
   last_unsaved_observation_epoch_sec_.reset();
   first_unsaved_observation_steady_.reset();
+  learning_save_requested_ = false;
+}
+
+bool InferenceEngine::BeginLearningSaveLocked(PendingLearningSave& save) {
+  if (!store_) return false;
+  if (!store_->dirty()) {
+    ClearUnsavedObservationsLocked();
+    return false;
+  }
+  save.timings_.Follow(&learning_save_progress_);
+  if (last_unsaved_observation_epoch_sec_.has_value() ||
+      first_unsaved_observation_epoch_sec_.has_value()) {
+    save.timings_.Begin(learning::SaveStage::Prune);
+    const uint64_t prune_epoch_sec = last_unsaved_observation_epoch_sec_.value_or(
+        first_unsaved_observation_epoch_sec_.value_or(0));
+    store_->Prune(config_.learning_max_records, config_.learning_min_weight, prune_epoch_sec);
+  }
+  save.timings_.Begin(learning::SaveStage::Copy);
+  save.before_write_for_tests_ = before_learning_save_for_tests_;
+  save.copy_.emplace(*store_);
+  save.timings_.End();
+
+  // Nothing below throws: from here the save runs until CompleteLearningSave ends it.
+  store_->BeginSaveOfCopy();
+  save.observations_ = unsaved_observations_;
+  save.first_epoch_sec_ = first_unsaved_observation_epoch_sec_;
+  save.last_epoch_sec_ = last_unsaved_observation_epoch_sec_;
+  ClearUnsavedObservationsLocked();
+  save.engine_ = this;
+  learning_save_running_ = true;
   return true;
 }
 
-void InferenceEngine::LogSlowLearningSave(learning::SaveStageTimings& timings, bool saved) const {
-  timings.End();
+bool InferenceEngine::CompleteLearningSave(PendingLearningSave& save,
+                                           std::chrono::milliseconds retry_budget) {
+  if (!save.engine_) return true;
+  bool saved = false;
+  try {
+    save.timings_.Begin(learning::SaveStage::Prepare);
+    if (save.before_write_for_tests_) save.before_write_for_tests_(retry_budget);
+    saved = save.copy_->Save(retry_budget, &save.timings_);
+  } catch (...) {
+    // A failed save like any other: reported below, and tried again.
+    saved = false;
+  }
+  save.timings_.End();
+  // Freed here, since the flush worker takes state_mutex_ again before `save` goes.
+  save.copy_.reset();
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    store_->EndSaveOfCopy(saved);
+    const auto now = std::chrono::steady_clock::now();
+    if (saved) {
+      last_successful_learning_save_steady_ = now;
+    } else {
+      // The observations of the copy are unsaved again, with those that came meanwhile.
+      RecordLearningSaveFailureLocked();
+      unsaved_observations_ += save.observations_;
+      if (save.first_epoch_sec_) first_unsaved_observation_epoch_sec_ = save.first_epoch_sec_;
+      if (!last_unsaved_observation_epoch_sec_)
+        last_unsaved_observation_epoch_sec_ = save.last_epoch_sec_;
+      first_unsaved_observation_steady_ = now;
+    }
+    save.engine_ = nullptr;
+    learning_save_running_ = false;
+  }
+  learning_save_cv_.notify_all();
+  learning_flush_cv_.notify_all();
+  LogSlowLearningSave(save.timings_, saved);
+  return saved;
+}
+
+InferenceEngine::PendingLearningSave::~PendingLearningSave() {
+  if (engine_) (void)engine_->CompleteLearningSave(*this, std::chrono::milliseconds::zero());
+}
+
+bool InferenceEngine::SaveLearningStore(std::chrono::milliseconds retry_budget) {
+  PendingLearningSave save;
+  {
+    const auto lock = LockWithoutLearningSave();
+    if (learning_erasure_in_progress_) return false;
+    (void)BeginLearningSaveLocked(save);
+  }
+  return CompleteLearningSave(save, retry_budget);
+}
+
+std::unique_lock<std::mutex> InferenceEngine::LockHistoryWithoutLearningSave() {
+  bool barred = false;
+  while (true) {
+    std::unique_lock history_lock(learning_history_mutex_);
+    std::unique_lock state_lock(state_mutex_);
+    if (!learning_save_running_) {
+      if (barred) LiftLearningSaveBarLocked();
+      return history_lock;
+    }
+    if (!barred) ++learning_save_bars_;
+    barred = true;
+    history_lock.unlock();
+    learning_save_cv_.wait(state_lock, [this] { return !learning_save_running_; });
+  }
+}
+
+void InferenceEngine::LiftLearningSaveBarLocked() {
+  if (--learning_save_bars_ == 0) learning_flush_cv_.notify_all();
+}
+
+void InferenceEngine::LogSlowLearningSave(const learning::SaveStageTimings& timings,
+                                          bool saved) const {
   if (!runtime_logger_ || timings.total() < slow_learning_save_threshold_) return;
   const auto to_ms = [](learning::SaveStageTimings::Clock::duration value) {
     return std::chrono::duration<double, std::milli>(value).count();
@@ -4253,6 +4349,7 @@ void InferenceEngine::LogSlowLearningSave(learning::SaveStageTimings& timings, b
                        {{"result", logging::RuntimeLogSafeText(saved ? "ok" : "error")},
                         {"latency_ms", to_ms(timings.total())},
                         {"prune_ms", stage_ms(Prune)},
+                        {"copy_ms", stage_ms(Copy)},
                         {"prepare_ms", stage_ms(Prepare)},
                         {"serialize_ms", stage_ms(Serialize)},
                         {"lock_wait_ms", stage_ms(LockWait)},
@@ -4316,46 +4413,43 @@ void InferenceEngine::LearningFlushWorker() {
       lock.lock();
       continue;
     }
+    const auto learning_due = LearningFlushDueLocked();
+    if (learning_due && std::chrono::steady_clock::now() >= *learning_due) {
+      PendingLearningSave save;
+      (void)BeginLearningSaveLocked(save);
+      lock.unlock();
+      (void)CompleteLearningSave(save, std::chrono::milliseconds::zero());
+      lock.lock();
+      continue;
+    }
+
     const auto typo_due = typo_flush_due_steady_;
     const auto exposure_due = exposure_expiry();
     const auto typo_words_due = TypoWordsExpiryLocked();
     const auto wake_due =
-        (std::min)({persona_due, typo_due.value_or(no_deadline), exposure_due.value_or(no_deadline),
-                    typo_words_due.value_or(no_deadline)});
+        (std::min)({persona_due, learning_due.value_or(no_deadline), typo_due.value_or(no_deadline),
+                    exposure_due.value_or(no_deadline), typo_words_due.value_or(no_deadline)});
     const auto schedule_changed = [&] {
-      return learning_flush_stop_ || typo_flush_due_steady_ != typo_due ||
-             exposure_expiry() != exposure_due || TypoWordsExpiryLocked() != typo_words_due;
+      return learning_flush_stop_ || LearningFlushDueLocked() != learning_due ||
+             typo_flush_due_steady_ != typo_due || exposure_expiry() != exposure_due ||
+             TypoWordsExpiryLocked() != typo_words_due;
     };
-
-    if (learning_erasure_in_progress_ || !store_ || !store_->dirty() ||
-        config_.learning_flush_interval_sec == 0 ||
-        !first_unsaved_observation_steady_.has_value()) {
-      const auto ready = [&] {
-        return schedule_changed() || (!learning_erasure_in_progress_ && store_ && store_->dirty() &&
-                                      config_.learning_flush_interval_sec > 0 &&
-                                      first_unsaved_observation_steady_.has_value());
-      };
-      if (wake_due == no_deadline) {
-        learning_flush_cv_.wait(lock, ready);
-      } else {
-        learning_flush_cv_.wait_until(lock, wake_due, ready);
-      }
-      continue;
+    if (wake_due == no_deadline) {
+      learning_flush_cv_.wait(lock, schedule_changed);
+    } else {
+      learning_flush_cv_.wait_until(lock, wake_due, schedule_changed);
     }
-
-    const auto flush_deadline = *first_unsaved_observation_steady_ +
-                                std::chrono::seconds(config_.learning_flush_interval_sec);
-    const bool changed =
-        learning_flush_cv_.wait_until(lock, (std::min)(flush_deadline, wake_due), [&]() {
-          return schedule_changed() || learning_erasure_in_progress_ || !store_ ||
-                 !store_->dirty() || config_.learning_flush_interval_sec == 0 ||
-                 !first_unsaved_observation_steady_.has_value();
-        });
-    if (changed || std::chrono::steady_clock::now() < flush_deadline) {
-      continue;
-    }
-
-    (void)FlushLearningStoreLocked(std::chrono::milliseconds::zero());
   }
+}
+
+std::optional<std::chrono::steady_clock::time_point> InferenceEngine::LearningFlushDueLocked()
+    const {
+  if (LearningSaveBlockedLocked() || !store_ || !store_->dirty()) return std::nullopt;
+  if (learning_save_requested_) return (std::chrono::steady_clock::time_point::min)();
+  if (config_.learning_flush_interval_sec == 0 || !first_unsaved_observation_steady_) {
+    return std::nullopt;
+  }
+  return *first_unsaved_observation_steady_ +
+         std::chrono::seconds(config_.learning_flush_interval_sec);
 }
 }  // namespace azookey::host

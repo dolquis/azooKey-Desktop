@@ -14,7 +14,9 @@ namespace azookey::learning {
 // not reached stays at zero.
 enum class SaveStage : uint8_t {
   Prune,      // Dropping records over the limits, before LearningStore::Save.
-  Prepare,    // Checks before the text is built, with the copy kept aside after a load failure.
+  Copy,       // Copying the store, so that the rest runs without its owner's lock.
+  Prepare,    // Checks before the text is built, with the copy kept aside of a file that had
+              // rows Load could not parse.
   Serialize,  // Building the TSV text.
   LockWait,   // Waiting for the file lock.
   Verify,     // Reading and decrypting the stored file, so that it may be replaced.
@@ -28,8 +30,8 @@ enum class SaveStage : uint8_t {
 
 constexpr std::string_view SaveStageName(SaveStage stage) {
   constexpr std::array<std::string_view, static_cast<size_t>(SaveStage::Count)> names = {
-      "prune",   "prepare", "serialize", "lock_wait", "verify",
-      "encrypt", "write",   "flush",     "replace",   "cleanup"};
+      "prune",   "copy",  "prepare", "serialize", "lock_wait", "verify",
+      "encrypt", "write", "flush",   "replace",   "cleanup"};
   return stage < SaveStage::Count ? names[static_cast<size_t>(stage)] : std::string_view();
 }
 
@@ -40,10 +42,14 @@ class SaveProgress {
   using Clock = std::chrono::steady_clock;
   struct Stall {
     SaveStage stage{SaveStage::Count};
-    Clock::duration elapsed{};  // Since the save started.
+    Clock::duration elapsed{};  // Since the running part of the save started.
   };
 
-  // The running save once it has taken `threshold`, to the first caller only.
+  // The stage that began last.
+  SaveStage stage() const { return stage_.load(); }
+
+  // The running save, or the part of it up to SaveStageTimings::End, once it has taken
+  // `threshold`, to the first caller only.
   std::optional<Stall> TakeStall(Clock::duration threshold) {
     const auto started = started_.load();
     if (started == kIdle) return std::nullopt;
@@ -74,6 +80,8 @@ class SaveStageTimings {
   using Clock = std::chrono::steady_clock;
 
   explicit SaveStageTimings(SaveProgress* progress = nullptr) : progress_(progress) {}
+  // Lets others follow the save from its next stage.
+  void Follow(SaveProgress* progress) { progress_ = progress; }
   ~SaveStageTimings() { End(); }
   SaveStageTimings(const SaveStageTimings&) = delete;
   SaveStageTimings& operator=(const SaveStageTimings&) = delete;
@@ -89,7 +97,7 @@ class SaveStageTimings {
     if (progress_->started_ == SaveProgress::kIdle)
       progress_->started_ = now.time_since_epoch().count();
   }
-  // Ends the save.
+  // Ends the save, or the part of it that runs before its thread lets go of a lock.
   void End() {
     if (current_ == SaveStage::Count) return;
     Charge(Clock::now());

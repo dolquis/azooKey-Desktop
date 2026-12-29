@@ -211,7 +211,8 @@ class SettingsStore {
     bool typo_learning{false};
     bool exposure_trace_enabled{};
   };
-  // Hold through the learning operation. Reload publishes under this same lock,
+  // Hold until the observation is recorded; the learning store is written after the release
+  // (privacy-and-secure-input-spec section 5.1). Reload publishes under this same lock,
   // independently of model loading and the caller's config serialization lock.
   PrivacyGuard LockPrivacyPolicy() const;
   // RuntimeSettings::homophone_notes as of the last load, readable from any

@@ -6375,18 +6375,19 @@ HRESULT TextService::ReplayRetryWaitingKeys(ITfContext* context, WPARAM retry_ke
     BOOL replay_eaten = FALSE;
     HRESULT hr = S_OK;
     (void)TipSetKeyboardState(waiting.key_state.data());
+    // A replayed key may commit and so replay the keys that wait again.
+    const bool outer_replay = std::exchange(replaying_waiting_key_, true);
     try {
       // The key was tracked for typo and undo when it was pressed.
       typo_test_key_context_ = context;
       typo_test_key_ = waiting.key;
       // Typed before the key that is down now, so it does not end that press.
       const auto proofread_press = proofread_press_;
-      replaying_waiting_key_ = true;
       hr = OnKeyDown(context, waiting.key, waiting.key_data, &replay_eaten);
-      replaying_waiting_key_ = false;
+      replaying_waiting_key_ = outer_replay;
       proofread_press_ = proofread_press;
     } catch (...) {
-      replaying_waiting_key_ = false;
+      replaying_waiting_key_ = outer_replay;
       (void)TipSetKeyboardState(current_state.data());
       throw;
     }
@@ -12685,12 +12686,21 @@ constexpr uint64_t DoubleTapLimitWhileDownMs(uint64_t repeat_delay) {
 // A held key would have repeated within this time, so a press after it is new.
 constexpr uint64_t QuietBeforeNewPressMs(uint64_t repeat_delay) { return repeat_delay + 250; }
 
+// But the app may keep a held key's repeats to itself, as an open menu does, so
+// two of them may follow such a time. A pair whose first press had bit 30 set
+// must be further apart than repeats are: their rate may be off by 20 %, and
+// the clock by one 16 ms tick.
+constexpr uint64_t LongestRepeatIntervalMs(uint64_t repeat_interval) {
+  return repeat_interval * 5 / 4 + 16;
+}
+
 TextService::KeyRepeatSettings ReadKeyRepeatSettings() noexcept {
   TextService::KeyRepeatSettings settings;
   FILTERKEYS filter_keys{};
   filter_keys.cbSize = sizeof(filter_keys);
   settings.read =
       SystemParametersInfoW(SPI_GETKEYBOARDDELAY, 0, &settings.delay, 0) != FALSE &&
+      SystemParametersInfoW(SPI_GETKEYBOARDSPEED, 0, &settings.speed, 0) != FALSE &&
       SystemParametersInfoW(SPI_GETFILTERKEYS, sizeof(filter_keys), &filter_keys, 0) != FALSE;
   settings.filter_keys = (filter_keys.dwFlags & FKF_FILTERKEYSON) != 0;
   return settings;
@@ -12727,7 +12737,7 @@ uint64_t TextService::KeyMessageMs(uint64_t now) const noexcept {
   return age < now ? now - age : 0;
 }
 
-std::optional<uint64_t> TextService::KeyRepeatDelayMs() const noexcept {
+std::optional<TextService::KeyRepeatTimes> TextService::ReadKeyRepeatTimes() const noexcept {
   KeyRepeatSettings settings;
 #ifdef AZOOKEY_TSF_TESTING
   if (key_repeat_for_test_)
@@ -12735,7 +12745,7 @@ std::optional<uint64_t> TextService::KeyRepeatDelayMs() const noexcept {
   else
 #endif
     settings = ReadKeyRepeatSettings();
-  if (!settings.read || settings.delay < 0 || settings.delay > 3) {
+  if (!settings.read || settings.delay < 0 || settings.delay > 3 || settings.speed > 31) {
     LogMagicConversion("repeat_delay_unavailable");
     return std::nullopt;
   }
@@ -12744,7 +12754,9 @@ std::optional<uint64_t> TextService::KeyRepeatDelayMs() const noexcept {
     LogMagicConversion("filter_keys");
     return std::nullopt;
   }
-  return (static_cast<uint64_t>(settings.delay) + 1) * kRepeatDelayStepMs;
+  // The speed runs linearly from about 2.5 to about 30 repeats per second.
+  return KeyRepeatTimes{(static_cast<uint64_t>(settings.delay) + 1) * kRepeatDelayStepMs,
+                        62000 / (155 + 55 * static_cast<uint64_t>(settings.speed))};
 }
 
 std::optional<core::UserAction> TextService::TakeDoubleTap(WPARAM key, LPARAM key_data,
@@ -12766,15 +12778,18 @@ std::optional<core::UserAction> TextService::TakeDoubleTap(WPARAM key, LPARAM ke
   if (counts && was_down) {
     const uint64_t seen_at = double_tap_seen_ms_[key == VK_OEM_ATTN ? 0 : 1];
     // The OS settings are read only for a press that some setting would count,
-    // so not for each repeat of a held key.
-    std::optional<uint64_t> delay;
+    // so not for each repeat of a held key at the usual rates.
+    std::optional<KeyRepeatTimes> times;
     if (!untimed && (second || message_at >= seen_at + QuietBeforeNewPressMs(kRepeatDelayStepMs)))
-      delay = KeyRepeatDelayMs();
+      times = ReadKeyRepeatTimes();
     // Timed from the first press's message to now: at least the real interval,
     // even when the app was busy or its message time is an older message's.
-    second = second && delay && !double_tap_untimed_ &&
-             now - double_tap_message_ms_ < DoubleTapLimitWhileDownMs(*delay);
-    counts = second || (delay && message_at >= seen_at + QuietBeforeNewPressMs(*delay));
+    second = second && times && !double_tap_untimed_ &&
+             now - double_tap_message_ms_ < DoubleTapLimitWhileDownMs(times->delay_ms);
+    // The other way round, at most the real interval.
+    if (second && double_tap_was_down_)
+      second = message_at >= double_tap_at_ms_ + LongestRepeatIntervalMs(times->interval_ms);
+    counts = second || (times && message_at >= seen_at + QuietBeforeNewPressMs(times->delay_ms));
   }
   if (!counts) {
     // Logged only where it stops what would have been a double tap.
@@ -12791,6 +12806,7 @@ std::optional<core::UserAction> TextService::TakeDoubleTap(WPARAM key, LPARAM ke
   double_tap_at_ms_ = now;
   double_tap_message_ms_ = message_at;
   double_tap_untimed_ = untimed;
+  double_tap_was_down_ = was_down;
   return std::nullopt;
 }
 

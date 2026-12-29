@@ -19814,7 +19814,7 @@ TEST(TsfTipMagicConversionTest, AHeldKeyNeverOpensTheWindow) {
           SCOPED_TRACE(::testing::Message() << "key " << key << " first " << first << " delay "
                                             << delay << " rate " << rate);
           MagicConversionHarness m;
-          m.h.service.set_key_repeat_for_test({true, delay, false});
+          m.h.service.set_key_repeat_for_test({true, delay, false, rate == 33 ? 31u : 0u});
           uint64_t at = 10000;
           m.PressAt(key, at, first);
           at += (delay + 1) * 250;
@@ -19825,6 +19825,48 @@ TEST(TsfTipMagicConversionTest, AHeldKeyNeverOpensTheWindow) {
         }
       }
     }
+  }
+}
+
+// The app may keep the repeats of a held key to itself for a while with no
+// change of focus, as an open menu does. The first that comes after it looks
+// new; the next one, up to 25 % later than the rate says, is no second press.
+TEST(TsfTipMagicConversionTest, AHeldKeyWhoseRepeatsTheAppKeptDoesNotOpenTheWindow) {
+  struct Rate {
+    DWORD speed;  // SPI_GETKEYBOARDSPEED
+    uint64_t interval;
+  };
+  for (const WPARAM key : {kAlnumKey, kKanaKey}) {
+    for (const auto& rate : {Rate{31, 33}, Rate{10, 87}, Rate{0, 400}}) {
+      for (const uint64_t interval : {rate.interval, rate.interval * 5 / 4}) {
+        SCOPED_TRACE(::testing::Message() << "key " << key << " interval " << interval);
+        MagicConversionHarness m;
+        m.h.service.set_key_repeat_for_test({true, 3, false, rate.speed});
+        m.PressAt(key, 10000);
+        m.PressAt(key, 11000, kDown);
+        uint64_t at = 13000;
+        for (int i = 0; i < 40; ++i, at += interval) {
+          m.PressAt(key, at, kDown);
+          ASSERT_FALSE(m.Opened()) << "repeat " << i;
+        }
+      }
+    }
+    // The interval that tells a press from a repeat at the fastest rate.
+    for (const uint64_t gap : {56, 57}) {
+      SCOPED_TRACE(gap);
+      MagicConversionHarness m;
+      m.h.service.set_key_repeat_for_test({true, 1, false, 31});
+      m.PressAt(key, 10000);
+      m.PressAt(key, 12000, kDown);
+      m.PressAt(key, 12000 + gap, kDown);
+      EXPECT_EQ(m.Opened(), gap == 57);
+    }
+    // Without bit 30 the first press is no repeat, however quick the second.
+    MagicConversionHarness m;
+    m.h.service.set_key_repeat_for_test({true, 1, false, 31});
+    m.PressAt(key, 10000);
+    m.PressAt(key, 10040, kDown);
+    EXPECT_TRUE(m.Opened());
   }
 }
 
@@ -19934,8 +19976,9 @@ TEST(TsfTipMagicConversionTest, AKeyHeldSinceTheAppTookItDoesNotOpenTheWindow) {
 TEST(TsfTipMagicConversionTest, AnUnknownRepeatDelayCountsNoPressWithBit30) {
   using Settings = azookey::tsf::TextService::KeyRepeatSettings;
   for (const WPARAM key : {kAlnumKey, kKanaKey}) {
-    for (const Settings& settings : {Settings{false, 1, false}, Settings{true, -1, false},
-                                     Settings{true, 4, false}, Settings{true, 1, true}}) {
+    for (const Settings& settings :
+         {Settings{false, 1, false}, Settings{true, -1, false}, Settings{true, 4, false},
+          Settings{true, 1, true}, Settings{true, 1, false, 32}}) {
       SCOPED_TRACE(::testing::Message() << "key " << key << " read " << settings.read << " delay "
                                         << settings.delay << " filter " << settings.filter_keys);
       MagicConversionHarness m;
@@ -19979,6 +20022,10 @@ TEST(TsfTipMagicConversionTest, ALateOrUnknownMessageTimeNeverMakesAHeldKeyADoub
   EXPECT_FALSE(opened({{10000, 10000}, {11000, 10500}, {11010, 10533}}, 1, kDown));
   EXPECT_FALSE(opened({{10000, 10000}, {11000, 10000}, {11010, 10000}}, 1, kDown));
   EXPECT_FALSE(opened({{10000, 10000}, {10760, 10500}, {10770, 10533}}, 1, kDown));
+  // Repeats the app kept for a while, the later one handled late, or both
+  // handed over at once with the time of another message.
+  EXPECT_FALSE(opened({{10000, 10000}, {12000, 12000}, {12120, 12033}}, 1, kDown));
+  EXPECT_FALSE(opened({{10000, 10000}, {10800, 10800}, {10803, 10803}}, 1, kDown));
   // Repeats merged into one message (repeat count over 1) are of a held key.
   constexpr LPARAM kMerged = (LPARAM{1} << 30) | 2;
   EXPECT_FALSE(opened({{10000, 10000}, {10120, 10120}}, 1, kMerged));

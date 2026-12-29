@@ -228,9 +228,10 @@ class TextService final : public ITfTextInputProcessorEx,
  public:
   // The keyboard settings that time a held key's repeats (legacy-parity-spec §4.1).
   struct KeyRepeatSettings {
-    bool read{false};  // Both settings below could be read.
+    bool read{false};  // Every setting below could be read.
     int delay{0};      // SPI_GETKEYBOARDDELAY: 0 to 3.
     bool filter_keys{false};
+    DWORD speed{31};  // SPI_GETKEYBOARDSPEED: 0 (slowest) to 31.
   };
 
   TextService();
@@ -1857,6 +1858,7 @@ class TextService final : public ITfTextInputProcessorEx,
   uint64_t double_tap_at_ms_{0};
   uint64_t double_tap_message_ms_{0};  // When that press was posted, or before.
   bool double_tap_untimed_{false};     // Neither time is that of the press.
+  bool double_tap_was_down_{false};    // Bit 30 was set, so it may be a repeat.
   // The last time the alnum and the kana key may have been held: a press of it,
   // or the focus arriving, as a key may be held since before that.
   std::array<uint64_t, 2> double_tap_seen_ms_{};
@@ -2159,8 +2161,12 @@ class TextService final : public ITfTextInputProcessorEx,
   // When the key's message was posted, on the clock of `now`. An app that gives
   // the key outside its message leaves an older message's time.
   uint64_t KeyMessageMs(uint64_t now) const noexcept;
-  // How long a key is held before it repeats; nullopt (logged) if unknown.
-  std::optional<uint64_t> KeyRepeatDelayMs() const noexcept;
+  struct KeyRepeatTimes {
+    uint64_t delay_ms;     // How long a key is held before it repeats.
+    uint64_t interval_ms;  // Then the time between two repeats.
+  };
+  // nullopt (logged) if they are unknown.
+  std::optional<KeyRepeatTimes> ReadKeyRepeatTimes() const noexcept;
   // Opens the prompt window for the selection of `context`, if every
   // condition holds; otherwise the key keeps only its usual effect.
   void BeginMagicConversion(ITfContext* context, core::UserAction double_tap);

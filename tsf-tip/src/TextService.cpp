@@ -1906,6 +1906,7 @@ STDMETHODIMP TextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, DWORD d
   if (thread_mgr_) return E_UNEXPECTED;
 
   keyboard_open_ = true;
+  NoteDoubleTapKeysUnseen();
   thread_mgr_ = ptim;
   client_id_ = tid;
   thread_mgr_->AddRef();
@@ -3157,6 +3158,7 @@ STDMETHODIMP TextService::OnSetFocus(BOOL foreground) try {
   StateAfter state_after{*this};
   AZOOKEY_ASSERT_UI_THREAD();
   proofread_press_ = ProofreadPress::None;
+  NoteDoubleTapKeysUnseen();
   if (!foreground) {
     ReleaseProofreadRange();
     ResetTypoTracking();
@@ -3200,6 +3202,7 @@ STDMETHODIMP TextService::OnKillThreadFocus() try {
 
 STDMETHODIMP TextService::OnSetThreadFocus() try {
   AZOOKEY_ASSERT_UI_THREAD();
+  NoteDoubleTapKeysUnseen();
   if (std::exchange(thread_focus_lost_, false))
     RuntimeLog(azookey::logging::RuntimeLogLevel::Info, "thread_focus_changed",
                {{"focus", SafeLogText("regained")}});
@@ -3465,7 +3468,10 @@ STDMETHODIMP TextService::OnTestKeyDown(ITfContext* context, WPARAM wParam, LPAR
         }
       }
       service.NoteKeyLeftToApp(context, key, *eaten);
-      if (!*eaten) service.NoteProofreadPress(key, ProofreadPress::Left);
+      if (!*eaten) {
+        service.NoteProofreadPress(key, ProofreadPress::Left);
+        service.NoteDoubleTapKeySeen(key);
+      }
       service.LogKeyPath("test", context, key, *eaten);
     }
   } key_path_record{*this, context, wParam, eaten};
@@ -3808,6 +3814,7 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM l
       if (skip) return;
       service.NoteKeyLeftToApp(context, key, *eaten);
       service.NoteProofreadPress(key, *eaten ? ProofreadPress::Taken : ProofreadPress::Left);
+      service.NoteDoubleTapKeySeen(key);
       service.LogKeyPath("key", context, key, *eaten);
       if (service.state_log_) service.LogState(context);
     }
@@ -5304,7 +5311,10 @@ STDMETHODIMP TextService::OnUninitDocumentMgr(ITfDocumentMgr* pdim) try {
 STDMETHODIMP TextService::OnSetFocus(ITfDocumentMgr* pdimFocus, ITfDocumentMgr* pdimPrevFocus) try {
   AZOOKEY_ASSERT_UI_THREAD();
   const bool document_changed = !SameComIdentity(pdimFocus, pdimPrevFocus);
-  if (document_changed) proofread_press_ = ProofreadPress::None;
+  if (document_changed) {
+    proofread_press_ = ProofreadPress::None;
+    NoteDoubleTapKeysUnseen();
+  }
   if (state_log_ && document_changed) state_log_->secure = false;
   // M67 (app-profile-spec §13.4): the previous field ends before the initial
   // open of the new document can act on it. Its mode returns after the input
@@ -6371,9 +6381,12 @@ HRESULT TextService::ReplayRetryWaitingKeys(ITfContext* context, WPARAM retry_ke
       typo_test_key_ = waiting.key;
       // Typed before the key that is down now, so it does not end that press.
       const auto proofread_press = proofread_press_;
+      replaying_waiting_key_ = true;
       hr = OnKeyDown(context, waiting.key, waiting.key_data, &replay_eaten);
+      replaying_waiting_key_ = false;
       proofread_press_ = proofread_press;
     } catch (...) {
+      replaying_waiting_key_ = false;
       (void)TipSetKeyboardState(current_state.data());
       throw;
     }
@@ -12656,11 +12669,44 @@ void LogMagicConversion(std::string_view stage, HRESULT hr = S_OK) noexcept {
   }
 }
 
+bool IsDoubleTapKey(WPARAM key) { return key == VK_OEM_ATTN || key == core::vk::kDbeHiragana; }
+
+// legacy-parity-spec §4.1: the longest interval of a double tap.
+constexpr uint64_t kDoubleTapMs = 500;
+// SPI_GETKEYBOARDDELAY: 0 (about 250 ms) to 3 (about 1 second).
+constexpr uint64_t kRepeatDelayStepMs = 250;
+
+// A second press with bit 30 set must also come within this. The real delay
+// varies with the hardware, so a margin keeps a held key's first repeat out.
+constexpr uint64_t DoubleTapLimitWhileDownMs(uint64_t repeat_delay) {
+  return repeat_delay * 8 / 10;
+}
+
+// A held key would have repeated within this time, so a press after it is new.
+constexpr uint64_t QuietBeforeNewPressMs(uint64_t repeat_delay) { return repeat_delay + 250; }
+
+TextService::KeyRepeatSettings ReadKeyRepeatSettings() noexcept {
+  TextService::KeyRepeatSettings settings;
+  FILTERKEYS filter_keys{};
+  filter_keys.cbSize = sizeof(filter_keys);
+  settings.read =
+      SystemParametersInfoW(SPI_GETKEYBOARDDELAY, 0, &settings.delay, 0) != FALSE &&
+      SystemParametersInfoW(SPI_GETFILTERKEYS, sizeof(filter_keys), &filter_keys, 0) != FALSE;
+  settings.filter_keys = (filter_keys.dwFlags & FKF_FILTERKEYSON) != 0;
+  return settings;
+}
+
 }  // namespace
 
 void TextService::ForgetDoubleTapUnless(WPARAM key) noexcept {
-  if (key != VK_OEM_ATTN && key != core::vk::kDbeHiragana) double_tap_key_ = 0;
+  if (!IsDoubleTapKey(key)) double_tap_key_ = 0;
 }
+
+void TextService::NoteDoubleTapKeySeen(WPARAM key) noexcept {
+  if (IsDoubleTapKey(key)) double_tap_seen_ms_[key == VK_OEM_ATTN ? 0 : 1] = DoubleTapNowMs();
+}
+
+void TextService::NoteDoubleTapKeysUnseen() noexcept { double_tap_seen_ms_.fill(DoubleTapNowMs()); }
 
 uint64_t TextService::DoubleTapNowMs() const noexcept {
 #ifdef AZOOKEY_TSF_TESTING
@@ -12669,28 +12715,82 @@ uint64_t TextService::DoubleTapNowMs() const noexcept {
   return GetTickCount64();
 }
 
+uint64_t TextService::KeyMessageMs(uint64_t now) const noexcept {
+  uint32_t message_time = static_cast<uint32_t>(GetMessageTime());
+#ifdef AZOOKEY_TSF_TESTING
+  if (double_tap_now_for_test_)
+    message_time = key_message_time_for_test_.value_or(static_cast<uint32_t>(now));
+#endif
+  // Both clocks count from the system start, the message's in 32 bits: the
+  // difference in 32 bits is right across its wrap every 49.7 days.
+  const uint64_t age = static_cast<uint32_t>(static_cast<uint32_t>(now) - message_time);
+  return age < now ? now - age : 0;
+}
+
+std::optional<uint64_t> TextService::KeyRepeatDelayMs() const noexcept {
+  KeyRepeatSettings settings;
+#ifdef AZOOKEY_TSF_TESTING
+  if (key_repeat_for_test_)
+    settings = *key_repeat_for_test_;
+  else
+#endif
+    settings = ReadKeyRepeatSettings();
+  if (!settings.read || settings.delay < 0 || settings.delay > 3) {
+    LogMagicConversion("repeat_delay_unavailable");
+    return std::nullopt;
+  }
+  // FilterKeys repeats a held key after its own delay, which may be shorter.
+  if (settings.filter_keys) {
+    LogMagicConversion("filter_keys");
+    return std::nullopt;
+  }
+  return (static_cast<uint64_t>(settings.delay) + 1) * kRepeatDelayStepMs;
+}
+
 std::optional<core::UserAction> TextService::TakeDoubleTap(WPARAM key, LPARAM key_data,
                                                            uint32_t modifiers) {
   // legacy-parity-spec §4.1: two presses of the same key within 500 ms, with
   // no modifier and no other key between. A held key repeats with bit 30 (the
-  // previous key state) set; only a fresh press counts.
-  constexpr uint64_t kDoubleTapMs = 500;
-  if (key != VK_OEM_ATTN && key != core::vk::kDbeHiragana) return std::nullopt;
-  const bool repeat = (static_cast<uint64_t>(key_data) & (uint64_t{1} << 30)) != 0;
+  // previous key state) set, but the Japanese 106 driver sets it on a new press
+  // too: it sends no key-up for these keys until the other one is pressed.
+  if (!IsDoubleTapKey(key)) return std::nullopt;
+  const bool was_down = (key_data & kKeyWasDown) != 0;
+  // Repeats merged into one message, or a key handled long after its press,
+  // say nothing about when the key was pressed.
+  const bool untimed = LOWORD(key_data) > 1 || replaying_waiting_key_;
   const uint64_t now = DoubleTapNowMs();
-  if (modifiers != 0 || repeat) {
+  const uint64_t message_at = KeyMessageMs(now);
+  const bool pending = double_tap_key_ == key;
+  bool second = pending && now - double_tap_at_ms_ < kDoubleTapMs;
+  bool counts = modifiers == 0;
+  if (counts && was_down) {
+    const uint64_t seen_at = double_tap_seen_ms_[key == VK_OEM_ATTN ? 0 : 1];
+    // The OS settings are read only for a press that some setting would count,
+    // so not for each repeat of a held key.
+    std::optional<uint64_t> delay;
+    if (!untimed && (second || message_at >= seen_at + QuietBeforeNewPressMs(kRepeatDelayStepMs)))
+      delay = KeyRepeatDelayMs();
+    // Timed from the first press's message to now: at least the real interval,
+    // even when the app was busy or its message time is an older message's.
+    second = second && delay && !double_tap_untimed_ &&
+             now - double_tap_message_ms_ < DoubleTapLimitWhileDownMs(*delay);
+    counts = second || (delay && message_at >= seen_at + QuietBeforeNewPressMs(*delay));
+  }
+  if (!counts) {
     // Logged only where it stops what would have been a double tap.
-    if (repeat && double_tap_key_ == key) LogMagicConversion("key_repeat");
+    if (was_down && pending) LogMagicConversion("key_repeat");
     double_tap_key_ = 0;
     return std::nullopt;
   }
-  if (double_tap_key_ == key && now - double_tap_at_ms_ < kDoubleTapMs) {
+  if (second) {
     double_tap_key_ = 0;
     return key == VK_OEM_ATTN ? core::UserAction::StartAlnumDouble
                               : core::UserAction::StartKanaDouble;
   }
   double_tap_key_ = key;
   double_tap_at_ms_ = now;
+  double_tap_message_ms_ = message_at;
+  double_tap_untimed_ = untimed;
   return std::nullopt;
 }
 

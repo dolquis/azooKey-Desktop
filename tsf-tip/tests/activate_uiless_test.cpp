@@ -510,6 +510,24 @@ TEST(TsfTipActivateUiLessTest, ActivateOpensClosedKeyboardCompartment) {
   EXPECT_EQ(service.Deactivate(), S_OK);
 }
 
+// DEV-2722 (legacy-parity-spec §4.1): the alnum or kana key may be held since
+// before the activation, so its repeats are no double tap.
+TEST(TsfTipActivateUiLessTest, AKeyHeldSinceBeforeTheActivationIsNoDoubleTap) {
+  constexpr LPARAM kDown = (LPARAM{1} << 30) | 1;
+  for (const WPARAM key : {WPARAM{VK_OEM_ATTN}, WPARAM{0xF2}}) {
+    azookey::tsf::TextService service;
+    MockThreadMgrEx mock(0, /*keyboard_open=*/true);
+    service.set_key_repeat_for_test({true, 1, false});
+    service.set_double_tap_now_for_test(10000);
+    ASSERT_EQ(service.ActivateEx(&mock, mock.client_id, 0), S_OK);
+    service.set_double_tap_now_for_test(10033);
+    EXPECT_FALSE(service.take_double_tap_for_test(key, kDown));
+    service.set_double_tap_now_for_test(10066);
+    EXPECT_FALSE(service.take_double_tap_for_test(key, kDown));
+    EXPECT_EQ(service.Deactivate(), S_OK);
+  }
+}
+
 TEST(TsfTipActivateUiLessTest, ActivateOpensUnsetKeyboardCompartment) {
   azookey::tsf::TextService service;
   MockThreadMgrEx mock(0, /*keyboard_open=*/false);

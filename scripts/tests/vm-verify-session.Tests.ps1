@@ -455,6 +455,11 @@ Describe "VM verification session automation" {
       $result.ResultsPath | Should -BeLike (Join-Path $root "build\vm-verify-results\$($package.BaseName)-*")
       @($result.Targets | ForEach-Object { "$($_.Target)=$($_.Outcome)" }) |
         Should -Be @("edge=failing-skip", "notepad=pass")
+      @($result.SkippedTargets).Count | Should -Be 0
+      Should -Invoke Write-Host -Times 1 -Exactly -ParameterFilter {
+        "$Object" -ceq ("Running compat_test.exe (edge, notepad) as 'VM\verifier' " +
+          "through an interactive scheduled task...")
+      }
 
       Should -Invoke Invoke-VmVerifySessionGuestStep -Times 1 -Exactly -ParameterFilter {
         $Name -eq "Invoke-VmVerifyGuestBootstrap" -and
@@ -604,9 +609,11 @@ Describe "VM verification session automation" {
           @{ target = "other"; droppedCases = @() })
       } | ConvertTo-Json -Depth 4
 
-      Invoke-VmVerifySessionRun -RepositoryRoot $root -VMName "azooKey-VM" `
-        -GuestDestination "C:\azookey-verify" -Credential $testCredential -CompatCases "C-001,C-002" |
-        Out-Null
+      $result = Invoke-VmVerifySessionRun -RepositoryRoot $root -VMName "azooKey-VM" `
+        -GuestDestination "C:\azookey-verify" -Credential $testCredential -CompatCases "C-001,C-002"
+
+      @($result.SkippedTargets | ForEach-Object { "$($_.Target)=$($_.Dropped -join ',')" }) |
+        Should -Be @("windows-terminal=C-002", "other=")
 
       Should -Invoke Invoke-VmVerifySessionGuestStep -Times 1 -Exactly -ParameterFilter {
         $Name -eq "Invoke-VmVerifyGuestBootstrap"
@@ -617,6 +624,27 @@ Describe "VM verification session automation" {
           "compat_test.exe windows-terminal: not run (no selected case; not defined by this target: C-002)",
           "compat_test.exe other: not run (no selected case)")) {
         Should -Invoke Write-Host -Times 1 -Exactly -ParameterFilter { "$Object" -eq $line }
+      }
+    }
+
+    It "names only the targets that run when the selection leaves one out" {
+      $root = Join-Path $TestDrive "run-skipped-target"
+      Initialize-TestPackage -Root $root | Out-Null
+      Mock Invoke-VmVerifySessionGuestStep -ParameterFilter { $Name -eq "Initialize-VmVerifyGuestPackage" } {
+        return @("edge", "notepad", "windows-terminal")
+      }
+      Mock Invoke-VmVerifySessionGuestStep -ParameterFilter { $Name -eq "Get-VmVerifyGuestTargetCase" } {
+        [pscustomobject]@{ Target = "edge"; Cases = @("C-001", "C-002") }
+        [pscustomobject]@{ Target = "notepad"; Cases = @("C-001", "C-002") }
+        [pscustomobject]@{ Target = "windows-terminal"; Cases = @("C-001") }
+      }
+
+      Invoke-VmVerifySessionRun -RepositoryRoot $root -VMName "azooKey-VM" `
+        -GuestDestination "C:\azookey-verify" -Credential $testCredential -CompatCases "C-002" | Out-Null
+
+      Should -Invoke Write-Host -Times 1 -Exactly -ParameterFilter {
+        "$Object" -ceq ("Running compat_test.exe (edge, notepad) as 'VM\verifier' " +
+          "through an interactive scheduled task...")
       }
     }
 

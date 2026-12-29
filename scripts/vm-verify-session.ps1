@@ -552,11 +552,14 @@ function Invoke-VmVerifySessionGuestRun {
 
   $targets = @(Invoke-VmVerifySessionGuestStep -Session $Session -Name "Initialize-VmVerifyGuestPackage" `
       -ArgumentList @($Paths.GuestZip, $Paths.GuestPackageRoot, $Paths.GuestRunRoot))
+  $runTargets = $targets
   if ($Cases -or $Skip) {
     $targetCases = @(Invoke-VmVerifySessionGuestStep -Session $Session -Name "Get-VmVerifyGuestTargetCase" `
         -ArgumentList @($Paths.GuestPackageRoot))
     # Throws for a selection the interactive runner would refuse.
-    Get-VmVerifyGuestCaseSelection -TargetCases $targetCases -Cases $Cases -Skip $Skip | Out-Null
+    $selection = @(Get-VmVerifyGuestCaseSelection -TargetCases $targetCases -Cases $Cases -Skip $Skip)
+    $idleTargets = @($selection | Where-Object { -not $_.Run } | ForEach-Object { $_.Target })
+    $runTargets = @($targets | Where-Object { $idleTargets -cnotcontains $_ })
   }
 
   Write-Host "Running verify-bootstrap.ps1 -Json in '$VMName' over PowerShell Direct..."
@@ -596,7 +599,7 @@ function Invoke-VmVerifySessionGuestRun {
   }
   $taskName = "azooKey-vm-verify-" + (Split-Path -Leaf $Paths.GuestRunRoot)
 
-  Write-Host ("Running compat_test.exe ($($targets -join ', ')) as '$($User.ConsoleUser)' " +
+  Write-Host ("Running compat_test.exe ($($runTargets -join ', ')) as '$($User.ConsoleUser)' " +
     "through an interactive scheduled task...")
   if ($Cases -or $Skip) {
     Write-Host "Compat case selection: cases=$(if ($Cases) { $Cases } else { 'all' }) skip=$(if ($Skip) { $Skip } else { 'none' })"
@@ -620,7 +623,12 @@ function Invoke-VmVerifySessionGuestRun {
       Error = [string]$status.diagError
     }
     Targets = @(Get-VmVerifySessionTargetSummary -Status $status)
-    SkippedTargets = @($status.skippedTargets | Where-Object { $_ })
+    SkippedTargets = @($status.skippedTargets | Where-Object { $_ } | ForEach-Object {
+        [pscustomobject][ordered]@{
+          Target = [string]$_.target
+          Dropped = @($_.droppedCases | Where-Object { $_ } | ForEach-Object { [string]$_ })
+        }
+      })
   }
 }
 
@@ -866,11 +874,10 @@ function Invoke-VmVerifySessionRun {
     }
     foreach ($skippedTarget in $outcome.SkippedTargets) {
       $reason = "no selected case"
-      $droppedCases = @($skippedTarget.droppedCases | Where-Object { $_ })
-      if ($droppedCases.Count -ne 0) {
-        $reason += "; not defined by this target: $($droppedCases -join ', ')"
+      if (@($skippedTarget.Dropped).Count -ne 0) {
+        $reason += "; not defined by this target: $(@($skippedTarget.Dropped) -join ', ')"
       }
-      Write-Host "compat_test.exe $($skippedTarget.target): not run ($reason)"
+      Write-Host "compat_test.exe $($skippedTarget.Target): not run ($reason)"
     }
     if (@($outcome.Targets).Count -eq 0) {
       $failures += "compat_test.exe ran no targets."
@@ -886,6 +893,7 @@ function Invoke-VmVerifySessionRun {
     CheckpointName = $checkpoint
     ResultsPath = $hostRunRoot
     Targets = $outcome.Targets
+    SkippedTargets = $outcome.SkippedTargets
   }
 }
 

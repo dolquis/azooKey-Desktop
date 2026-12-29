@@ -116,6 +116,9 @@ VS Code の判定は変わらない。`read_source` は `"auto"` か `"value"` �
    .\compat_test.exe --target .\targets\unverified\windows-terminal.json --output .\compat-report-windows-terminal
    ```
 
+   実行中は runner が開いたウィンドウを操作しない。タブを足さない。終了時にウィンドウごと閉じるので、
+   足したタブも閉じうる。
+
 3. 起動と所有が成り立つこと、実行前から開いていたウィンドウに触れないこと、打鍵した文字が
    コマンドとして実行されないことを確かめ、ケースごとの結果と reason code を記録する。
    所有を確かめられなかった場合や閉じなかった場合は、読み捨ての loop のウィンドウが残るので、人が閉じる。

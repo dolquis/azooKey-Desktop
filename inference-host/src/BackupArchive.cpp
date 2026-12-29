@@ -45,6 +45,12 @@ ZipLimits ArchiveLimits() {
   return limits;
 }
 
+#ifdef _WIN32
+using ImportHooks = detail::ImportHooks;
+#else
+struct ImportHooks {};
+#endif
+
 bool Fail(BackupError* error, BackupError value) {
   if (error) *error = value;
   return false;
@@ -215,39 +221,46 @@ bool IsLocalDiskHandle(HANDLE handle) {
   return final_path && IsLocalDriveFinalPath(*final_path);
 }
 
+// The reparse tag of an open file. Fails on a file system without the query.
+bool QueryAttributeTag(HANDLE file, FILE_ATTRIBUTE_TAG_INFO& tag, const ImportHooks* hooks) {
+  if (hooks && hooks->attribute_tag_error && hooks->attribute_tag_error() != ERROR_SUCCESS) {
+    return false;
+  }
+  return GetFileInformationByHandleEx(file, FileAttributeTagInfo, &tag, sizeof(tag)) != FALSE;
+}
+
 // The file a path names, opened for reading (learning-data-management-spec
 // section 5). A link as the last component (a reparse point that names
 // another file: a symbolic link, a junction, a WSL symbolic link) is refused,
 // not followed; the directories before it are followed, and the file they
 // lead to must be on a local drive. Other reparse points (a cloud file, a
 // deduplicated or compressed file) are files and are read.
-BackupError OpenSourceFile(const fs::path& path, FileHandle& out) {
+BackupError OpenSourceFile(const fs::path& path, FileHandle& out, const ImportHooks* hooks) {
   // FILE_FLAG_OPEN_REPARSE_POINT opens a link itself, to look at it.
   FileHandle link(OpenExisting(path, FILE_READ_ATTRIBUTES,
                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS));
   if (!link.valid()) return OpenFailure(GetLastError());
-  FILE_ATTRIBUTE_TAG_INFO tag{};
-  if (!GetFileInformationByHandleEx(link.get(), FileAttributeTagInfo, &tag, sizeof(tag))) {
-    return BackupError::Io;
+  BY_HANDLE_FILE_INFORMATION looked{};
+  if (!GetFileInformationByHandle(link.get(), &looked)) return BackupError::Io;
+  if ((looked.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) return BackupError::InvalidPath;
+  // The tag is asked for only where there is one: FAT32 and exFAT have no
+  // reparse points and fail this query (ERROR_INVALID_PARAMETER). A reparse
+  // point whose tag cannot be read is not read.
+  if ((looked.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+    FILE_ATTRIBUTE_TAG_INFO tag{};
+    if (!QueryAttributeTag(link.get(), tag, hooks)) return BackupError::Io;
+    if (IsReparseTagNameSurrogate(tag.ReparseTag)) return BackupError::InvalidPath;
   }
-  if ((tag.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) return BackupError::InvalidPath;
-  if ((tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 &&
-      IsReparseTagNameSurrogate(tag.ReparseTag)) {
-    return BackupError::InvalidPath;
-  }
+  if (hooks && hooks->before_read_open) hooks->before_read_open();
   // Opened again to read through the reparse points that are files.
   FileHandle file(OpenExisting(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
                                FILE_FLAG_SEQUENTIAL_SCAN));
   if (!file.valid()) return OpenFailure(GetLastError());
   // The same file as the one looked at: a link put in its place in between
   // is not followed.
-  BY_HANDLE_FILE_INFORMATION looked{};
   BY_HANDLE_FILE_INFORMATION opened{};
-  if (!GetFileInformationByHandle(link.get(), &looked) ||
-      !GetFileInformationByHandle(file.get(), &opened)) {
-    return BackupError::Io;
-  }
+  if (!GetFileInformationByHandle(file.get(), &opened)) return BackupError::Io;
   if (looked.dwVolumeSerialNumber != opened.dwVolumeSerialNumber ||
       looked.nFileIndexHigh != opened.nFileIndexHigh ||
       looked.nFileIndexLow != opened.nFileIndexLow) {
@@ -288,12 +301,13 @@ BackupError ReadKnownSize(uint64_t size, size_t max_bytes, std::string& out, Rea
 // IsAcceptableSourcePath, then the file is read from the handle its checks
 // were made on, so what was checked is what is read. A file over max_bytes is
 // refused before it is read.
-BackupError ReadSourceFile(const fs::path& path, size_t max_bytes, std::string& out) {
+BackupError ReadSourceFile(const fs::path& path, size_t max_bytes, std::string& out,
+                           [[maybe_unused]] const ImportHooks* hooks = nullptr) {
   out.clear();
   if (!IsAcceptableSourcePath(path)) return BackupError::InvalidPath;
 #ifdef _WIN32
   FileHandle file(INVALID_HANDLE_VALUE);
-  const BackupError opened = OpenSourceFile(path, file);
+  const BackupError opened = OpenSourceFile(path, file, hooks);
   if (opened != BackupError::None) return opened;
   LARGE_INTEGER size{};
   if (!GetFileSizeEx(file.get(), &size) || size.QuadPart < 0) return BackupError::Io;
@@ -842,6 +856,16 @@ std::optional<std::filesystem::path> DrivePathOfFinalPath(std::wstring_view fina
 
 std::wstring JoinFinalPath(std::wstring_view directory, std::wstring_view name) {
   return backup_archive_detail::JoinFinalPath(directory, name);
+}
+
+BackupError ReadUserDataSourceFileWithHooks(const std::filesystem::path& path, size_t max_bytes,
+                                            std::string& out, const ImportHooks& hooks) {
+  try {
+    return backup_archive_detail::ReadSourceFile(path, max_bytes, out, &hooks);
+  } catch (const std::exception&) {
+    learning::SecureErase(out);
+    return BackupError::Io;
+  }
 }
 
 bool WriteBackupArchiveWithHooks(const std::filesystem::path& destination,

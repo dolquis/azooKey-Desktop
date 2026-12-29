@@ -7638,8 +7638,8 @@ HRESULT TextService::CommitPreeditAsIs(ITfContext* context) {
     candidate_window_show_pending_ = false;
   }
 
-  // M10: cancel queued AND in-flight QC; bump pending_id to invalidate
-  // any response already en-route (mirrors CommitSelected logic).
+  // M10: drop the queued QC and cancel the in-flight one; bump pending_id to
+  // invalidate any response already en-route (mirrors CommitSelected logic).
   {
     std::lock_guard<std::mutex> lk(ipc_mtx_);
     bool need_notify = false;
@@ -7734,7 +7734,8 @@ HRESULT TextService::CommitReadingInForm(ITfContext* context, core::CommitForm f
     candidates_.clear();
     candidate_window_show_pending_ = false;
   }
-  // M10: cancel queued and in-flight queries like the other commits.
+  // M10: drop the queued query and cancel the in-flight one like the other
+  // commits.
   {
     std::lock_guard<std::mutex> lk(ipc_mtx_);
     bool need_notify = false;

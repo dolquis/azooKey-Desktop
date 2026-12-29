@@ -148,12 +148,6 @@
                     <TextBlock x:Uid="AutoWordsDictionaryDescription" TextWrapping="Wrap"
                                Margin="0,-12,0,0"
                                Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                    <ToggleSwitch x:Name="AppSpecificDictionaryToggle"
-                                  x:Uid="AppSpecificDictionaryToggle"
-                                  AutomationProperties.AutomationId="AppSpecificDictionaryToggle" />
-                    <TextBlock x:Uid="AppSpecificDictionaryDescription" TextWrapping="Wrap"
-                               Margin="0,-12,0,0"
-                               Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                     <TextBlock x:Uid="NeologdSectionTitle"
                                Margin="0,8,0,0"
                                Style="{StaticResource BodyStrongTextBlockStyle}" />

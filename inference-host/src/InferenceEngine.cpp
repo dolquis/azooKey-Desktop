@@ -1166,9 +1166,6 @@ void InferenceEngine::EnableDictionaryLayer(learning::LayerId layer, bool enable
     case learning::LayerId::AutoWords:
       config_.dictionary.auto_words_enabled = enabled;
       break;
-    case learning::LayerId::AppSpecific:
-      config_.dictionary.app_specific_dictionary_enabled = enabled;
-      break;
     case learning::LayerId::Base:
       break;
   }
@@ -1183,8 +1180,6 @@ void InferenceEngine::ApplyDictionaryConfigLocked() {
                             config_.dictionary.technical_terms_enabled);
   dictionaries_.EnableLayer(learning::LayerId::User, config_.dictionary.user_dictionary_enabled);
   dictionaries_.EnableLayer(learning::LayerId::AutoWords, config_.dictionary.auto_words_enabled);
-  dictionaries_.EnableLayer(learning::LayerId::AppSpecific,
-                            config_.dictionary.app_specific_dictionary_enabled);
   user_dictionary_enabled_ = config_.dictionary.user_dictionary_enabled;
 }
 

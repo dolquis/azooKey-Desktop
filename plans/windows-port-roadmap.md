@@ -2603,8 +2603,8 @@ Host の分割器（spec §6）が、生ローマ字の上の混合ラティス�
   - 既存 M36-A `auto_words.tsv` が `auto_words` layer として、既存 M9
     `user_dict.json` が `user_dictionary` layer として読み込まれる（後方互換）
   - 任意の layer を ON / OFF できる
-  - `app_specific_dictionary` layer のデータ構造と読み込み経路が確立される
-    （boost 適用の確認は M48 完了後の follow-up。M48 未完了時は layer を空として扱う）
+  - アプリ別の語の layer、その設定キー、設定アプリのスイッチを持たない（spec §14.1）。旧い
+    `settings.json` にそのキーがあっても、ほかの設定が失われない
   - GeoNames 由来データを同梱する場合、設定アプリのライセンス画面に CC-BY-4.0 の
     帰属が表示される
   - `dictionary_score` の確定係数（spec §14.11）が実装の既定値と一致し、worked example
@@ -2617,7 +2617,7 @@ Host の分割器（spec §6）が、生ローマ字の上の混合ラティス�
       UTF-8 境界・計算量・非例外）を満たし、参照実装との一致テストが緑である。静的層と
       mutable 層が同じ `LookupMode` に対して同じ結果集合を返す
     - 破損した `.azdic` を与えたとき、当該層だけが無効化され、他層の候補生成が継続する
-    - `user_dictionary` / `auto_words` / `app_specific_dictionary` が既存の永続化形式の
+    - `user_dictionary` / `auto_words` が既存の永続化形式の
       まま層として読み込まれ、前方一致を返す（spec §15.7）
     - 同梱アーティファクトの `META` が寄与した上流のライセンスと帰属を保持し、
       `ThirdPartyNotices.txt` に反映される（spec §14.10、`docs/licensing-policy.md`）

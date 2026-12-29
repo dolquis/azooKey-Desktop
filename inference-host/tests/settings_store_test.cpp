@@ -1325,8 +1325,7 @@ TEST(SettingsStoreTest, DictionaryLayerDefaultsIgnoreUnknownAndMistypedValues) {
         R"({"dictionary":[]})",
         R"({"dictionary":{"sudachiEnabled":"false","neologdEnabled":1,
                 "namedEntityEnabled":null,"technicalTermsEnabled":{},
-                "userDictionaryEnabled":[],"autoWordsEnabled":"true",
-                "appSpecificDictionaryEnabled":0}})",
+                "userDictionaryEnabled":[],"autoWordsEnabled":"true"}})",
         R"({"dictionary":{"unknown":false,"baseEnabled":false,"verifyOnLoad":true,
                 "categoryBoosts":{"technical":1.2}}})"}) {
     SCOPED_TRACE(json);
@@ -1340,7 +1339,6 @@ TEST(SettingsStoreTest, DictionaryLayerDefaultsIgnoreUnknownAndMistypedValues) {
     EXPECT_TRUE(dictionary.technical_terms_enabled);
     EXPECT_TRUE(dictionary.user_dictionary_enabled);
     EXPECT_TRUE(dictionary.auto_words_enabled);
-    EXPECT_TRUE(dictionary.app_specific_dictionary_enabled);
   }
 }
 
@@ -1349,8 +1347,7 @@ TEST(SettingsStoreTest, DictionaryLayerSwitchesParseApplyAndResetOnReload) {
   const auto path = temp.path() / "settings.json";
   WriteText(path, R"({"dictionary":{
     "sudachiEnabled":false,"neologdEnabled":true,"namedEntityEnabled":false,
-    "technicalTermsEnabled":false,"userDictionaryEnabled":false,"autoWordsEnabled":false,
-    "appSpecificDictionaryEnabled":false}})");
+    "technicalTermsEnabled":false,"userDictionaryEnabled":false,"autoWordsEnabled":false}})");
   azookey::host::SettingsStore store(path);
   ASSERT_EQ(store.Load().status, azookey::host::SettingsLoadStatus::Loaded);
   auto config = azookey::host::ApplyRuntimeSettingsToEngineConfig({}, store.settings());
@@ -1360,7 +1357,6 @@ TEST(SettingsStoreTest, DictionaryLayerSwitchesParseApplyAndResetOnReload) {
   EXPECT_FALSE(config.dictionary.technical_terms_enabled);
   EXPECT_FALSE(config.dictionary.user_dictionary_enabled);
   EXPECT_FALSE(config.dictionary.auto_words_enabled);
-  EXPECT_FALSE(config.dictionary.app_specific_dictionary_enabled);
 
   WriteText(path, "{}");
   ASSERT_EQ(store.Reload().status, azookey::host::SettingsLoadStatus::Loaded);
@@ -1371,7 +1367,29 @@ TEST(SettingsStoreTest, DictionaryLayerSwitchesParseApplyAndResetOnReload) {
   EXPECT_TRUE(config.dictionary.technical_terms_enabled);
   EXPECT_TRUE(config.dictionary.user_dictionary_enabled);
   EXPECT_TRUE(config.dictionary.auto_words_enabled);
-  EXPECT_TRUE(config.dictionary.app_specific_dictionary_enabled);
+}
+
+// diagnostics-compat-spec section 12.2.1: a file an older settings app wrote still holds this key.
+TEST(SettingsStoreTest, RetiredAppDictionaryKeyLeavesTheOtherSettingsInEffect) {
+  ScopedTempDirectory temp("azookey_settings_dictionary_retired");
+  const auto path = temp.path() / "settings.json";
+  for (const char* stored : {"true", "false"}) {
+    SCOPED_TRACE(stored);
+    const std::string text = std::string(R"({"liveConversion":true,"dictionary":{
+      "sudachiEnabled":false,"autoWordsEnabled":false,"appSpecificDictionaryEnabled":)") +
+                             stored + "}}";
+    WriteText(path, text);
+    azookey::host::SettingsStore store(path);
+    const auto loaded = store.Load();
+    EXPECT_EQ(loaded.status, azookey::host::SettingsLoadStatus::Loaded);
+    EXPECT_FALSE(loaded.error);
+    EXPECT_TRUE(store.settings().live_conversion);
+    const auto config = azookey::host::ApplyRuntimeSettingsToEngineConfig({}, store.settings());
+    EXPECT_FALSE(config.dictionary.sudachi_enabled);
+    EXPECT_FALSE(config.dictionary.auto_words_enabled);
+    EXPECT_TRUE(config.dictionary.user_dictionary_enabled);
+    EXPECT_EQ(ReadText(path), text);
+  }
 }
 
 TEST(SettingsStoreTest, PrivacyPublicationWaitsForActiveLearningGuard) {

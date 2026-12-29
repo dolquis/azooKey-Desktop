@@ -186,7 +186,6 @@ MainWindow::MainWindow() {
   TechnicalTermsDictionaryToggle().Toggled(recount);
   UserDictionaryToggle().Toggled(recount);
   AutoWordsDictionaryToggle().Toggled(recount);
-  AppSpecificDictionaryToggle().Toggled(recount);
   profiles_pane_ = std::make_shared<azookey::settings::ProfilesPane>();
   profiles_pane_->Build(ProfilesPaneHost(), {[this, alive = alive_] {
                                                if (!*alive) throw winrt::hresult_error(E_ABORT);
@@ -728,7 +727,6 @@ void MainWindow::ApplyDictionaryToControls(
   TechnicalTermsDictionaryToggle().IsOn(dictionary.technical_terms_enabled);
   UserDictionaryToggle().IsOn(dictionary.user_dictionary_enabled);
   AutoWordsDictionaryToggle().IsOn(dictionary.auto_words_enabled);
-  AppSpecificDictionaryToggle().IsOn(dictionary.app_specific_dictionary_enabled);
   SetNeologdToggle(dictionary.neologd_enabled);
   // Enabled only once the stored value is known, so a consent dialog never races the load.
   NeologdDictionaryToggle().IsEnabled(true);
@@ -742,7 +740,6 @@ azookey::settings::DictionarySettings MainWindow::DictionaryFromControls() {
   dictionary.technical_terms_enabled = TechnicalTermsDictionaryToggle().IsOn();
   dictionary.user_dictionary_enabled = UserDictionaryToggle().IsOn();
   dictionary.auto_words_enabled = AutoWordsDictionaryToggle().IsOn();
-  dictionary.app_specific_dictionary_enabled = AppSpecificDictionaryToggle().IsOn();
   return dictionary;
 }
 

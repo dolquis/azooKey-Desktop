@@ -1953,10 +1953,12 @@ TEST(DiagnosticsTest, EmbeddedSettingsSchemaRejectsUnknownAndOutOfRangeInference
   std::filesystem::remove(path);
 }
 
-diag::Status SettingsCheckStatus(bool settings_valid, bool settings_missing) {
+diag::Status SettingsCheckStatus(bool settings_valid, bool settings_missing,
+                                 bool settings_migration_available = false) {
   diag::Snapshot snapshot;
   snapshot.settings_valid = settings_valid;
   snapshot.settings_missing = settings_missing;
+  snapshot.settings_migration_available = settings_migration_available;
   const auto report = diag::EvaluateSnapshot(snapshot, 1);
   const auto check = std::find_if(report.checks.begin(), report.checks.end(),
                                   [](const auto& item) { return item.id == "D-012"; });
@@ -2034,6 +2036,59 @@ TEST(DiagnosticsTest, UnregisteredLegacyLookingSettingsAreErrorNotWarning) {
     EXPECT_FALSE(valid) << text;
     EXPECT_EQ(SettingsCheckStatus(valid, false), diag::Status::Error) << text;
   }
+  std::filesystem::remove_all(directory);
+}
+
+// diagnostics-compat-spec section 12.2.1 registers this key as an older format.
+TEST(DiagnosticsTest, RetiredAppDictionaryKeyIsWarningAndProbeLeavesFileUnchanged) {
+  const auto directory = UniqueTempDirectory("azookey-diag-retired-dictionary-key-");
+  const auto path = directory / "settings.json";
+  MockDpapiCrypto crypto;
+  const auto probe = [&](const std::string& text, diag::Status expected) {
+    SCOPED_TRACE(text);
+    {
+      std::ofstream out(path, std::ios::binary | std::ios::trunc);
+      out << text;
+    }
+    bool migration_available = expected != diag::Status::Warning;
+    const bool valid = diag::ProbeSettingsFile(path, &migration_available);
+    EXPECT_EQ(valid, expected != diag::Status::Error);
+    EXPECT_EQ(migration_available, expected == diag::Status::Warning);
+    EXPECT_EQ(SettingsCheckStatus(valid, false, migration_available), expected);
+    std::ifstream in(path, std::ios::binary);
+    EXPECT_EQ(std::string(std::istreambuf_iterator<char>(in), {}), text);
+  };
+  probe(R"({"dictionary":{"appSpecificDictionaryEnabled":true}})", diag::Status::Warning);
+  probe(R"({"logLevel":"warn","dictionary":{"sudachiEnabled":false,)"
+        R"("appSpecificDictionaryEnabled":false}})",
+        diag::Status::Warning);
+  probe(R"({"dictionary":{"sudachiEnabled":false}})", diag::Status::Ok);
+  // Never valid under the schema that had the key, or invalid beside it.
+  probe(R"({"dictionary":{"appSpecificDictionaryEnabled":0}})", diag::Status::Error);
+  probe(R"({"dictionary":{"appSpecificDictionaryEnabled":true,"unknown":true}})",
+        diag::Status::Error);
+  probe(R"({"maxCandidates":99,"dictionary":{"appSpecificDictionaryEnabled":true}})",
+        diag::Status::Error);
+  probe(R"({"appSpecificDictionaryEnabled":true})", diag::Status::Error);
+
+  // The checks that read the other settings still see them (D-014 here).
+  EXPECT_EQ(
+      diag::ProbeDpapiSettingsJson(R"({"privacy":{"externalAiConsent":true},"aiBackend":"openai",)"
+                                   R"("dictionary":{"appSpecificDictionaryEnabled":true}})",
+                                   crypto),
+      diag::DpapiState::MissingKey);
+
+  diag::Snapshot snapshot;
+  snapshot.settings_missing = false;
+  snapshot.settings_migration_available = true;
+  const auto report = diag::EvaluateSnapshot(snapshot, 1);
+  const auto check = std::find_if(report.checks.begin(), report.checks.end(),
+                                  [](const auto& item) { return item.id == "D-012"; });
+  ASSERT_NE(check, report.checks.end());
+  const auto details = j::Parse(check->details_json);
+  ASSERT_TRUE(details);
+  EXPECT_EQ(details->GetBool("valid"), true);
+  EXPECT_EQ(details->GetBool("legacy_format"), true);
   std::filesystem::remove_all(directory);
 }
 

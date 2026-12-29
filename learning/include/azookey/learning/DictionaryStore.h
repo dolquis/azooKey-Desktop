@@ -23,8 +23,7 @@ enum class LayerId : uint8_t {
   NamedEntity,
   TechnicalTerms,
   User,
-  AutoWords,
-  AppSpecific
+  AutoWords
 };
 enum class LookupMode { Exact, CommonPrefix, PredictivePrefix };
 
@@ -133,8 +132,8 @@ class DictionaryStore {
   std::unique_ptr<core::LatticeDictionary> lattice_;
   // Declared after static_ and lattice_: destroyed first, as they refer to both.
   std::array<std::unique_ptr<core::StaticLatticeVocabulary>, 5> lattice_layers_;
-  std::array<Index, 3> mutable_;
-  std::array<bool, 3> mutable_available_{};
+  std::array<Index, 2> mutable_;
+  std::array<bool, 2> mutable_available_{};
   // Keyed by the normalized reading of each form; no alias keys (user-dictionary-pos-spec 4.6).
   FormIndex user_forms_;
   size_t user_form_count_{};
@@ -142,6 +141,6 @@ class DictionaryStore {
   size_t user_form_limit_{kMaxUserWordForms};
   bool user_forms_truncated_{};
   std::array<std::string, 5> static_errors_;
-  std::array<bool, 8> enabled_{{true, true, false, true, true, true, true, true}};
+  std::array<bool, 7> enabled_{{true, true, false, true, true, true, true}};
 };
 }  // namespace azookey::learning

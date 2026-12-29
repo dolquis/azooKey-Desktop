@@ -134,7 +134,7 @@ v2 が可読なら併存を cleanup 待ちの `warning` とし、v2 が読めな
 
 D-012 が `warning` とする旧形式は、本節に登録したものに限る。`settings.json` は版識別子を持たず、
 `settings/mvp-settings.schema.json` は加算的に拡張する（`docs/settings-app-spec.md` §3.6
-「拡張方針」）。破壊的変更は下記の登録を伴うため、登録済みの旧形式が無い限り、過去の schema に
+「拡張方針」）。破壊的変更は下記の登録を伴うため、登録済みの旧形式を除き、過去の schema に
 適合した `settings.json` は現行 schema にも適合し、`ok` になる。ただし下記のベンチマーク履歴の例外を除く。
 後方互換として受理する値形式、すなわち平文の `openAiApiKey`（D-014 が扱う）、root tier の
 `backendPreference` / `epPreference`（`docs/model-management-spec.md` §5.2）、
@@ -144,7 +144,17 @@ schema に適合するため D-012 では `ok` とし、非推奨であること
 旧形式の登録は、キーの改名・削除・enum 縮小を伴う schema 変更と同じ PR で行い、
 旧形式の識別方法と、Host の `SettingsStore` または設定アプリの `settings-app/SettingsDocument.*` に
 実装した移行経路を併記する。`docs/app-profile-spec.md` §6 が予定する `promptPrefixByApp` の削除や、
-`directml` / `npu` を enum から外す変更は、この登録の対象になる。
+`directml` / `npu` を enum から外す変更は、この登録の対象になる。識別は
+`diagnostics/Diagnostics.cpp` の `RemoveRegisteredLegacySettings` に実装する。
+
+登録済みの旧形式:
+
+| 旧形式 | 識別方法 | 移行経路 |
+|---|---|---|
+| 削除したキー `dictionary.appSpecificDictionaryEnabled`（`docs/auto-word-registration-spec.md` §14.1） | 値が真偽値で、このキーを除いた内容が現行 schema に適合する | 設定アプリが読み込むときに警告を出さずに捨て、設定を変えて保存したときにファイルから消える。このキーだけでは保存ボタンを有効にしない。Host はこのキーを読まず、ほかの設定をそのまま使う。Host と TIP による書き込みは、このキーを残す |
+
+登録済みの旧形式に一致したときは、`details.valid` を真のまま、`details.legacy_format` を真で加える。
+D-007、D-008、D-009、D-014 は、残りの設定の値で判定する。
 
 厳密な履歴 schema を導入した `model.benchmarkHistory` は、上記の後方互換保証の例外とする。
 旧設定アプリが読んだ `model` / `model_path` 形式、`completedAt` などの必須フィールド不足、

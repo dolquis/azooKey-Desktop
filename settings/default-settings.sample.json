@@ -99,8 +99,7 @@
     "namedEntityEnabled": true,
     "technicalTermsEnabled": true,
     "userDictionaryEnabled": true,
-    "autoWordsEnabled": true,
-    "appSpecificDictionaryEnabled": true
+    "autoWordsEnabled": true
   },
   "autoWordRegistration": {
     "miningEnabled": true,

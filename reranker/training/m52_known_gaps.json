@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "gaps": [
+    {
+      "file": "noun_frequency_holdout.jsonl",
+      "uncovered_cases": 150,
+      "uncovered_digest": "8788b61efa2c956ce0fbadd663e3599e1794a1c1d37cc696c81b7df75c346c3a",
+      "reason": "学習（2026-12-23）の後に PR #898（DEV-2661）で追加した。学習データと文が重なるかは未確認。学習し直しは DEV-2636 で扱う。"
+    }
+  ]
+}

@@ -1,16 +1,22 @@
-# Offline candidate dumper for the Tiny Reranker corpus. It is configured on its
-# own (cmake -S reranker/training/dumper) and is not part of the product build.
+# Offline candidate dumper for the Tiny Reranker corpus. It is not part of the
+# product build: it is configured on its own (cmake -S reranker/training/dumper)
+# or, to notice a change of the Host API, with AZOOKEY_BUILD_RERANKER_DUMPER=ON
+# in the root build.
 cmake_minimum_required(VERSION 3.21)
 
-project(azookeyRerankerDump LANGUAGES C CXX)
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+  project(azookeyRerankerDump LANGUAGES C CXX)
 
-set(AZOOKEY_BUILD_TESTS OFF CACHE BOOL "" FORCE)
-set(AZOOKEY_BUILD_BENCH OFF CACHE BOOL "" FORCE)
-set(AZOOKEY_BUILD_TSF_TIP OFF CACHE BOOL "" FORCE)
-add_subdirectory(
-  "${CMAKE_CURRENT_SOURCE_DIR}/../../.."
-  "${CMAKE_CURRENT_BINARY_DIR}/azookey"
-  EXCLUDE_FROM_ALL)
+  set(AZOOKEY_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+  set(AZOOKEY_BUILD_BENCH OFF CACHE BOOL "" FORCE)
+  set(AZOOKEY_BUILD_TSF_TIP OFF CACHE BOOL "" FORCE)
+  # The target is defined here; the root build must not define it a second time.
+  set(AZOOKEY_BUILD_RERANKER_DUMPER OFF CACHE BOOL "" FORCE)
+  add_subdirectory(
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../.."
+    "${CMAKE_CURRENT_BINARY_DIR}/azookey"
+    EXCLUDE_FROM_ALL)
+endif()
 
 if(NOT TARGET llama)
   message(FATAL_ERROR

@@ -464,6 +464,7 @@ azookey_bench.exe --eval bench/data/kana_kanji_eval.jsonl \
 
 M56 の受け入れ条件（roadmap の M56 節）の合否は Zenzai の実モデルありの構成で決め、top-1 の「+3%」は、同じ build の `--tiny-reranker off` との差が絶対値で +3.0 ポイント以上であることと読む。
 Tiny Reranker の ON / OFF を比べた計測は [decisions/2026-12-23-tiny-reranker-m52.md](decisions/2026-12-23-tiny-reranker-m52.md) に記録する。
+`scripts/check_reranker_m52_exclusions.py` がファイル名と件数で示すケースは、同梱モデルの学習時の除外に入っていない。`on` の値を読むときは、学習に含まれた可能性があるケースとして扱う。
 
 **typo 評価のモード指定（マイルストーン別運用）**: §6.2 の typo 補正指標は
 補正が有効なモードでのみ意味を持つ。ただし**補正有効モード `suggest` /

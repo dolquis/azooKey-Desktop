@@ -11,6 +11,7 @@ import importlib.util
 import io
 import json
 import math
+import os
 from pathlib import Path
 import struct
 import subprocess
@@ -419,6 +420,8 @@ class SynthesisTests(TemporaryCase):
 class ModelTests(TemporaryCase):
     def setUp(self) -> None:
         super().setUp()
+        if os.environ.get("AZOOKEY_SKIP_MODEL_TESTS"):  # CTest, whatever is installed here.
+            self.skipTest("model tests run with the locked dependencies (tiny_reranker.py test)")
         packages = ("lightgbm", "onnxmltools", "onnxruntime", "onnx", "torch", "sklearn")
         missing = [package for package in packages if importlib.util.find_spec(package) is None]
         if missing:

@@ -130,6 +130,53 @@ class Exclusions(TypedDict):
     keys: list[str]
 
 
+def row_exclusion_keys(row: dict[str, object], dataset: str) -> set[str]:
+    """Return the keys that keep one evaluation case out of the training data."""
+    keys: set[str] = set()
+    if "expected" in row:
+        context = field(row, "left_context", allow_empty=True)
+        readings = [field(row, "input")]
+        surfaces = [field(row, "expected"), *_text_list(row.get("acceptable", []), "acceptable")]
+    elif "expected_surface" in row:
+        context = field(row, "left_context", allow_empty=True)
+        readings = [field(row, "observed_reading"), field(row, "intended_reading")]
+        if row.get("raw_keys"):
+            readings.append(field(row, "raw_keys"))
+        surfaces = [field(row, "expected_surface")]
+    elif "expected_english" in row:
+        context = ""
+        readings = [field(row, "raw_romaji")]
+        if "reading" in row:
+            readings.append(field(row, "reading"))
+        segments = row["expected_english"]
+        if not isinstance(segments, list) or any(not isinstance(segment, dict) for segment in segments):
+            raise TrainingError("invalid mixed-English expected segments")
+        surfaces = [field(segment, "surface") for segment in segments]
+        keys.update(_fingerprint("mixed-reading", _reading_key(reading)) for reading in readings)
+    elif "selected_surface" in row:
+        context = ""
+        readings = [field(row, "observed_reading"), field(row, "corrected_reading")]
+        surfaces = [field(row, "selected_surface")]
+    elif "segments" in row:
+        segments = row["segments"]
+        if (not isinstance(segments, list) or not segments
+            or any(not isinstance(segment, dict) for segment in segments)):
+            raise TrainingError("invalid interaction segments")
+        context = field(row, "left_context", allow_empty=True)
+        converted, typed = "", ""
+        # Each segment is converted after the ones before it; the whole sentence is excluded too.
+        for segment in segments:
+            reading, surface = field(segment, "reading"), field(segment, "surface")
+            keys.update(exclusion_keys(context + converted, (reading,), (surface,)))
+            converted, typed = converted + surface, typed + reading
+        readings, surfaces = [typed], [converted]
+    elif row.get("format") == "azookey-typo-learned-snapshot":
+        return keys  # Header line of the learned typo snapshot, not a case.
+    else:
+        raise TrainingError(f"unsupported evaluation case in {dataset}")
+    return keys | exclusion_keys(context, readings, surfaces)
+
+
 def build_exclusions(directory: Path) -> Exclusions:
     files = sorted(directory.glob("*.jsonl"))
     if not {"kana_kanji_eval.jsonl", "typo_eval.jsonl"} <= {file.name for file in files}:
@@ -139,48 +186,7 @@ def build_exclusions(directory: Path) -> Exclusions:
     for path in files:
         datasets[path.name] = sha256_file(path)
         for row in read_jsonl(path):
-            if "expected" in row:
-                context = field(row, "left_context", allow_empty=True)
-                readings = [field(row, "input")]
-                surfaces = [field(row, "expected"), *_text_list(row.get("acceptable", []), "acceptable")]
-            elif "expected_surface" in row:
-                context = field(row, "left_context", allow_empty=True)
-                readings = [field(row, "observed_reading"), field(row, "intended_reading")]
-                if row.get("raw_keys"):
-                    readings.append(field(row, "raw_keys"))
-                surfaces = [field(row, "expected_surface")]
-            elif "expected_english" in row:
-                context = ""
-                readings = [field(row, "raw_romaji")]
-                if "reading" in row:
-                    readings.append(field(row, "reading"))
-                segments = row["expected_english"]
-                if not isinstance(segments, list) or any(not isinstance(segment, dict) for segment in segments):
-                    raise TrainingError("invalid mixed-English expected segments")
-                surfaces = [field(segment, "surface") for segment in segments]
-                keys.update(_fingerprint("mixed-reading", _reading_key(reading)) for reading in readings)
-            elif "selected_surface" in row:
-                context = ""
-                readings = [field(row, "observed_reading"), field(row, "corrected_reading")]
-                surfaces = [field(row, "selected_surface")]
-            elif "segments" in row:
-                segments = row["segments"]
-                if (not isinstance(segments, list) or not segments
-                    or any(not isinstance(segment, dict) for segment in segments)):
-                    raise TrainingError("invalid interaction segments")
-                context = field(row, "left_context", allow_empty=True)
-                converted, typed = "", ""
-                # Each segment is converted after the ones before it; the whole sentence is excluded too.
-                for segment in segments:
-                    reading, surface = field(segment, "reading"), field(segment, "surface")
-                    keys.update(exclusion_keys(context + converted, (reading,), (surface,)))
-                    converted, typed = converted + surface, typed + reading
-                readings, surfaces = [typed], [converted]
-            elif row.get("format") == "azookey-typo-learned-snapshot":
-                continue  # Header line of the learned typo snapshot, not a case.
-            else:
-                raise TrainingError(f"unsupported evaluation case in {path.name}")
-            keys.update(exclusion_keys(context, readings, surfaces))
+            keys.update(row_exclusion_keys(row, path.name))
         if sha256_file(path) != datasets[path.name]:
             raise TrainingError(f"M52 evaluation file changed during scanning: {path.name}")
     if not keys:

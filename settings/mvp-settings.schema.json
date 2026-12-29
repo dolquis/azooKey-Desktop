@@ -494,8 +494,7 @@
         "namedEntityEnabled": { "type": "boolean", "default": true },
         "technicalTermsEnabled": { "type": "boolean", "default": true },
         "userDictionaryEnabled": { "type": "boolean", "default": true },
-        "autoWordsEnabled": { "type": "boolean", "default": true },
-        "appSpecificDictionaryEnabled": { "type": "boolean", "default": true }
+        "autoWordsEnabled": { "type": "boolean", "default": true }
       }
     },
     "autoWordRegistration": {

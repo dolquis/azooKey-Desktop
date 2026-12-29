@@ -22,7 +22,6 @@ struct DictionarySettings {
   bool technical_terms_enabled{true};
   bool user_dictionary_enabled{true};
   bool auto_words_enabled{true};
-  bool app_specific_dictionary_enabled{true};
 };
 
 // Model-management spec section 7.1: the Host writes history; settings only

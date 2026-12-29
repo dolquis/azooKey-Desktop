@@ -151,10 +151,11 @@ j::Object SanitizeSafeMode(const j::Object& input, std::vector<std::string>* war
 j::Object SanitizeDictionary(const j::Object& input, std::vector<std::string>* warnings) {
   j::Object output;
   for (const auto& [key, value] : input) {
+    // Retired, and written by older versions (docs/diagnostics-compat-spec.md section 12.2.1).
+    if (key == "appSpecificDictionaryEnabled" && value.IsBool()) continue;
     const bool known = key == "sudachiEnabled" || key == "neologdEnabled" ||
                        key == "namedEntityEnabled" || key == "technicalTermsEnabled" ||
-                       key == "userDictionaryEnabled" || key == "autoWordsEnabled" ||
-                       key == "appSpecificDictionaryEnabled";
+                       key == "userDictionaryEnabled" || key == "autoWordsEnabled";
     if (known && value.IsBool()) {
       output.emplace(key, value);
     } else {
@@ -479,7 +480,6 @@ constexpr std::pair<std::string_view, bool DictionarySettings::*> kDictionaryFie
     {"technicalTermsEnabled", &DictionarySettings::technical_terms_enabled},
     {"userDictionaryEnabled", &DictionarySettings::user_dictionary_enabled},
     {"autoWordsEnabled", &DictionarySettings::auto_words_enabled},
-    {"appSpecificDictionaryEnabled", &DictionarySettings::app_specific_dictionary_enabled},
 };
 
 DictionarySettings ExtractDictionarySettings(const j::Object& root) {

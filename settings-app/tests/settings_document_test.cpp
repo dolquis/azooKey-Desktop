@@ -1275,8 +1275,7 @@ TEST(SettingsDocumentTest, DictionaryLayerSwitchesSurviveAnUnrelatedSave) {
   const auto path = temp.path() / "settings.json";
   WriteText(path, R"({"dictionary":{
     "sudachiEnabled":false,"neologdEnabled":true,"namedEntityEnabled":false,
-    "technicalTermsEnabled":false,"userDictionaryEnabled":false,"autoWordsEnabled":false,
-    "appSpecificDictionaryEnabled":false}})");
+    "technicalTermsEnabled":false,"userDictionaryEnabled":false,"autoWordsEnabled":false}})");
   auto loaded = azookey::settings::LoadSettingsDocument(path);
   EXPECT_TRUE(loaded.warnings.empty());
   loaded.settings.log_level = "warn";
@@ -1293,7 +1292,34 @@ TEST(SettingsDocumentTest, DictionaryLayerSwitchesSurviveAnUnrelatedSave) {
   EXPECT_EQ(dictionary->GetBool("technicalTermsEnabled"), false);
   EXPECT_EQ(dictionary->GetBool("userDictionaryEnabled"), false);
   EXPECT_EQ(dictionary->GetBool("autoWordsEnabled"), false);
-  EXPECT_EQ(dictionary->GetBool("appSpecificDictionaryEnabled"), false);
+}
+
+// diagnostics-compat-spec section 12.2.1: a key the schema no longer has. An older settings app
+// wrote it, so it goes without a warning, as if the file had never held it.
+TEST(SettingsDocumentTest, RetiredAppDictionaryKeyIsDroppedWithoutAWarning) {
+  ScopedTempDirectory temp("azookey_settings_dictionary_retired");
+  const auto path = temp.path() / "settings.json";
+  const auto save = [&](const std::string& retired) {
+    WriteText(path, R"({"logLevel":"warn","liveConversion":true,
+      "profilesByApp":{"code.exe":{"aiBackend":"none"}},
+      "dictionary":{"sudachiEnabled":false)" +
+                        retired + "}}");
+    auto loaded = azookey::settings::LoadSettingsDocument(path);
+    EXPECT_EQ(loaded.status, azookey::settings::SettingsDocumentStatus::Loaded);
+    EXPECT_TRUE(loaded.warnings.empty());
+    EXPECT_EQ(loaded.settings.log_level, "warn");
+    EXPECT_TRUE(loaded.settings.dictionary && !loaded.settings.dictionary->sudachi_enabled);
+    loaded.settings.log_level = "debug";
+    const auto saved = azookey::settings::SaveSettingsDocument(path, loaded.settings);
+    EXPECT_TRUE(saved.ok) << saved.error.value_or("");
+    EXPECT_TRUE(saved.warnings.empty());
+    return ReadText(path);
+  };
+  const auto expected = save("");
+  EXPECT_NE(expected.find("\"sudachiEnabled\":false"), std::string::npos);
+  EXPECT_NE(expected.find("code.exe"), std::string::npos);
+  EXPECT_EQ(save(R"(,"appSpecificDictionaryEnabled":true)"), expected);
+  EXPECT_EQ(save(R"(,"appSpecificDictionaryEnabled":false)"), expected);
 }
 
 TEST(SettingsDocumentTest, DictionarySwitchesAreWrittenOnlyWhenStoredOrChanged) {
@@ -1447,7 +1473,6 @@ TEST(SettingsDocumentTest, MissingDictionaryLoadsSchemaDefaults) {
   EXPECT_TRUE(loaded.settings.dictionary->technical_terms_enabled);
   EXPECT_TRUE(loaded.settings.dictionary->user_dictionary_enabled);
   EXPECT_TRUE(loaded.settings.dictionary->auto_words_enabled);
-  EXPECT_TRUE(loaded.settings.dictionary->app_specific_dictionary_enabled);
 }
 
 TEST(SettingsDocumentTest, OnlyTurningNeologdOnRequiresAHostRestart) {

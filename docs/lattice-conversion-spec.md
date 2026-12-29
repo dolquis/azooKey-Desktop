@@ -237,7 +237,7 @@ lattice_core の読み込みの結果は同梱辞書の読み込みと同じ `st
 - 静的層（`base_lexicon`、`sudachi_lexicon`、`neologd_lexicon`、`named_entity_lexicon`、`technical_terms_lexicon`
   のうち有効なもの）
 - lattice_core
-- 可変層（`user_dictionary`、`auto_words`、`app_specific_dictionary`）
+- 可変層（`user_dictionary`、`auto_words`）
 - ユーザー辞書の展開形の索引（`docs/user-dictionary-pos-spec.md` §4.6）
 
 可変層は `DictionaryStore` の有効な語彙と、有効な `auto_words` の確定語を引く。確定語は `AutoWordStore` の公開済みの表から、

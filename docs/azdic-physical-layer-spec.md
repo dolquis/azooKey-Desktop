@@ -43,7 +43,7 @@ canonical_for: ["system 辞書の物理層"]
 |---|---|---|
 | `base_lexicon` / `sudachi_lexicon` / `named_entity_lexicon` / `technical_terms_lexicon` | ビルド済み **`.azdic` アーティファクト**（double-array trie + エントリプール） | §15.2〜§15.6 |
 | `neologd_lexicon`（別 pack DL） | 同じ `.azdic` 形式 | §15.5（§14.10 の「コンパイル済み層アーティファクト」は本形式を指す） |
-| `user_dictionary` / `auto_words` / `app_specific_dictionary` | 既存の `std::map` + JSON / TSV を**維持** | §15.7 |
+| `user_dictionary` / `auto_words` | 既存の `std::map` + JSON / TSV を**維持** | §15.7 |
 
 責務の置き場所は次のとおり。
 
@@ -231,7 +231,7 @@ Windows は `CreateFileMappingW` / `MapViewOfFile`、テスト用の POSIX 経�
 `depth = 0`。未使用ノードの `check` と非終端の `key_id` は `0xffffffff` とする。
 `depth` は root からのバイト数であり、遷移先では親の値より必ず 1 大きい。
 これを参照時に検証し、破損した循環参照による走査の継続を防ぐ。
-`LayerId` は §14.1 の列挙順に 0〜7 を割り当てる。`.azdic` の対象は静的層の 0〜4 とする。
+`LayerId` は §14.1 の列挙順に 0〜6 を割り当てる。`.azdic` の対象は静的層の 0〜4 とする。
 `category_mask` の bit 0〜9 は §14.4 の表の順に対応する。
 
 ロード時の処理量を制限するため、セクション数は最大 64、`META` は最大 1 MiB、
@@ -500,7 +500,7 @@ SPDX 識別子だけでは `ThirdPartyNotices.txt` を作れない。共通ラ�
 
 ### 15.7 mutable 層との併存
 
-`user_dictionary`（M9）/ `auto_words`（M36-A）/ `app_specific_dictionary`（M48）は
+`user_dictionary`（M9）/ `auto_words`（M36-A）は
 `.azdic` へ移さない。既存の `user_dict.json`（`UserDictionary` の JSON スキーマ。品詞を持つ version 2 は `docs/user-dictionary-pos-spec.md` §3）と
 `auto_words.tsv` をそのまま使い、§14.13 の後方互換条件を維持する。
 

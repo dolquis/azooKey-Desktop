@@ -318,9 +318,13 @@ function Wait-VmBatchOwnRunProcess {
 
 # Returns Ok and Message.
 function Export-VmBatchEvidence {
-  [Diagnostics.CodeAnalysis.SuppressMessageAttribute("PSReviewUnusedParameter", "")]
   param([string]$RunDirectory, [string]$ResultsDirectory)
-  Invoke-VmBatchUnimplemented -Operation "Export-VmBatchEvidence" -Issue "DEV-2602"
+
+  # Loaded here, so that the runner does not depend on the adapter until it
+  # writes. Without a checker the file is local only (design 8.4).
+  . (Join-Path $PSScriptRoot "vm-batch-evidence.ps1")
+  $export = Export-VmBatchEvidenceFile -RunDirectory $RunDirectory -ResultsDirectory $ResultsDirectory
+  return [pscustomobject]@{ Ok = $export.Ok; Message = $export.Message }
 }
 
 # ---------------------------------------------------------------------------

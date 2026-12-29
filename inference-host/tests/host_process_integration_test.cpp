@@ -24,6 +24,7 @@
 #include "azookey/host/UserDictCli.h"
 #include "azookey/ipc/NamedPipeTransport.h"
 #include "azookey/ipc/Payloads.h"
+#include "azookey/learning/AutoWordStore.h"
 #include "azookey/learning/DpapiCrypto.h"
 #include "azookey/learning/LearningStore.h"
 #include "azookey/learning/UserDictionary.h"
@@ -764,13 +765,50 @@ class ScopedEnvironmentValue {
   bool applied_ = false;
 };
 
-class HostStartLoadTest : public HostProcessTest, public ::testing::WithParamInterface<StartLoad> {
+// A Host whose structured log is on, for what a start records.
+class HostStartLogTest : public HostProcessTest {
  protected:
   void SetUp() override {
     ASSERT_NO_FATAL_FAILURE(HostProcessTest::SetUp());
     ASSERT_TRUE(log_.applied() && log_level_.applied());
   }
 
+  // The log lines of `event`, of every Host started here.
+  std::vector<std::string> EventLines(const std::string& event) const {
+    std::vector<std::string> lines;
+    std::error_code error;
+    for (const auto& entry : std::filesystem::directory_iterator(directory_.root / "logs", error)) {
+      std::ifstream log(entry.path());
+      for (std::string line; std::getline(log, line);) {
+        if (line.find("\"event\":\"" + event + "\"") != std::string::npos) lines.push_back(line);
+      }
+    }
+    return lines;
+  }
+
+  // Expects one `event` line, with this result and level.
+  void ExpectOutcome(const std::string& event, const std::string& result,
+                     const std::string& level) const {
+    const auto lines = EventLines(event);
+    ASSERT_EQ(lines.size(), 1u) << event;
+    EXPECT_NE(lines[0].find("\"result\":\"" + result + "\""), std::string::npos) << lines[0];
+    EXPECT_NE(lines[0].find("\"level\":\"" + level + "\""), std::string::npos) << lines[0];
+  }
+
+  // Opens `path` so that nothing else can.
+  static std::unique_ptr<void, decltype(&CloseHandle)> Hold(const std::filesystem::path& path) {
+    return {CreateFileW(path.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING,
+                        FILE_ATTRIBUTE_NORMAL, nullptr),
+            &CloseHandle};
+  }
+
+  // The structured log is off by default. --data-root puts it under directory_.
+  ScopedEnvironmentValue log_{"AZOOKEY_LOG", "1"};
+  ScopedEnvironmentValue log_level_{"AZOOKEY_LOG_LEVEL", "info"};
+};
+
+class HostStartLoadTest : public HostStartLogTest, public ::testing::WithParamInterface<StartLoad> {
+ protected:
   // The time of day of a log line, whose "ts" is "YYYY-MM-DDTHH:MM:SS.mmm...".
   static std::chrono::milliseconds TimeOfDay(const std::string& line) {
     constexpr std::string_view kKey = "\"ts\":\"";
@@ -798,10 +836,6 @@ class HostStartLoadTest : public HostProcessTest, public ::testing::WithParamInt
     }
     return std::nullopt;
   }
-
-  // The structured log is off by default. --data-root puts it under directory_.
-  ScopedEnvironmentValue log_{"AZOOKEY_LOG", "1"};
-  ScopedEnvironmentValue log_level_{"AZOOKEY_LOG_LEVEL", "info"};
 };
 
 INSTANTIATE_TEST_SUITE_P(
@@ -819,10 +853,7 @@ INSTANTIATE_TEST_SUITE_P(
 TEST_P(HostStartLoadTest, WaitsForAHeldFile) {
   const auto path = directory_.root / "data" / GetParam().file;
   std::ofstream(path, std::ios::binary) << "held";
-  const std::unique_ptr<void, decltype(&CloseHandle)> holder(
-      CreateFileW(path.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
-                  nullptr),
-      &CloseHandle);
+  const auto holder = Hold(path);
   ASSERT_NE(holder.get(), INVALID_HANDLE_VALUE);
 
   ASSERT_TRUE(StartHost()) << "Host failed to listen (exit=" << host_.ExitCode() << ")";
@@ -830,6 +861,156 @@ TEST_P(HostStartLoadTest, WaitsForAHeldFile) {
   const auto waited = TimeBefore(GetParam().event);
   ASSERT_TRUE(waited.has_value());
   EXPECT_GE(waited->count(), 450);
+}
+
+struct LearningFile {
+  const char* name;
+  const char* file;  // On disk, in the data directory; empty when there is none.
+  const char* event;
+  const char* result;
+  const char* level;
+};
+
+void PrintTo(const LearningFile& file, std::ostream* output) { *output << file.name; }
+
+class HostLearningLoadLogTest : public HostStartLogTest,
+                                public ::testing::WithParamInterface<LearningFile> {};
+
+INSTANTIATE_TEST_SUITE_P(
+    Files, HostLearningLoadLogTest,
+    ::testing::Values(
+        LearningFile{"V2Encrypted", "learning.v2.tsv.enc", "learning_load", "error", "warn"},
+        LearningFile{"V2Plain", "learning.v2.tsv", "learning_load", "error", "warn"},
+        LearningFile{"M7Encrypted", "learning.tsv.enc", "learning_load", "error", "warn"},
+        LearningFile{"M7Plain", "learning.tsv", "learning_load", "error", "warn"},
+        LearningFile{"V2Backup", "learning.v2.tsv.bak", "learning_load", "error", "warn"},
+        LearningFile{"M7Backup", "learning.tsv.bak", "learning_load", "error", "warn"},
+        LearningFile{"None", "", "learning_load", "missing", "info"},
+        LearningFile{"English", "english_learning.v2.tsv.enc", "english_learning_load", "error",
+                     "warn"},
+        LearningFile{"EnglishBackup", "english_learning.v2.tsv.bak", "english_learning_load",
+                     "error", "warn"},
+        LearningFile{"EnglishNone", "", "english_learning_load", "missing", "info"}),
+    [](const auto& param) { return param.param.name; });
+
+// A learning file that is there but cannot be read stops the saves, so the
+// start records an error, not a store that has not been written yet. So does a
+// backup left alone by an unfinished migration (DEV-2910).
+TEST_P(HostLearningLoadLogTest, SaysWhetherAFileCouldNotBeRead) {
+  const auto& scenario = GetParam();
+  std::unique_ptr<void, decltype(&CloseHandle)> holder(nullptr, &CloseHandle);
+  if (*scenario.file != '\0') {
+    const auto path = directory_.root / "data" / scenario.file;
+    std::ofstream(path, std::ios::binary) << "held";
+    holder = Hold(path);
+    ASSERT_NE(holder.get(), INVALID_HANDLE_VALUE);
+  }
+
+  ASSERT_TRUE(StartHost()) << "Host failed to listen (exit=" << host_.ExitCode() << ")";
+
+  ExpectOutcome(scenario.event, scenario.result, scenario.level);
+}
+
+// Nor can the start tell whether a file is there when its status cannot be
+// read. A junction to itself fails that way without any special privilege.
+TEST_F(HostStartLogTest, ALearningFileWhoseStatusCannotBeReadIsAnError) {
+  for (const auto* name : {L"learning.v2.tsv.enc", L"english_learning.v2.tsv.enc"}) {
+    const auto path = directory_.root / "data" / name;
+    const auto command =
+        L"cmd.exe /c mklink /J \"" + path.native() + L"\" \"" + path.native() + L"\" >nul 2>&1";
+    if (_wsystem(command.c_str()) != 0) GTEST_SKIP() << "could not create a junction here";
+    std::error_code error;
+    ASSERT_FALSE(std::filesystem::exists(path, error));
+    ASSERT_TRUE(error);
+  }
+
+  ASSERT_TRUE(StartHost()) << "Host failed to listen (exit=" << host_.ExitCode() << ")";
+
+  ExpectOutcome("learning_load", "error", "warn");
+  ExpectOutcome("english_learning_load", "error", "warn");
+}
+
+class HostAutoWordPruneTest : public HostStartLogTest {
+ protected:
+  std::filesystem::path AutoWordPath() const { return directory_.root / "data" / "auto_words.tsv"; }
+
+  // Saves a pending word last seen in 1970, which a start sweeps, and `fresh`
+  // if given, as another writer of the file would.
+  bool SaveWords(const char* fresh = nullptr) const {
+    azookey::learning::AutoWordStore store(AutoWordPath());
+    store.Observe("expired", "expired", 1, 100, false);
+    if (fresh) {
+      const auto now = std::chrono::duration_cast<std::chrono::seconds>(
+                           std::chrono::system_clock::now().time_since_epoch())
+                           .count();
+      store.Observe(fresh, fresh, static_cast<uint64_t>(now), 100, false);
+    }
+    return store.Save();
+  }
+
+  // The surfaces on disk, or nullopt when the file cannot be read.
+  std::optional<std::vector<std::string>> SavedWords() const {
+    azookey::learning::AutoWordStore store(AutoWordPath());
+    if (!store.Load()) return std::nullopt;
+    std::vector<std::string> surfaces;
+    for (const auto& word : store.All()) surfaces.push_back(word.surface);
+    return surfaces;
+  }
+};
+
+// The Host that serves sweeps the words that were never confirmed, and saves.
+TEST_F(HostAutoWordPruneTest, TheServingHostSavesTheSweep) {
+  ASSERT_TRUE(SaveWords("fresh"));
+  ASSERT_TRUE(StartHost()) << "Host failed to listen (exit=" << host_.ExitCode() << ")";
+  const std::vector<std::string> kept = {"fresh"};
+  // The save follows the start of the pipe server.
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  while (SavedWords() != kept && std::chrono::steady_clock::now() < deadline) Sleep(50);
+  EXPECT_EQ(SavedWords(), kept);
+}
+
+TEST_F(HostAutoWordPruneTest, AStdioHostSavesTheSweep) {
+  ASSERT_TRUE(SaveWords("fresh"));
+  const std::vector<std::wstring> args = {L"--data-root", directory_.root.wstring(),
+                                          L"--learning",  LearningPath().wstring(),
+                                          L"--user-dict", UserDictPath().wstring()};
+  // Its stdin is NUL, so it ends as soon as it reads.
+  ASSERT_TRUE(host_.Start(host_executable_, args, CREATE_NO_WINDOW, directory_.root / "host.log"));
+  ASSERT_EQ(host_.Wait(), WAIT_OBJECT_0);
+  EXPECT_EQ(host_.ExitCode(), 0u);
+  EXPECT_EQ(SavedWords(), std::vector<std::string>{"fresh"});
+}
+
+// DEV-2706: a second Host loads the words, then finds the pipe taken and ends.
+// What the first one saved in between stays.
+TEST_F(HostAutoWordPruneTest, AHostThatCannotServeKeepsTheWordsOfTheOneThatDoes) {
+  ASSERT_TRUE(StartHost()) << "Host failed to listen (exit=" << host_.ExitCode() << ")";
+  const auto loads = EventLines("auto_word_store_load").size();
+  ASSERT_TRUE(SaveWords());
+  // The second Host waits for this file after it has loaded the words, which
+  // leaves the time to save another one.
+  const auto english = directory_.root / "data" / "english_learning.v2.tsv.enc";
+  std::ofstream(english, std::ios::binary) << "held";
+  const auto holder = Hold(english);
+  ASSERT_NE(holder.get(), INVALID_HANDLE_VALUE);
+  ChildProcess second;
+  ASSERT_TRUE(second.Start(host_executable_, CommonArgs(), CREATE_NO_WINDOW,
+                           directory_.root / "second.log"));
+  const auto loaded = [&] { return EventLines("auto_word_store_load").size() > loads; };
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(kProcessTimeoutMs);
+  while (!loaded()) {
+    // It may have logged the load and ended since the log was read.
+    ASSERT_TRUE(second.Running() || loaded()) << ReadLog(directory_.root / "second.log");
+    ASSERT_LT(std::chrono::steady_clock::now(), deadline) << "the second Host did not load";
+    Sleep(5);
+  }
+  // Stands in for the first Host.
+  ASSERT_TRUE(SaveWords("fresh"));
+
+  ASSERT_EQ(second.Wait(), WAIT_OBJECT_0);
+  EXPECT_EQ(second.ExitCode(), 2u) << ReadLog(directory_.root / "second.log");
+  EXPECT_EQ(SavedWords(), (std::vector<std::string>{"expired", "fresh"}));
 }
 
 TEST_F(HostProcessTest, CtrlCFlushesPendingLearning) {

@@ -1220,7 +1220,6 @@ Describe "VM batch runner dry run (vm-batch-runner-design.md 4.1 and 9.2)" {
     It "removes control characters from what a failed step or check says" {
       $script:warnings = New-Object System.Collections.Generic.List[string]
       Mock Write-Warning { $script:warnings.Add($Message) }
-      $hostile = "boom$([char]27)[2J`r`n$('x' * 2000)"
       $script:world.Precondition = $false
 
       Mock Invoke-VmBatchPreparationStep { throw "boom$([char]27)[2J`r`n$('x' * 2000)" }
@@ -1303,7 +1302,6 @@ Describe "VM batch runner dry run (vm-batch-runner-design.md 4.1 and 9.2)" {
         "Test-VmBatchAfterCase" = "DEV-2603"
         "Test-VmBatchRecovery" = "DEV-2603"
         "Wait-VmBatchOwnRunProcess" = "DEV-2603"
-        "Export-VmBatchEvidence" = "DEV-2602"
       }
       foreach ($name in $operations.Keys) {
         { & $name } | Should -Throw -ExpectedMessage "*not implemented yet ($($operations[$name]))*"

@@ -158,18 +158,30 @@ class TestContext final : public ITfContext,
   }
   STDMETHODIMP EnumViews(IEnumTfContextViews**) override { return E_NOTIMPL; }
   STDMETHODIMP GetStatus(TF_STATUS*) override { return E_NOTIMPL; }
-  STDMETHODIMP GetProperty(REFGUID, ITfProperty**) override { return E_NOTIMPL; }
+  STDMETHODIMP GetProperty(REFGUID guid, ITfProperty** out) override {
+    if (!out) return E_POINTER;
+    *out = IsEqualGUID(guid, GUID_PROP_ATTRIBUTE) ? attribute : nullptr;
+    if (!*out) return E_NOTIMPL;
+    (*out)->AddRef();
+    return S_OK;
+  }
   STDMETHODIMP GetAppProperty(REFGUID, ITfReadOnlyProperty**) override { return E_NOTIMPL; }
   STDMETHODIMP TrackProperties(const GUID**, ULONG, const GUID**, ULONG,
                                ITfReadOnlyProperty**) override {
     return E_NOTIMPL;
   }
   STDMETHODIMP EnumProperties(IEnumTfProperties**) override { return E_NOTIMPL; }
-  STDMETHODIMP GetDocumentMgr(ITfDocumentMgr**) override { return E_NOTIMPL; }
+  STDMETHODIMP GetDocumentMgr(ITfDocumentMgr** out) override {
+    if (!document) return E_NOTIMPL;
+    document->AddRef();
+    *out = document;
+    return S_OK;
+  }
   STDMETHODIMP CreateRangeBackup(TfEditCookie, ITfRange*, ITfRangeBackup**) override {
     return E_NOTIMPL;
   }
 
+  ITfDocumentMgr* document{nullptr};
   bool permit{true};
   bool refuse_sync{false};
   std::vector<ITfEditSession*> deferred;
@@ -177,6 +189,7 @@ class TestContext final : public ITfContext,
   ITfRange* selection{nullptr};
   ITfRange* placed{nullptr};
   ITfContextView* view{nullptr};
+  ITfProperty* attribute{nullptr};
   std::vector<DWORD> flags_seen;
   bool composable{false};
   bool refuse_composition{false};
@@ -221,6 +234,7 @@ class TestView final : public ITfContextView {
   }
   STDMETHODIMP GetTextExt(TfEditCookie, ITfRange* range, RECT* rect, BOOL* clipped) override {
     ++text_ext_calls;
+    if (on_text_ext) on_text_ext();
     last_range = range;
     if (rect) *rect = text_ext;
     if (clipped) *clipped = FALSE;
@@ -240,6 +254,7 @@ class TestView final : public ITfContextView {
   HRESULT text_ext_result{S_OK};
   HWND window{nullptr};
   int text_ext_calls{0};
+  std::function<void()> on_text_ext;
   ITfRange* last_range{nullptr};
 
  private:
@@ -406,13 +421,25 @@ class TestComposition final : public ITfComposition {
   STDMETHODIMP GetRange(ITfRange** out) override { return range_->Clone(out); }
   STDMETHODIMP ShiftStart(TfEditCookie, ITfRange*) override { return E_NOTIMPL; }
   STDMETHODIMP ShiftEnd(TfEditCookie, ITfRange*) override { return E_NOTIMPL; }
+  // Chromium commits the document's text from the composition's start to the
+  // selection's, or to the selection's end when both start alike, in place of
+  // the composition. So a selection that ends elsewhere loses or repeats text.
   STDMETHODIMP EndComposition(TfEditCookie) override {
     if (context_->composition != this) return E_UNEXPECTED;
     context_->composition = nullptr;
-    if (context_->page_caret) {
-      context_->page_caret = context_->composition_end;
-      if (!context_->report_page_caret_later) context_->ReportPageCaret();
-    }
+    if (!context_->page_caret) return S_OK;
+    auto& text = *context_->composition_text;
+    const size_t start = static_cast<TestRange*>(range_)->start();
+    const auto* selected = static_cast<TestRange*>(context_->selection);
+    size_t kept = std::wstring::npos;
+    if (selected && selected->start() == start)
+      kept = selected->end() - start;
+    else if (selected && selected->start() > start)
+      kept = selected->start() - start;
+    const std::wstring committed = text.substr(start, kept);
+    text.replace(start, context_->composition_end - start, committed);
+    context_->page_caret = start + committed.size();
+    if (!context_->report_page_caret_later) context_->ReportPageCaret();
     return S_OK;
   }
 
@@ -460,6 +487,66 @@ STDMETHODIMP TestContext::InsertTextAtSelection(TfEditCookie, DWORD, const WCHAR
   *out = new TestRange(this, text, start, start + length, true);
   return S_OK;
 }
+
+// The display attribute of the text, as the application reads it.
+class TestAttribute final : public ITfProperty {
+ public:
+  STDMETHODIMP QueryInterface(REFIID, void** out) override {
+    if (out) *out = nullptr;
+    return E_NOINTERFACE;
+  }
+  STDMETHODIMP_(ULONG) AddRef() override { return 2; }
+  STDMETHODIMP_(ULONG) Release() override { return 1; }
+  STDMETHODIMP GetType(GUID*) override { return E_NOTIMPL; }
+  STDMETHODIMP EnumRanges(TfEditCookie, IEnumTfRanges**, ITfRange*) override { return E_NOTIMPL; }
+  STDMETHODIMP GetValue(TfEditCookie, ITfRange*, VARIANT*) override { return E_NOTIMPL; }
+  STDMETHODIMP GetContext(ITfContext**) override { return E_NOTIMPL; }
+  STDMETHODIMP FindRange(TfEditCookie, ITfRange*, ITfRange**, TfAnchor) override {
+    return E_NOTIMPL;
+  }
+  STDMETHODIMP SetValueStore(TfEditCookie, ITfRange*, ITfPropertyStore*) override {
+    return E_NOTIMPL;
+  }
+  STDMETHODIMP SetValue(TfEditCookie, ITfRange* range, const VARIANT* value) override {
+    const auto* underlined = static_cast<TestRange*>(range);
+    start = underlined->start();
+    end = underlined->end();
+    atom = static_cast<TfGuidAtom>(value->lVal);
+    return S_OK;
+  }
+  STDMETHODIMP Clear(TfEditCookie, ITfRange*) override {
+    atom = TF_INVALID_GUIDATOM;
+    return S_OK;
+  }
+
+  size_t start{0};
+  size_t end{0};
+  TfGuidAtom atom{TF_INVALID_GUIDATOM};
+};
+
+// A hidden window of the class Chromium's views and Electron's use.
+class ChromiumWindow {
+ public:
+  explicit ChromiumWindow(const wchar_t* name = L"Chrome_WidgetWin_1") : name_(name) {
+    WNDCLASSW window_class{};
+    window_class.lpfnWndProc = DefWindowProcW;
+    window_class.hInstance = GetModuleHandleW(nullptr);
+    window_class.lpszClassName = name_;
+    RegisterClassW(&window_class);
+    hwnd = CreateWindowExW(0, name_, L"", WS_POPUP, 0, 0, 10, 10, nullptr, nullptr,
+                           window_class.hInstance, nullptr);
+  }
+  ~ChromiumWindow() {
+    if (hwnd) DestroyWindow(hwnd);
+    UnregisterClassW(name_, GetModuleHandleW(nullptr));
+  }
+  ChromiumWindow(const ChromiumWindow&) = delete;
+  ChromiumWindow& operator=(const ChromiumWindow&) = delete;
+  HWND hwnd{nullptr};
+
+ private:
+  const wchar_t* name_;
+};
 
 class ChangedSelectionRecord final : public ITfEditRecord {
  public:
@@ -1788,6 +1875,28 @@ TEST(ReconversionFunctionTest, ReconvertInAContextThatTurnedSecureSendsNoCorrect
   service.Deactivate();
 }
 
+// Only its identity matters: a focus change away from it.
+class TestDocumentMgr final : public ITfDocumentMgr {
+ public:
+  STDMETHODIMP QueryInterface(REFIID iid, void** out) override {
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    if (iid != IID_IUnknown && iid != IID_ITfDocumentMgr) return E_NOINTERFACE;
+    *out = static_cast<ITfDocumentMgr*>(this);
+    return S_OK;
+  }
+  STDMETHODIMP_(ULONG) AddRef() override { return 1; }
+  STDMETHODIMP_(ULONG) Release() override { return 1; }
+  STDMETHODIMP CreateContext(TfClientId, DWORD, IUnknown*, ITfContext**, TfEditCookie*) override {
+    return E_NOTIMPL;
+  }
+  STDMETHODIMP Push(ITfContext*) override { return E_NOTIMPL; }
+  STDMETHODIMP Pop(DWORD) override { return E_NOTIMPL; }
+  STDMETHODIMP GetTop(ITfContext**) override { return E_NOTIMPL; }
+  STDMETHODIMP GetBase(ITfContext**) override { return E_NOTIMPL; }
+  STDMETHODIMP EnumContexts(IEnumTfContexts**) override { return E_NOTIMPL; }
+};
+
 // proofread-view-spec §2: a select from the batch correction view places the selection and,
 // once the select session has returned, opens reconversion for that range.
 class ProofreadReconversion {
@@ -1804,6 +1913,32 @@ class ProofreadReconversion {
   ~ProofreadReconversion() {
     service.preedit_kana_.clear();
     service.Deactivate();
+  }
+  // The page's caret is where the user left it, and only a composition shows
+  // the range the TIP selects.
+  void RunInChromium(size_t page_caret = 0) {
+    chromium.emplace();
+    ASSERT_NE(chromium->hwnd, nullptr);
+    view.window = chromium->hwnd;
+    context.view = &view;
+    context.page_caret = page_caret;
+  }
+  // Selects 明日 and opens its candidates.
+  void OpenCandidates() {
+    service.set_reconversion_cache_for_test(&context, L"明日", {L"あした", L"明晩"});
+    ASSERT_EQ(Select(), azookey::ipc::proofread::SelectResult::Ok);
+    service.run_pending_proofread_reconversion_for_test();
+    ASSERT_TRUE(service.has_reconversion_ui_for_test());
+  }
+  BOOL TestKey(WPARAM key) {
+    BOOL eaten = FALSE;
+    EXPECT_EQ(service.OnTestKeyDown(&context, key, 0, &eaten), S_OK);
+    return eaten;
+  }
+  BOOL Key(WPARAM key) {
+    BOOL eaten = FALSE;
+    EXPECT_EQ(service.OnKeyDown(&context, key, 0, &eaten), S_OK);
+    return eaten;
   }
   std::optional<azookey::ipc::proofread::SelectResult> Select(bool reconvert = true) {
     return Select({kTomorrow.start, kTomorrow.length, reconvert});
@@ -1827,28 +1962,36 @@ class ProofreadReconversion {
   // M16: selects, then opens the prompt window on that selection and submits.
   // `chosen`, if any, is what the user selects after the TIP's select.
   void OpenPrompt(azookey::ipc::proofread::SelectRequest request, ITfRange* chosen = nullptr) {
+    AllowPrompt();
+    ASSERT_TRUE(service.create_candidate_window_for_test());
+    ASSERT_EQ(Select(std::move(request)), azookey::ipc::proofread::SelectResult::Ok);
+    if (chosen) context.selection = chosen;
+    DoubleTapAlnum();
+    ASSERT_TRUE(service.magic_conversion_open_for_test());
+    service.submit_magic_conversion_for_test(L"英語に翻訳");
+  }
+  void AllowPrompt() {
     service.set_privacy_settings_for_test(
         R"({"privacy":{"mode":"normal","externalAiConsent":true}})");
     service.set_magic_conversion_for_test(true, "openai");
     service.set_host_transform_capability_for_test(true);
     service.set_prompt_dialog_headless_for_test(true);
-    ASSERT_TRUE(service.create_candidate_window_for_test());
-    ASSERT_EQ(Select(std::move(request)), azookey::ipc::proofread::SelectResult::Ok);
-    if (chosen) context.selection = chosen;
+  }
+  void DoubleTapAlnum() {
     KeyboardStateGuard keyboard_state;
-    for (const uint64_t at_ms : {1000, 1200}) {
+    for (const uint64_t at_ms : {20000, 20200}) {
       service.set_double_tap_now_for_test(at_ms);
       BOOL eaten = FALSE;
       ASSERT_EQ(service.OnKeyDown(&context, VK_OEM_ATTN, 0, &eaten), S_OK);
       ASSERT_TRUE(eaten);
     }
     service.process_candidates_ready_for_test();
-    ASSERT_TRUE(service.magic_conversion_open_for_test());
-    service.submit_magic_conversion_for_test(L"英語に翻訳");
   }
 
   static inline const azookey::ipc::proofread::SelectRequest kToday{0, 2, true, {}};
   static inline const azookey::ipc::proofread::SelectRequest kTomorrow{3, 2, true, {}};
+  std::optional<ChromiumWindow> chromium;
+  TestView view;
   TestContext context;
   std::shared_ptr<std::wstring> text;
   TestRange window;
@@ -2131,11 +2274,15 @@ TEST(ProofreadReconversionTest, ChosenHostCandidateStillSendsTheReconvertCorrect
 TEST(ProofreadReconversionTest, ChosenCandidateReplacesTheRangeWhereverThePagesCaretIs) {
   for (const size_t page_caret : {size_t{0}, size_t{4}, size_t{8}}) {
     for (const bool click : {false, true}) {
-      // After Escape, the application still reports the range the select placed.
-      for (const bool reopen : {false, true}) {
+      // After Escape, the application still reports the range the select placed,
+      // or the caret the mark over it left at its end.
+      for (const auto& [marked, reopen] :
+           {std::pair{false, false}, {false, true}, {true, false}, {true, true}}) {
         SCOPED_TRACE(::testing::Message()
-                     << page_caret << (click ? " click" : " digit") << (reopen ? " reopened" : ""));
+                     << page_caret << (click ? " click" : " digit") << (reopen ? " reopened" : "")
+                     << (marked ? " marked" : ""));
         ProofreadReconversion test;
+        if (marked) test.RunInChromium();
         test.context.page_caret = page_caret;
         test.service.set_reconversion_cache_for_test(&test.context, L"明日", {L"あした", L"明晩"});
         EXPECT_EQ(test.Select(), SelectResult::Ok);
@@ -2157,6 +2304,8 @@ TEST(ProofreadReconversionTest, ChosenCandidateReplacesTheRangeWhereverThePagesC
         EXPECT_EQ(*test.text, L"今日は明晩の天気");
         EXPECT_EQ(test.context.composition, nullptr);
         EXPECT_FALSE(test.service.has_reconversion_ui_for_test());
+        // A standing mark is the composition the text is replaced in.
+        EXPECT_EQ(test.context.compositions_started, marked && reopen ? 2 : 1);
       }
     }
   }
@@ -2165,13 +2314,15 @@ TEST(ProofreadReconversionTest, ChosenCandidateReplacesTheRangeWhereverThePagesC
 // DEV-2752: NonConvert switches the form of the range the select placed, not of
 // the text at the page's caret, however often it is pressed.
 TEST(ProofreadReconversionTest, NonConvertCyclesThePlacedRangeWhereverThePagesCaretIs) {
-  enum class App { KeepsSelection, Chromium, ChromiumReportsLater };
-  for (const auto app : {App::KeepsSelection, App::Chromium, App::ChromiumReportsLater}) {
+  enum class App { KeepsSelection, Chromium, ChromiumReportsLater, ChromiumMarked };
+  for (const auto app :
+       {App::KeepsSelection, App::Chromium, App::ChromiumReportsLater, App::ChromiumMarked}) {
     for (const size_t page_caret : {size_t{0}, size_t{3}, size_t{8}}) {
       for (const bool candidates : {false, true}) {
         SCOPED_TRACE(::testing::Message() << static_cast<int>(app) << " caret " << page_caret
                                           << (candidates ? " candidates" : ""));
         ProofreadReconversion test(L"今日はあしたの天気");
+        if (app == App::ChromiumMarked) test.RunInChromium();
         if (app != App::KeepsSelection) test.context.page_caret = page_caret;
         test.context.report_page_caret_later = app == App::ChromiumReportsLater;
         if (candidates)
@@ -2294,14 +2445,19 @@ TEST(ProofreadReconversionTest, SwitchedRangeIsDroppedWithItsContextAndTheTip) {
 // placed, though the window took the focus in between.
 TEST(ProofreadReconversionTest, PromptResultReplacesThePlacedRangeWhereverThePagesCaretIs) {
   // The second is longer than a reconversion takes.
-  for (const std::wstring& word : {std::wstring(L"明日"), std::wstring(300, L'明')}) {
+  for (const auto& [word, marked] : {std::pair{std::wstring(L"明日"), false},
+                                     {std::wstring(300, L'明'), false},
+                                     {std::wstring(L"明日"), true}}) {
     for (const size_t page_caret : {size_t{0}, 3 + word.size() + 3}) {
-      SCOPED_TRACE(::testing::Message() << word.size() << " caret " << page_caret);
+      SCOPED_TRACE(::testing::Message()
+                   << word.size() << " caret " << page_caret << (marked ? " marked" : ""));
       ProofreadReconversion test(L"今日は" + word + L"の天気");
       const azookey::tsf::ScopedFocusClassificationForTest focus(
           azookey::tsf::InputScopeClass::Normal);
+      if (marked) test.RunInChromium();
       test.context.page_caret = page_caret;
-      test.OpenPrompt({3, word.size(), false, {}});
+      test.OpenPrompt({3, word.size(), marked, {}});
+      ASSERT_EQ(test.context.compositions_started, marked ? 1 : 0);
       ASSERT_EQ(test.service.magic_conversion_selection_for_test(), word);
       test.service.deliver_transform_answer_for_test("tomorrow");
       test.service.apply_magic_conversion_for_test();
@@ -2320,6 +2476,681 @@ TEST(ProofreadReconversionTest, PromptResultOnTheUsersSelectionUsesNoComposition
   test.service.apply_magic_conversion_for_test();
   EXPECT_EQ(*test.text, L"tomorrowは明日の天気");
   EXPECT_EQ(test.context.compositions_started, 0);
+}
+
+// DEV-2753: Chromium does not show the selection, so a composition underlines the
+// range until a candidate is chosen in it, and the list opens at the range.
+TEST(ProofreadReconversionTest, ChromiumShowsThePlacedRangeUntilTheChoice) {
+  constexpr TfGuidAtom kAtoms[azookey::tsf::kDisplayAttributeKindCount] = {11, 12, 13, 14};
+  ProofreadReconversion test;
+  test.RunInChromium();
+  TestAttribute attribute;
+  test.context.attribute = &attribute;
+  test.service.set_display_attribute_atoms_for_test(kAtoms);
+  bool composed = false;
+  test.view.on_text_ext = [&] { composed = test.context.composition != nullptr; };
+  test.OpenCandidates();
+  EXPECT_NE(test.context.composition, nullptr);
+  EXPECT_EQ(attribute.atom,
+            kAtoms[static_cast<size_t>(azookey::tsf::DisplayAttributeKind::FocusedSegment)]);
+  EXPECT_EQ(attribute.start, 3u);
+  EXPECT_EQ(attribute.end, 5u);
+  // Only within a composition does Chromium answer with the range's place.
+  EXPECT_TRUE(composed);
+  EXPECT_EQ(*test.text, L"今日は明日の天気");
+
+  KeyboardStateGuard keyboard_state;
+  EXPECT_TRUE(test.Key(VK_DOWN));
+  EXPECT_NE(test.context.composition, nullptr);
+  EXPECT_TRUE(test.Key(VK_RETURN));
+  EXPECT_EQ(*test.text, L"今日は明晩の天気");
+  EXPECT_EQ(test.context.composition, nullptr);
+  EXPECT_EQ(test.context.compositions_started, 1);
+  EXPECT_EQ(attribute.atom, static_cast<TfGuidAtom>(TF_INVALID_GUIDATOM));
+  EXPECT_EQ(test.context.page_caret, 5u);
+}
+
+// Every way out without a choice ends the composition and keeps the text.
+TEST(ProofreadReconversionTest, EveryEndOfTheMarkKeepsTheText) {
+  struct Way {
+    const char* name;
+    bool candidates;  // Whether the list is open, or still awaited.
+    std::function<void(ProofreadReconversion&)> leave;
+  };
+  const Way ways[] = {
+      {"escape", true, [](auto& test) { EXPECT_TRUE(test.Key(VK_ESCAPE)); }},
+      {"key for the application", true, [](auto& test) { EXPECT_FALSE(test.TestKey(VK_LEFT)); }},
+      {"input", true, [](auto& test) { EXPECT_TRUE(test.TestKey('A')); }},
+      {"key while off", true,
+       [](auto& test) {
+         test.service.set_keyboard_open_for_test(false);
+         EXPECT_FALSE(test.TestKey('A'));
+       }},
+      {"awaited, escape", false, [](auto& test) { EXPECT_FALSE(test.TestKey(VK_ESCAPE)); }},
+      {"awaited, input", false, [](auto& test) { EXPECT_TRUE(test.TestKey('A')); }},
+      {"awaited, convert in a secure field", false,
+       [](auto& test) {
+         test.service.set_foreground_app_for_test({"KeePass.exe", "KeePass", true});
+         EXPECT_FALSE(test.Key(VK_CONVERT));
+       }},
+      {"focus", true, [](auto& test) { EXPECT_EQ(test.service.OnSetFocus(FALSE), S_OK); }},
+      {"thread focus", true, [](auto& test) { EXPECT_EQ(test.service.OnKillThreadFocus(), S_OK); }},
+      {"pop", true, [](auto& test) { EXPECT_EQ(test.service.OnPopContext(&test.context), S_OK); }},
+      {"push", true, [](auto& test) { EXPECT_EQ(test.service.OnPushContext(nullptr), S_OK); }},
+      {"session end", true, [](auto& test) { test.service.end_proofread_session_for_test(); }},
+      {"deactivate", true, [](auto& test) { EXPECT_EQ(test.service.Deactivate(), S_OK); }},
+      {"no candidates", false,
+       [](auto& test) { test.service.deliver_reconversion_result_for_test({}); }},
+      {"host lost", false,
+       [](auto& test) {
+         test.service.set_ipc_host_unavailable_for_test(true);
+         test.service.process_candidates_ready_for_test();
+       }},
+      {"changed range", true,
+       [](auto& test) { EXPECT_EQ(test.Select({100, 1, true, {}}), SelectResult::InvalidRange); }},
+  };
+  for (const auto& way : ways) {
+    for (const size_t page_caret : {size_t{0}, size_t{4}, size_t{8}}) {
+      SCOPED_TRACE(::testing::Message() << way.name << " caret " << page_caret);
+      ProofreadReconversion test;
+      test.RunInChromium(page_caret);
+      KeyboardStateGuard keyboard_state;
+      if (way.candidates) {
+        test.OpenCandidates();
+      } else {
+        ASSERT_EQ(test.Select(), SelectResult::Ok);
+        test.service.run_pending_proofread_reconversion_for_test();
+        ASSERT_EQ(test.service.pending_reconversion_surface_for_test(), "明日");
+      }
+      ASSERT_NE(test.context.composition, nullptr);
+      way.leave(test);
+      EXPECT_EQ(test.context.composition, nullptr);
+      EXPECT_EQ(*test.text, L"今日は明日の天気");
+      EXPECT_EQ(test.context.page_caret, 5u);
+      EXPECT_EQ(test.context.compositions_started, 1);
+    }
+  }
+}
+
+// Where the caret an ended mark left still stands for its range: not after the
+// document lost the focus, however late the application lets the mark end.
+TEST(ProofreadReconversionTest, LeavingTheDocumentKeepsNoMarkedRange) {
+  enum class Way { Stay, Alphanumeric, KeyFocus, Document, Thread, Pop, Destroy, Deactivate };
+  enum class Then { NonConvert, Convert, Prompt };
+  for (const Way way : {Way::Stay, Way::Alphanumeric, Way::KeyFocus, Way::Document, Way::Thread,
+                        Way::Pop, Way::Destroy, Way::Deactivate}) {
+    for (const Then then : {Then::NonConvert, Then::Convert, Then::Prompt}) {
+      for (const bool escape : {false, true}) {
+        // Only a key ends the mark in these two.
+        if (!escape && (way == Way::Stay || way == Way::Alphanumeric)) continue;
+        for (const bool queued : {false, true}) {
+          SCOPED_TRACE(::testing::Message()
+                       << static_cast<int>(way) << " then " << static_cast<int>(then)
+                       << (escape ? " escape" : "") << (queued ? " queued" : ""));
+          const azookey::tsf::ScopedFocusClassificationForTest focus(
+              azookey::tsf::InputScopeClass::Normal);
+          ProofreadReconversion test(L"今日はあしたの天気");
+          test.RunInChromium();
+          test.AllowPrompt();
+          KeyboardStateGuard keyboard_state;
+          TestDocumentMgr document;
+          ASSERT_EQ(test.Select({3, 3, true, {}}), SelectResult::Ok);
+          ASSERT_NE(test.context.composition, nullptr);
+          test.context.refuse_sync = queued;
+          if (escape) {
+            EXPECT_FALSE(test.TestKey(VK_ESCAPE));
+          }
+          switch (way) {
+            case Way::Stay:
+              break;
+            case Way::Alphanumeric:
+              // Two presses too far apart for the prompt window.
+              for (const uint64_t at_ms : {1000, 9000}) {
+                test.service.set_double_tap_now_for_test(at_ms);
+                EXPECT_TRUE(test.Key(VK_OEM_ATTN));
+              }
+              break;
+            case Way::KeyFocus:
+              EXPECT_EQ(test.service.OnSetFocus(FALSE), S_OK);
+              break;
+            case Way::Document:
+              EXPECT_EQ(test.service.OnSetFocus(nullptr, &document), S_OK);
+              break;
+            case Way::Thread:
+              EXPECT_EQ(test.service.OnKillThreadFocus(), S_OK);
+              EXPECT_EQ(test.service.OnSetThreadFocus(), S_OK);
+              break;
+            case Way::Pop:
+              EXPECT_EQ(test.service.OnPopContext(&test.context), S_OK);
+              break;
+            case Way::Destroy:
+              test.context.document = &document;
+              EXPECT_EQ(test.service.OnUninitDocumentMgr(&document), S_OK);
+              test.context.document = nullptr;
+              break;
+            case Way::Deactivate:
+              EXPECT_EQ(test.service.Deactivate(), S_OK);
+              break;
+          }
+          test.context.refuse_sync = false;
+          test.context.RunDeferred();
+          EXPECT_EQ(test.context.composition, nullptr);
+          EXPECT_EQ(*test.text, L"今日はあしたの天気");
+          // Back in the document, the caret where the mark left it.
+          test.service.set_text_edit_context_for_test(&test.context);
+          const bool stands = way == Way::Stay || way == Way::Alphanumeric;
+          if (then == Then::NonConvert) {
+            // The switch drops what nonconvert goes on from, as after a commit.
+            EXPECT_EQ(test.service.has_character_form_state_for_test(), way == Way::Stay);
+          } else if (then == Then::Convert) {
+            (void)test.Key(VK_CONVERT);
+            EXPECT_EQ(test.service.pending_reconversion_surface_for_test() == "あした", stands);
+          } else {
+            ASSERT_TRUE(test.service.create_candidate_window_for_test());
+            test.DoubleTapAlnum();
+            EXPECT_EQ(test.service.magic_conversion_selection_for_test() == L"あした", stands);
+          }
+        }
+      }
+    }
+  }
+}
+
+// A modifier alone and the list's own keys leave the mark; so does Convert while
+// the candidates it would ask for are on their way.
+TEST(ProofreadReconversionTest, MarkStandsWhileItsCandidatesDo) {
+  ProofreadReconversion test;
+  test.RunInChromium();
+  KeyboardStateGuard keyboard_state;
+  ASSERT_EQ(test.Select(), SelectResult::Ok);
+  test.service.run_pending_proofread_reconversion_for_test();
+  EXPECT_FALSE(test.TestKey(VK_SHIFT));
+  EXPECT_NE(test.context.composition, nullptr);
+  EXPECT_TRUE(test.TestKey(VK_CONVERT));
+  EXPECT_TRUE(test.Key(VK_CONVERT));
+  EXPECT_NE(test.context.composition, nullptr);
+  test.service.deliver_reconversion_result_for_test({L"あした", L"明晩"});
+  ASSERT_TRUE(test.service.has_reconversion_ui_for_test());
+  EXPECT_TRUE(test.TestKey(VK_DOWN));
+  EXPECT_NE(test.context.composition, nullptr);
+}
+
+// Candidates that will not open leave no mark either.
+TEST(ProofreadReconversionTest, CandidatesThatCannotOpenEndTheMark) {
+  for (const bool unfocused : {false, true}) {
+    SCOPED_TRACE(unfocused ? "unfocused" : "secure");
+    ProofreadReconversion test;
+    test.RunInChromium();
+    ASSERT_EQ(test.Select(), SelectResult::Ok);
+    ASSERT_NE(test.context.composition, nullptr);
+    if (unfocused) {
+      test.service.set_text_edit_context_for_test(nullptr);
+    } else {
+      test.service.set_foreground_app_for_test({"KeePass.exe", "KeePass", true});
+    }
+    test.service.run_pending_proofread_reconversion_for_test();
+    EXPECT_FALSE(test.service.has_reconversion_ui_for_test());
+    EXPECT_EQ(test.context.composition, nullptr);
+    EXPECT_EQ(*test.text, L"今日は明日の天気");
+  }
+}
+
+// Only a range that gets candidates is marked, and only in Chromium's windows.
+TEST(ProofreadReconversionTest, OtherRangesAndApplicationsGetNoMark) {
+  using Request = azookey::ipc::proofread::SelectRequest;
+  struct Case {
+    const char* name;
+    const wchar_t* window;
+    std::wstring word;
+    bool reconvert;
+    bool secure;
+    int compositions;
+  };
+  const Case cases[] = {
+      {"marked", L"Chrome_WidgetWin_1", L"明日", true, false, 1},
+      {"longest", L"Chrome_WidgetWin_1", std::wstring(256, L'明'), true, false, 1},
+      {"too long", L"Chrome_WidgetWin_1", std::wstring(257, L'明'), true, false, 0},
+      {"no Japanese", L"Chrome_WidgetWin_1", L"ABC", true, false, 0},
+      {"selection only", L"Chrome_WidgetWin_1", L"明日", false, false, 0},
+      {"secure", L"Chrome_WidgetWin_1", L"明日", true, true, 0},
+      {"another application", L"Notepad_DEV2753", L"明日", true, false, 0},
+  };
+  for (const auto& item : cases) {
+    SCOPED_TRACE(item.name);
+    ProofreadReconversion test(L"今日は" + item.word + L"の天気");
+    ChromiumWindow window(item.window);
+    test.view.window = window.hwnd;
+    test.context.view = &test.view;
+    if (item.secure) test.service.set_foreground_app_for_test({"KeePass.exe", "KeePass", true});
+    EXPECT_EQ(test.Select(Request{3, item.word.size(), item.reconvert, {}}), SelectResult::Ok);
+    EXPECT_EQ(test.context.compositions_started, item.compositions);
+  }
+}
+
+// Without a composition the candidates open as in any other application.
+TEST(ProofreadReconversionTest, RefusedMarkStillOpensTheCandidates) {
+  ProofreadReconversion test;
+  test.RunInChromium();
+  test.context.refuse_composition = true;
+  test.OpenCandidates();
+  test.context.refuse_composition = false;
+  KeyboardStateGuard keyboard_state;
+  EXPECT_TRUE(test.Key('2'));
+  EXPECT_EQ(*test.text, L"今日は明晩の天気");
+}
+
+// A select over an open list: that list's selection change comes after the new
+// mark started, and must not end it.
+TEST(ProofreadReconversionTest, NextSelectMovesTheMark) {
+  for (const bool reopened : {false, true}) {
+    SCOPED_TRACE(reopened ? "list without a mark" : "marked list");
+    ProofreadReconversion test;
+    test.RunInChromium(8);
+    KeyboardStateGuard keyboard_state;
+    test.OpenCandidates();
+    if (reopened) {
+      ASSERT_TRUE(test.Key(VK_ESCAPE));
+      ASSERT_TRUE(test.Key(VK_CONVERT));
+      ASSERT_TRUE(test.service.has_reconversion_ui_for_test());
+      ASSERT_EQ(test.context.composition, nullptr);
+    }
+    ASSERT_EQ(test.Select(ProofreadReconversion::kToday), SelectResult::Ok);
+    ChangedSelectionRecord record;
+    EXPECT_EQ(test.service.OnEndEdit(&test.context, 1, &record), S_OK);
+    EXPECT_FALSE(test.service.has_reconversion_ui_for_test());
+    EXPECT_NE(test.context.composition, nullptr);
+    EXPECT_EQ(test.context.compositions_started, 2);
+    test.service.run_pending_proofread_reconversion_for_test();
+    EXPECT_EQ(test.service.pending_reconversion_surface_for_test(), "今日");
+    EXPECT_NE(test.context.composition, nullptr);
+    EXPECT_EQ(*test.text, L"今日は明日の天気");
+  }
+}
+
+// Chromium garbles the text when a composition starts under the lock that ends
+// another, so a select queued behind an end goes without a mark.
+TEST(ProofreadReconversionTest, SelectBehindAQueuedEndGetsNoMark) {
+  ProofreadReconversion test;
+  test.RunInChromium(8);
+  KeyboardStateGuard keyboard_state;
+  test.OpenCandidates();
+  test.context.refuse_sync = true;
+  EXPECT_TRUE(test.Key(VK_ESCAPE));
+  EXPECT_NE(test.context.composition, nullptr);
+  (void)test.Select(ProofreadReconversion::kToday);
+  test.context.refuse_sync = false;
+  test.context.RunDeferred();
+  EXPECT_EQ(test.context.composition, nullptr);
+  EXPECT_EQ(test.context.compositions_started, 1);
+  EXPECT_EQ(*test.text, L"今日は明日の天気");
+  // The next one is marked again.
+  ASSERT_EQ(test.Select(), SelectResult::Ok);
+  EXPECT_EQ(test.context.compositions_started, 2);
+}
+
+// The application ended the composition, as at a click: nothing is written to it
+// and the caret stays where the user put it.
+TEST(ProofreadReconversionTest, MarkTheApplicationEndedIsLetGo) {
+  ProofreadReconversion test;
+  test.RunInChromium();
+  test.OpenCandidates();
+  (void)test.context.composition_sink->OnCompositionTerminated(1, test.context.composition);
+  test.context.composition = nullptr;
+  TestRange clicked(&test.context, test.text, 1, 1);
+  test.context.selection = &clicked;
+  ChangedSelectionRecord record;
+  EXPECT_EQ(test.service.OnEndEdit(&test.context, 1, &record), S_OK);
+  EXPECT_FALSE(test.service.has_reconversion_ui_for_test());
+  EXPECT_EQ(test.context.selection, &clicked);
+  EXPECT_EQ(*test.text, L"今日は明日の天気");
+}
+
+// While the list still shows, a choice starts a composition of its own.
+TEST(ProofreadReconversionTest, ChoiceAfterTheApplicationEndedTheMarkStillReplaces) {
+  ProofreadReconversion test;
+  test.RunInChromium();
+  KeyboardStateGuard keyboard_state;
+  test.OpenCandidates();
+  (void)test.context.composition_sink->OnCompositionTerminated(1, test.context.composition);
+  test.context.composition = nullptr;
+  EXPECT_TRUE(test.Key(VK_RETURN));
+  EXPECT_EQ(test.context.compositions_started, 2);
+  EXPECT_EQ(test.context.composition, nullptr);
+  EXPECT_EQ(*test.text, L"今日はあしたの天気");
+}
+
+// Chromium reports the caret only after the lock, so the TIP places it itself.
+TEST(ProofreadReconversionTest, EndedMarkLeavesTheCaretAtItsEnd) {
+  ProofreadReconversion test;
+  test.RunInChromium();
+  KeyboardStateGuard keyboard_state;
+  test.context.report_page_caret_later = true;
+  ASSERT_EQ(test.Select(), SelectResult::Ok);
+  EXPECT_FALSE(test.TestKey(VK_ESCAPE));
+  const auto* selected = static_cast<TestRange*>(test.context.selection);
+  EXPECT_EQ(selected->start(), 5u);
+  EXPECT_EQ(selected->end(), 5u);
+}
+
+// The mark another document holds back is none of this one's choice.
+TEST(ProofreadReconversionTest, ChoiceElsewhereLeavesAMarkStillToEndAlone) {
+  TestContext next;
+  const auto text = std::make_shared<std::wstring>(L"今日は明日の天気");
+  TestRange chosen(&next, text, 3, 5);
+  ProofreadReconversion test;
+  test.RunInChromium();
+  KeyboardStateGuard keyboard_state;
+  const std::wstring before = *test.text;
+  ASSERT_EQ(test.Select(), SelectResult::Ok);
+  test.context.refuse_sync = true;
+  EXPECT_FALSE(test.TestKey(VK_ESCAPE));
+  ASSERT_NE(test.context.composition, nullptr);
+  next.selectable = true;
+  next.composable = true;
+  next.view = &test.view;
+  next.selection = &chosen;
+  test.service.set_text_edit_context_for_test(&next);
+  test.service.set_reconversion_cache_for_test(&next, L"明日", {L"あした", L"明晩"});
+  for (const WPARAM key : {VK_CONVERT, VK_RETURN}) {
+    BOOL eaten = FALSE;
+    EXPECT_EQ(test.service.OnKeyDown(&next, key, 0, &eaten), S_OK);
+    EXPECT_TRUE(eaten);
+  }
+  EXPECT_EQ(*text, L"今日はあしたの天気");
+  test.context.refuse_sync = false;
+  test.context.RunDeferred();
+  EXPECT_EQ(test.context.composition, nullptr);
+  EXPECT_EQ(*test.text, before);
+}
+
+// The caret an ended mark left stands for the range only while it is there.
+TEST(ProofreadReconversionTest, MovedCaretNoLongerStandsForTheMarkedRange) {
+  ProofreadReconversion test(L"今日はあしたと明日");
+  test.RunInChromium();
+  KeyboardStateGuard keyboard_state;
+  ASSERT_EQ(test.Select({3, 3, true, {}}), SelectResult::Ok);
+  ASSERT_FALSE(test.TestKey(VK_ESCAPE));
+  ASSERT_EQ(test.context.composition, nullptr);
+  TestRange elsewhere(&test.context, test.text, 1, 1);
+  test.context.selection = &elsewhere;
+  ChangedSelectionRecord record;
+  EXPECT_EQ(test.service.OnEndEdit(&test.context, 1, &record), S_OK);
+  // Back at the range's end by the user's own hand.
+  TestRange back(&test.context, test.text, 6, 6);
+  test.context.selection = &back;
+  EXPECT_EQ(test.service.OnEndEdit(&test.context, 1, &record), S_OK);
+  EXPECT_FALSE(test.service.has_character_form_state_for_test());
+  EXPECT_FALSE(test.Key(VK_NONCONVERT));
+  EXPECT_EQ(*test.text, L"今日はあしたと明日");
+  EXPECT_TRUE(test.Key(VK_CONVERT));
+  EXPECT_EQ(test.service.pending_reconversion_surface_for_test(), "今日はあしたと明日");
+}
+
+// What a real switch left is not the mark's: a moved caret keeps it, as after
+// any other commit.
+TEST(ProofreadReconversionTest, MovedCaretKeepsWhatNonConvertWrote) {
+  ProofreadReconversion test(L"今日はあしたと明日");
+  test.RunInChromium();
+  KeyboardStateGuard keyboard_state;
+  ASSERT_EQ(test.Select({3, 3, true, {}}), SelectResult::Ok);
+  ASSERT_FALSE(test.TestKey(VK_ESCAPE));
+  ASSERT_TRUE(test.Key(VK_NONCONVERT));
+  ASSERT_EQ(*test.text, L"今日はアシタと明日");
+  TestRange elsewhere(&test.context, test.text, 1, 1);
+  test.context.selection = &elsewhere;
+  ChangedSelectionRecord record;
+  EXPECT_EQ(test.service.OnEndEdit(&test.context, 1, &record), S_OK);
+  TestRange back(&test.context, test.text, 6, 6);
+  test.context.selection = &back;
+  EXPECT_EQ(test.service.OnEndEdit(&test.context, 1, &record), S_OK);
+  EXPECT_TRUE(test.Key(VK_NONCONVERT));
+  EXPECT_EQ(*test.text, L"今日はｱｼﾀと明日");
+}
+
+// Candidates still to open go with the mark a key ended. Without a mark they
+// open as before.
+TEST(ProofreadReconversionTest, KeyThatEndsTheMarkDropsItsUnopenedCandidates) {
+  for (const bool chromium : {false, true}) {
+    SCOPED_TRACE(chromium ? "chromium" : "other");
+    ProofreadReconversion test;
+    if (chromium) test.RunInChromium();
+    KeyboardStateGuard keyboard_state;
+    test.service.set_reconversion_cache_for_test(&test.context, L"明日", {L"あした", L"明晩"});
+    ASSERT_EQ(test.Select(), SelectResult::Ok);
+    EXPECT_FALSE(test.TestKey(VK_ESCAPE));
+    test.service.run_pending_proofread_reconversion_for_test();
+    EXPECT_EQ(test.service.has_reconversion_ui_for_test(), !chromium);
+    if (chromium) continue;
+    // The next select's own notice closes the list, not what it is to open.
+    test.service.set_reconversion_cache_for_test(&test.context, L"明日", {L"あした", L"明晩"});
+    ASSERT_EQ(test.Select(), SelectResult::Ok);
+    ChangedSelectionRecord record;
+    EXPECT_EQ(test.service.OnEndEdit(&test.context, 1, &record), S_OK);
+    test.service.set_reconversion_cache_for_test(&test.context, L"明日", {L"あした", L"明晩"});
+    test.service.run_pending_proofread_reconversion_for_test();
+    EXPECT_TRUE(test.service.has_reconversion_ui_for_test());
+  }
+}
+
+// While the application holds the end of a mark back, nothing starts a second
+// composition over it: nonconvert waits or goes on after the end, and a choice
+// is written in the one that stands.
+TEST(ProofreadReconversionTest, NothingComposesOverAMarkStillToEnd) {
+  enum class Then { HeldNonConvert, NonConvert, Choice };
+  for (const Then then : {Then::HeldNonConvert, Then::NonConvert, Then::Choice}) {
+    SCOPED_TRACE(static_cast<int>(then));
+    ProofreadReconversion test(L"今日はあしたの天気");
+    test.RunInChromium();
+    KeyboardStateGuard keyboard_state;
+    test.service.set_reconversion_cache_for_test(&test.context, L"あした", {L"明日", L"明晩"});
+    ASSERT_EQ(test.Select({3, 3, true, {}}), SelectResult::Ok);
+    test.context.refuse_sync = true;
+    EXPECT_FALSE(test.TestKey(VK_ESCAPE));
+    ASSERT_NE(test.context.composition, nullptr);
+    test.context.refuse_sync = then == Then::HeldNonConvert;
+    if (then == Then::Choice) {
+      EXPECT_TRUE(test.Key(VK_CONVERT));
+      ASSERT_TRUE(test.service.has_reconversion_ui_for_test());
+      EXPECT_TRUE(test.Key(VK_RETURN));
+    } else {
+      EXPECT_TRUE(test.Key(VK_NONCONVERT));
+    }
+    const std::wstring expected = then == Then::HeldNonConvert ? L"今日はあしたの天気"
+                                  : then == Then::NonConvert   ? L"今日はアシタの天気"
+                                                               : L"今日は明日の天気";
+    EXPECT_EQ(*test.text, expected);
+    test.context.refuse_sync = false;
+    test.context.RunDeferred();
+    EXPECT_EQ(*test.text, expected);
+    EXPECT_EQ(test.context.composition, nullptr);
+    EXPECT_EQ(test.context.compositions_started, 1);
+  }
+}
+
+// Nor does it once the text before it is no longer the marked one.
+TEST(ProofreadReconversionTest, EditedTextNoLongerStandsForTheMarkedRange) {
+  for (const bool edited : {false, true}) {
+    SCOPED_TRACE(edited ? "edited" : "as it was");
+    ProofreadReconversion test(L"今日はあしたと明日");
+    test.RunInChromium();
+    KeyboardStateGuard keyboard_state;
+    ASSERT_EQ(test.Select({3, 3, true, {}}), SelectResult::Ok);
+    ASSERT_FALSE(test.TestKey(VK_ESCAPE));
+    if (edited) test.text->replace(3, 3, L"みらい");
+    ChangedSelectionRecord record;
+    EXPECT_EQ(test.service.OnEndEdit(&test.context, 1, &record), S_OK);
+    EXPECT_TRUE(test.Key(VK_CONVERT));
+    EXPECT_EQ(test.service.pending_reconversion_surface_for_test(),
+              edited ? "今日はみらいと明日" : "あした");
+  }
+}
+
+// Without any lock for the choice the mark stays the list's: Escape ends it, and
+// another choice still writes in it.
+TEST(ProofreadReconversionTest, RefusedChoiceKeepsTheMarkForTheNextKey) {
+  for (const bool escape : {false, true}) {
+    SCOPED_TRACE(escape ? "escape" : "enter");
+    ProofreadReconversion test;
+    test.RunInChromium();
+    KeyboardStateGuard keyboard_state;
+    test.OpenCandidates();
+    test.context.permit = false;
+    (void)test.Key(VK_RETURN);
+    EXPECT_NE(test.context.composition, nullptr);
+    test.context.permit = true;
+    EXPECT_TRUE(test.Key(escape ? VK_ESCAPE : VK_RETURN));
+    EXPECT_EQ(test.context.composition, nullptr);
+    EXPECT_EQ(test.context.compositions_started, 1);
+    EXPECT_EQ(*test.text, escape ? L"今日は明日の天気" : L"今日はあしたの天気");
+  }
+}
+
+// A context that is gone gives no lock, which must not keep later marks away.
+TEST(ProofreadReconversionTest, PoppedContextLetsTheMarkGo) {
+  // The next document outlives the service, which holds on to its range.
+  TestContext next;
+  const auto text = std::make_shared<std::wstring>(L"今日は明日の天気");
+  TestRange window(&next, text, 0, text->size());
+  ProofreadReconversion test;
+  test.RunInChromium();
+  ASSERT_EQ(test.Select(), SelectResult::Ok);
+  ASSERT_EQ(test.context.compositions_started, 1);
+  test.context.permit = false;
+  EXPECT_EQ(test.service.OnPopContext(&test.context), S_OK);
+  next.selectable = true;
+  next.composable = true;
+  next.view = &test.view;
+  next.page_caret = 0;
+  test.service.set_text_edit_context_for_test(&next);
+  test.service.begin_proofread_session_for_test(&next, &window, *text);
+  EXPECT_EQ(test.Select(), SelectResult::Ok);
+  EXPECT_EQ(next.compositions_started, 1);
+}
+
+// A choice made while the select session waits writes first: no mark over it.
+TEST(ProofreadReconversionTest, QueuedSelectBehindAChoiceGetsNoMark) {
+  ProofreadReconversion test;
+  test.RunInChromium();
+  KeyboardStateGuard keyboard_state;
+  test.context.refuse_composition = true;
+  test.OpenCandidates();
+  ASSERT_EQ(test.context.compositions_started, 0);
+  test.context.refuse_composition = false;
+  test.context.refuse_sync = true;
+  test.service.apply_proofread_selection_for_test(ProofreadReconversion::kToday);
+  test.service.click_candidate_for_test(1);
+  test.context.refuse_sync = false;
+  test.context.RunDeferred();
+  EXPECT_EQ(test.context.compositions_started, 0);
+  EXPECT_EQ(test.context.composition, nullptr);
+}
+
+// A choice still queued is dropped by Escape: its session ends the mark only.
+TEST(ProofreadReconversionTest, QueuedChoiceInTheMarkIsDroppedByEscape) {
+  for (const bool escape : {false, true}) {
+    SCOPED_TRACE(escape ? "escape" : "granted");
+    ProofreadReconversion test;
+    test.RunInChromium();
+    KeyboardStateGuard keyboard_state;
+    test.OpenCandidates();
+    test.context.refuse_sync = true;
+    test.service.click_candidate_for_test(1);
+    EXPECT_EQ(*test.text, L"今日は明日の天気");
+    if (escape) {
+      EXPECT_TRUE(test.Key(VK_ESCAPE));
+    }
+    test.context.refuse_sync = false;
+    test.context.RunDeferred();
+    EXPECT_EQ(*test.text, escape ? L"今日は明日の天気" : L"今日は明晩の天気");
+    EXPECT_EQ(test.context.composition, nullptr);
+    EXPECT_EQ(test.context.page_caret, 5u);
+  }
+}
+
+// Without any lock the mark cannot end: the next key tries again, and after
+// Deactivate the underline stays with the application. The text never changes.
+TEST(ProofreadReconversionTest, MarkWithoutALockEndsAtTheNextKey) {
+  for (const bool deactivate : {false, true}) {
+    SCOPED_TRACE(deactivate ? "deactivate" : "next key");
+    ProofreadReconversion test;
+    test.RunInChromium();
+    KeyboardStateGuard keyboard_state;
+    test.OpenCandidates();
+    test.context.permit = false;
+    if (deactivate) {
+      EXPECT_EQ(test.service.Deactivate(), S_OK);
+    } else {
+      EXPECT_TRUE(test.Key(VK_ESCAPE));
+    }
+    EXPECT_NE(test.context.composition, nullptr);
+    test.context.permit = true;
+    if (!deactivate) {
+      EXPECT_FALSE(test.TestKey(VK_LEFT));
+      EXPECT_EQ(test.context.composition, nullptr);
+      EXPECT_EQ(test.context.page_caret, 5u);
+    }
+    EXPECT_EQ(*test.text, L"今日は明日の天気");
+  }
+}
+
+// DEV-2753 (review of DEV-2752): when the second lock comes only later, the user
+// may have moved the selection meanwhile, and the range must not take it back.
+TEST(ProofreadReconversionTest, QueuedEndLeavesASelectionTheUserMoved) {
+  for (const bool moved : {false, true}) {
+    SCOPED_TRACE(moved ? "moved" : "still selected");
+    ProofreadReconversion test(L"今日はあしたの天気");
+    ASSERT_EQ(test.Select({3, 3, false, {}}), SelectResult::Ok);
+    KeyboardStateGuard keyboard_state;
+    test.context.after_lock = [&] { test.context.refuse_sync = true; };
+    EXPECT_TRUE(test.Key(VK_NONCONVERT));
+    ASSERT_NE(test.context.composition, nullptr);
+    ASSERT_EQ(test.context.deferred.size(), 1u);
+    TestRange clicked(&test.context, test.text, 8, 8);
+    if (moved) test.context.selection = &clicked;
+    test.context.refuse_sync = false;
+    test.context.RunDeferred();
+    EXPECT_EQ(test.context.composition, nullptr);
+    EXPECT_EQ(*test.text, L"今日はあしたの天気");
+    const auto* selected = static_cast<TestRange*>(test.context.selection);
+    EXPECT_EQ(selected->start(), moved ? 8u : 3u);
+    EXPECT_EQ(selected->end(), moved ? 8u : 6u);
+  }
+}
+
+// DEV-2753 (review of DEV-2752): what a focus change or Deactivate inside the
+// application's calls dropped does not come back with the result.
+TEST(ProofreadReconversionTest, NonConvertRestoresNoStateALifecycleChangeDropped) {
+  for (const bool deactivate : {false, true}) {
+    // The second press goes on from the caret an earlier one left.
+    for (const int presses : {1, 2}) {
+      SCOPED_TRACE(::testing::Message() << (deactivate ? "deactivate" : "focus") << presses);
+      ProofreadReconversion test(L"今日はあしたの天気");
+      test.context.page_caret = 0;
+      ASSERT_EQ(test.Select({3, 3, false, {}}), SelectResult::Ok);
+      KeyboardStateGuard keyboard_state;
+      if (presses == 2) {
+        ASSERT_TRUE(test.PressNonConvert());
+      }
+      int locks = 0;
+      std::function<void()> leave = [&] {
+        // The press that reads the caret first asks for one more lock.
+        if (++locks < presses) {
+          test.context.after_lock = leave;
+          return;
+        }
+        if (deactivate) {
+          EXPECT_EQ(test.service.Deactivate(), S_OK);
+        } else {
+          EXPECT_EQ(test.service.OnSetFocus(FALSE), S_OK);
+        }
+        ASSERT_FALSE(test.service.has_character_form_state_for_test());
+      };
+      test.context.after_lock = leave;
+      EXPECT_TRUE(test.Key(VK_NONCONVERT));
+      EXPECT_GE(locks, presses);
+      EXPECT_FALSE(test.service.has_character_form_state_for_test());
+    }
+  }
 }
 
 TEST(ProofreadReconversionTest, WithoutHostCandidatesOnlySuggestionsOpen) {
@@ -2541,6 +3372,48 @@ TEST(CandidateReplacementTest, UnfinishedReplacementKeepsTheTextAndLeavesNoCompo
       EXPECT_EQ(static_cast<TestRange*>(test.context->placed)->start(), 5u);
     }
   }
+}
+
+// A mark is written to only when it stands over the range asked for.
+TEST(CandidateReplacementTest, MarkOverAnotherRangeIsOnlyEnded) {
+  for (const size_t start : {size_t{3}, size_t{5}}) {
+    SCOPED_TRACE(start);
+    TipSelectedReplacement test;
+    *test.text = L"今日は明日明日";
+    test.context->page_caret.reset();
+    const auto marked = test.Range(start, start + 2);
+    auto mark = std::make_shared<azookey::tsf::TipRangeComposition>(
+        azookey::tsf::TipRangeComposition::Leave::CaretAtEnd);
+    ASSERT_EQ(mark->Start(test.context.Get(), marked.Get(), 1), S_OK);
+    HRESULT outcome = E_PENDING;
+    EXPECT_EQ(azookey::tsf::RequestCandidateReplacement(
+                  test.range.Get(), 1, L"明日", L"明晩", [] { return true; },
+                  [&](HRESULT hr, TfEditCookie) { outcome = hr; }, test.selection.Get(),
+                  azookey::tsf::kMaxReconversionUnits, mark),
+              S_OK);
+    EXPECT_EQ(outcome, start == 3 ? S_OK : TF_E_NOCONVERSION);
+    EXPECT_EQ(*test.text, start == 3 ? L"今日は明晩明日" : L"今日は明日明日");
+    EXPECT_EQ(test.context->composition, nullptr);
+  }
+}
+
+// An unwritten range does not take back a selection moved since (DEV-2753).
+TEST(CandidateReplacementTest, QueuedEndLeavesASelectionTheUserMoved) {
+  TipSelectedReplacement test;
+  test.context->page_caret.reset();
+  test.context->selection = test.selection.Get();
+  test.context->after_lock = [&] {
+    test.context->refused_requests = 1;
+    test.context->refuse_sync = true;
+  };
+  EXPECT_EQ(test.Request(test.selection.Get()), TF_E_LOCKED);
+  ASSERT_EQ(test.context->deferred.size(), 1u);
+  const auto clicked = test.Range(0, 0);
+  test.context->selection = clicked.Get();
+  test.context->RunDeferred();
+  EXPECT_EQ(test.context->composition, nullptr);
+  EXPECT_EQ(test.context->selection, clicked.Get());
+  EXPECT_EQ(*test.text, L"今日は明日の天気");
 }
 
 // DEV-1845 (legacy-parity-spec §1.4): over the reconversion's candidate list,

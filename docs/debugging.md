@@ -351,14 +351,22 @@ TIP は環境変数を TIP の生成時に読むので、設定より前から�
 - `failed`: 置換できなかった（`hr` が理由。表層が変わっていれば `TF_E_NOCONVERSION`）。
   候補 UI は開いたまま、強調を Enter が確定する候補へ戻す。
 
-校正ビューの `select` で TIP が選択した範囲の置換（`proofread-view-spec.md` §2.6）では、その前に
-`stage=replace_composition` が出る。同じ範囲での無変換の字種の切り替えと、プロンプト窓の適用でも出る。
+校正ビューの `select` で TIP が選択した範囲の置換（`proofread-view-spec.md` §2.6）では、下の
+`stage=proofread_mark` の下線が無ければ、その前に `stage=replace_composition` が出る。同じ範囲での無変換の字種の切り替えと、プロンプト窓の適用でも出る。
 `started` の後に `ended` が続けば、composition を始めて終えている（置き換えたかどうかは、候補では
 `select_key` / `select_click` の `result`、適用では `event=magic_conversion` の `stage` で分かり、無変換には
 結果の記録が無い）。`not_started` は composition を
 始められなかったこと、`terminated` は 2 つ目の session の前にアプリが composition を終えたこと、`no_range` と
 `end_failed` は composition の範囲の取得と終了に失敗したこと、`not_ended` は composition を終える session を
 要求できなかったことを表す（`hr` が理由）。`ended` の後の `failed` では、キャレットが動くので候補 UI は閉じる。
+
+Chromium 系の窓で該当箇所に付ける下線（同 §2.5）は、`stage=proofread_mark` に同じ `result` で出る。`started` の後に
+`ended`、`terminated`、`no_range` のどれも無ければ、下線が残っている。候補を選んだときの `ended` は置き換えの session で出て、その
+`stage=replace_composition` は出ない。`not_ended` の後は、次のキーかフォーカスの移動でもう一度終える。
+`started` も `not_started` も無ければ、候補を出さない範囲か、対象の窓でないか、前の composition の終わりを
+待っている。
+`stage=proofread` の `result=host_unavailable` は、Host に届かず候補を待つのをやめたことを表す。下線の表示属性を
+付けられなかったときは `event=proofread_mark_display_attribute_failed`（warn）が出て、候補はそのまま出す。
 
 本文・読み・候補の文字列は出力しない。
 

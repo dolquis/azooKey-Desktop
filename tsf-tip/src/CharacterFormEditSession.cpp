@@ -324,7 +324,7 @@ CharacterFormCycleResult CharacterFormEditSession::CycleSelection(
     result.status = E_FAIL;
   }
   // The second session never ran: the text stays, and so must no composition.
-  TipRangeComposition::RequestEnd(std::move(composition), client_id);
+  (void)TipRangeComposition::RequestEnd(std::move(composition), client_id);
   return result;
 }
 
@@ -373,6 +373,27 @@ std::optional<CharacterFormRecentCommit> CharacterFormEditSession::CaptureRecent
       return S_OK;
     });
     return hr == S_OK ? captured : std::nullopt;
+  } catch (...) {
+    return std::nullopt;
+  }
+}
+
+std::optional<CharacterFormRecentCommit> CharacterFormEditSession::RecentCommitOver(
+    ITfContext* context, ITfRange* range, TfEditCookie cookie) {
+  if (!context || !range) return std::nullopt;
+  try {
+    CharacterFormRecentCommit recent;
+    if (ReadSelectedText(range, cookie, recent.surface) != S_OK) return std::nullopt;
+    const auto utf8 = ToUtf8(recent.surface);
+    const auto cycle = utf8 ? core::BuildCharacterFormCycle(*utf8) : std::nullopt;
+    if (!cycle || FAILED(range->Clone(&recent.caret)) || !recent.caret ||
+        FAILED(recent.caret->Collapse(cookie, TF_ANCHOR_END)))
+      return std::nullopt;
+    recent.context = context;
+    recent.cycle = *cycle;
+    recent.next_index = core::CharacterFormCycle::kKatakana;
+    recent.from_mark = true;
+    return recent;
   } catch (...) {
     return std::nullopt;
   }
@@ -462,6 +483,7 @@ CharacterFormRecentCommitResult CharacterFormEditSession::CycleRecentCommit(
       result.state->caret = next_caret;
       result.state->surface = *replacement;
       result.state->next_index = (previous.next_index + 1) % previous.cycle.forms.size();
+      result.state->from_mark = false;
       return S_OK;
     });
   } catch (const std::bad_alloc&) {

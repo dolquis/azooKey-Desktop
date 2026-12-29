@@ -26747,6 +26747,67 @@ TEST(TsfTipUnsentQueryTest, IsDroppedWithoutCancelByAResize) {
 // DEV-2704: during an outage each commit and Esc used to queue a Cancel for a
 // query that was never sent. The send queue is bounded, so they pushed the
 // observations queued before them out of it.
+// Tells a worker that keeps failing to connect from one that stopped trying.
+struct PublishedIpcStates {
+  std::atomic<int> connecting{0};
+  std::atomic<int> handshaking{0};
+  std::atomic<int> disconnected{0};
+  std::atomic<long long> last_ms{0};
+
+  static long long NowMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+  }
+  static void Publish(void* context, azookey::tsf::IpcConnectionState state) {
+    auto& self = *static_cast<PublishedIpcStates*>(context);
+    if (state == azookey::tsf::IpcConnectionState::Connecting) ++self.connecting;
+    if (state == azookey::tsf::IpcConnectionState::Handshaking) ++self.handshaking;
+    if (state == azookey::tsf::IpcConnectionState::Disconnected) ++self.disconnected;
+    self.last_ms = NowMs();
+  }
+  std::string Describe() const {
+    return "connecting " + std::to_string(connecting.load()) + ", handshaking " +
+           std::to_string(handshaking.load()) + ", disconnected " +
+           std::to_string(disconnected.load()) + ", last " +
+           std::to_string(NowMs() - last_ms.load()) + " ms ago";
+  }
+};
+
+// What a client of this thread meets on the pipe: the transport's Connect, then
+// the same open by hand for the Win32 error.
+std::string ProbePipe(const std::string& pipe_name) {
+  std::string result;
+  {
+    azookey::ipc::NamedPipeClient probe;
+    SetLastError(ERROR_SUCCESS);
+    const bool connected = probe.Connect(pipe_name, 500);
+    const DWORD error = GetLastError();
+    result = "Connect " + std::to_string(connected);
+    if (!connected) result += " (last error " + std::to_string(error) + ")";
+  }
+  const std::wstring wide(pipe_name.begin(), pipe_name.end());
+  WaitNamedPipeW(wide.c_str(), 500);  // The probe above may have taken the instance.
+  const HANDLE pipe = CreateFileW(
+      wide.c_str(),
+      FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE,
+      0, nullptr, OPEN_EXISTING,
+      FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
+  if (pipe == INVALID_HANDLE_VALUE)
+    return result + ", CreateFileW error " + std::to_string(GetLastError());
+  ULONG server_process = 0;
+  const bool known = GetNamedPipeServerProcessId(pipe, &server_process) != FALSE;
+  const DWORD server_error = known ? ERROR_SUCCESS : GetLastError();
+  DWORD mode = PIPE_READMODE_MESSAGE;
+  const bool message_mode = SetNamedPipeHandleState(pipe, &mode, nullptr, nullptr) != FALSE;
+  const DWORD mode_error = message_mode ? ERROR_SUCCESS : GetLastError();
+  CloseHandle(pipe);
+  return result + ", CreateFileW ok, server is this process " +
+         std::to_string(known && server_process == GetCurrentProcessId()) + " (error " +
+         std::to_string(server_error) + "), message mode " + std::to_string(message_mode) +
+         " (error " + std::to_string(mode_error) + ")";
+}
+
 TEST(TsfTipUnsentQueryTest, ObservationsSurviveRepeatedCancelsWhileTheHostIsAway) {
   using namespace azookey::ipc;
   const std::string pipe_name =
@@ -26754,10 +26815,12 @@ TEST(TsfTipUnsentQueryTest, ObservationsSurviveRepeatedCancelsWhileTheHostIsAway
   std::mutex mutex;
   std::vector<std::string> received;
   std::vector<std::string> requests;
+  PublishedIpcStates states;  // Outlives the harness, whose worker runs the hook.
 
   DocumentPreeditHarness h;
   ConfigureTypoHarness(h);
   h.service.set_ipc_pipe_name_for_test(pipe_name);
+  h.service.set_ipc_state_published_hook_for_test(&PublishedIpcStates::Publish, &states);
   h.service.start_ipc_worker_for_test();
   // No server listens yet: the connect fails and the worker stays in backoff.
   ASSERT_TRUE(WaitUntil([&] { return h.service.ipc_host_unavailable_for_test(); },
@@ -26820,6 +26883,7 @@ TEST(TsfTipUnsentQueryTest, ObservationsSurviveRepeatedCancelsWhileTheHostIsAway
     }
     return std::nullopt;
   }));
+  const std::string states_at_server_start = states.Describe();
 
   // The last observation is queued last, so its arrival ends the drain.
   const bool drained = WaitUntil(
@@ -26835,6 +26899,9 @@ TEST(TsfTipUnsentQueryTest, ObservationsSurviveRepeatedCancelsWhileTheHostIsAway
   }
   ASSERT_TRUE(drained) << "queued before the server: " << queued_before_server
                        << "\nstill queued: " << queued_types() << "\nhost received: " << host_saw
+                       << "\nworker when the server started: " << states_at_server_start
+                       << "\nworker now: " << states.Describe()
+                       << "\nprobe from the test thread: " << ProbePipe(pipe_name)
                        << "\nconnection state: "
                        << static_cast<int>(h.service.ipc_connection_state_for_test())
                        << ", host unavailable: " << h.service.ipc_host_unavailable_for_test();

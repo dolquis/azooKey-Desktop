@@ -6,7 +6,12 @@ function Get-VM { throw "Get-VM is not replaced in this test." }
 function Get-VMSnapshot { throw "Get-VMSnapshot is not replaced in this test." }
 function Get-VMIntegrationService { throw "Get-VMIntegrationService is not replaced in this test." }
 function Checkpoint-VM { throw "Checkpoint-VM is not replaced in this test." }
-function Restore-VMSnapshot { throw "Restore-VMSnapshot is not replaced in this test." }
+function Restore-VMSnapshot {
+  [Diagnostics.CodeAnalysis.SuppressMessageAttribute("PSReviewUnusedParameter", "")]
+  [Diagnostics.CodeAnalysis.SuppressMessageAttribute("PSUseSupportsShouldProcess", "")]
+  param($VMSnapshot, [switch]$Confirm)
+  throw "Restore-VMSnapshot is not replaced in this test."
+}
 function Copy-VMFile { throw "Copy-VMFile is not replaced in this test." }
 function New-PSSession {
   [Diagnostics.CodeAnalysis.SuppressMessageAttribute("PSAvoidOverwritingBuiltInCmdlets", "")]

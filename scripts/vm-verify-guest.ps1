@@ -184,6 +184,9 @@ function Get-VmVerifyGuestResidualRun {
     }
     if (@($texts | Where-Object { $_ -like "*verify-bootstrap.ps1*" }).Count -ne 0) {
       $found += "process $name running verify-bootstrap.ps1 (PID $($process.ProcessId))"
+    } elseif (@($texts | Where-Object { $_ -like "*interactive-runner.ps1*" }).Count -ne 0) {
+      # The interactive task of -Run. It can outlive the registration of its task.
+      $found += "process $name running interactive-runner.ps1 (PID $($process.ProcessId))"
     }
   }
 

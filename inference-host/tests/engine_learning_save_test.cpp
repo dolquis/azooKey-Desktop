@@ -25,6 +25,8 @@
 #include "azookey/learning/LearningStore.h"
 #include "azookey/logging/RuntimeLogger.h"
 
+// Named, since a unity build puts this file beside engine_test.cpp, which has some of these names.
+namespace engine_learning_save_test {
 namespace {
 
 using azookey::host::test::ScopedTempDirectory;
@@ -391,3 +393,5 @@ TEST(EngineLearningSaveTest, ASaveThatThrowsIsOver) {
   EXPECT_TRUE(flush.get());
   EXPECT_TRUE(SavedPair(path, "いち", "一"));
 }
+
+}  // namespace engine_learning_save_test

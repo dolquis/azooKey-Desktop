@@ -88,7 +88,8 @@ function Get-VmBatchReasonWord {
     "case-end-not-recorded", "foreign-operation-detected", "run-closed-before-case",
     "human-check-required", "unlisted-reason",
     "runner-exit-error", "runner-crashed", "runner-output-missing", "runner-report-mismatch",
-    "preparation-failed", "precondition-not-met", "recovery-check-failed")
+    "preparation-failed", "precondition-not-met", "recovery-check-failed",
+    "diag-check-failed", "diag-check-status-unknown")
 
   # reason_code values of compat_test (compat-test/runner and compat-test/cases).
   $compat = @(

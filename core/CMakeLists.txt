@@ -27,6 +27,7 @@ add_library(azookey_core STATIC
   src/LiveConversionChunker.cpp
   src/MixedRomajiSplitter.cpp
   src/NumberRewriter.cpp
+  src/OnnxGenAiModel.cpp
   src/PlatformPaths.cpp
   src/PunctuationRules.cpp
   src/QwertyAdjacency.cpp

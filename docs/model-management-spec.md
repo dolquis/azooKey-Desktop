@@ -310,7 +310,7 @@ artifact と model catalog」）。R2 のディレクトリが無ければ R1（
 | `format` | `gguf`（R1）/ `onnx_genai`（R2 ORT GenAI ディレクトリ） | filesystem |
 | `size_bytes` | ファイル / ディレクトリ合計サイズ | filesystem |
 | `sha256` | SHA-256 ハッシュ（任意、初回または明示時のみ計算。R2 は config 参照 ONNX 等） | computed |
-| `valid` | 形式別検証結果（R1=GGUF magic/version、R2=`genai_config.json` + その config が参照する ONNX の存在、§3.3）。旧 `gguf_valid` は R1 別名として後方互換維持 | parse |
+| `valid` | 形式別検証結果（R1=GGUF ヘッダの検査、R2=`genai_config.json` + その config が参照する ONNX の存在、§3.3）。旧 `gguf_valid` は R1 別名として後方互換維持 | parse |
 | `model_family` | metadata から推定（`gpt2` / `llama` 等。R2 は `genai_config.json` から） | GGUF metadata / genai_config |
 | `quantization` | `Q4_K_M` / `Q5_K_M` / `Q8_0` 等（R1）。R2 は int4/int8 等 | GGUF metadata / genai_config |
 | `n_params` | 推定パラメータ数 | GGUF metadata / genai_config |
@@ -343,7 +343,7 @@ R1 は §8 のとおり先頭 4 KiB だけを読む。key-value 部が 4 KiB に
 名）、`n_params` は `general.parameter_count` から取る。ファイル末端の切詰めは
 ロード時（§5.3）に検出する。
 
-**R1（GGUF）**: M8 で実装した GGUF magic / version 検証を再利用する。invalid GGUF は
+**R1（GGUF）**: 上の表の R1 の条件で GGUF ヘッダを検査する。invalid GGUF は
 `valid = false`（旧 `gguf_valid`）として一覧に残し、ロード対象から除外する。
 
 不正検出パターン:

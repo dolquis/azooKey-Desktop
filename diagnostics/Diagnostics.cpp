@@ -35,6 +35,7 @@
 #include "azookey/core/AppProfileResolver.h"
 #include "azookey/core/CrashRetention.h"
 #include "azookey/core/GgufHeader.h"
+#include "azookey/core/OnnxGenAiModel.h"
 #include "azookey/core/PlatformPaths.h"
 #include "azookey/core/Redaction.h"
 #include "azookey/core/UtcTimestamp.h"
@@ -530,36 +531,6 @@ bool PathsEquivalent(const std::string& left, const std::string& right) {
 #endif
 }
 
-void CollectOnnxReferences(const j::Value& value, std::vector<std::filesystem::path>& paths) {
-  if (value.IsString()) {
-    const auto path = core::Utf8Path(value.AsString());
-    if (LowerAscii(core::PathToUtf8(path.extension())) == ".onnx") paths.push_back(path);
-    return;
-  }
-  if (value.IsArray()) {
-    for (const auto& child : value.AsArray()) CollectOnnxReferences(child, paths);
-    return;
-  }
-  if (value.IsObject()) {
-    for (const auto& [_, child] : value.AsObject()) CollectOnnxReferences(child, paths);
-  }
-}
-
-bool ValidateOnnxGenAi(const std::filesystem::path& directory) {
-  const auto config_path = directory / "genai_config.json";
-  const auto text = ReadTextFile(config_path);
-  const auto config = text ? j::Parse(*text) : std::nullopt;
-  if (!config || !config->IsObject()) return false;
-  std::vector<std::filesystem::path> references;
-  CollectOnnxReferences(*config, references);
-  if (references.empty()) return false;
-  for (const auto& reference : references) {
-    std::error_code ec;
-    if (!std::filesystem::is_regular_file(directory / reference, ec) || ec) return false;
-  }
-  return true;
-}
-
 bool ValidateModel(const std::filesystem::path& path) {
   std::error_code ec;
   if (std::filesystem::is_regular_file(path, ec) && !ec) {
@@ -574,7 +545,8 @@ bool ValidateModel(const std::filesystem::path& path) {
     return core::InspectGgufHeader(target).invalid_reason.empty();
   }
   ec.clear();
-  return std::filesystem::is_directory(path, ec) && !ec && ValidateOnnxGenAi(path);
+  return std::filesystem::is_directory(path, ec) && !ec &&
+         core::InspectOnnxGenAiModel(path).invalid_reason.empty();
 }
 
 bool ProbeLearningStore(const std::filesystem::path& path, uint64_t* entries,

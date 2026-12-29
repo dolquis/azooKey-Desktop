@@ -87,7 +87,7 @@ TEST(GgufHeaderTest, ReportsTheFixedCategories) {
 // header valid. Reading on into the zeroed rest of the window would instead
 // finish the walk and report missing_metadata.
 TEST(GgufHeaderTest, NeverReadsPastTheFile) {
-  EXPECT_EQ(Inspect(Header(1, 1'000'000)).invalid_reason, "");
+  EXPECT_EQ(Inspect(Header(1, 2)).invalid_reason, "");
 
   for (const uint64_t length : {uint64_t{100}, uint64_t{5000}, kHuge}) {
     auto key = Header(1, 1);

@@ -56,6 +56,10 @@
 同音の名詞の群も含め、`left_context` と `right_context` は全件空にしています。同音の名詞を選ぶ手がかりは
 入力の中の語だけで、`bare`（単語だけ）と `word_particle`（単語と助詞）の印がある入力には手がかりがありません。
 
+このディレクトリの評価データを足すか変えて CTest `reranker_m52_exclusion_check` が失敗したら、Tiny Reranker の
+学習時の除外とのずれを `reranker/training/m52_known_gaps.json` に登録してください（手順は
+[学習ツールの README](../../reranker/training/README.md)）。
+
 ## 評価の実行
 
 リポジトリのルートから、ビルド済みの `azookey_bench` を使います。

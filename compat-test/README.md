@@ -92,6 +92,7 @@ VS Code の判定は変わらない。`read_source` は `"auto"` か `"value"` �
 `targets/unverified/windows-terminal.json` は、`wt.exe -w new` で新しいウィンドウを開き、入力を変数へ
 読み捨てるだけの `cmd` の loop を動かす。shell へは打鍵しない。所有するのは、起動後に増えた
 `WindowsTerminal.exe` のウィンドウのうち、title に実行ごとの token を含むものだけである。
+打鍵と終了の直前にも title を確かめ、別のタブが前に出ていれば打鍵せず、ウィンドウも閉じない。
 タブの title がウィンドウの title に出ない設定では、所有を確かめられず
 `new-target-window-not-found` の `failing-skip` になる見込みである。
 
@@ -117,6 +118,7 @@ VS Code の判定は変わらない。`read_source` は `"auto"` か `"value"` �
 
 3. 起動と所有が成り立つこと、実行前から開いていたウィンドウに触れないこと、打鍵した文字が
    コマンドとして実行されないことを確かめ、ケースごとの結果と reason code を記録する。
+   所有を確かめられなかった場合や閉じなかった場合は、読み捨ての loop のウィンドウが残るので、人が閉じる。
 
 azooKey TIP の登録と選択は machine-wide 設定を含むため、runner は行わない。
 実行前に利用者が登録・選択を完了する。対話セッション、対象アプリ、UI Automation

@@ -600,7 +600,7 @@ Edge と Chrome は ControlType だけで Edit を探索するとアドレスバ
 | C-018 | ライブ変換 ON で入力・編集・確定する | UIA で preedit と確定文字列の遷移を確認する |
 | C-019 | 予測候補を表示し Tab / Shift+Tab / Esc を押す | 候補窓の予測モード（窓プロパティ `azooKey.CandidateWindowMode` で候補と区別する）の位置、受理後の文字列変化、Esc 1 回で窓と preedit が消えることを確認する。Shift+Tab は予測モードに 2 件以上表示された場合に判定し、1 件の場合は failing-skip とする。表示候補の index は文字列から判定しない |
 
-C-001〜C-012 は `full` アプリ（§13.2）で UI Automation により自動判定できる。
+C-001〜C-012 は、`compat-test/targets/` 直下に定義がある `full` アプリ（§13.2）で UI Automation により自動判定できる。
 C-014〜C-019 は UI Automation と対象 process の HWND 列挙により自動判定する。
 C-013 は UI Automation と TIP の構造化ログを組み合わせて判定する。
 C-013 は DEV-1364 の追加ケースであり、M50 の C-001〜C-012 受け入れ条件は変えない。
@@ -700,7 +700,7 @@ runner は起動前後のトップレベルウィンドウを比較し、起動�
 同名の既存 process が新しいウィンドウを生成した場合も、その新規ウィンドウを選択する。
 runner 所有の新規ウィンドウは `WM_CLOSE` の対象にできるが、既存 process 自体は終了しない。
 target が `window.process_executable` を指定した場合、同名かの照合には `launch.executable` でなくその名前を使う。
-`window.title_contains` を指定した target は、title にその文字列を含むウィンドウだけを所有する。
+`window.title_contains` を指定した target は、title にその文字列を含むウィンドウだけを所有し、打鍵と終了の直前にも title を確かめる。
 一時 document を編集した場合は、保存結果を確認できたときだけ新規ウィンドウを閉じる。
 
 Modern Notepad は設定に応じて、指定された一時 document を既存ウィンドウの新規 tab として

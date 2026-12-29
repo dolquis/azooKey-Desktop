@@ -565,6 +565,9 @@ bool AutomationSession::FocusEditor() {
 
 bool AutomationSession::IsTargetForeground() const {
   if (!window_ || !IsWindow(window_)) return false;
+  // Another tab coming to the front keeps the window but changes its title. Keys
+  // would go to that tab, so a required title is checked again before every input.
+  if (!TargetTitleMatches(window_, target_)) return false;
   const HWND foreground = GetForegroundWindow();
   return foreground == window_ || (foreground && IsChild(window_, foreground));
 }
@@ -1007,7 +1010,8 @@ void AutomationSession::CloseLaunchedWindow() {
 
     close_deadline =
         std::chrono::steady_clock::now() + std::chrono::milliseconds(target_.close_grace_period_ms);
-    if (owns_window_ && temporary_document_saved) {
+    // Closing a window whose required title is gone would close someone else's tab.
+    if (owns_window_ && temporary_document_saved && TargetTitleMatches(window_, target_)) {
       PostMessageW(window_, WM_CLOSE, 0, 0);
       while (IsWindow(window_) && std::chrono::steady_clock::now() < close_deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(50));

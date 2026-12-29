@@ -124,7 +124,7 @@ function Get-VmVerifyGuestCaseSelection {
 }
 
 # Returns the case IDs of each bundled target. The host checks the selection
-# against them before bootstrap.
+# against them before bootstrap, and the interactive runner narrows it with them.
 function Get-VmVerifyGuestTargetCase {
   param(
     [Parameter(Mandatory = $true)]
@@ -738,16 +738,18 @@ function Invoke-VmVerifyGuestDiag {
 
 # The body the interactive task executes. It is written to the guest as a script
 # file together with Invoke-VmVerifyGuestBootstrap,
-# Invoke-VmVerifyGuestInputMethodSelection, Invoke-VmVerifyGuestInputMethodActivation
-# and Invoke-VmVerifyGuestDiag. The state file is always written, even on failure.
+# Invoke-VmVerifyGuestInputMethodSelection, Invoke-VmVerifyGuestInputMethodActivation,
+# Invoke-VmVerifyGuestDiag, Get-VmVerifyGuestTargetCase and
+# Get-VmVerifyGuestCaseSelection. The state file is always written, even on failure.
 function Invoke-VmVerifyGuestCompatRun {
   param(
     [Parameter(Mandatory = $true)]
     [string]$PackageRoot,
     [Parameter(Mandatory = $true)]
     [string]$RunRoot,
-    # Comma-separated case IDs passed as-is to compat_test.exe --cases / --skip.
-    # When empty, no argument is added and every case of the target runs.
+    # Comma-separated case IDs, narrowed per target by Get-VmVerifyGuestCaseSelection
+    # before they reach compat_test.exe --cases / --skip. When both are empty, no
+    # argument is added and every case of every target runs.
     [string]$Cases = "",
     [string]$Skip = ""
   )

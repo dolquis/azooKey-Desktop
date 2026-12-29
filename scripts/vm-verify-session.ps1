@@ -33,7 +33,9 @@
   -DiscardAwaitingRun. Wildcard characters in a VM or checkpoint name are refused.
 
   -CompatCases / -CompatSkip of -Run are case IDs (C-001 format) passed to
-  compat_test.exe --cases / --skip. C-013 suspends the Host and C-010 ends it, so
+  compat_test.exe --cases / --skip. Each target gets only the IDs it defines; an
+  ID no target defines is refused, and a target left with no selected case is not
+  run. C-013 suspends the Host and C-010 ends it, so
   run with -CompatSkip C-013,C-010 before the manual typing gates and run those
   cases after the gates.
 

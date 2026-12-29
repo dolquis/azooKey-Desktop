@@ -529,7 +529,13 @@ function Get-VmBatchActiveRunVerdict {
     return Get-Verdict -Kind "unreadable"
   }
 
-  $journal = Read-VmBatchJournal -RunDirectory (Join-Path $root $record.run_id)
+  # A journal that cannot be read now does not free the VM, and must not keep it
+  # from being restored.
+  try {
+    $journal = Read-VmBatchJournal -RunDirectory (Join-Path $root $record.run_id)
+  } catch {
+    return Get-Verdict -Kind "occupied" -Record $record
+  }
   if ($journal.Closed) { return Get-Verdict -Kind "stale-closed" -Record $record }
   return Get-Verdict -Kind "occupied" -Record $record
 }

@@ -3,6 +3,9 @@ Describe "VM verification session automation" {
     $repoRoot = (Resolve-Path (Join-Path (Join-Path $PSScriptRoot "..") "..")).Path
     $sessionScript = Join-Path $repoRoot "scripts\vm-verify-session.ps1"
     . $sessionScript
+    . (Join-Path $PSScriptRoot "fixtures\vm-host-stubs.ps1")
+    Mock Get-VmBatchStateRoot { Join-Path $TestDrive "host-state" }
+    $script:vmId = "11111111-1111-1111-1111-111111111111"
 
     function Initialize-TestPackage {
       param(
@@ -164,7 +167,7 @@ Describe "VM verification session automation" {
     It "accepts a localized host in -Prepare instead of stopping the transfer" {
       $root = Join-Path $TestDrive "guest-service-localized"
       Initialize-TestPackage -Root $root | Out-Null
-      Mock Get-VmVerifySessionVM { [pscustomobject]@{ Name = "azooKey-VM"; State = "Running" } }
+      Mock Get-VmVerifySessionVM { [pscustomobject]@{ Name = "azooKey-VM"; Id = $script:vmId; State = "Running" } }
       Mock Get-VmVerifySessionCheckpoint { $null }
       Mock Invoke-VmVerifySessionCheckpoint {}
       Mock Invoke-VmVerifySessionFileCopy {}
@@ -220,7 +223,7 @@ Describe "VM verification session automation" {
 
   Context "-Prepare" {
     BeforeEach {
-      Mock Get-VmVerifySessionVM { [pscustomobject]@{ Name = "azooKey-VM"; State = "Running" } }
+      Mock Get-VmVerifySessionVM { [pscustomobject]@{ Name = "azooKey-VM"; Id = $script:vmId; State = "Running" } }
       Mock Get-VmVerifySessionGuestServiceInterface { [pscustomobject]@{ Enabled = $true } }
       Mock Get-VmVerifySessionCheckpoint { $null }
       Mock Invoke-VmVerifySessionCheckpoint {}
@@ -273,7 +276,7 @@ Describe "VM verification session automation" {
     It "fails and copies nothing when the VM is not running" {
       $root = Join-Path $TestDrive "prepare-vm-off"
       Initialize-TestPackage -Root $root | Out-Null
-      Mock Get-VmVerifySessionVM { [pscustomobject]@{ Name = "azooKey-VM"; State = "Off" } }
+      Mock Get-VmVerifySessionVM { [pscustomobject]@{ Name = "azooKey-VM"; Id = $script:vmId; State = "Off" } }
 
       { Invoke-VmVerifySessionPrepare -RepositoryRoot $root -VMName "azooKey-VM" `
           -GuestDestination "C:\azookey-verify" } |
@@ -323,7 +326,7 @@ Describe "VM verification session automation" {
 
   Context "-Restore" {
     BeforeEach {
-      Mock Get-VmVerifySessionVM { [pscustomobject]@{ Name = "azooKey-VM"; State = "Off" } }
+      Mock Get-VmVerifySessionVM { [pscustomobject]@{ Name = "azooKey-VM"; Id = $script:vmId; State = "Off" } }
       Mock Invoke-VmVerifySessionCheckpointRestore {}
       Mock Write-Host {}
     }
@@ -397,6 +400,8 @@ Describe "VM verification session automation" {
         Locked = $false
       }
       $script:directBootstrap = '{"overallStatus":"pass","checks":[]}'
+      $script:guestStamp = [pscustomobject]@{ State = "absent"; Text = "" }
+      $script:guestResidual = [pscustomobject]@{ Completed = $true; Found = @() }
       $script:interactiveStatus = @{
         completed = $true
         error = ""
@@ -408,7 +413,7 @@ Describe "VM verification session automation" {
         )
       } | ConvertTo-Json -Depth 4
 
-      Mock Get-VmVerifySessionVM { [pscustomobject]@{ Name = "azooKey-VM"; State = "Running" } }
+      Mock Get-VmVerifySessionVM { [pscustomobject]@{ Name = "azooKey-VM"; Id = $script:vmId; State = "Running" } }
       Mock Get-VmVerifySessionCheckpoint { [pscustomobject]@{ Name = "checkpoint" } }
       Mock Get-VmVerifySessionCredential { throw "Get-VmVerifySessionCredential must not prompt here." }
       Mock Open-VmVerifySessionGuestSession { [pscustomobject]@{ Id = 7 } }
@@ -424,6 +429,8 @@ Describe "VM verification session automation" {
             }
           }
           "Get-VmVerifyGuestInteractiveUser" { return $script:guestUser }
+          "Get-VmVerifyGuestBatchStamp" { return $script:guestStamp }
+          "Get-VmVerifyGuestResidualRun" { return $script:guestResidual }
           "Invoke-VmVerifyGuestBootstrap" { return 0 }
           "Read-VmVerifyGuestText" {
             if ($ArgumentList[0] -like "*bootstrap-direct.json") {

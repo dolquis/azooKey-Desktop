@@ -322,6 +322,7 @@ MSI の転送とログの回収は、検証 zip と同じ `vm-verify-session.ps1
 復元すればそのまま再導入でき、`-Prepare` をやり直す必要はない。
 `msiexec` は実行しない。導入は人が行う（`hyper-v-tip-verification.md`「エージェントへの委任」）。
 `-Prepare`、`-Collect`、`-Restore` は、同節の条件のもとでエージェントに任せられる。
+VM の lock と未完了の run の条件は、`hyper-v-tip-verification.md`「操作に共通の条件」に従う。
 
 ```powershell
 # ホスト側。VM をクリーン checkpoint へ復元し、起動した状態で実行する。
@@ -500,6 +501,9 @@ DPI の後に全 target を判定する場合は `-CompatCases C-006` を渡せ�
 # 4. 最後に Host kill と復帰の C-010 だけを回す
 .\scripts\vm-verify-session.ps1 -Run -VMName "<VM名>" -CompatCases C-010
 ```
+
+`-Run` は、前の実行のタスクか `compat_test.exe`（ゲストで直接起動したものを含む）がゲストに残っていると、ゲストを変えずに止まる。実行が終わるのを待ってから、次の `-Run` を始める。
+この VM に VM バッチの run が人の確認待ちで残っている場合は、上の `-Run` に `-RunId <run ID>` を付け、run と同じ zip を使う（`hyper-v-tip-verification.md`「操作に共通の条件」）。
 
 C-013 の直接実行前には `hyper-v-tip-verification.md` に従い、対象プロセスを起動し直して TIP の info ログを有効にする。
 `--cases` と `-CompatCases` は必要な C-001 を自動で追加する。選択と除外の詳細は
@@ -795,7 +799,7 @@ Part A で Store 入力が依然として成立しない場合、境界確認は
 - `AZOOKEY_LOG` と `AZOOKEY_LOG_LEVEL` を削除する
 - Process Monitor と WPR の採取プロセスが残っていないことを確認する
 - レーン 3 を実施した場合、`appverif.exe -query '*' -for notepad.exe` の出力に設定が残っていないことを確認する
-- ベースライン checkpoint へ復元する。`-Restore` による復元と、復元せずに登録を解除する手順は `hyper-v-tip-verification.md`「5. 記録と後始末」が正典である
+- ベースライン checkpoint へ復元する。`-Restore` による復元と、復元せずに登録を解除する手順は `hyper-v-tip-verification.md`「5. 記録と後始末」が正典である。VM バッチの run が人の確認待ちで残る VM では、`-RunId` か `-DiscardAwaitingRun` の指定が要る。バッチの run の後始末は、登録の解除では代えられない（同「操作に共通の条件」）
 
 dump、ETL、PML、ログには変換中の本文と候補が含まれうる。
 Linear へ添付する前に内容を確認し、入力本文とローカル絶対パスを残さない。

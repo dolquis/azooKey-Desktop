@@ -3,6 +3,9 @@ Describe "VM verification MSI lane" {
     $repoRoot = (Resolve-Path (Join-Path (Join-Path $PSScriptRoot "..") "..")).Path
     $sessionScript = Join-Path $repoRoot "scripts\vm-verify-session.ps1"
     . $sessionScript
+    . (Join-Path $PSScriptRoot "fixtures\vm-host-stubs.ps1")
+    Mock Get-VmBatchStateRoot { Join-Path $TestDrive "host-state" }
+    $script:vmId = "11111111-1111-1111-1111-111111111111"
 
     function Initialize-TestMsi {
       param(
@@ -57,7 +60,7 @@ Describe "VM verification MSI lane" {
       $script:parent = "clean-no-vcredist"
       $script:existing = @("clean-no-vcredist")
       Mock Get-VmVerifySessionVM {
-        [pscustomobject]@{ Name = "azooKey-VM"; State = "Running"; ParentSnapshotName = $script:parent }
+        [pscustomobject]@{ Name = "azooKey-VM"; Id = $script:vmId; State = "Running"; ParentSnapshotName = $script:parent }
       }
       Mock Get-VmVerifySessionGuestServiceInterface { [pscustomobject]@{ Enabled = $true } }
       Mock Get-VmVerifySessionCheckpoint {
@@ -152,7 +155,7 @@ Describe "VM verification MSI lane" {
 
   Context "-Collect" {
     BeforeEach {
-      Mock Get-VmVerifySessionVM { [pscustomobject]@{ Name = "azooKey-VM"; State = "Running" } }
+      Mock Get-VmVerifySessionVM { [pscustomobject]@{ Name = "azooKey-VM"; Id = $script:vmId; State = "Running" } }
       Mock Get-VmVerifySessionCredential { throw "Get-VmVerifySessionCredential must not prompt here." }
       Mock Open-VmVerifySessionGuestSession { [pscustomobject]@{ Id = 7 } }
       Mock Close-VmVerifySessionGuestSession {}
@@ -162,6 +165,8 @@ Describe "VM verification MSI lane" {
       $results = Join-Path $TestDrive ("results-" + [guid]::NewGuid().ToString("N"))
       $script:guestState = [pscustomobject]@{ Sha256 = $msi.Sha256; Logs = @("install.log", "repair.log") }
       Mock Invoke-VmVerifySessionGuestStep { $script:guestState } -ParameterFilter { $Name -eq "Get-VmVerifyGuestMsiState" }
+      Mock Invoke-VmVerifySessionGuestStep { [pscustomobject]@{ State = "absent"; Text = "" } } `
+        -ParameterFilter { $Name -eq "Get-VmVerifyGuestBatchStamp" }
 
       function Invoke-TestCollect {
         Invoke-VmVerifyMsiCollect -RepositoryRoot $TestDrive -VMName "azooKey-VM" -PackagePath $msi.Path `
@@ -175,6 +180,7 @@ Describe "VM verification MSI lane" {
       $result.Logs | Should -Be @("install.log", "repair.log")
       $result.ResultsPath | Should -BeLike (Join-Path $results "azooKey-0.9.0-$($msi.ShortHash)\logs-*")
       Should -Invoke Invoke-VmVerifySessionGuestStep -Times 1 -Exactly -ParameterFilter {
+        $Name -eq "Get-VmVerifyGuestMsiState" -and
         $ArgumentList[0] -eq "C:\azookey-verify\msi-$($msi.ShortHash)\azooKey-0.9.0.msi" -and
         $ArgumentList[1] -eq "C:\azookey-verify\msi-$($msi.ShortHash)"
       }

@@ -28,7 +28,7 @@ defers_to: [docs/handoff/hyper-v-tip-verification.md, docs/handoff/human-gate-ba
 | 人の確認待ちをまたぐ排他が無い。lock はプロセスが動く間だけで、`-Run` は run の記録を持たない | VM ごとの lock と未完了の記録（§5） |
 | `report.json` は target ごと、状態ファイルは全体の最後に書く。途中で止まると、その target で済んだケースの結果が残らない | ケースごとの別プロセスと、開始・終了の記録（§4、§7） |
 | 上限時間がタスク全体にだけある | ケースごとの上限時間（§4.4） |
-| scenario を流す経路が無く、同梱の全 target を回す | 計画に書いた 1 つの target と scenario だけを流す（§3.2） |
+| scenario を流す経路が無く、`targets/` 直下の全 target を回す | 計画に書いた 1 つの target と scenario だけを流す（§3.2） |
 | `-PackagePath` を省くと最新の zip を選ぶ | zip のパスと SHA-256 の明示を必須にする（§3.1） |
 
 ## 2. 用語
@@ -711,6 +711,8 @@ TIP 登録の round-trip を自動で実行する試験は、登録そのもの�
 - 判定できない条件では、理由の語を付けて `failing-skip` にする。`pass` に寄せない。
 - 終わるまでの時間に上限がある。
 
-条件を満たせないケースは compat に置いてよいが、バッチの計画には入れない。Office のように自動化しない対象は、[`diagnostics-compat-spec.md`](diagnostics-compat-spec.md) §13.3.1 のチェックリストで扱う。
+条件を満たせないケースは compat に置いてよいが、バッチの計画には入れない。
 
-ケース、理由の語、`diag` のチェックを足すときは、`scripts/vm-batch-catalog.ps1` の一覧も同じ PR で直す。`scripts/tests/vm-batch-plan.Tests.ps1` が、一覧を `compat-test/cases/`、`compat-test/runner/`、`diagnostics/Diagnostics.cpp` に突き合わせる。
+計画の `target` は `compat-test/targets/` 直下の定義に限る。実機で未確認の定義は `compat-test/targets/unverified/` に置き、バッチの計画には入れない。Office のように自動化しない対象は、[`diagnostics-compat-spec.md`](diagnostics-compat-spec.md) §13.3.1 のチェックリストで扱う。
+
+ケース、理由の語、`diag` のチェックを足すときは、`scripts/vm-batch-catalog.ps1` の一覧も同じ PR で直す。`scripts/tests/vm-batch-plan.Tests.ps1` が、一覧を `compat-test/targets/`、`compat-test/cases/`、`compat-test/runner/`、`diagnostics/Diagnostics.cpp` に突き合わせる。

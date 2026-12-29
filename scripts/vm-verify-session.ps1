@@ -33,7 +33,9 @@
   -DiscardAwaitingRun. Wildcard characters in a VM or checkpoint name are refused.
 
   -CompatCases / -CompatSkip of -Run are case IDs (C-001 format) passed to
-  compat_test.exe --cases / --skip. C-013 suspends the Host and C-010 ends it, so
+  compat_test.exe --cases / --skip. Each target gets only the IDs it defines; an
+  ID no target defines is refused, and a target left with no selected case is not
+  run. C-013 suspends the Host and C-010 ends it, so
   run with -CompatSkip C-013,C-010 before the manual typing gates and run those
   cases after the gates.
 
@@ -480,37 +482,6 @@ function ConvertTo-VmVerifySessionCaseList {
   return ($ids -join ",")
 }
 
-# compat_test.exe rejects IDs the target does not have, and a selection that ends
-# up empty, with exit code 64. Check against the bundled target definitions before
-# spending time on TIP registration and bootstrap.
-function Assert-VmVerifySessionCaseSelection {
-  param(
-    [Parameter(Mandatory = $true)]
-    [AllowEmptyCollection()]
-    [object[]]$TargetCases,
-    [string]$Cases = "",
-    [string]$Skip = ""
-  )
-
-  $requested = @($Cases.Split(",", [StringSplitOptions]::RemoveEmptyEntries))
-  $skipped = @($Skip.Split(",", [StringSplitOptions]::RemoveEmptyEntries))
-  foreach ($target in @($TargetCases)) {
-    $known = @($target.Cases)
-    $unknown = @(@($requested) + @($skipped) | Where-Object { $known -cnotcontains $_ } |
-        Select-Object -Unique)
-    if ($unknown.Count -ne 0) {
-      throw ("Target '$($target.Target)' does not define $($unknown -join ', '). " +
-        "Its cases are $($known -join ', ').")
-    }
-    $selected = @($known | Where-Object {
-        ($requested.Count -eq 0 -or $requested -ccontains $_) -and $skipped -cnotcontains $_
-      })
-    if ($selected.Count -eq 0) {
-      throw "The case selection leaves no case to run for target '$($target.Target)'."
-    }
-  }
-}
-
 function Get-VmVerifySessionEncodedArgument {
   param(
     [Parameter(Mandatory = $true)]
@@ -527,6 +498,8 @@ function Get-VmVerifySessionRunnerScript {
       "Invoke-VmVerifyGuestInputMethodSelection",
       "Invoke-VmVerifyGuestInputMethodActivation",
       "Invoke-VmVerifyGuestDiag",
+      "Get-VmVerifyGuestTargetCase",
+      "Get-VmVerifyGuestCaseSelection",
       "Invoke-VmVerifyGuestCompatRun")) {
     $body = (Get-Command -Name $name -CommandType Function -ErrorAction Stop).ScriptBlock.ToString()
     "function $name {$body}"
@@ -557,6 +530,8 @@ function Get-VmVerifySessionTargetSummary {
       ExitCode = [int]$target.exitCode
       Outcome = $outcome
       Excluded = @($target.excluded | Where-Object { $_ } | ForEach-Object { [string]$_ })
+      # Requested or skipped IDs this target does not define.
+      Dropped = @($target.droppedCases | Where-Object { $_ } | ForEach-Object { [string]$_ })
     }
   }
 }
@@ -577,10 +552,14 @@ function Invoke-VmVerifySessionGuestRun {
 
   $targets = @(Invoke-VmVerifySessionGuestStep -Session $Session -Name "Initialize-VmVerifyGuestPackage" `
       -ArgumentList @($Paths.GuestZip, $Paths.GuestPackageRoot, $Paths.GuestRunRoot))
+  $runTargets = $targets
   if ($Cases -or $Skip) {
     $targetCases = @(Invoke-VmVerifySessionGuestStep -Session $Session -Name "Get-VmVerifyGuestTargetCase" `
         -ArgumentList @($Paths.GuestPackageRoot))
-    Assert-VmVerifySessionCaseSelection -TargetCases $targetCases -Cases $Cases -Skip $Skip
+    # Throws for a selection the interactive runner would refuse.
+    $selection = @(Get-VmVerifyGuestCaseSelection -TargetCases $targetCases -Cases $Cases -Skip $Skip)
+    $idleTargets = @($selection | Where-Object { -not $_.Run } | ForEach-Object { $_.Target })
+    $runTargets = @($targets | Where-Object { $idleTargets -cnotcontains $_ })
   }
 
   Write-Host "Running verify-bootstrap.ps1 -Json in '$VMName' over PowerShell Direct..."
@@ -620,7 +599,7 @@ function Invoke-VmVerifySessionGuestRun {
   }
   $taskName = "azooKey-vm-verify-" + (Split-Path -Leaf $Paths.GuestRunRoot)
 
-  Write-Host ("Running compat_test.exe ($($targets -join ', ')) as '$($User.ConsoleUser)' " +
+  Write-Host ("Running compat_test.exe ($($runTargets -join ', ')) as '$($User.ConsoleUser)' " +
     "through an interactive scheduled task...")
   if ($Cases -or $Skip) {
     Write-Host "Compat case selection: cases=$(if ($Cases) { $Cases } else { 'all' }) skip=$(if ($Skip) { $Skip } else { 'none' })"
@@ -644,6 +623,12 @@ function Invoke-VmVerifySessionGuestRun {
       Error = [string]$status.diagError
     }
     Targets = @(Get-VmVerifySessionTargetSummary -Status $status)
+    SkippedTargets = @($status.skippedTargets | Where-Object { $_ } | ForEach-Object {
+        [pscustomobject][ordered]@{
+          Target = [string]$_.target
+          Dropped = @($_.droppedCases | Where-Object { $_ } | ForEach-Object { [string]$_ })
+        }
+      })
   }
 }
 
@@ -754,8 +739,8 @@ function Assert-VmVerifySessionRunAllowed {
         "run $($gate.Record.run_id).")
     }
     if ($Cases -or $Skip) {
-      Assert-VmVerifySessionCaseSelection -TargetCases @(Get-VmVerifySessionArchiveTargetCase -ZipPath $ZipPath) `
-        -Cases $Cases -Skip $Skip
+      Get-VmVerifyGuestCaseSelection -TargetCases @(Get-VmVerifySessionArchiveTargetCase -ZipPath $ZipPath) `
+        -Cases $Cases -Skip $Skip | Out-Null
     }
     # A run that cannot be marked could be resumed later, so -Run stops here.
     $writer = Add-VmBatchJournalFile -RunDirectory $gate.Record.run_directory -Journal $gate.Journal
@@ -879,10 +864,20 @@ function Invoke-VmVerifySessionRun {
       if (@($target.Excluded).Count -ne 0) {
         $partial = "; partial run, not run: $(@($target.Excluded) -join ', ')"
       }
+      if (@($target.Dropped).Count -ne 0) {
+        $partial += "; not defined by this target: $(@($target.Dropped) -join ', ')"
+      }
       Write-Host "compat_test.exe $($target.Target): $($target.Outcome) (exit $($target.ExitCode)$partial)"
       if ($target.Outcome -in @("fail", "error")) {
         $failures += "compat_test.exe target '$($target.Target)' ended with $($target.Outcome) (exit $($target.ExitCode))."
       }
+    }
+    foreach ($skippedTarget in $outcome.SkippedTargets) {
+      $reason = "no selected case"
+      if (@($skippedTarget.Dropped).Count -ne 0) {
+        $reason += "; not defined by this target: $(@($skippedTarget.Dropped) -join ', ')"
+      }
+      Write-Host "compat_test.exe $($skippedTarget.Target): not run ($reason)"
     }
     if (@($outcome.Targets).Count -eq 0) {
       $failures += "compat_test.exe ran no targets."
@@ -898,6 +893,7 @@ function Invoke-VmVerifySessionRun {
     CheckpointName = $checkpoint
     ResultsPath = $hostRunRoot
     Targets = $outcome.Targets
+    SkippedTargets = $outcome.SkippedTargets
   }
 }
 

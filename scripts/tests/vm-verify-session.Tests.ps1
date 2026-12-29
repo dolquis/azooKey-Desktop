@@ -455,6 +455,11 @@ Describe "VM verification session automation" {
       $result.ResultsPath | Should -BeLike (Join-Path $root "build\vm-verify-results\$($package.BaseName)-*")
       @($result.Targets | ForEach-Object { "$($_.Target)=$($_.Outcome)" }) |
         Should -Be @("edge=failing-skip", "notepad=pass")
+      @($result.SkippedTargets).Count | Should -Be 0
+      Should -Invoke Write-Host -Times 1 -Exactly -ParameterFilter {
+        "$Object" -ceq ("Running compat_test.exe (edge, notepad) as 'VM\verifier' " +
+          "through an interactive scheduled task...")
+      }
 
       Should -Invoke Invoke-VmVerifySessionGuestStep -Times 1 -Exactly -ParameterFilter {
         $Name -eq "Invoke-VmVerifyGuestBootstrap" -and
@@ -554,8 +559,8 @@ Describe "VM verification session automation" {
     }
 
     It "rejects <Case> before bootstrap registers the TIP" -TestCases @(
-      @{ Case = "a case the targets do not define"; CaseList = @("C-013"); SkipList = @(); Message = "*'edge' does not define C-013*" }
-      @{ Case = "a selection that leaves nothing to run"; CaseList = @("C-010"); SkipList = @("C-010"); Message = "*leaves no case to run*" }
+      @{ Case = "a case the targets do not define"; CaseList = @("C-013"); SkipList = @(); Message = "*No target defines C-013*" }
+      @{ Case = "a selection that leaves nothing to run"; CaseList = @("C-010"); SkipList = @("C-010"); Message = "*leaves no case to run on any target*" }
     ) {
       $root = Join-Path $TestDrive ("run-unknown-case-" + [guid]::NewGuid().ToString("N"))
       Initialize-TestPackage -Root $root | Out-Null
@@ -585,6 +590,61 @@ Describe "VM verification session automation" {
       @($result.Targets[0].Excluded) | Should -Be @("C-010")
       Should -Invoke Write-Host -Times 1 -Exactly -ParameterFilter {
         "$Object" -eq "compat_test.exe notepad: pass (exit 0; partial run, not run: C-010)"
+      }
+    }
+
+    It "goes on when only some targets define a selected case" {
+      $root = Join-Path $TestDrive "run-partial-target"
+      Initialize-TestPackage -Root $root | Out-Null
+      Mock Invoke-VmVerifySessionGuestStep -ParameterFilter { $Name -eq "Get-VmVerifyGuestTargetCase" } {
+        [pscustomobject]@{ Target = "edge"; Cases = @("C-001", "C-002") }
+        [pscustomobject]@{ Target = "notepad"; Cases = @("C-001") }
+      }
+      $script:interactiveStatus = @{
+        completed = $true
+        error = ""
+        targets = @(@{ target = "edge"; exitCode = 0; reportJson = $true; droppedCases = @() }
+          @{ target = "notepad"; exitCode = 0; reportJson = $true; droppedCases = @("C-002") })
+        skippedTargets = @(@{ target = "windows-terminal"; droppedCases = @("C-002") }
+          @{ target = "other"; droppedCases = @() })
+      } | ConvertTo-Json -Depth 4
+
+      $result = Invoke-VmVerifySessionRun -RepositoryRoot $root -VMName "azooKey-VM" `
+        -GuestDestination "C:\azookey-verify" -Credential $testCredential -CompatCases "C-001,C-002"
+
+      @($result.SkippedTargets | ForEach-Object { "$($_.Target)=$($_.Dropped -join ',')" }) |
+        Should -Be @("windows-terminal=C-002", "other=")
+
+      Should -Invoke Invoke-VmVerifySessionGuestStep -Times 1 -Exactly -ParameterFilter {
+        $Name -eq "Invoke-VmVerifyGuestBootstrap"
+      }
+      foreach ($line in @(
+          "compat_test.exe edge: pass (exit 0)",
+          "compat_test.exe notepad: pass (exit 0; not defined by this target: C-002)",
+          "compat_test.exe windows-terminal: not run (no selected case; not defined by this target: C-002)",
+          "compat_test.exe other: not run (no selected case)")) {
+        Should -Invoke Write-Host -Times 1 -Exactly -ParameterFilter { "$Object" -eq $line }
+      }
+    }
+
+    It "names only the targets that run when the selection leaves one out" {
+      $root = Join-Path $TestDrive "run-skipped-target"
+      Initialize-TestPackage -Root $root | Out-Null
+      Mock Invoke-VmVerifySessionGuestStep -ParameterFilter { $Name -eq "Initialize-VmVerifyGuestPackage" } {
+        return @("edge", "notepad", "windows-terminal")
+      }
+      Mock Invoke-VmVerifySessionGuestStep -ParameterFilter { $Name -eq "Get-VmVerifyGuestTargetCase" } {
+        [pscustomobject]@{ Target = "edge"; Cases = @("C-001", "C-002") }
+        [pscustomobject]@{ Target = "notepad"; Cases = @("C-001", "C-002") }
+        [pscustomobject]@{ Target = "windows-terminal"; Cases = @("C-001") }
+      }
+
+      Invoke-VmVerifySessionRun -RepositoryRoot $root -VMName "azooKey-VM" `
+        -GuestDestination "C:\azookey-verify" -Credential $testCredential -CompatCases "C-002" | Out-Null
+
+      Should -Invoke Write-Host -Times 1 -Exactly -ParameterFilter {
+        "$Object" -ceq ("Running compat_test.exe (edge, notepad) as 'VM\verifier' " +
+          "through an interactive scheduled task...")
       }
     }
 
@@ -1091,8 +1151,9 @@ function Wait-VmVerifyPipe { param($PipeName, $TimeoutSeconds, $ExpectedPresent)
       $runRoot = Join-Path $TestDrive ("runner-run-" + [guid]::NewGuid().ToString("N"))
       New-Item -ItemType Directory -Path (Join-Path $packageRoot "targets") -Force | Out-Null
       New-Item -ItemType Directory -Path $runRoot -Force | Out-Null
-      "{}" | Set-Content -LiteralPath (Join-Path $packageRoot "targets\notepad.json")
-      "{}" | Set-Content -LiteralPath (Join-Path $packageRoot "targets\edge.json")
+      $targetJson = '{ "cases": ["C-001", "C-002", "C-004", "C-010", "C-013"] }'
+      $targetJson | Set-Content -LiteralPath (Join-Path $packageRoot "targets\notepad.json")
+      $targetJson | Set-Content -LiteralPath (Join-Path $packageRoot "targets\edge.json")
       foreach ($name in @("edge", "notepad")) {
         $reportDirectory = Join-Path $runRoot "compat-report-$name"
         New-Item -ItemType Directory -Path $reportDirectory -Force | Out-Null
@@ -1256,7 +1317,71 @@ function Wait-VmVerifyPipe { param($PipeName, $TimeoutSeconds, $ExpectedPresent)
         Should -Be @("edge=", "notepad=C-010")
     }
 
+    It "narrows the case selection to what each target defines" {
+      '{ "cases": ["C-001", "C-004"] }' |
+        Set-Content -LiteralPath (Join-Path $packageRoot "targets\edge.json")
+      $script:arguments = @()
+      Mock Start-Process {
+        $script:arguments += $ArgumentList
+        [pscustomobject]@{ ExitCode = 0; Handle = [IntPtr]::Zero } |
+          Add-Member -MemberType ScriptMethod -Name WaitForExit -Value { } -PassThru
+      }
+
+      Invoke-VmVerifyGuestCompatRun -PackageRoot $packageRoot -RunRoot $runRoot `
+        -Cases "C-001,C-002" -Skip "C-010"
+
+      $script:arguments.Count | Should -Be 2
+      $script:arguments[0] | Should -BeLike "*edge.json*--cases C-001"
+      $script:arguments[1] | Should -BeLike "*notepad.json*--cases C-001,C-002 --skip C-010"
+      $status = Read-RunStatus
+      @($status.targets | ForEach-Object { "$($_.target)=$(@($_.droppedCases) -join ',')" }) |
+        Should -Be @("edge=C-002,C-010", "notepad=")
+      @($status.skippedTargets).Count | Should -Be 0
+    }
+
+    It "does not start a target that has no selected case" {
+      '{ "cases": ["C-001", "C-004"] }' |
+        Set-Content -LiteralPath (Join-Path $packageRoot "targets\edge.json")
+
+      Invoke-VmVerifyGuestCompatRun -PackageRoot $packageRoot -RunRoot $runRoot -Cases "C-002"
+
+      Should -Invoke Start-Process -Times 1 -Exactly
+      Should -Invoke Start-Process -Times 1 -Exactly -ParameterFilter {
+        $ArgumentList -like "*notepad.json*--cases C-002"
+      }
+      $status = Read-RunStatus
+      $status.completed | Should -BeTrue
+      @($status.targets | ForEach-Object { $_.target }) | Should -Be @("notepad")
+      @($status.skippedTargets | ForEach-Object { "$($_.target)=$(@($_.droppedCases) -join ',')" }) |
+        Should -Be @("edge=C-002")
+    }
+
+    It "selects per target and refuses <Name>" -TestCases @(
+      @{ Name = "an ID no target defines"; CaseList = "C-099"; SkipList = ""; Message = "*No target defines C-099*" }
+      @{ Name = "an unknown skipped ID"; CaseList = ""; SkipList = "C-099"; Message = "*No target defines C-099*" }
+      @{ Name = "a selection empty on every target"; CaseList = "C-002"; SkipList = "C-002"; Message = "*no case to run on any target*" }
+    ) {
+      $targetCases = @(
+        [pscustomobject]@{ Target = "notepad"; Cases = @("C-001", "C-002") }
+        [pscustomobject]@{ Target = "terminal"; Cases = @("C-001") })
+
+      { Get-VmVerifyGuestCaseSelection -TargetCases $targetCases -Cases $CaseList -Skip $SkipList } |
+        Should -Throw -ExpectedMessage $Message
+    }
+
+    It "skips a target whose cases are all skipped" {
+      $targetCases = @(
+        [pscustomobject]@{ Target = "notepad"; Cases = @("C-001", "C-002") }
+        [pscustomobject]@{ Target = "terminal"; Cases = @("C-001") })
+
+      $selection = @(Get-VmVerifyGuestCaseSelection -TargetCases $targetCases -Skip "C-001")
+
+      @($selection | ForEach-Object { "$($_.Target)=$($_.Run)=$($_.Skip)" }) |
+        Should -Be @("notepad=True=C-001", "terminal=False=C-001")
+    }
+
     It "returns the cases each bundled target defines" {
+      "{}" | Set-Content -LiteralPath (Join-Path $packageRoot "targets\edge.json")
       @{ cases = @("C-001", "C-010") } | ConvertTo-Json |
         Set-Content -LiteralPath (Join-Path $packageRoot "targets\notepad.json")
 
@@ -1508,6 +1633,8 @@ function Wait-VmVerifyPipe { param($PipeName, $TimeoutSeconds, $ExpectedPresent)
           "Invoke-VmVerifyGuestInputMethodSelection",
           "Invoke-VmVerifyGuestInputMethodActivation",
           "Invoke-VmVerifyGuestDiag",
+          "Get-VmVerifyGuestTargetCase",
+          "Get-VmVerifyGuestCaseSelection",
           "Invoke-VmVerifyGuestCompatRun")
     }
 

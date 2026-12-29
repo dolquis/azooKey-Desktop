@@ -372,10 +372,12 @@ powershell -ExecutionPolicy Bypass -File .\verify-bootstrap.ps1 `
   回収先は `-ResultsDirectory` で変えられる。
 - `compat_test.exe` の fail、report の欠落、タイムアウト（既定 45 分、`-TimeoutMinutes`）は非ゼロ終了にする。
   failing-skip だけの場合は成功として終わるが、各 `report.md` の failing-skip は人が確認する。
-- `-CompatCases` と `-CompatSkip` は、すべての target の `compat_test.exe` へ `--cases` / `--skip`
-  として渡る（`C-001,C-004` のようなカンマ区切りか配列で指定する）。形式が `C-NNN` でない値は
-  ゲストへ接続する前に拒否する。同梱の target に無い ID と、実行するケースが残らない選択は、
-  bootstrap の前に拒否する。部分実行の結果は、target ごとの出力に未実行のケースを併記する。
+- `-CompatCases` と `-CompatSkip` は、target ごとにその target が持つ ID へ絞り、`compat_test.exe` の
+  `--cases` / `--skip` へ渡す（`C-001,C-004` のようなカンマ区切りか配列で指定する）。形式が `C-NNN` で
+  ない値はゲストへ接続する前に拒否する。どの target にも無い ID と、どの target にも実行するケースが
+  残らない選択は、bootstrap の前に拒否する。一部の target にだけ無い ID はその target で落とし、
+  実行するケースが残らない target は起動しない。どちらも出力と `interactive-status.json`
+  （`droppedCases`、`skippedTargets`）に残る。部分実行の結果は、target ごとの出力に未実行のケースを併記する。
   C-013 は Host を一時停止し、C-010 は終了するため、手順 4 の打鍵確認と組み合わせる
   場合は実行を分ける。どちらかだけの実行では前提の C-001 が自動で追加される。
   分ける順序（Host を停止しないケースの先行実行、打鍵確認、C-013、C-010）と `-Run` のコマンド例、

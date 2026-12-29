@@ -18,12 +18,14 @@ TargetSurfaceSelection SelectNewWindow(std::span<const TargetWindowObservation> 
   };
 
   auto selection = select([&](const TargetWindowObservation& observation) {
-    return !observation.existed_before && observation.process_id == launched_process_id;
+    return !observation.existed_before && observation.title_matches &&
+           observation.process_id == launched_process_id;
   });
   if (selection.ownership != TargetSurfaceOwnership::None) return selection;
 
   return select([](const TargetWindowObservation& observation) {
-    return !observation.existed_before && observation.executable_matches;
+    return !observation.existed_before && observation.title_matches &&
+           observation.executable_matches;
   });
 }
 
@@ -37,8 +39,8 @@ TargetSurfaceSelection SelectTargetSurface(std::span<const TargetWindowObservati
 
   if (allow_reused_window_for_temporary_document) {
     const auto is_owned_document = [](const TargetWindowObservation& observation) {
-      return observation.existed_before && observation.executable_matches &&
-             observation.temporary_document_selected;
+      return observation.existed_before && observation.title_matches &&
+             observation.executable_matches && observation.temporary_document_selected;
     };
     const auto first = std::ranges::find_if(observations, is_owned_document);
     if (first != observations.end() &&

@@ -74,9 +74,57 @@ function Initialize-VmVerifyGuestPackage {
   return @($targets | ForEach-Object { $_.BaseName })
 }
 
-# Returns the case IDs of each bundled target. compat_test.exe stops with exit code
-# 64 when -CompatCases / -CompatSkip names an ID the target does not have, so the
-# host checks them before bootstrap.
+# Narrows -CompatCases / -CompatSkip to each target. compat_test.exe stops with exit
+# code 64 for an ID the target does not have, so an ID that only other targets define
+# is dropped for this target and reported. An ID no target defines is an error. A
+# target left with no case is skipped, because an empty --cases runs every case. A
+# selection that leaves no case on any target is an error. Used by the host before
+# bootstrap and by the interactive runner, so both reach the same result.
+function Get-VmVerifyGuestCaseSelection {
+  param(
+    [Parameter(Mandatory = $true)]
+    [AllowEmptyCollection()]
+    [object[]]$TargetCases,
+    [string]$Cases = "",
+    [string]$Skip = ""
+  )
+
+  $requested = @($Cases.Split(",", [StringSplitOptions]::RemoveEmptyEntries))
+  $skipped = @($Skip.Split(",", [StringSplitOptions]::RemoveEmptyEntries))
+  $defined = @($TargetCases | ForEach-Object { $_.Cases })
+  $unknown = @(@($requested) + @($skipped) | Where-Object { $defined -cnotcontains $_ } |
+      Select-Object -Unique)
+  if ($unknown.Count -ne 0) {
+    throw ("No target defines $($unknown -join ', '). " +
+      "Targets: $(@($TargetCases | ForEach-Object { $_.Target }) -join ', ').")
+  }
+
+  $selections = @(foreach ($target in @($TargetCases)) {
+      $known = @($target.Cases)
+      $targetRequested = @($requested | Where-Object { $known -ccontains $_ })
+      $targetSkipped = @($skipped | Where-Object { $known -ccontains $_ })
+      $dropped = @(@($requested) + @($skipped) | Where-Object { $known -cnotcontains $_ } |
+          Select-Object -Unique)
+      $selected = @($known | Where-Object {
+          ($requested.Count -eq 0 -or $targetRequested -ccontains $_) -and
+          $targetSkipped -cnotcontains $_
+        })
+      [pscustomobject][ordered]@{
+        Target = [string]$target.Target
+        Run = $selected.Count -ne 0
+        Cases = $targetRequested -join ","
+        Skip = $targetSkipped -join ","
+        Dropped = $dropped
+      }
+    })
+  if (@($selections | Where-Object { $_.Run }).Count -eq 0) {
+    throw "The case selection leaves no case to run on any target."
+  }
+  return $selections
+}
+
+# Returns the case IDs of each bundled target. The host checks the selection
+# against them before bootstrap, and the interactive runner narrows it with them.
 function Get-VmVerifyGuestTargetCase {
   param(
     [Parameter(Mandatory = $true)]
@@ -690,16 +738,18 @@ function Invoke-VmVerifyGuestDiag {
 
 # The body the interactive task executes. It is written to the guest as a script
 # file together with Invoke-VmVerifyGuestBootstrap,
-# Invoke-VmVerifyGuestInputMethodSelection, Invoke-VmVerifyGuestInputMethodActivation
-# and Invoke-VmVerifyGuestDiag. The state file is always written, even on failure.
+# Invoke-VmVerifyGuestInputMethodSelection, Invoke-VmVerifyGuestInputMethodActivation,
+# Invoke-VmVerifyGuestDiag, Get-VmVerifyGuestTargetCase and
+# Get-VmVerifyGuestCaseSelection. The state file is always written, even on failure.
 function Invoke-VmVerifyGuestCompatRun {
   param(
     [Parameter(Mandatory = $true)]
     [string]$PackageRoot,
     [Parameter(Mandatory = $true)]
     [string]$RunRoot,
-    # Comma-separated case IDs passed as-is to compat_test.exe --cases / --skip.
-    # When empty, no argument is added and every case of the target runs.
+    # Comma-separated case IDs, narrowed per target by Get-VmVerifyGuestCaseSelection
+    # before they reach compat_test.exe --cases / --skip. When both are empty, no
+    # argument is added and every case of every target runs.
     [string]$Cases = "",
     [string]$Skip = ""
   )
@@ -723,6 +773,7 @@ function Invoke-VmVerifyGuestCompatRun {
     diagJson = $false
     diagError = ""
     targets = @()
+    skippedTargets = @()
     error = ""
   }
   $originalLog = [Environment]::GetEnvironmentVariable("AZOOKEY_LOG", "Process")
@@ -775,12 +826,14 @@ function Invoke-VmVerifyGuestCompatRun {
     }
 
     $compat = Join-Path $PackageRoot "compat_test.exe"
-    $selection = ""
-    if ($Cases) {
-      $selection += " --cases $Cases"
-    }
-    if ($Skip) {
-      $selection += " --skip $Skip"
+    $targets = @(Get-ChildItem -LiteralPath (Join-Path $PackageRoot "targets") `
+        -Filter "*.json" -File | Sort-Object Name)
+    $selections = @{}
+    if ($Cases -or $Skip) {
+      foreach ($entry in @(Get-VmVerifyGuestCaseSelection -Cases $Cases -Skip $Skip `
+            -TargetCases @(Get-VmVerifyGuestTargetCase -PackageRoot $PackageRoot))) {
+        $selections[$entry.Target] = $entry
+      }
     }
     $runHostHang = (-not $Cases -or $Cases.Split(',') -ccontains 'C-013') -and
       ($Skip.Split(',') -cnotcontains 'C-013')
@@ -790,10 +843,27 @@ function Invoke-VmVerifyGuestCompatRun {
       [Environment]::SetEnvironmentVariable("AZOOKEY_LOG", "1", "Process")
       [Environment]::SetEnvironmentVariable("AZOOKEY_LOG_LEVEL", "info", "Process")
     }
-    $targets = @(Get-ChildItem -LiteralPath (Join-Path $PackageRoot "targets") `
-        -Filter "*.json" -File | Sort-Object Name)
     foreach ($target in $targets) {
       $name = $target.BaseName
+      $selection = ""
+      $dropped = @()
+      if ($selections.ContainsKey($name)) {
+        $entry = $selections[$name]
+        if (-not $entry.Run) {
+          $status.skippedTargets += [pscustomobject][ordered]@{
+            target = $name
+            droppedCases = @($entry.Dropped)
+          }
+          continue
+        }
+        if ($entry.Cases) {
+          $selection += " --cases $($entry.Cases)"
+        }
+        if ($entry.Skip) {
+          $selection += " --skip $($entry.Skip)"
+        }
+        $dropped = @($entry.Dropped)
+      }
       $reportDirectory = Join-Path $RunRoot "compat-report-$name"
       $process = Start-Process -FilePath $compat `
         -ArgumentList "--target `"$($target.FullName)`" --output `"$reportDirectory`"$selection" `
@@ -827,6 +897,7 @@ function Invoke-VmVerifyGuestCompatRun {
         exitCode = [int]$process.ExitCode
         reportJson = $reportJson
         excluded = $excluded
+        droppedCases = $dropped
       }
     }
     $status.completed = $true

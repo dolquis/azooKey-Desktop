@@ -62,6 +62,67 @@ target は `workarounds` の `read_source: "value"` で本文を Value だけか
 VS Code の判定は変わらない。`read_source` は `"auto"` か `"value"` だけで、
 それ以外の値（文字列でない値を含む）は target 定義を無効にする。
 
+次の設定は任意で、省略した target の判定は変わらない。
+
+| 設定 | 意味 |
+|---|---|
+| `launch.args` と `window.title_contains` の `{run_token}` | 実行ごとの一意な文字列に置き換える |
+| `window.process_executable` | ウィンドウを持つ process の実行ファイル名。起動する実行ファイルと違う場合に指定する |
+| `window.title_contains` | title にこの文字列を含むウィンドウだけを所有する |
+| `workarounds.clear_method: "escape"` | 本文を Esc だけで消す。`clear_with_keyboard` とは併用できない |
+
+空の値や型の違う値は、target 定義を無効にする。
+
+### 自動化の target を置かないアプリ
+
+| アプリ | 理由 | 確かめ方 |
+|---|---|---|
+| PowerShell ISE | UIA の構成（script pane と console pane の区別、TextPattern）と、所有の判定に使う window class を実機で測っていない。console pane へ打鍵すると Enter でコマンドが実行される。§13.2 の区分は `best-effort` | 実機で UIA を測ってから target を足す |
+| Windows Settings | UWP へ第三者の TIP を読み込ませるには署名が要る（[`docs/msix-packaging-spec.md` §1.7](../docs/msix-packaging-spec.md)）。`ms-settings:` は `launch.executable` で起動できない。ウィンドウは 1 つしか開かないため、利用者が開いていたウィンドウを操作しうる | 署名済みの成果物で人が確かめる |
+
+### 実機で未確認の target
+
+`targets/unverified/` の定義は、実アプリで確かめていない。`vm-verify-session.ps1 -Run` と VM バッチは
+`targets/` 直下の定義だけを使うので、この定義を走らせない。検証 zip には入る
+（`make-vm-verify-package.ps1 -IncludeCompat` は `targets/` を下の階層まで同梱する）。
+実機で確かめた後は、別の変更で `targets/` へ移す。
+
+#### Windows Terminal
+
+`targets/unverified/windows-terminal.json` は、`wt.exe -w new` で新しいウィンドウを開き、入力を変数へ
+読み捨てるだけの `cmd` の loop を動かす。shell へは打鍵しない。所有するのは、起動後に増えた
+`WindowsTerminal.exe` のウィンドウのうち、title に実行ごとの token を含むものだけである。
+打鍵と終了の直前にも title を確かめ、別のタブが前に出ていれば打鍵せず、ウィンドウも閉じない。
+タブの title がウィンドウの title に出ない設定では、所有を確かめられず
+`new-target-window-not-found` の `failing-skip` になる見込みである。
+
+| ケース | 扱い | 理由 |
+|---|---|---|
+| C-001、C-004 | 登録する | 確定した文字列と、候補ウィンドウの矩形を見る |
+| C-002、C-003、C-012〜C-019 | 登録しない | 変換中の文字を読む。Windows Terminal は変換中の文字を描画の間だけ画面の行へ重ねる実装で、UIA が読むバッファに残らないと考えられる。バッファは空にならないため、`failing-skip` にならず誤った `fail` になるケースがある |
+| C-005、C-006 | 登録しない | システムキャレットの矩形が要る。C-004 で矩形を取れると分かれば足す |
+| C-007 | 登録しない | TIP を通らない入力で、`pass` にならない |
+| C-008、C-011 | 登録しない | Ctrl+Z / Y / A / C / V / L / S の意味がエディターと違う。Ctrl+C は読み捨ての loop を止める |
+| C-009 | 登録しない | 読み取った内容を判定しない |
+| C-010 | 登録しない | バッファが常に空でないため、誤った `pass` になる |
+
+検証 VM では、人が次の順で流す。
+
+1. 検証 zip を展開し、`verify-bootstrap.ps1 -CheckpointConfirmed` を通す
+   （[`docs/handoff/hyper-v-tip-verification.md`](../docs/handoff/hyper-v-tip-verification.md) の手順 3）。
+2. 入力方式を azooKey にして、展開先で次を実行する。
+
+   ```powershell
+   .\compat_test.exe --target .\targets\unverified\windows-terminal.json --output .\compat-report-windows-terminal
+   ```
+
+   実行中は runner が開いたウィンドウを操作しない。タブを足さない。終了時にウィンドウごと閉じるので、
+   足したタブも閉じうる。
+
+3. 起動と所有が成り立つこと、実行前から開いていたウィンドウに触れないこと、打鍵した文字が
+   コマンドとして実行されないことを確かめ、ケースごとの結果と reason code を記録する。
+   所有を確かめられなかった場合や閉じなかった場合は、読み捨ての loop のウィンドウが残るので、人が閉じる。
+
 azooKey TIP の登録と選択は machine-wide 設定を含むため、runner は行わない。
 実行前に利用者が登録・選択を完了する。対話セッション、対象アプリ、UI Automation
 のいずれかを利用できない場合は、silent skip せず `failing-skip` として報告する。
@@ -164,7 +225,9 @@ compat-test/
 │   ├── notepad.json
 │   ├── edge.json
 │   ├── chrome.json
-│   └── vscode.json
+│   ├── vscode.json
+│   └── unverified/             # 実機で未確認の定義（-Run と VM バッチは使わない）
+│       └── windows-terminal.json
 └── tests/
     └── compat_test_unit_tests.cpp  # ハーネスの単体テスト（内容は docs/test-inventory.md）
 ```

@@ -17,6 +17,13 @@ Describe "VM batch plan and start inputs (vm-batch-runner-design.md 3 and 8.3)" 
   }
 
   Context "word lists" {
+    It "takes as plan targets exactly the definitions the package runs" {
+      $bundled = @(Get-ChildItem -Path (Join-Path $repoRoot "compat-test\targets") -Filter "*.json" -File |
+          ForEach-Object { $_.BaseName } | Sort-Object)
+
+      (@(Get-VmBatchTarget) | Sort-Object) -join "," | Should -Be ($bundled -join ",")
+    }
+
     It "has every compat case of the runner with its requires_baseline value" {
       $expected = @{}
       foreach ($file in Get-ChildItem -Path (Join-Path $repoRoot "compat-test\cases") -Filter "C*.cpp") {

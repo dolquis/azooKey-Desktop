@@ -291,11 +291,11 @@ v1.0 までの実行計画（Phase 1〜4）と、v1.0 以降のマイルスト�
       `atomic<bool>* cancel` を確認する
     - TIP 側で最新 `request_id` のみ候補キャッシュと EditSession 通知へ進めるガード
       （staleness check で候補逆転を防止）
-    - `CommitSelected` は queued / in-flight `QueryCandidates` の `Cancel` を先にキューへ入れ、
-      request ID を無効化してから同期 EditSession を要求する。確定に成功した場合だけ
+    - `CommitSelected` は queued / in-flight の `QueryCandidates` を取り下げ、request ID を
+      無効化してから同期 EditSession を要求する。取り下げは、queued の要求を送らずに捨て、
+      in-flight の要求の `Cancel` を先にキューへ入れる。確定に成功した場合だけ
       `CommitObservation` を後続送信する
-    - `CommitPreeditAsIs` も queued / in-flight `QueryCandidates` の `Cancel` と request ID の
-      無効化を同期 EditSession より先に行う
+    - `CommitPreeditAsIs` も同じ取り下げと request ID の無効化を同期 EditSession より先に行う
     - Host は request の追跡開始直後に RAII cleanup を設定し、変換の return と例外の
       どちらでも active cancellation state を回収する
 

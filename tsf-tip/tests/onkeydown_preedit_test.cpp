@@ -4632,9 +4632,9 @@ TEST(TsfTipOnKeyDownPreeditTest, CommitObservationIsResentAfterHostDiesBeforeAck
   h.service.set_ipc_pipe_name_for_test(pipe_name);
   ASSERT_FALSE(h.service.ipc_client_id_for_test().empty());
 
-  // Queue the traffic of a commit before any worker runs, so the send queue
-  // holds exactly what this test cares about: the Cancel of the commit's query,
-  // then the observation. Only the observation is resent.
+  // Queue the traffic before any worker runs, so the send queue holds exactly
+  // what this test cares about: a Cancel, then the observation. Only the
+  // observation is resent.
   h.service.post_cancel_for_test(42);
   azookey::ipc::CandidateField chosen;
   chosen.surface = "仮名";

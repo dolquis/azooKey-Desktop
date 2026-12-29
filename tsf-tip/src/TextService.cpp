@@ -7482,7 +7482,8 @@ HRESULT TextService::CommitSelected(ITfContext* context) {
   candidate_ui_.EndUI();
   selected_candidate_idx_ = 0;
 
-  // M10: cancel queued AND in-flight QC so the host can abort early.
+  // M10: drop the queued QC and cancel the in-flight one so the host can abort
+  // early.
   // Also bump ipc_pending_id_ so any response already en-route fails the
   // staleness check (req_id == ipc_pending_id_) even if no new request is
   // queued after this commit.

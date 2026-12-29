@@ -269,7 +269,7 @@ function Restore-VmBatchCheckpoint {
     if ($target.Count -ne 1) {
       throw "The checkpoint of run $RunId ($($record.checkpoint_id)) is not on this VM."
     }
-    Invoke-VmVerifySessionCheckpointRestore -Checkpoint $target[0]
+    Invoke-VmVerifySessionCheckpointRestore -Checkpoint $target[0] | Out-Null
     return [pscustomobject]@{ Ok = $true; Closable = $true; Cleanup = "done"; Message = "" }
   } catch {
     return [pscustomobject]@{

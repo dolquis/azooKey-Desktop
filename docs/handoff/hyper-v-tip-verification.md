@@ -217,7 +217,7 @@ VM 側の bootstrap は manifest から GGUF、bench、mock dictionary を自動
 VM バッチの未完了の run があれば [`../vm-batch-runner-design.md`](../vm-batch-runner-design.md) §5 と §6 に従う。
 
 - 同じ VM を別のプロセスが操作している間は、どの操作も何もせずに止まる。急いで戻すときは、先にそのプロセスを止める。
-- VM と checkpoint の名前にワイルドカードは使えない。同じ名前の VM や checkpoint が 2 つ以上あると止まる。
+- VM と checkpoint の名前にワイルドカード（`*` `?` `[` `]`）は使えない。同じ名前の VM や checkpoint が 2 つ以上あると止まる。
   `-VMId <GUID>` を渡すと、名前が指す VM の ID も照合する。ID は `(Get-VM -Name "<VM名>").Id` で分かる。
 - バッチの run が未完了の VM では、`-Prepare` と `-Collect` は止まる。
 - `-Run` は、run が人の確認待ちのときに `-RunId <run ID>` を付けた場合だけ進む。zip はその run のものに限る。
@@ -332,7 +332,7 @@ powershell -ExecutionPolicy Bypass -File .\verify-bootstrap.ps1 `
 
 - ゲストを変える前に、前の実行がゲストに残っていないこと（`azooKey-vm-verify-*` と `azooKey-vm-batch-*` の
   タスク、`compat_test.exe`、`verify-bootstrap.ps1` を実行中のプロセス）と、バッチの印を確かめる。
-  残っているか確かめられない場合は、見つけたものを表示して止まる。自動では何も止めない。
+  残っているか、確かめられない場合は、見つけたものを表示して止まる。自動では何も止めない。
   実行が終わるのを待つか、復元する。終わったタスクの登録だけが残っているときは、人がその登録を消す。
   バッチの記録が無いホストで、ゲストに印がある場合も止まる。`-Restore` で戻してから使う。
 - 前提は、手順 1 の checkpoint があること、ゲストのコンソール（VMConnect の基本セッション）に

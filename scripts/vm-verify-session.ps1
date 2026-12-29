@@ -431,67 +431,8 @@ function Invoke-VmVerifySessionRestore {
 }
 
 # ---------------------------------------------------------------------------
-# Host side of -Run. Each PowerShell Direct call is enclosed in its own function so
-# that Pester can replace it.
+# Host side of -Run.
 # ---------------------------------------------------------------------------
-
-function Get-VmVerifySessionCredential {
-  param(
-    [Parameter(Mandatory = $true)]
-    [string]$VMName
-  )
-
-  return Get-Credential -Message (
-    "Local administrator of '$VMName' who is signed in to its console (basic session)")
-}
-
-function Open-VmVerifySessionGuestSession {
-  param(
-    [Parameter(Mandatory = $true)]
-    [string]$VMName,
-    [Parameter(Mandatory = $true)]
-    [System.Management.Automation.PSCredential]$Credential
-  )
-
-  return New-PSSession -VMName $VMName -Credential $Credential -ErrorAction Stop
-}
-
-function Close-VmVerifySessionGuestSession {
-  param(
-    [Parameter(Mandatory = $true)]
-    $Session
-  )
-
-  Remove-PSSession -Session $Session -ErrorAction SilentlyContinue
-}
-
-function Invoke-VmVerifySessionGuestStep {
-  param(
-    [Parameter(Mandatory = $true)]
-    $Session,
-    [Parameter(Mandatory = $true)]
-    [string]$Name,
-    [object[]]$ArgumentList = @()
-  )
-
-  $definition = (Get-Command -Name $Name -CommandType Function -ErrorAction Stop).ScriptBlock
-  return Invoke-Command -Session $Session -ScriptBlock $definition `
-    -ArgumentList $ArgumentList -ErrorAction Stop
-}
-
-function Copy-VmVerifySessionGuestArtifact {
-  param(
-    [Parameter(Mandatory = $true)]
-    $Session,
-    [Parameter(Mandatory = $true)]
-    [string]$GuestPath,
-    [Parameter(Mandatory = $true)]
-    [string]$Destination
-  )
-
-  Copy-Item -FromSession $Session -Path $GuestPath -Destination $Destination `
-    -Recurse -Force -ErrorAction Stop
-}
 
 function ConvertFrom-VmVerifySessionJson {
   param(
@@ -508,37 +449,6 @@ function ConvertFrom-VmVerifySessionJson {
     return $Text | ConvertFrom-Json
   } catch {
     throw "$Description is not valid JSON: $($_.Exception.Message)"
-  }
-}
-
-function Assert-VmVerifySessionInteractiveUser {
-  param(
-    [Parameter(Mandatory = $true)]
-    $Info,
-    [Parameter(Mandatory = $true)]
-    [string]$VMName
-  )
-
-  if (-not $Info.IsAdministrator) {
-    throw ("The PowerShell Direct account '$($Info.SessionUser)' is not a local administrator " +
-      "of '$VMName'. verify-bootstrap.ps1 registers the TIP machine-wide and cannot show a UAC " +
-      "prompt in a non-interactive session.")
-  }
-  if (-not $Info.ConsoleUser) {
-    throw (@(
-      "Nobody is signed in to the console of '$VMName', so compat_test.exe has no interactive desktop."
-      "Sign in through VMConnect in a BASIC session (an enhanced session is RDP and does not count),"
-      "or configure auto sign-in on the verification VM."
-    ) -join [Environment]::NewLine)
-  }
-  if ($Info.ConsoleUser -ne $Info.SessionUser) {
-    throw ("The console user '$($Info.ConsoleUser)' differs from the PowerShell Direct account " +
-      "'$($Info.SessionUser)'. The inference host pipe and its auto-start are per user; " +
-      "pass the credentials of the console user.")
-  }
-  if ($Info.Locked) {
-    throw ("The console of '$VMName' is locked or at the sign-in screen. UI Automation and " +
-      "SendInput fail on a locked desktop; unlock it and disable the lock screen on the verification VM.")
   }
 }
 
@@ -768,6 +678,35 @@ function Receive-VmVerifySessionArtifact {
   }
 }
 
+# The cases of the targets in the package, read on the host without expanding it.
+function Get-VmVerifySessionArchiveTargetCase {
+  param(
+    [Parameter(Mandatory = $true)]
+    [string]$ZipPath
+  )
+
+  Add-Type -AssemblyName System.IO.Compression.FileSystem
+  $archive = [System.IO.Compression.ZipFile]::OpenRead((Get-VmVerifySessionAbsolutePath -Path $ZipPath))
+  try {
+    $entries = @($archive.Entries | Where-Object { $_.FullName -match "^targets[\\/][^\\/]+\.json$" } |
+        Sort-Object Name)
+    foreach ($entry in $entries) {
+      $reader = New-Object System.IO.StreamReader($entry.Open(), [System.Text.Encoding]::UTF8)
+      try {
+        $config = $reader.ReadToEnd() | ConvertFrom-Json
+      } finally {
+        $reader.Dispose()
+      }
+      [pscustomobject][ordered]@{
+        Target = [System.IO.Path]::GetFileNameWithoutExtension($entry.Name)
+        Cases = @($config.cases | ForEach-Object { [string]$_ })
+      }
+    }
+  } finally {
+    $archive.Dispose()
+  }
+}
+
 # Design 6 for -Run: everything that can refuse it is checked before the guest is
 # changed, and only then is an unfinished run marked as operated from outside.
 # Returns the interactive user of the guest.
@@ -781,6 +720,10 @@ function Assert-VmVerifySessionRunAllowed {
     [string]$VMId,
     [Parameter(Mandatory = $true)]
     [string]$ZipPath,
+    [Parameter(Mandatory = $true)]
+    [string]$GuestZip,
+    [string]$Cases = "",
+    [string]$Skip = "",
     [string]$RunId = ""
   )
 
@@ -801,6 +744,17 @@ function Assert-VmVerifySessionRunAllowed {
   Assert-VmVerifySessionInteractiveUser -Info $user -VMName $VMName
 
   if ($gate.Kind -eq "occupied") {
+    # What would stop -Run after the mark is checked first, so that a -Run which
+    # never typed into the guest leaves the run resumable.
+    if (-not (Invoke-VmVerifySessionGuestStep -Session $Session -Name "Test-VmVerifyGuestPackageArchive" `
+          -ArgumentList @($GuestZip))) {
+      throw ("The package archive is not in the guest: $GuestZip. Nothing was recorded for " +
+        "run $($gate.Record.run_id).")
+    }
+    if ($Cases -or $Skip) {
+      Assert-VmVerifySessionCaseSelection -TargetCases @(Get-VmVerifySessionArchiveTargetCase -ZipPath $ZipPath) `
+        -Cases $Cases -Skip $Skip
+    }
     # A run that cannot be marked could be resumed later, so -Run stops here.
     $writer = Add-VmBatchJournalFile -RunDirectory $gate.Record.run_directory -Journal $gate.Journal
     Write-VmBatchJournalEvent -Writer $writer -Name "foreign-operation" | Out-Null
@@ -885,7 +839,7 @@ function Invoke-VmVerifySessionRun {
     $failures = @()
     try {
       $user = Assert-VmVerifySessionRunAllowed -Session $session -VMName $VMName -VMId ([string]$vm.Id) `
-        -ZipPath $package.ZipPath -RunId $RunId
+        -ZipPath $package.ZipPath -GuestZip $paths.GuestZip -Cases $cases -Skip $skip -RunId $RunId
       try {
         $outcome = Invoke-VmVerifySessionGuestRun -Session $session -User $user `
           -Paths $paths -TimeoutSeconds ($TimeoutMinutes * 60) -Cases $cases -Skip $skip

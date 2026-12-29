@@ -1,10 +1,10 @@
 #requires -Version 5.1
 <#
 .SYNOPSIS
-  Functions that vm-verify-session.ps1 -Run executes inside the guest.
+  Functions that vm-verify-session.ps1 and the VM batch run inside the guest.
 
 .DESCRIPTION
-  vm-verify-session.ps1 dot-sources this file and sends each function body to
+  vm-batch-exclusion.ps1 dot-sources this file. Each function body is sent to
   PowerShell Direct Invoke-Command. The same bodies are also written into the
   script for the interactive task. On its own this file executes nothing.
 #>
@@ -199,6 +199,16 @@ function Get-VmVerifyGuestResidualRun {
   }
 
   return [pscustomobject][ordered]@{ Completed = $true; Found = [string[]]$found }
+}
+
+# Lets -Run stop before it records itself on an unfinished batch run.
+function Test-VmVerifyGuestPackageArchive {
+  param(
+    [Parameter(Mandatory = $true)]
+    [string]$ZipPath
+  )
+
+  return Test-Path -LiteralPath $ZipPath -PathType Leaf
 }
 
 # The machine-wide registration that unregister-dev.ps1 removes.

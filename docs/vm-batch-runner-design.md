@@ -25,7 +25,7 @@ defers_to: [docs/handoff/hyper-v-tip-verification.md, docs/handoff/human-gate-ba
 
 | `-Run` の性質 | バッチでの扱い |
 |---|---|
-| 同じ VM への同時実行を防ぐ仕組みが無い。タスク名に実行名が入るので、`IgnoreNew` も別の実行には効かない | VM ごとの排他（§5） |
+| 人の確認待ちをまたぐ排他が無い。lock はプロセスが動く間だけで、`-Run` は run の記録を持たない | VM ごとの lock と未完了の記録（§5） |
 | `report.json` は target ごと、状態ファイルは全体の最後に書く。途中で止まると、その target で済んだケースの結果が残らない | ケースごとの別プロセスと、開始・終了の記録（§4、§7） |
 | 上限時間がタスク全体にだけある | ケースごとの上限時間（§4.4） |
 | scenario を流す経路が無く、同梱の全 target を回す | 計画に書いた 1 つの target と scenario だけを流す（§3.2） |

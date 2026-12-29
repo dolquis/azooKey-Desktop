@@ -799,7 +799,7 @@ Part A で Store 入力が依然として成立しない場合、境界確認は
 - `AZOOKEY_LOG` と `AZOOKEY_LOG_LEVEL` を削除する
 - Process Monitor と WPR の採取プロセスが残っていないことを確認する
 - レーン 3 を実施した場合、`appverif.exe -query '*' -for notepad.exe` の出力に設定が残っていないことを確認する
-- ベースライン checkpoint へ復元する。`-Restore` による復元と、復元せずに登録を解除する手順は `hyper-v-tip-verification.md`「5. 記録と後始末」が正典である。VM バッチの run が残る VM では、`-RunId` か `-DiscardAwaitingRun` の指定が要り、登録の解除では代えられない（同「操作に共通の条件」）
+- ベースライン checkpoint へ復元する。`-Restore` による復元と、復元せずに登録を解除する手順は `hyper-v-tip-verification.md`「5. 記録と後始末」が正典である。VM バッチの run が人の確認待ちで残る VM では、`-RunId` か `-DiscardAwaitingRun` の指定が要る。バッチの run の後始末は、登録の解除では代えられない（同「操作に共通の条件」）
 
 dump、ETL、PML、ログには変換中の本文と候補が含まれうる。
 Linear へ添付する前に内容を確認し、入力本文とローカル絶対パスを残さない。

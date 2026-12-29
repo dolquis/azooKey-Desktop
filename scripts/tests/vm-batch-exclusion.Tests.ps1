@@ -424,6 +424,18 @@ Describe "VM batch exclusion (vm-batch-runner-design.md 5, 6, and 7.2)" {
       (Read-VmBatchActiveRunText -VMId $script:vmId).Trim() | Should -Be "{broken"
     }
 
+    It "restores with the switch even when the record cannot be opened" {
+      $null = Initialize-TestRun
+      $path = Get-VmBatchActiveRunPath -VMId $script:vmId
+      Remove-Item -LiteralPath $path
+      New-Item -ItemType Directory -Path $path | Out-Null
+
+      { Invoke-TestRestore } | Should -Throw -ExpectedMessage "*cannot be opened or removed*"
+      Invoke-TestRestore -Discard | Out-Null
+
+      Should -Invoke Invoke-VmVerifySessionCheckpointRestore -Times 1 -Exactly
+    }
+
     It "restores nothing while another operation holds the lock" {
       $lock = Enter-VmBatchLock -VMId $script:vmId
       try {
@@ -452,6 +464,7 @@ Describe "VM batch exclusion (vm-batch-runner-design.md 5, 6, and 7.2)" {
     BeforeEach {
       $script:stamp = [pscustomobject]@{ State = "present"; Text = "" }
       $script:residual = [pscustomobject]@{ Completed = $true; Found = @() }
+      $script:archiveInGuest = $true
       $script:user = [pscustomobject]@{
         ConsoleUser = "VM\verifier"; SessionUser = "VM\verifier"; IsAdministrator = $true; Locked = $false
       }
@@ -468,6 +481,7 @@ Describe "VM batch exclusion (vm-batch-runner-design.md 5, 6, and 7.2)" {
           "Get-VmVerifyGuestBatchStamp" { return $script:stamp }
           "Get-VmVerifyGuestResidualRun" { return $script:residual }
           "Get-VmVerifyGuestInteractiveUser" { return $script:user }
+          "Test-VmVerifyGuestPackageArchive" { return $script:archiveInGuest }
           "Initialize-VmVerifyGuestPackage" { throw "stop after the checks" }
           "Copy-VmVerifyGuestLog" { return "no-run-root" }
           default { return $null }
@@ -483,11 +497,11 @@ Describe "VM batch exclusion (vm-batch-runner-design.md 5, 6, and 7.2)" {
       $script:zipSha = (Get-FileHash -LiteralPath $script:zip -Algorithm SHA256).Hash
 
       function Invoke-TestGuestRun {
-        param([string]$RunId = "")
+        param([string]$RunId = "", [string[]]$CompatCases = @())
         $secret = New-Object System.Security.SecureString
         $secret.AppendChar("x")
         Invoke-VmVerifySessionRun -RepositoryRoot $TestDrive -VMName "azooKey-VM" -PackagePath $script:zip `
-          -GuestDestination "C:\azookey-verify" -RunId $RunId `
+          -GuestDestination "C:\azookey-verify" -RunId $RunId -CompatCases $CompatCases `
           -Credential ([System.Management.Automation.PSCredential]::new("VM\verifier", $secret))
       }
     }
@@ -499,6 +513,30 @@ Describe "VM batch exclusion (vm-batch-runner-design.md 5, 6, and 7.2)" {
 
       Get-TestEvent -Run $run | Should -Contain "foreign-operation"
       (Get-TestRecord).stage | Should -Be "awaiting_human"
+    }
+
+    It "checks what would stop -Run before it records itself on a waiting run" {
+      $targets = Join-Path (Split-Path -Parent $script:zip) "targets"
+      New-Item -ItemType Directory -Path $targets -Force | Out-Null
+      Set-Content -LiteralPath (Join-Path $targets "notepad.json") -Value '{"cases":["C-001","C-004"]}' `
+        -Encoding ASCII
+      Compress-Archive -LiteralPath $targets -DestinationPath $script:zip -Force
+      $run = Initialize-TestRun -PackageSha256 (Get-FileHash -LiteralPath $script:zip -Algorithm SHA256).Hash
+
+      { Invoke-TestGuestRun -RunId $run.RunId -CompatCases "C-999" } |
+        Should -Throw -ExpectedMessage "*does not define C-999*"
+      $script:archiveInGuest = $false
+      { Invoke-TestGuestRun -RunId $run.RunId } | Should -Throw -ExpectedMessage "*not in the guest*"
+
+      Get-TestEvent -Run $run | Should -Not -Contain "foreign-operation"
+      Should -Invoke Invoke-VmVerifySessionGuestStep -Times 0 -Exactly -ParameterFilter {
+        $Name -eq "Initialize-VmVerifyGuestPackage"
+      }
+
+      $script:archiveInGuest = $true
+      { Invoke-TestGuestRun -RunId $run.RunId -CompatCases "C-004" } |
+        Should -Throw -ExpectedMessage "*stop after the checks*"
+      Get-TestEvent -Run $run | Should -Contain "foreign-operation"
     }
 
     It "records nothing and changes nothing when -Run is refused by <Case>" -TestCases @(

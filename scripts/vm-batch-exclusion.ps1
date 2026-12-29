@@ -441,7 +441,9 @@ function Invoke-VmBatchRestoreSequence {
   }
   $owner = Test-VmBatchJournalOwner -Journal $journal -RunId $RunId -VMId $VMId
   if ($owner) {
-    return Get-VmBatchOutcome -Outcome "stopped" -Stage 2 -Message "Nothing was restored: $($owner.Message)." `
+    return Get-VmBatchOutcome -Outcome "stopped" -Stage 2 `
+      -Message ("Nothing was restored: $($owner.Message). The record of the unfinished run is " +
+        "$(Get-VmBatchActiveRunPath -VMId $VMId).") `
       -RunId $RunId -RunDirectory $RunDirectory
   }
   # Neither a stage nor a journal that cannot be written keeps the VM from being
@@ -494,6 +496,8 @@ function Invoke-VmBatchRestoreSequence {
       } catch {
         $notes.Add("The stage of the run could not be written: $($_.Exception.Message)")
       }
+    } else {
+      $notes.Add("Do not resume run ${RunId}: the restore could not be recorded.")
     }
     return Get-VmBatchOutcome -Outcome "restore-not-closable" -Stage 11 -Message (Join-VmBatchNote -Note $notes) `
       -RunId $RunId -RunDirectory $RunDirectory -Cleanup "not_done"
@@ -622,13 +626,22 @@ function Resolve-VmBatchGate {
   $stamp = if ($usesCredential) { $GuestStamp } else { "unknown" }
   $runsRoot = Get-VmBatchRunsRoot -VMId $VMId
   $path = Get-VmBatchActiveRunPath -VMId $VMId
-  $text = Read-VmBatchActiveRunText -VMId $VMId
-  $verdict = Get-VmBatchActiveRunVerdict -Text $text -GuestStamp $stamp `
-    -UsesGuestCredential $usesCredential -RunsRoot $runsRoot
-  if ($verdict.Kind -eq "stale-closed") {
-    Clear-VmBatchActiveRun -VMId $VMId -RunId $verdict.Record.run_id
-    $verdict = Get-VmBatchActiveRunVerdict -Text $null -GuestStamp $stamp `
+  try {
+    $text = Read-VmBatchActiveRunText -VMId $VMId
+    $verdict = Get-VmBatchActiveRunVerdict -Text $text -GuestStamp $stamp `
       -UsesGuestCredential $usesCredential -RunsRoot $runsRoot
+    if ($verdict.Kind -eq "stale-closed") {
+      Clear-VmBatchActiveRun -VMId $VMId -RunId $verdict.Record.run_id
+      $verdict = Get-VmBatchActiveRunVerdict -Text $null -GuestStamp $stamp `
+        -UsesGuestCredential $usesCredential -RunsRoot $runsRoot
+    }
+  } catch {
+    # The confirmation switch works whatever the state of the record is
+    # (design 6.2): a person must always be able to get the VM back.
+    if ($Operation -eq "restore" -and $DiscardAwaitingRun) { return Get-Gate -Ok $true -Kind "unreadable" }
+    return Get-Gate -Ok $false -Kind "unreadable" -Message ("The record of the unfinished run cannot be " +
+      "opened or removed: $path. $($_.Exception.Message) Only a restore is accepted: " +
+      "-Restore -DiscardAwaitingRun.")
   }
 
   $closedElsewhere = ""

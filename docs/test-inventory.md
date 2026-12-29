@@ -23,6 +23,10 @@ GoogleTest はまず `find_package` でシステムインストール版を探�
 エントリへ展開される。
 共通ヘルパはケース単位の `TIMEOUT` と `LABELS` も付与でき、TSF/COM 境界に触る
 テストは `tsf-com` label で診断用に抽出できる。
+`add_tsf_tip_unit_test` で作る TIP の単体試験は `tsf-tip/tests/DetachConsoleEnvironment.cpp`
+を含む。stdout と stderr のどちらも console でなければ、試験の開始時に console から切り離す
+（理由と端末から直接起動する場合の扱いは
+[`debugging.md`](./debugging.md) の「典型トラブル」を参照）。
 現行 preset では `ctest --preset windows-debug` または
 `ctest --preset windows-release` で一括実行する。
 

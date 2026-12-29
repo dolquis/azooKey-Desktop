@@ -134,7 +134,7 @@ if(AZOOKEY_BUILD_TESTS)
     set(one_value_args LABEL TIMEOUT)
     cmake_parse_arguments(TSF_TIP_TEST "" "${one_value_args}" "" ${ARGN})
 
-    add_executable(${target_name} ${test_source})
+    add_executable(${target_name} ${test_source} tests/DetachConsoleEnvironment.cpp)
     target_link_libraries(${target_name} PRIVATE azookey_tsf_tip_test_objects)
     set(tsf_tip_discover_args)
     if(TSF_TIP_TEST_LABEL)

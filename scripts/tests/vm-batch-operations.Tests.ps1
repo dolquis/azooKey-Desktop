@@ -178,6 +178,26 @@ Describe "VM batch runner guest operations (vm-batch-runner-design.md 4.2, 4.3, 
       Should -Invoke Unregister-ScheduledTask -Times 1 -Exactly
     }
 
+    It "does not start a task after a stop request of this call" {
+      $script:directory = Join-Path $TestDrive "$([Guid]::NewGuid().ToString("n"))\tasks\case-C-002-1"
+      $run = Split-Path -Parent (Split-Path -Parent $script:directory)
+      # A request of an earlier process does not count.
+      Set-VmBatchGuestStopRequest -RunRoot $run | Out-Null
+      (Get-Item -LiteralPath (Join-Path $run "stop-requested")).LastWriteTimeUtc = [DateTime]::UtcNow.AddMinutes(-5)
+      (Invoke-TestTask).State | Should -Be "exited"
+      Should -Invoke Start-ScheduledTask -Times 1 -Exactly
+
+      Mock Register-ScheduledTask {
+        Set-VmBatchGuestStopRequest -RunRoot $run | Out-Null
+        (Get-Item -LiteralPath (Join-Path $run "stop-requested")).LastWriteTimeUtc = [DateTime]::UtcNow.AddSeconds(1)
+      }
+
+      (Invoke-TestTask).State | Should -Be "not-started"
+
+      Should -Invoke Start-ScheduledTask -Times 1 -Exactly
+      Should -Invoke Unregister-ScheduledTask -Times 2 -Exactly
+    }
+
     It "does not read the result of an earlier attempt" {
       New-Item -ItemType Directory -Path $script:directory | Out-Null
       Set-Content -LiteralPath (Join-Path $script:directory "result.json") -Value '{"ok":true}' -Encoding UTF8
@@ -515,6 +535,11 @@ Describe "VM batch runner guest operations (vm-batch-runner-design.md 4.2, 4.3, 
         "process compat_test.exe (PID 2); process compat_test.exe (PID 3); " +
         "process powershell.exe running interactive-runner.ps1 (PID 5); " +
         "process powershell.exe running verify-bootstrap.ps1 (PID 6)")
+      # What a stop goes by: the task, and the processes of this run.
+      (@($answer.Own | ForEach-Object { "$($_.Type) $($_.Id) $($_.Name)" }) -join "; ") | Should -Be (
+        "task 0 azooKey-vm-batch-$runId-probe; process 1 compat_test.exe; process 4 powershell.exe")
+      @($answer.Own | Where-Object { $_.Type -ceq "process" -and
+          $_.Ticks -eq $script:created.ToUniversalTime().Ticks }).Count | Should -Be 2
     }
 
     It "takes an azookey_diag.exe as its own only when the recorded ID and start time both match" {
@@ -538,7 +563,10 @@ Describe "VM batch runner guest operations (vm-batch-runner-design.md 4.2, 4.3, 
       foreach ($row in $rows) {
         $script:batch = Join-Path $TestDrive ([Guid]::NewGuid().ToString("n"))
         if ($row[0]) { Write-TestDiagRecord -Run $runId -Text $row[0] }
-        "$($row[0]) $(@((Get-TestForeign).Foreign).Count)" | Should -Be "$($row[0]) $($row[1])"
+        $answer = Get-TestForeign
+        $mine = @($answer.Own | Where-Object { $_.Type -eq "process" } | ForEach-Object { $_.Id }) -join ","
+        "$($row[0]) $(@($answer.Foreign).Count) $mine" |
+          Should -Be "$($row[0]) $($row[1]) $(if ($row[1] -eq 0) { 8 })"
       }
       # The start time of the process is cut the same way.
       $script:processes = @(Get-TestProcess -Name "azookey_diag.exe" -Id 8 -Created $script:created.AddTicks(3))
@@ -644,6 +672,15 @@ Describe "VM batch runner guest operations (vm-batch-runner-design.md 4.2, 4.3, 
         param($session)
         Invoke-VmBatchGuestLimited -Session $session -Name "Get-Something" -LimitSeconds 30
       } | Out-Null
+      Should -Invoke Close-VmVerifySessionGuestSession -Times 1 -Exactly
+    }
+
+    It "closes the session when what ran in it fails" {
+      Mock Open-VmVerifySessionGuestSession { $script:session }
+
+      { Invoke-VmBatchWithSession -StartInput (Get-TestStartInput) -Action { throw "broken" } } |
+        Should -Throw -ExpectedMessage "*broken*"
+
       Should -Invoke Close-VmVerifySessionGuestSession -Times 1 -Exactly
     }
 
@@ -908,6 +945,22 @@ Describe "VM batch runner guest operations (vm-batch-runner-design.md 4.2, 4.3, 
       $message | Should -Not -Match "[\x00-\x1f]"
       $message.Length | Should -BeLessThan 600
       $message | Should -BeLike "bad*"
+    }
+
+    It "hands on the Host that serves and whether a modifier key is down" {
+      # $null when the probe could not tell.
+      $rows = @(@($false, "False"), @($true, "True"), @($null, ""), @("no", ""))
+      foreach ($row in $rows) {
+        $script:probe = [pscustomobject]@{
+          session_id = 2; active_input_method = $tip; host_session_id = 2
+          host_process_id = 100; host_started_ticks = 1000; modifiers_down = $row[0]
+        }
+
+        $result = Invoke-TestPrecondition
+
+        "$($result.ModifiersDown)" | Should -Be $row[1]
+        "$($result.HostProcess.host_process_id) $($result.HostProcess.host_started_ticks)" | Should -Be "100 1000"
+      }
     }
 
     It "says when the guest stopped answering, so that nothing more is tried in it" {

@@ -34,6 +34,7 @@
 | `settings-schema` | 必須 | settings の JSON Schema と sample の検査 |
 | `powershell-quality` | 必須 | PowerShell の lint とテスト |
 | `quality` | 必須 | pre-commit（clang-format、gitleaks、actionlint、zizmor など） |
+| `tiny-reranker-training` | 必須 | Tiny Reranker の学習ツールの全試験と型検査（固定した Python 依存、Windows） |
 | `dependency-review` | 必須 | 依存の変更の検査 |
 | `windows-build` | 必須 | Windows Debug / Release の build と CTest |
 | `windows-llama-build` | 必須 | llama.cpp の実モデル smoke |

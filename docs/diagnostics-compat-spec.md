@@ -563,7 +563,9 @@ WordPad は Windows 11 バージョン 24H2 と Windows Server 2025 以降の Wi
 確認できるのは、それより前のバージョンに限る。
 
 自動化する target の定義は次のとおりとする。M50 完了ゲートの必須対象は §13.3 が定める。
-runner は target ごとに新規ウィンドウと一時文書を作り、既存の文書やタブを操作しない。
+下の表の target では、runner は target ごとに新規ウィンドウと一時文書を作り、既存の文書やタブを操作しない。
+`compat-test/targets/unverified/` の定義は実機で未確認で、この表に含めない（扱いは `compat-test/README.md`）。
+Windows Settings と Store apps は、区分にかかわらず自動化 target を置かず、人が確認する（§13.3.2）。
 
 | target | AppId | トップレベル window class | 優先する UI Automation control |
 |---|---|---|---|
@@ -599,7 +601,7 @@ Edge と Chrome は ControlType だけで Edit を探索するとアドレスバ
 | C-018 | ライブ変換 ON で入力・編集・確定する | UIA で preedit と確定文字列の遷移を確認する |
 | C-019 | 予測候補を表示し Tab / Shift+Tab / Esc を押す | 候補窓の予測モード（窓プロパティ `azooKey.CandidateWindowMode` で候補と区別する）の位置、受理後の文字列変化、Esc 1 回で窓と preedit が消えることを確認する。Shift+Tab は予測モードに 2 件以上表示された場合に判定し、1 件の場合は failing-skip とする。表示候補の index は文字列から判定しない |
 
-C-001〜C-012 は `full` アプリ（§13.2）で UI Automation により自動判定できる。
+C-001〜C-012 は、`compat-test/targets/` 直下に定義がある `full` アプリ（§13.2）で UI Automation により自動判定できる。
 C-014〜C-019 は UI Automation と対象 process の HWND 列挙により自動判定する。
 C-013 は UI Automation と TIP の構造化ログを組み合わせて判定する。
 C-013 は DEV-1364 の追加ケースであり、M50 の C-001〜C-012 受け入れ条件は変えない。
@@ -608,8 +610,7 @@ C-013 は DEV-1364 の追加ケースであり、M50 の C-001〜C-012 受け入
 固定 2 候補の入力配列が利用できない場合は
 該当ケースを `failing-skip` として残す。
 ただし M50 完了ゲートの**必須対象は Notepad / VS Code / Edge**（M50 受け入れ
-条件）であり、その他の `full` アプリ（Chrome / Windows Terminal /
-Windows Settings 等）は実行可能な範囲で自動判定する best-effort 対象とする。
+条件）であり、その他の `full` アプリ（Chrome / Windows Terminal 等）は実行可能な範囲で自動判定する best-effort 対象とする。
 `best-effort` / `manual` アプリでは自動化できないケースを §13.3.1 の
 手動チェックリストで補完する。
 TSF の描画責務を見る実機の手動チェックリスト（M3 の表示属性、M5 の `pbShow`）は `compat-test/` に置き、
@@ -640,7 +641,7 @@ O-01〜O-09 は目視とスクリーンショットで判定し、画像を同�
 | Discord / Slack（Electron） | `contenteditable` で `GetTextExt` 精度が低い | best-effort。位置ずれ時はキャレット位置 fallback |
 | Word / Excel / Outlook | UI Automation TextPattern の信頼性が低い | §13.3.1 の手動チェックリスト。Excel はセル編集と数式バーで context が切り替わる点に注意 |
 | Windows Terminal / PowerShell | conhost 系で TSF level 3 非対応の場面がある | level 1（最小 composition）で確定を優先、候補位置はキャレット概算 |
-| UWP / WinUI（Store apps） | AppContainer ACL、Windows アプリ互換カテゴリ、第三者 IME の署名がロード前提 | `ALL APPLICATION PACKAGES`（S-1-15-2-1）RX、`GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT` 登録、署名済み TIP を揃える（正典は `docs/msix-packaging-spec.md` §1.7）。本ハーネスは Windows Settings を `full`、その他 Store apps を `best-effort` とし、署名済み成果物の確認は Human Gate で行う |
+| UWP / WinUI（Store apps） | AppContainer ACL、Windows アプリ互換カテゴリ、第三者 IME の署名がロード前提 | `ALL APPLICATION PACKAGES`（S-1-15-2-1）RX、`GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT` 登録、署名済み TIP を揃える（正典は `docs/msix-packaging-spec.md` §1.7）。本ハーネスは Windows Settings と Store apps の自動化 target を置かず、署名済み成果物で人が確認する（Human Gate。理由は `compat-test/README.md`） |
 
 ### 13.4 実装
 
@@ -698,6 +699,8 @@ runner は起動前後のトップレベルウィンドウを比較し、起動�
 この判定では、`CreateProcessW` が返した PID のウィンドウを優先し、対象 executable と
 同名の既存 process が新しいウィンドウを生成した場合も、その新規ウィンドウを選択する。
 runner 所有の新規ウィンドウは `WM_CLOSE` の対象にできるが、既存 process 自体は終了しない。
+target が `window.process_executable` を指定した場合、同名かの照合には `launch.executable` でなくその名前を使う。
+`window.title_contains` を指定した target は、title にその文字列を含むウィンドウだけを所有し、打鍵と終了の直前にも title を確かめる。
 一時 document を編集した場合は、保存結果を確認できたときだけ新規ウィンドウを閉じる。
 
 Modern Notepad は設定に応じて、指定された一時 document を既存ウィンドウの新規 tab として

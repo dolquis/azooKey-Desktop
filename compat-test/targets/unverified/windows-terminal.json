@@ -1,0 +1,50 @@
+{
+  "id": "windows-terminal",
+  "display_name": "Windows Terminal",
+  "app_id": "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App",
+  "category": "terminal",
+  "automation_level": "full",
+  "launch": {
+    "executable": "wt.exe",
+    "args": [
+      "-w",
+      "new",
+      "new-tab",
+      "--title",
+      "{run_token}",
+      "--suppressApplicationTitle",
+      "cmd.exe",
+      "/d",
+      "/q",
+      "/v:off",
+      "/c",
+      "for",
+      "/l",
+      "%i",
+      "in",
+      "(1,0,2)",
+      "do",
+      "@set",
+      "/p",
+      "_="
+    ],
+    "close_grace_period_ms": 5000
+  },
+  "window": {
+    "class": "CASCADIA_HOSTING_WINDOW_CLASS",
+    "class_fallbacks": [],
+    "process_executable": "WindowsTerminal.exe",
+    "title_contains": "{run_token}",
+    "edit_control_class": "TermControl",
+    "editor_control_type": "document",
+    "candidate_window_class": "azooKeyCandidateWnd"
+  },
+  "cases": [
+    "C-001", "C-004"
+  ],
+  "workarounds": {
+    "require_new_window": true,
+    "clear_method": "escape"
+  },
+  "notes": "実機で未確認の定義。-Run は targets 直下だけを走らせるので、この定義は手で指定して流す。打鍵の先は shell ではなく、入力を変数へ読み捨てるだけの cmd の loop にする。"
+}

@@ -75,6 +75,19 @@ std::filesystem::path AppPathExecutable(HKEY root, const std::wstring& executabl
   return {};
 }
 
+std::wstring MakeRunToken() {
+  return L"azookey-compat-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
+         std::to_wstring(GetTickCount64());
+}
+
+void ReplaceRunToken(std::wstring& text, std::wstring_view token) {
+  constexpr std::wstring_view kPlaceholder = L"{run_token}";
+  for (size_t at = text.find(kPlaceholder); at != std::wstring::npos;
+       at = text.find(kPlaceholder, at + token.size())) {
+    text.replace(at, kPlaceholder.size(), token);
+  }
+}
+
 }  // namespace
 
 bool IsValidTargetId(std::string_view id) {
@@ -144,6 +157,17 @@ std::optional<TargetConfig> LoadTargetConfig(const std::filesystem::path& path) 
     if (!item.IsString()) return std::nullopt;
     config.cases.push_back(item.AsString());
   }
+  // A present but empty or non-string value would silently widen which window the
+  // runner takes over, so the definition is rejected.
+  for (const auto& [key, member] :
+       {std::pair{"process_executable", &TargetConfig::process_executable},
+        std::pair{"title_contains", &TargetConfig::title_contains}}) {
+    if (const auto* value = window_value.Find(key)) {
+      if (!value->IsString() || value->AsString().empty()) return std::nullopt;
+      config.*member = Utf8ToWide(value->AsString());
+      if ((config.*member).empty()) return std::nullopt;
+    }
+  }
   if (const auto* workarounds = parsed->FindObject("workarounds")) {
     const azookey::ipc::json::Value workaround_value(*workarounds);
     config.use_temporary_document =
@@ -160,6 +184,13 @@ std::optional<TargetConfig> LoadTargetConfig(const std::filesystem::path& path) 
       } else if (read_source->AsString() != "auto") {
         return std::nullopt;
       }
+    }
+    if (const auto* clear_method = workaround_value.Find("clear_method")) {
+      if (!clear_method->IsString() || clear_method->AsString() != "escape" ||
+          config.clear_with_keyboard) {
+        return std::nullopt;
+      }
+      config.clear_method = ClearMethod::EscapeOnly;
     }
   }
   if (const auto* temporary_document = launch_value.FindObject("temporary_document")) {
@@ -184,7 +215,29 @@ std::optional<TargetConfig> LoadTargetConfig(const std::filesystem::path& path) 
       (config.editor_control_type != "document" && config.editor_control_type != "edit")) {
     return std::nullopt;
   }
+  ApplyRunToken(config, MakeRunToken());
   return config;
+}
+
+void ApplyRunToken(TargetConfig& target, std::wstring_view token) {
+  for (auto& argument : target.arguments) ReplaceRunToken(argument, token);
+  ReplaceRunToken(target.title_contains, token);
+}
+
+bool IsTargetImage(const std::filesystem::path& image, const TargetConfig& target) {
+  const std::filesystem::path expected(
+      target.process_executable.empty() ? target.executable : target.process_executable);
+  return _wcsicmp(image.filename().c_str(), expected.filename().c_str()) == 0;
+}
+
+bool IsTargetTitle(std::wstring_view title, const TargetConfig& target) {
+  return target.title_contains.empty() ||
+         title.find(target.title_contains) != std::wstring_view::npos;
+}
+
+ClearStrategy SelectClearStrategy(const TargetConfig& target) {
+  if (target.clear_method == ClearMethod::EscapeOnly) return ClearStrategy::EscapeOnly;
+  return target.clear_with_keyboard ? ClearStrategy::Keyboard : ClearStrategy::ValueThenKeyboard;
 }
 
 ExecutableResolution ResolveExecutable(const std::filesystem::path& configured) {

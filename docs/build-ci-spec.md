@@ -416,6 +416,12 @@ OFF のまま）。
   runtime の入力形式・サイズ・Unicode 制約、元バイト列の SHA256 と checksum 出力の保持を検証する。
   実データの出典・利用許諾・内容のレビューと公開操作は
   [`handoff/trending-asset-publication.md`](handoff/trending-asset-publication.md) に従う。
+- Tiny Reranker の学習ツール — Build workflow の `quality` ジョブで
+  `python -B scripts/check_reranker_m52_exclusions.py` を実行し、登録済みのずれを警告の注記で出す。
+  同じ検査の合否は CTest `reranker_m52_exclusion_check` でも判定する。固定した Python 依存を使う
+  学習の試験と型検査は `tiny-reranker-training` ジョブが実行する。対象は学習ツール、共有 golden、
+  `windows.yml` を変える PR と、`main` push、手動 dispatch である。候補の dumper は
+  `windows-llama-build` が `AZOOKEY_BUILD_RERANKER_DUMPER=ON` で build する。
 - 配布バイナリの app-local MSVC runtime — `windows-llama-build` は Release / CPU / llama.cpp
   構成で TIP、Host、self-contained 設定アプリをビルドし、MSVC 開発者環境から
   `scripts/check-app-local-runtime.ps1` を実行する。`Package.wxs` の個別ファイルと設定アプリの

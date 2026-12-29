@@ -433,6 +433,18 @@ bool IsTipSelection(ITfRange* range, ITfRange* tip_selection, TfEditCookie cooki
          SUCCEEDED(range->IsEqualEnd(cookie, tip_selection, TF_ANCHOR_END, &same_end)) && same_end;
 }
 
+bool IsCaretAtEnd(ITfRange* selection, ITfRange* range, TfEditCookie cookie) {
+  if (!selection || !range) return false;
+  BOOL empty = FALSE;
+  BOOL at_end = FALSE;
+  return SUCCEEDED(selection->IsEmpty(cookie, &empty)) && empty &&
+         SUCCEEDED(selection->IsEqualEnd(cookie, range, TF_ANCHOR_END, &at_end)) && at_end;
+}
+
+bool ContainsJapanese(std::wstring_view text) {
+  return std::any_of(text.begin(), text.end(), IsJapanese);
+}
+
 HRESULT TipRangeComposition::Start(ITfContext* context, ITfRange* range, TfEditCookie cookie) {
   terminated_ = std::make_shared<bool>(false);
   Microsoft::WRL::ComPtr<ReplacementCompositionSink> sink;
@@ -444,8 +456,32 @@ HRESULT TipRangeComposition::Start(ITfContext* context, ITfRange* range, TfEditC
   if (SUCCEEDED(hr)) hr = composer->StartComposition(cookie, range, sink.Get(), &composition_);
   // S_OK without a composition is the application's refusal.
   if (SUCCEEDED(hr) && !composition_) hr = E_FAIL;
-  LogStage("replace_composition", FAILED(hr) ? "not_started" : "started", hr);
+  LogStage(stage_, FAILED(hr) ? "not_started" : "started", hr);
   return hr;
+}
+
+HRESULT TipRangeComposition::Underline(TfEditCookie cookie, LONG length,
+                                       const TfGuidAtom (&atoms)[kDisplayAttributeKindCount]) {
+  if (!composition_) return E_UNEXPECTED;
+  Microsoft::WRL::ComPtr<ITfRange> range;
+  HRESULT hr = composition_->GetRange(&range);
+  if (SUCCEEDED(hr) && !range) hr = E_FAIL;
+  if (SUCCEEDED(hr)) hr = context_->GetProperty(GUID_PROP_ATTRIBUTE, &attribute_);
+  if (SUCCEEDED(hr) && !attribute_) hr = E_FAIL;
+  if (FAILED(hr)) return hr;
+  return ApplyDisplayAttributes(cookie, attribute_.Get(), range.Get(),
+                                {{0, length, DisplayAttributeKind::FocusedSegment}}, atoms);
+}
+
+bool TipRangeComposition::SelectionStillTips(ITfRange* range, TfEditCookie cookie) const {
+  TF_SELECTION selection{};
+  ULONG fetched = 0;
+  const HRESULT hr = context_->GetSelection(cookie, TF_DEFAULT_SELECTION, 1, &selection, &fetched);
+  Microsoft::WRL::ComPtr<ITfRange> selected;
+  selected.Attach(selection.range);
+  // Unread counts as the TIP's: a selection left elsewhere loses text in Chromium.
+  if (FAILED(hr) || fetched != 1 || !selected) return true;
+  return IsTipSelection(selected.Get(), range, cookie);
 }
 
 HRESULT TipRangeComposition::Finish(TfEditCookie cookie,
@@ -454,17 +490,18 @@ HRESULT TipRangeComposition::Finish(TfEditCookie cookie,
   if (!composition) return E_UNEXPECTED;
   // Once the application ended it, a plain SetText could land elsewhere.
   if (*terminated_) {
-    LogStage("replace_composition", "terminated");
+    LogStage(stage_, "terminated");
     return E_FAIL;
   }
   Microsoft::WRL::ComPtr<ITfRange> range;
   HRESULT hr = composition->GetRange(&range);
   if (SUCCEEDED(hr) && !range) hr = E_FAIL;
   if (FAILED(hr)) {
-    LogStage("replace_composition", "no_range", hr);
+    LogStage(stage_, "no_range", hr);
     (void)composition->EndComposition(cookie);
     return hr;
   }
+  const bool selection_is_tips = SelectionStillTips(range.Get(), cookie);
   hr = E_ABORT;
   if (write) {
     // Whatever happens to the text, the composition ends below.
@@ -474,40 +511,52 @@ HRESULT TipRangeComposition::Finish(TfEditCookie cookie,
       hr = E_OUTOFMEMORY;
     }
   }
-  // Chromium keeps an ended composition's text up to the selection's end.
+  // Chromium keeps an ended composition's text up to the selection's end, and
+  // reports the TIP's selection as long as the composition stands. Elsewhere the
+  // user may have moved it since, and an unwritten range must not take it back.
   Microsoft::WRL::ComPtr<ITfRange> selected;
-  if (SUCCEEDED(range->Clone(&selected)) && selected &&
+  if ((SUCCEEDED(hr) || selection_is_tips) && SUCCEEDED(range->Clone(&selected)) && selected &&
       (leave_ == Leave::Range || SUCCEEDED(selected->Collapse(cookie, TF_ANCHOR_END)))) {
     TF_SELECTION selection{};
     selection.range = selected.Get();
     selection.style.ase = TF_AE_END;
     (void)context_->SetSelection(cookie, 1, &selection);
   }
+  if (attribute_) (void)ClearDisplayAttributes(cookie, attribute_.Get(), range.Get());
   const HRESULT end_hr = composition->EndComposition(cookie);
-  LogStage("replace_composition", FAILED(end_hr) ? "end_failed" : "ended", end_hr);
+  LogStage(stage_, FAILED(end_hr) ? "end_failed" : "ended", end_hr);
   return hr;
 }
 
-void TipRangeComposition::RequestEnd(std::shared_ptr<TipRangeComposition> composition,
-                                     TfClientId client_id) noexcept {
-  if (!composition || !composition->standing()) return;
+HRESULT TipRangeComposition::RequestEnd(
+    std::shared_ptr<TipRangeComposition> composition, TfClientId client_id, DWORD flags,
+    std::function<void(HRESULT hr, TfEditCookie cookie)> ended) noexcept {
+  if (!composition || !composition->standing()) return S_OK;
+  if (!composition->alive()) {
+    LogStage(composition->stage_, "terminated");
+    composition->composition_.Reset();
+    return S_OK;
+  }
   HRESULT hr = E_OUTOFMEMORY;
   try {
     const auto context = composition->context_;
-    hr = RequestReplacementSession(
-        context.Get(), client_id, TF_ES_ASYNC,
-        [composition](auto cookie) { (void)composition->Finish(cookie, nullptr); });
+    hr = RequestReplacementSession(context.Get(), client_id, flags,
+                                   [composition, ended = std::move(ended)](auto cookie) {
+                                     const HRESULT end_hr = composition->Finish(cookie, nullptr);
+                                     if (ended) ended(end_hr, cookie);
+                                   });
   } catch (...) {
     LogComBoundaryException("TipRangeComposition::RequestEnd", E_OUTOFMEMORY);
   }
-  if (FAILED(hr)) LogStage("replace_composition", "not_ended", hr);
+  if (FAILED(hr)) LogStage(composition->stage_, "not_ended", hr);
+  return hr;
 }
 
 HRESULT RequestCandidateReplacement(ITfRange* range, TfClientId client_id, std::wstring original,
                                     std::wstring replacement,
                                     CandidateReplacementGuard still_wanted,
                                     CandidateReplacementCallback done, ITfRange* tip_selection,
-                                    size_t max_units) {
+                                    size_t max_units, std::shared_ptr<TipRangeComposition> mark) {
   if (!range || !still_wanted || !done) return E_INVALIDARG;
   try {
     auto state = std::make_shared<CandidateReplacement>();
@@ -521,23 +570,31 @@ HRESULT RequestCandidateReplacement(ITfRange* range, TfClientId client_id, std::
     state->still_wanted = std::move(still_wanted);
     state->done = std::move(done);
     state->max_units = max_units;
-    state->composition =
-        std::make_shared<TipRangeComposition>(TipRangeComposition::Leave::CaretAtEnd);
     ITfContext* context = state->context.Get();
-    hr = RequestReplacementSession(context, client_id, TF_ES_ASYNCDONTCARE, [state](auto cookie) {
-      const HRESULT replace_hr = state->still_wanted() ? ReplaceOrCompose(*state, cookie) : E_ABORT;
-      if (!state->composition->standing()) state->done(replace_hr, cookie);
-    });
-    state->queued = hr == TF_S_ASYNC;
-    if (!state->composition->standing()) return hr;
+    if (mark) {
+      state->composition = std::move(mark);
+    } else {
+      state->composition =
+          std::make_shared<TipRangeComposition>(TipRangeComposition::Leave::CaretAtEnd);
+      hr = RequestReplacementSession(context, client_id, TF_ES_ASYNCDONTCARE, [state](auto cookie) {
+        const HRESULT replace_hr =
+            state->still_wanted() ? ReplaceOrCompose(*state, cookie) : E_ABORT;
+        if (!state->composition->standing()) state->done(replace_hr, cookie);
+      });
+      state->queued = hr == TF_S_ASYNC;
+      if (!state->composition->standing()) return hr;
+    }
     const HRESULT finish_hr =
         RequestReplacementSession(context, client_id, TF_ES_ASYNCDONTCARE, [state](auto cookie) {
           const HRESULT replace_hr = state->composition->Finish(cookie, [&](ITfRange* target) {
-            return state->still_wanted() ? state->Replace(target, cookie) : E_ABORT;
+            if (!state->still_wanted()) return E_ABORT;
+            // A mark may stand over another range with the same text.
+            if (!IsTipSelection(state->range.Get(), target, cookie)) return TF_E_NOCONVERSION;
+            return state->Replace(target, cookie);
           });
           state->done(replace_hr, cookie);
         });
-    if (FAILED(finish_hr)) TipRangeComposition::RequestEnd(state->composition, client_id);
+    if (FAILED(finish_hr)) (void)TipRangeComposition::RequestEnd(state->composition, client_id);
     return finish_hr;
   } catch (const std::bad_alloc&) {
     LogComBoundaryException("RequestCandidateReplacement", E_OUTOFMEMORY);
@@ -618,7 +675,7 @@ STDMETHODIMP ReconversionFunction::QueryRange(ITfRange* range, ITfRange** new_ra
         std::wstring text;
         clone_hr = ReadSurface(result, cookie, text);
         if (FAILED(clone_hr)) return clone_hr;
-        if (std::none_of(text.begin(), text.end(), IsJapanese)) return S_OK;
+        if (!ContainsJapanese(text)) return S_OK;
       }
       *convertible = TRUE;
       return S_OK;
@@ -782,7 +839,8 @@ HRESULT ReconversionFunction::ReconvertSelection(ITfContext* context) {
 }
 
 HRESULT ReconversionFunction::CaptureSelection(ITfContext* context, ITfRange** range,
-                                               std::wstring& surface, ITfRange* expected_range) {
+                                               std::wstring& surface, ITfRange* expected_range,
+                                               ITfRange* left_range) {
   if (!context) return E_INVALIDARG;
   if (!range) return E_INVALIDARG;
   *range = nullptr;
@@ -798,6 +856,12 @@ HRESULT ReconversionFunction::CaptureSelection(ITfContext* context, ITfRange** r
           if (FAILED(selection_hr)) return selection_hr;
           if (fetched != 1 || !selected.range) return TF_E_NOCONVERSION;
           selection = selected.range;
+          Microsoft::WRL::ComPtr<ITfRange> left;
+          if (IsCaretAtEnd(selection, left_range, cookie) && SUCCEEDED(left_range->Clone(&left)) &&
+              left) {
+            selection->Release();
+            selection = left.Detach();
+          }
           return S_OK;
         });
     if (FAILED(hr)) {

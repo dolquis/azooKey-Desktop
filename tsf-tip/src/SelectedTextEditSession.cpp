@@ -74,7 +74,8 @@ HRESULT ReadRange(ITfRange* range, TfEditCookie cookie, size_t max_units, std::w
 }  // namespace
 
 SelectedTextRead ReadSelectedText(ITfContext* context, TfClientId client_id, size_t max_units,
-                                  SelectedTextCapture& capture, ITfRange* tip_selection) noexcept {
+                                  SelectedTextCapture& capture, ITfRange* tip_selection,
+                                  ITfRange* left_range) noexcept {
   if (!context) return SelectedTextRead::Failed;
   try {
     SelectedTextRead outcome = SelectedTextRead::Failed;
@@ -91,6 +92,10 @@ SelectedTextRead ReadSelectedText(ITfContext* context, TfClientId client_id, siz
         return S_OK;
       }
       selected.Attach(selection.range);
+      Microsoft::WRL::ComPtr<ITfRange> left;
+      if (IsCaretAtEnd(selected.Get(), left_range, cookie) && SUCCEEDED(left_range->Clone(&left)) &&
+          left)
+        selected = std::move(left);
       BOOL empty = FALSE;
       hr = selected->IsEmpty(cookie, &empty);
       if (FAILED(hr)) return hr;

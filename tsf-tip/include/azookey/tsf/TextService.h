@@ -564,6 +564,10 @@ class TextService final : public ITfTextInputProcessorEx,
     return pending_proofread_reconversion_.has_value();
   }
   void run_pending_proofread_reconversion_for_test() { RunPendingProofreadReconversion(); }
+  // Whether NonConvert would go on from an earlier press or commit.
+  bool has_character_form_state_for_test() const {
+    return character_form_cycle_state_ || recent_character_form_commit_;
+  }
   void set_foreground_app_for_test(core::ForegroundApp app) {
     foreground_app_.SetForTest(std::move(app));
   }
@@ -1300,6 +1304,9 @@ class TextService final : public ITfTextInputProcessorEx,
   InputModeLangBar input_mode_langbar_;
   // Counts deactivations, so a menu that closes after one does nothing.
   uint64_t activation_epoch_{0};
+  // Counts the clean-ups after a focus change, a deactivation or an off or
+  // alphanumeric switch, which drop the character-form states.
+  uint64_t lifecycle_epoch_{0};
   // settings.json, which the input indicator menu writes; empty when unknown.
   std::filesystem::path settings_path_;
 #ifdef AZOOKEY_TSF_TESTING
@@ -1574,6 +1581,13 @@ class TextService final : public ITfTextInputProcessorEx,
   // The range a select placed last. It outlives the session: the application may
   // keep reporting it as the selection, so a later reconversion finds it too.
   Microsoft::WRL::ComPtr<ITfRange> proofread_selection_;
+  // The mark over that range in an application that does not show the selection
+  // (proofread-view-spec §2.5), and one whose ending session is still queued.
+  std::shared_ptr<TipRangeComposition> proofread_mark_;
+  std::shared_ptr<TipRangeComposition> proofread_mark_ending_;
+  // The range an ended mark left with the caret at its end. While the caret is
+  // there it stands for the range, as the application no longer selects it.
+  Microsoft::WRL::ComPtr<ITfRange> proofread_left_range_;
 #ifdef AZOOKEY_TSF_TESTING
   std::optional<ProofreadCapture> proofread_capture_for_test_;
   std::optional<ipc::proofread::SelectResult> last_proofread_select_result_for_test_;
@@ -2130,7 +2144,8 @@ class TextService final : public ITfTextInputProcessorEx,
   // Abort on the TIP's own lists (batch conversion, the pre-processing windows,
   // the emoji list): what OnKeyDown's Esc does there.
   HRESULT AbortTipCandidateList(ITfContext* context);
-  void ClearReconversionState();
+  // Closes the list or drops the request, and ends the mark unless `keep_mark`.
+  void ClearReconversionState(bool keep_mark = false);
   void ShowReconversionResult();
   // Opens the list for `range` if it is still the open request's, anchored on
   // `extent` (DEV-1937).
@@ -2446,6 +2461,17 @@ class TextService final : public ITfTextInputProcessorEx,
   void QueueProofreadReconversion(uint64_t generation, ITfContext* context, ITfRange* range,
                                   std::wstring surface, std::vector<std::wstring> suggestions);
   void RunPendingProofreadReconversion();
+  // Marks the range a select placed. Runs inside the select session.
+  void MarkProofreadRange(ITfContext* context, ITfRange* range, const std::wstring& surface,
+                          TfEditCookie cookie);
+  // The one way a mark ends without a choice, leaving the text as it is. With
+  // `keep_range`, the caret it leaves goes on standing for the range.
+  void EndProofreadMark(bool keep_range = true);
+  // Ends the mark while its candidates are awaited, for a key that goes on to
+  // the application or the input.
+  void EndAwaitedProofreadMarkBeforeKey(WPARAM key);
+  // Whether the Host cannot answer the reconversion now being awaited.
+  bool ReconversionHostUnavailable();
   friend class ProofreadSelectSession;
   void RegisterProofreadPreservedKey();
   void UnregisterProofreadPreservedKey();

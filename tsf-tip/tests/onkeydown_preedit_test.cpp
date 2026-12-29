@@ -26753,6 +26753,7 @@ TEST(TsfTipUnsentQueryTest, ObservationsSurviveRepeatedCancelsWhileTheHostIsAway
       "\\\\.\\pipe\\azookey-tip-outage-cancel-test-" + std::to_string(GetCurrentProcessId());
   std::mutex mutex;
   std::vector<std::string> received;
+  std::vector<std::string> requests;
 
   DocumentPreeditHarness h;
   ConfigureTypoHarness(h);
@@ -26786,9 +26787,20 @@ TEST(TsfTipUnsentQueryTest, ObservationsSurviveRepeatedCancelsWhileTheHostIsAway
   }
   ASSERT_EQ(queued.size(), 3u);
   EXPECT_TRUE(h.service.queued_cancel_targets_for_test().empty());
+  // Message types only; no reading or text.
+  const auto queued_types = [&] {
+    std::string names;
+    for (const auto type : h.service.queued_ipc_types_for_test()) names += TypeToString(type) + " ";
+    return names;
+  };
+  const std::string queued_before_server = queued_types();
 
   NamedPipeServer server;
   ASSERT_TRUE(server.Start(pipe_name, [&](const Envelope& request) -> std::optional<Envelope> {
+    {
+      std::lock_guard lock(mutex);
+      requests.push_back(TypeToString(request.type));
+    }
     auto response = request;
     if (request.type == MessageType::Handshake) {
       HandshakeResponse handshake;
@@ -26810,12 +26822,22 @@ TEST(TsfTipUnsentQueryTest, ObservationsSurviveRepeatedCancelsWhileTheHostIsAway
   }));
 
   // The last observation is queued last, so its arrival ends the drain.
-  ASSERT_TRUE(WaitUntil(
+  const bool drained = WaitUntil(
       [&] {
         std::lock_guard lock(mutex);
         return !received.empty() && received.back() == queued.back();
       },
-      std::chrono::seconds(10)));
+      std::chrono::seconds(10));
+  std::string host_saw;
+  {
+    std::lock_guard lock(mutex);
+    for (const auto& type : requests) host_saw += type + " ";
+  }
+  ASSERT_TRUE(drained) << "queued before the server: " << queued_before_server
+                       << "\nstill queued: " << queued_types() << "\nhost received: " << host_saw
+                       << "\nconnection state: "
+                       << static_cast<int>(h.service.ipc_connection_state_for_test())
+                       << ", host unavailable: " << h.service.ipc_host_unavailable_for_test();
   {
     std::lock_guard lock(mutex);
     EXPECT_EQ(received, queued);

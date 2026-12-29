@@ -460,6 +460,75 @@ TIP のログを取るときは、User 環境変数として設定する。設�
      枝の末端の checkpoint を消すと、その差分も失われ、元に戻せない。
   4. 残した checkpoint の一覧を確かめ、消した名前を参照する記録を直す。
 
+## VM バッチ（`vm-batch.ps1`）
+
+機械で判定できるケースを続けて実行し、途中で止まっても続きから再開するときは `scripts/vm-batch.ps1` を使う。
+動作の定義は [`../vm-batch-runner-design.md`](../vm-batch-runner-design.md) が正典である。
+エージェントが実行できる条件は、上記「エージェントへの委任」に従う。結果は層 1 の先行検証で、Human Gate の合否にはしない。
+
+### 前提
+
+- ホストの PowerShell を管理者として開く。
+- 検証 zip と、作ったときに控えた SHA-256 がある。`compat` か `scenario` のケースを流す場合は、`make-vm-verify-package.ps1 -IncludeCompat` で作る。
+- VM は run の checkpoint を直接の親にして起動し、ローカル管理者が基本セッションでサインインしている。TIP は未登録とする。
+- 計画の JSON がある。キーは設計書 §3.2 と `scripts/vm-batch-plan.ps1` が、使えるケース ID と期待値は `scripts/vm-batch-catalog.ps1` が定める。
+
+### 計画の例
+
+計画の書き方の例である。`issues`、`gates`、`machine_ref` は実施する課題と VM に合わせて書き換える。
+
+```json
+{
+  "schema_version": 1,
+  "target": "notepad",
+  "issues": ["DEV-2604"],
+  "requirements": ["M50"],
+  "gates": ["DEV-2604"],
+  "machine_ref": "vm-reference-1",
+  "cases": [
+    { "id": "diag", "kind": "diag", "time_limit_seconds": 300, "side_effects": [], "fixture": null },
+    {
+      "id": "scenario.nihongo", "kind": "scenario", "time_limit_seconds": 300, "side_effects": [], "fixture": null,
+      "keys": "n i h o n g o Space Enter", "expected": "日本語", "tip_events": ["conversion_selected"]
+    },
+    { "id": "C-001", "kind": "compat", "time_limit_seconds": 300, "side_effects": [], "fixture": null },
+    { "id": "C-002", "kind": "compat", "time_limit_seconds": 300, "side_effects": [], "fixture": null },
+    { "id": "human.candidate-window", "kind": "human", "time_limit_seconds": 300, "side_effects": [], "fixture": null }
+  ]
+}
+```
+
+### 開始、再開、復元
+
+```powershell
+# 開始。資格情報は対話で入力する。-Credential で PSCredential を渡すこともできる。
+.\scripts\vm-batch.ps1 -Start -VMName "<VM名>" -VMId <GUID> -CheckpointName "<checkpoint 名>" `
+  -PackagePath <zip> -PackageSha256 <SHA-256> -PlanPath <plan.json>
+
+# 再開。開始と同じ指定に run ID を足す。
+.\scripts\vm-batch.ps1 -Resume -RunId <run ID> -VMName "<VM名>" -VMId <GUID> -CheckpointName "<checkpoint 名>" `
+  -PackagePath <zip> -PackageSha256 <SHA-256> -PlanPath <plan.json>
+
+# 復元。人が層 3 の完了を伝えた後に実行する。
+.\scripts\vm-batch.ps1 -Restore -VMName "<VM名>" -VMId <GUID> -RunId <run ID>
+```
+
+- 開始と再開は、人の確認待ちに入ると `awaiting-human` を返して終わる。それ以外の結果はエラーになり、理由を表示する。
+  準備や開始前の確認に失敗して残りのケースが `blocked` になった場合も `awaiting-human` になるので、ケースの状態を確かめる。
+- ケースの成果物は `build\vm-verify-results\<run ID>\` に置く。記録は `%ProgramData%\azookey-vm-verify\` の下に置き、共有しない。
+- 人の確認待ちの間は TIP が登録されたままである。`scenario` を含む計画では TIP ログの設定も残り、打鍵した内容がログに入る。
+- 共有用の証跡 JSON は、復元の後に `scripts/vm-batch-export-evidence.ps1` で作る（設計書 §8.4）。
+
+### 止まったとき
+
+- 再開と復元に使う run ID は、開始したときの `Run <run ID>` の表示にある。表示が残っていないときは、同じ VM で
+  `-Start` を実行すると、拒否の表示に出る。
+- 実行中に `Ctrl+C` を押すと、実行中のケースを `interrupted` にして人の確認待ちに入り、この run がゲストで起動したものを止める。止められないという表示が出たら、そのケースの上限時間まで打鍵が続きうるので、VM の画面を見る。止める処理が戻らないときはプロセスを終了する。記録と段階は、その前に書き終えている。この run が起動したと示せないプロセスとタスクは、止めずに表示するので、VM の画面で確かめる。
+- ウィンドウを閉じる、プロセスを終了するといった止め方では、記録は実行中のまま残る。`-Resume` で続けるか、`-Restore` で戻す。
+- ゲストが応答しないと、セッションの作成、ゲストの関数の呼び出し、ファイルの転送が戻らないことがある。`Ctrl+C` で止まらなければプロセスを終了し、VM の状態を確かめてから再開か復元をする。
+- `timeout` の後は、対象アプリの一時文書が開いたまま残ることが多い。ゲストで閉じてから再開する。
+- 準備の途中で止まった run は再開できない。復元して新しい run を始める。
+
 ## トラブルシュート
 
 | 症状 | 原因・対処 |

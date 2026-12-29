@@ -138,7 +138,8 @@ function Get-VmVerifyGuestBatchStamp {
 # still types in the guest. Nothing is stopped here. The resident supervisor that
 # bootstrap leaves does not name verify-bootstrap.ps1 and is not listed.
 # Found lists everything. With the RunId of a batch run, Foreign lists what that
-# run cannot be shown to have started.
+# run cannot be shown to have started, and Own identifies the rest: Type (task or
+# process), Name, Id, Ticks (start time to the microsecond), and Running.
 function Get-VmVerifyGuestResidualRun {
   param(
     [string]$RunId = "",
@@ -149,12 +150,19 @@ function Get-VmVerifyGuestResidualRun {
   $ErrorActionPreference = "Stop"
   $found = @()
   $foreign = @()
+  $own = @()
   $ownPath = if ($RunId) { [regex]::Escape("$BatchRoot\$RunId\") } else { "" }
   foreach ($task in @(Get-ScheduledTask -ErrorAction Stop)) {
     $name = [string]$task.TaskName
     if ($name -like "azooKey-vm-verify-*" -or $name -like "azooKey-vm-batch-*") {
       $found += "scheduled task $name"
-      if (-not ($RunId -and $name -like "azooKey-vm-batch-$RunId-*")) { $foreign += "scheduled task $name" }
+      if ($RunId -and $name -like "azooKey-vm-batch-$RunId-*") {
+        $own += [pscustomobject]@{
+          Type = "task"; Name = $name; Id = 0; Ticks = [long]0; Running = [string]$task.State -eq "Running"
+        }
+      } else {
+        $foreign += "scheduled task $name"
+      }
     }
   }
 
@@ -201,6 +209,14 @@ function Get-VmVerifyGuestResidualRun {
   foreach ($process in $processes) {
     $name = [string]$process.Name
     $line = [string]$process.CommandLine
+    $ticks = [long]0
+    if ($process.CreationDate) {
+      $ticks = $process.CreationDate.ToUniversalTime().Ticks
+      $ticks -= $ticks % 10
+    }
+    $item = [pscustomobject]@{
+      Type = "process"; Name = $name; Id = [long]$process.ProcessId; Ticks = $ticks; Running = $true
+    }
     if (-not $line -and $needsLine -contains $name) {
       $text = "process $name whose command line cannot be read (PID $($process.ProcessId))"
       $found += $text
@@ -210,21 +226,16 @@ function Get-VmVerifyGuestResidualRun {
     if ($name -ieq "compat_test.exe") {
       $text = "process compat_test.exe (PID $($process.ProcessId))"
       $found += $text
-      if (-not ($ownPath -and $line -match ('(?i)\s--output\s+"?' + $ownPath))) { $foreign += $text }
+      if ($ownPath -and $line -match ('(?i)\s--output\s+"?' + $ownPath)) { $own += $item } else { $foreign += $text }
       continue
     }
     if ($name -ieq "azookey_diag.exe") {
       $text = "process azookey_diag.exe (PID $($process.ProcessId))"
       $found += $text
-      $own = $false
-      if ($process.CreationDate) {
-        $ticks = $process.CreationDate.ToUniversalTime().Ticks
-        $ticks -= $ticks % 10
-        $own = @($diagRecords | Where-Object {
-            $_.process_id -eq $process.ProcessId -and ($_.started_ticks - $_.started_ticks % 10) -eq $ticks
-          }).Count -ne 0
-      }
-      if (-not $own) { $foreign += $text }
+      $recorded = @($diagRecords | Where-Object {
+          $_.process_id -eq $process.ProcessId -and ($_.started_ticks - $_.started_ticks % 10) -eq $ticks
+        })
+      if ($ticks -ne 0 -and $recorded.Count -ne 0) { $own += $item } else { $foreign += $text }
       continue
     }
     if ($name -ine "powershell.exe" -and $name -ine "pwsh.exe") {
@@ -258,7 +269,11 @@ function Get-VmVerifyGuestResidualRun {
       $text = "process $name running interactive-runner.ps1 (PID $($process.ProcessId))"
       $found += $text
       $pattern = '(?i)' + $ownPath + '[^"'']*interactive-runner\.ps1'
-      if (-not ($ownPath -and @($texts | Where-Object { $_ -match $pattern }).Count -ne 0)) { $foreign += $text }
+      if ($ownPath -and @($texts | Where-Object { $_ -match $pattern }).Count -ne 0) {
+        $own += $item
+      } else {
+        $foreign += $text
+      }
     }
   }
 
@@ -266,6 +281,7 @@ function Get-VmVerifyGuestResidualRun {
     Completed = $true
     Found = [string[]]$found
     Foreign = [string[]]$foreign
+    Own = [object[]]$own
   }
 }
 

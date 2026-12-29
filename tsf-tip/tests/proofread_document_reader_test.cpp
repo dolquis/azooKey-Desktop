@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <initializer_list>
 #include <iterator>
 #include <memory>
 #include <new>
@@ -510,7 +511,7 @@ bool AcceptAnyClient(HANDLE) noexcept { return true; }
 
 namespace proofread = azookey::ipc::proofread;
 
-// The hotkey (OnPreservedKey with kProofreadPreservedKeyGuid) reads nothing
+// The hotkey (Ctrl+Shift+Space through the key sinks) reads nothing
 // from a context whose text may not leave the TIP (DEV-1532 contract), and
 // opens the settings app on a session pipe.
 class ProofreadHotkeyTest : public ::testing::Test {
@@ -572,10 +573,18 @@ class ProofreadHotkeyTest : public ::testing::Test {
     return run;
   }
 
-  BOOL Press(ITfContext* context) {
+  // Probes the key and delivers it, even one the probe left to the
+  // application: the two answers must agree.
+  BOOL Press(ITfContext* context, LPARAM key_data = 0,
+             std::initializer_list<int> modifiers = {VK_CONTROL, VK_SHIFT}) {
+    azookey::tsf::test::KeyboardStateGuard keyboard_state;
+    for (const int modifier : modifiers) keyboard_state.SetDown(modifier, true);
+    keyboard_state.Reapply();
+    BOOL probed = FALSE;
+    EXPECT_EQ(service_.OnTestKeyDown(context, VK_SPACE, key_data, &probed), S_OK);
     BOOL eaten = FALSE;
-    EXPECT_EQ(service_.OnPreservedKey(context, azookey::tsf::kProofreadPreservedKeyGuid, &eaten),
-              S_OK);
+    EXPECT_EQ(service_.OnKeyDown(context, VK_SPACE, key_data, &eaten), S_OK);
+    EXPECT_EQ(probed, eaten);
     return eaten;
   }
 
@@ -816,6 +825,38 @@ TEST_F(ProofreadHotkeyTest, PressingAgainReplacesTheSession) {
   azookey::tsf::test::ProofreadPipeClient stale;
   EXPECT_FALSE(stale.Connect(first));
   EXPECT_TRUE(service_.proofread_session_active_for_test());
+}
+
+// A held key repeats with the previous key state set (bit 30). It stays the
+// TIP's, and the session of the first press goes on.
+TEST_F(ProofreadHotkeyTest, HoldingTheKeyOpensOneSession) {
+  constexpr LPARAM kRepeat = LPARAM{1} << 30;
+  auto document = MakeDocument(L"本文");
+  auto& context = NewContext(document);
+  context.selection = 0;
+  EXPECT_TRUE(Press(&context));
+  const auto token = LaunchedToken();
+  const int reads = document->get_text_calls;
+  for (int i = 0; i < 3; ++i) EXPECT_TRUE(Press(&context, kRepeat));
+  EXPECT_EQ(g_launches, 1);
+  EXPECT_EQ(LaunchedToken(), token);
+  EXPECT_EQ(document->get_text_calls, reads);
+  EXPECT_TRUE(service_.proofread_session_active_for_test());
+  // The next press after a release is a new one.
+  EXPECT_TRUE(Press(&context));
+  EXPECT_EQ(g_launches, 2);
+}
+
+TEST_F(ProofreadHotkeyTest, OtherSpaceChordsOpenNothing) {
+  service_.set_full_width_space_for_test(false);
+  auto& context = NewContext(MakeDocument(L"本文"));
+  context.selection = 0;
+  EXPECT_FALSE(Press(&context, 0, {}));
+  EXPECT_FALSE(Press(&context, 0, {VK_CONTROL}));
+  EXPECT_FALSE(Press(&context, 0, {VK_CONTROL, VK_SHIFT, VK_MENU}));
+  EXPECT_FALSE(Press(&context, 0, {VK_CONTROL, VK_SHIFT, VK_LWIN}));
+  EXPECT_FALSE(service_.proofread_capture_for_test());
+  EXPECT_EQ(g_launches, 0);
 }
 
 TEST_F(ProofreadHotkeyTest, PoppingTheContextEndsItsSession) {

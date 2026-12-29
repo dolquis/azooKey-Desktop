@@ -1085,8 +1085,7 @@ TEST(TsfTipActivateUiLessTest, F10PreservedKeyOwnsTheDebugWindowToggle) {
   MockThreadMgrEx mock(0);
   mock.preserve_result = S_OK;
   ASSERT_EQ(service.ActivateEx(&mock, mock.client_id, 0), S_OK);
-  // Ctrl+Shift+Space (proofread-view-spec §2) is preserved first, then F10.
-  EXPECT_EQ(mock.preserve_calls, 2);
+  EXPECT_EQ(mock.preserve_calls, 1);
   EXPECT_TRUE(IsEqualGUID(mock.preserved_guid, azookey::tsf::kDebugWindowPreservedKeyGuid));
   EXPECT_EQ(mock.preserved_key.uVKey, static_cast<UINT>(VK_F10));
   EXPECT_EQ(mock.preserved_key.uModifiers, 0u);
@@ -1106,7 +1105,7 @@ TEST(TsfTipActivateUiLessTest, F10PreservedKeyOwnsTheDebugWindowToggle) {
   EXPECT_TRUE(service.debug_window_visible_for_test());
 
   EXPECT_EQ(service.Deactivate(), S_OK);
-  EXPECT_EQ(mock.unpreserve_calls, 2);
+  EXPECT_EQ(mock.unpreserve_calls, 1);
   EXPECT_TRUE(IsEqualGUID(mock.unpreserved_guid, azookey::tsf::kDebugWindowPreservedKeyGuid));
   EXPECT_FALSE(service.debug_window_visible_for_test());
 }
@@ -1118,9 +1117,7 @@ TEST(TsfTipActivateUiLessTest, ReleaseBuildRegistersNoF10PreservedKey) {
   MockThreadMgrEx mock(0);
   mock.preserve_result = S_OK;
   ASSERT_EQ(service.ActivateEx(&mock, mock.client_id, 0), S_OK);
-  // Only the Ctrl+Shift+Space preserved key (proofread-view-spec §2).
-  EXPECT_EQ(mock.preserve_calls, 1);
-  EXPECT_FALSE(IsEqualGUID(mock.preserved_guid, azookey::tsf::kDebugWindowPreservedKeyGuid));
+  EXPECT_EQ(mock.preserve_calls, 0);
 
   azookey::tsf::test::KeyboardStateGuard keyboard_state;
   BOOL eaten = TRUE;
@@ -1131,28 +1128,31 @@ TEST(TsfTipActivateUiLessTest, ReleaseBuildRegistersNoF10PreservedKey) {
   EXPECT_FALSE(eaten);
   EXPECT_FALSE(service.debug_window_visible_for_test());
   EXPECT_EQ(service.Deactivate(), S_OK);
-  EXPECT_EQ(mock.unpreserve_calls, 1);
+  EXPECT_EQ(mock.unpreserve_calls, 0);
 }
 
-// proofread-view-spec §2: Ctrl+Shift+Space is a preserved key in every
-// build, and only a registered key is unpreserved.
-TEST(TsfTipActivateUiLessTest, CtrlShiftSpaceIsPreservedForTheProofreadView) {
-  DebugWindowKeyGuard release_build(false);
-  azookey::tsf::TextService service;
-  MockThreadMgrEx mock(0);
-  mock.preserve_result = S_OK;
-  ASSERT_EQ(service.ActivateEx(&mock, mock.client_id, 0), S_OK);
-  EXPECT_EQ(mock.preserve_calls, 1);
-  EXPECT_TRUE(IsEqualGUID(mock.preserved_guid, azookey::tsf::kProofreadPreservedKeyGuid));
-  EXPECT_EQ(mock.preserved_key.uVKey, static_cast<UINT>(VK_SPACE));
-  EXPECT_EQ(mock.preserved_key.uModifiers, static_cast<UINT>(TF_MOD_CONTROL | TF_MOD_SHIFT));
-  EXPECT_EQ(service.Deactivate(), S_OK);
-  EXPECT_EQ(mock.unpreserve_calls, 1);
-  EXPECT_TRUE(IsEqualGUID(mock.unpreserved_guid, azookey::tsf::kProofreadPreservedKeyGuid));
+// proofread-view-spec §2.1: TSF reports a preserved key to the application as
+// a key the IME handled even where the TIP leaves it, so Ctrl+Shift+Space is
+// taken by the key sinks alone (DEV-2751).
+TEST(TsfTipActivateUiLessTest, CtrlShiftSpaceIsNeverAPreservedKey) {
+  for (const bool debug_build : {false, true}) {
+    SCOPED_TRACE(debug_build);
+    DebugWindowKeyGuard build(debug_build);
+    azookey::tsf::TextService service;
+    MockThreadMgrEx mock(0);
+    mock.preserve_result = S_OK;
+    ASSERT_EQ(service.ActivateEx(&mock, mock.client_id, 0), S_OK);
+    // The one key a debug build preserves is F10.
+    EXPECT_EQ(mock.preserve_calls, debug_build ? 1 : 0);
+    EXPECT_NE(mock.preserved_key.uVKey, static_cast<UINT>(VK_SPACE));
+    EXPECT_EQ(service.Deactivate(), S_OK);
+    EXPECT_EQ(mock.unpreserve_calls, debug_build ? 1 : 0);
+  }
 }
 
-TEST(TsfTipActivateUiLessTest, RefusedProofreadPreservedKeyIsNotUnpreserved) {
-  DebugWindowKeyGuard release_build(false);
+// Only a registered key is unpreserved.
+TEST(TsfTipActivateUiLessTest, RefusedPreservedKeyIsNotUnpreserved) {
+  DebugWindowKeyGuard debug_build(true);
   azookey::tsf::TextService service;
   MockThreadMgrEx mock(0);  // PreserveKey answers E_NOTIMPL.
   ASSERT_EQ(service.ActivateEx(&mock, mock.client_id, 0), S_OK);
@@ -1250,9 +1250,15 @@ TEST(TsfTipActivateUiLessTest, ClosedKeyboardLeavesCtrlShiftSpaceToTheApplicatio
   ASSERT_EQ(service.ToggleKeyboardOpen(), S_OK);
   ASSERT_FALSE(service.keyboard_open());
   UnusedContext context;
+  azookey::tsf::test::KeyboardStateGuard keyboard_state;
+  keyboard_state.SetDown(VK_CONTROL, true);
+  keyboard_state.SetDown(VK_SHIFT, true);
+  keyboard_state.Reapply();
   BOOL eaten = TRUE;
-  ASSERT_EQ(service.OnPreservedKey(&context, azookey::tsf::kProofreadPreservedKeyGuid, &eaten),
-            S_OK);
+  ASSERT_EQ(service.OnTestKeyDown(&context, VK_SPACE, 0, &eaten), S_OK);
+  EXPECT_FALSE(eaten);
+  eaten = TRUE;
+  ASSERT_EQ(service.OnKeyDown(&context, VK_SPACE, 0, &eaten), S_OK);
   EXPECT_FALSE(eaten);
   EXPECT_FALSE(service.proofread_capture_for_test());
   EXPECT_EQ(context.uses, 0);

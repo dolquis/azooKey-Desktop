@@ -42,6 +42,7 @@
 #include "azookey/ipc/Limits.h"
 #include "azookey/tsf/DpiScaling.h"
 #include "azookey/tsf/LeftContextReader.h"
+#include "azookey/tsf/ProofreadLauncher.h"
 #include "azookey/tsf/SettingsLauncher.h"
 #include "azookey/tsf/TextService.h"
 #include "azookey/tsf/TextServiceFactory.h"
@@ -26085,4 +26086,193 @@ TEST(TsfTipCustomRomajiTest, CapitalRulesMatchShiftTypedLettersOnly) {
     SetCapsLockToggled(false);
     EXPECT_EQ(h.service.preedit_kana_, "かカきか");
   }
+}
+
+// proofread-view-spec §2.1 (DEV-2751): Ctrl+Shift+Space goes through the key
+// sinks. Where the TIP does not take it, it is like any other chord the TIP
+// leaves, never the Space that converts or types a space.
+namespace {
+struct ChordOutcome {
+  bool probed{false};
+  bool eaten{false};
+  std::wstring text;
+  std::string reading;
+  bool composing{false};
+  bool window{false};
+  bool prediction{false};
+  bool undo_target{false};
+  azookey::core::InputStateKind kind{};
+  unsigned typo_keys{0};
+  size_t queued{0};
+
+  bool operator==(const ChordOutcome&) const = default;
+};
+
+ChordOutcome SendCtrlShift(DocumentPreeditHarness& h, WPARAM key) {
+  h.keyboard_state.SetDown(VK_CONTROL, true);
+  h.keyboard_state.SetDown(VK_SHIFT, true);
+  h.keyboard_state.Reapply();
+  ChordOutcome outcome;
+  BOOL eaten = FALSE;
+  EXPECT_EQ(RecordedKeyDown(h.service, &h.context, key, 0, &eaten, true, h.created), S_OK);
+  outcome.probed = eaten != FALSE;
+  // Delivered even when the probe left it, as some hosts do.
+  eaten = FALSE;
+  EXPECT_EQ(RecordedKeyDown(h.service, &h.context, key, 0, &eaten, false, h.created), S_OK);
+  outcome.eaten = eaten != FALSE;
+  h.keyboard_state.SetDown(VK_CONTROL, false);
+  h.keyboard_state.SetDown(VK_SHIFT, false);
+  outcome.text = h.context.document->text;
+  outcome.reading = h.service.preedit_kana_;
+  outcome.composing = h.service.composition_ != nullptr;
+  outcome.window = h.service.candidate_window_showing_for_test();
+  outcome.prediction = h.service.prediction_window_visible_for_test();
+  outcome.undo_target = h.service.commit_undo_target_for_test();
+  outcome.kind = h.service.input_state_for_test().kind();
+  outcome.typo_keys = h.service.typo_tracked_keys_for_test();
+  outcome.queued = h.service.queued_ipc_types_for_test().size();
+  return outcome;
+}
+
+HRESULT RefuseProofreadLaunch(std::function<void()>) { return E_OUTOFMEMORY; }
+
+// No test here starts the settings app.
+struct ProofreadLaunchRefusal {
+  ProofreadLaunchRefusal() {
+    azookey::tsf::testing::SetProofreadLaunchExecutorForTest(&RefuseProofreadLaunch);
+  }
+  ~ProofreadLaunchRefusal() { azookey::tsf::testing::SetProofreadLaunchExecutorForTest(nullptr); }
+};
+}  // namespace
+
+TEST(TsfTipProofreadKeyTest, LeavesTheKeyLikeAnotherChordWhileInputShows) {
+  ProofreadLaunchRefusal no_launch;
+  enum class Shown { PendingRomaji, Reading, Prediction, Window };
+  for (const auto shown :
+       {Shown::PendingRomaji, Shown::Reading, Shown::Prediction, Shown::Window}) {
+    for (const bool legacy : {false, true}) {
+      SCOPED_TRACE(testing::Message()
+                   << "shown " << static_cast<int>(shown) << " legacy " << legacy);
+      const auto send = [&](WPARAM key) {
+        DocumentPreeditHarness h;
+        if (shown == Shown::Window) {
+          OpenPagedWindow(h, legacy);
+        } else {
+          ConfigureTypoHarness(h, legacy);
+          EXPECT_TRUE(h.Press('K'));
+          if (shown != Shown::PendingRomaji) EXPECT_TRUE(h.Press('A'));
+          if (shown == Shown::Prediction) ShowPredictionForTest(h.service);
+        }
+        const std::wstring before = h.context.document->text;
+        const auto outcome = SendCtrlShift(h, key);
+        EXPECT_FALSE(outcome.probed);
+        EXPECT_FALSE(outcome.eaten);
+        EXPECT_EQ(outcome.text, before);
+        EXPECT_TRUE(outcome.composing);
+        EXPECT_FALSE(h.service.proofread_capture_for_test());
+        return outcome;
+      };
+      EXPECT_TRUE(send(VK_SPACE) == send(VK_F9));
+    }
+  }
+}
+
+TEST(TsfTipProofreadKeyTest, LeavesTheKeyLikeAnotherChordWhereTheImeIsOff) {
+  ProofreadLaunchRefusal no_launch;
+  enum class Off { Closed, Alphanumeric, Disabled };
+  for (const auto off : {Off::Closed, Off::Alphanumeric, Off::Disabled}) {
+    SCOPED_TRACE(static_cast<int>(off));
+    const auto send = [&](WPARAM key) {
+      ChromiumCompartmentMgr compartments;
+      DocumentPreeditHarness h;
+      ConfigureUndoHarness(h, /*legacy=*/false, /*notify=*/false);
+      CommitKanaCandidate(h);
+      EXPECT_TRUE(h.service.commit_undo_target_for_test());
+      if (off == Off::Closed) {
+        h.service.set_keyboard_open_for_test(false);
+      } else if (off == Off::Alphanumeric) {
+        EXPECT_TRUE(h.Press(VK_OEM_ATTN));
+      } else {
+        compartments.keyboard_disabled.value = 1;
+        h.context.compartment_mgr = &compartments;
+      }
+      const std::wstring before = h.context.document->text;
+      const auto outcome = SendCtrlShift(h, key);
+      EXPECT_FALSE(outcome.probed);
+      EXPECT_FALSE(outcome.eaten);
+      EXPECT_EQ(outcome.text, before);
+      EXPECT_FALSE(h.service.proofread_capture_for_test());
+      h.context.compartment_mgr = nullptr;
+      return outcome;
+    };
+    EXPECT_TRUE(send(VK_SPACE) == send(VK_F9));
+  }
+}
+
+// The probe commits the hex buffer (legacy-parity-spec §6.1), so OnKeyDown sees
+// no input any more. The key was pressed during input and stays the application's.
+TEST(TsfTipProofreadKeyTest, KeyThatEndsUnicodeInputStaysWithTheApplication) {
+  ProofreadLaunchRefusal no_launch;
+  DocumentPreeditHarness h;
+  PressCtrlShift(h, 'U');
+  for (const WPARAM hex : {WPARAM{'3'}, WPARAM{'0'}, WPARAM{'4'}, WPARAM{'2'}})
+    ASSERT_TRUE(h.Press(hex));
+  ASSERT_EQ(h.context.document->text, L"U+3042");
+  auto outcome = SendCtrlShift(h, VK_SPACE);
+  EXPECT_FALSE(outcome.probed);
+  EXPECT_FALSE(outcome.eaten);
+  EXPECT_EQ(outcome.text, L"あ");
+  EXPECT_FALSE(h.service.proofread_capture_for_test());
+  // The next press finds no input.
+  outcome = SendCtrlShift(h, VK_SPACE);
+  EXPECT_TRUE(outcome.probed);
+  EXPECT_TRUE(outcome.eaten);
+  EXPECT_TRUE(h.service.proofread_capture_for_test());
+}
+
+// Some hosts deliver a key without probing it first.
+TEST(TsfTipProofreadKeyTest, KeyWithoutAProbeThatEndsUnicodeInputIsLeftToo) {
+  ProofreadLaunchRefusal no_launch;
+  DocumentPreeditHarness h;
+  PressCtrlShift(h, 'U');
+  for (const WPARAM hex : {WPARAM{'3'}, WPARAM{'0'}, WPARAM{'4'}, WPARAM{'2'}})
+    ASSERT_TRUE(h.Press(hex));
+  ASSERT_EQ(h.context.document->text, L"U+3042");
+  h.keyboard_state.SetDown(VK_CONTROL, true);
+  h.keyboard_state.SetDown(VK_SHIFT, true);
+  h.keyboard_state.Reapply();
+  BOOL eaten = TRUE;
+  ASSERT_EQ(h.service.OnKeyDown(&h.context, VK_SPACE, 0, &eaten), S_OK);
+  EXPECT_FALSE(eaten);
+  EXPECT_EQ(h.context.document->text, L"あ");
+  EXPECT_FALSE(h.service.proofread_capture_for_test());
+}
+
+// The probe commits the first key held for a document switch (DEV-2733), which
+// is input at the press as well.
+TEST(TsfTipProofreadKeyTest, KeyThatEndsTheHeldFirstKeyStaysWithTheApplication) {
+  ProofreadLaunchRefusal no_launch;
+  DocumentSwitch s(/*batch_romaji=*/false);
+  FixDocumentSwitchHarness(s);
+  ASSERT_NO_FATAL_FAILURE(HoldShownFirstKey(s));
+  const auto outcome = SendCtrlShift(s.h, VK_SPACE);
+  EXPECT_FALSE(outcome.probed);
+  EXPECT_FALSE(outcome.eaten);
+  EXPECT_FALSE(s.h.service.proofread_capture_for_test());
+  ExpectHeldKeyCommittedInTheGrid(s);
+}
+
+// dynamic-punctuation-spec §7.3: the held Enter commits first, and the key is
+// then the first one after the commit.
+TEST(TsfTipProofreadKeyTest, HeldEnterCommitsBeforeTheKeyOpensTheView) {
+  ProofreadLaunchRefusal no_launch;
+  DocumentPreeditHarness h;
+  (void)HoldEnterAfterShowingKa(h);
+  const auto outcome = SendCtrlShift(h, VK_SPACE);
+  EXPECT_TRUE(outcome.probed);
+  EXPECT_TRUE(outcome.eaten);
+  EXPECT_FALSE(h.service.final_punctuation_hold_pending_for_test());
+  EXPECT_EQ(outcome.text, L"蚊");
+  EXPECT_FALSE(outcome.composing);
+  EXPECT_TRUE(h.service.proofread_capture_for_test());
 }

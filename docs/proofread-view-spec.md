@@ -44,7 +44,7 @@ LLM で「不自然な確定箇所」を検出する API。Post-Commit Lint（`d
 
 Ctrl+Shift+Space で「文書内誤変換候補一覧」を別ウィンドウに表示する。
 
-- 起動: TSF の preserved key（`ITfKeystrokeMgr::PreserveKey`、Ctrl+Shift+Space）
+- 起動: TIP の通常のキー処理（`ITfKeyEventSink` の `OnTestKeyDown` / `OnKeyDown`）で受ける Ctrl+Shift+Space
 - 表示: 設定アプリ内の「校正」タブ（Phase 7-M30）
 - 動作:
   - フォアグラウンドアプリの選択位置の周りから文書を取得（`ITfContext` の range）
@@ -53,18 +53,27 @@ Ctrl+Shift+Space で「文書内誤変換候補一覧」を別ウィンドウに
 
 ### 2.1 ホットキー
 
-TIP は有効化のたびに Ctrl+Shift+Space を preserved key として登録し、無効化で解除する。
-`RegisterHotKey` は使わない。TIP は各アプリのプロセスに読み込まれるので、グローバルホットキーは最初に
-登録した 1 プロセスにしか届かず、前面アプリの文脈を取れない。preserved key は azooKey が有効な入力文脈にだけ
-届く。TIP がキーを取るのは、IME がオンで英数モードでなく、読みの入力中でも候補の表示中でもなく、文脈の
+TIP は Ctrl+Shift+Space を、ほかのキーと同じく `OnTestKeyDown` / `OnKeyDown` で受け、押されるたびに取るかを
+決める。2 つの答えは一致させる。`RegisterHotKey` は使わない。TIP は各アプリのプロセスに読み込まれるので、
+グローバルホットキーは最初に登録した 1 プロセスにしか届かず、前面アプリの文脈を取れない。TSF の preserved key
+（`ITfKeystrokeMgr::PreserveKey`）にも登録しない。登録したキーは、TIP が取らないときも IME が処理したキーとして
+アプリに届き、アプリのショートカットが働かない。
+
+TIP がキーを取るのは、IME がオンで英数モードでなく、読みの入力中でも候補の表示中でもなく、文脈の
 キーボードが無効（`GUID_COMPARTMENT_KEYBOARD_DISABLED` / `EMPTYCONTEXT`）でないときだけで、それ以外は
 アプリへ渡す。IME オンの間は、Excel（列の選択）、Word（改行しないスペース）、VS Code（パラメーターヒント）
 など Ctrl+Shift+Space を使うアプリの操作より TIP が優先する。
 
+取らないキーは、アプリへ渡すほかの修飾キー付きの打鍵と同じに扱い、Space の変換・確定・空白の入力には使わない。
+読みの入力中かどうかは、押された時点の状態で決める。Unicode 入力のようにこのキーで入力が終わる場合も、
+その押下では校正ビューを開かない。確定を保留している Enter（`dynamic-punctuation-spec.md` §7.3）は確定済みと
+みなし、先に確定してから校正ビューを開く。押し続けたときの自動リピート（`lParam` の bit 30）は、取る条件を満たせば
+TIP が消費し、session を作らない。
+
 ### 2.2 対象外のプロセス
 
 昇格したプロセス、整合性レベルが medium 未満のプロセス、AppContainer の中の TIP は、
-キーを登録せずアプリへ渡す。昇格したプロセスから起動した設定アプリは昇格したまま動き、低い整合性レベルの
+キーを取らずアプリへ渡す。昇格したプロセスから起動した設定アプリは昇格したまま動き、低い整合性レベルの
 プロセスは medium の設定アプリへ session pipe を提供できないため。
 
 ### 2.3 文書の取得

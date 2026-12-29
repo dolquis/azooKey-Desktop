@@ -373,10 +373,14 @@ Chromium 系の窓で該当箇所に付ける下線（同 §2.5）は、`stage=p
 ### 校正の session を調べる
 
 校正ビュー（`proofread-view-spec.md` §2）で、設定アプリが開かない、「該当箇所を選択」に応答しない、アプリの
-画面が止まるときは、`AZOOKEY_LOG=1` の `tip-YYYYMMDD.jsonl` で次を順に見る。下の 4 つの記録は `session`（TIP ごとの番号）と
-`process_id` を持ち、合わせて 1 回の押下を追う。入力のスレッドが複数あるアプリでは、TIP もスレッドごとにあるので
-番号が重なりうる。session の token と本文は出力しない。
+画面が止まるときは、`AZOOKEY_LOG=1` の `tip-YYYYMMDD.jsonl` で次を順に見る。`key_path` を除く 4 つの記録は
+`session`（TIP ごとの番号）と `process_id` を持ち、合わせて 1 回の押下を追う。入力のスレッドが複数あるアプリでは、
+TIP もスレッドごとにあるので番号が重なりうる。session の token と本文は出力しない。
 
+- `event=key_path`（`AZOOKEY_LOG_KEYS=1` も要る。「キー単位の経路を収集する」）: Ctrl+Shift+Space を TIP が
+  取ったか。取った押下では `sink=test` と `sink=key` の両方が `eaten=true` になる。`sink=test` も無ければ、アプリが
+  キーを TIP へ渡していない。押し続けた分は `eaten=true` だけで、下の記録は出ない。secure な欄、IME Off、英数、
+  キーボードが無効な文脈では、記録は文書と `reason` ごとに 1 回だけなので、2 回目からの押下は記録では分からない。
 - `event=proofread_launch`: 設定アプリの起動。`stage` = `requested`（session を保存し、起動を依頼した）/
   `started`（起動のスレッドが起動の API を呼ぶ）/ `finished`（API が戻った。`hr` がその結果）。
   - `requested` も無い: `proofread_session_token_failed` か `proofread_session_start_failed`（どちらも warn）を見る。

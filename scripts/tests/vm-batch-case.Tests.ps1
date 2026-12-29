@@ -155,10 +155,12 @@ Describe "VM batch runner case operations (vm-batch-runner-design.md 4.4, 4.5, 5
       $script:asked = 0
       $script:stopped = New-Object System.Collections.Generic.List[string]
       $script:requests = New-Object System.Collections.Generic.List[string]
+      $script:requestFails = $false
       Mock Invoke-VmVerifySessionGuestStep {
         if ($Name -eq "Set-VmBatchGuestStopRequest") {
           # The number of lists that were asked for before the request.
           $script:requests.Add("$($ArgumentList[0]) $($script:asked)")
+          if ($script:requestFails) { throw "the disk of the guest is full" }
           return [pscustomobject]@{ Completed = $true }
         }
         if ($Name -eq "Stop-VmBatchGuestRunProcess") {
@@ -206,6 +208,21 @@ Describe "VM batch runner case operations (vm-batch-runner-design.md 4.4, 4.5, 5
       Stop-VmBatchOwnRunProcess -StartInput (Get-TestStartInput) -RunId $runId | Out-Null
 
       $script:requests -join "," | Should -Be "C:\azookey-verify\batch\$runId 0"
+    }
+
+    It "stops what is listed also when the request cannot be left, and does not report success" {
+      $script:requestFails = $true
+      foreach ($row in @(@(@((Get-TestLeft -Own (Get-TestItem -Type "process" -Id 7)), (Get-TestLeft)), "process 7"),
+          @(@((Get-TestLeft)), ""))) {
+        $script:answers = $row[0]
+        $script:asked = 0
+        $script:stopped.Clear()
+
+        $result = Stop-VmBatchOwnRunProcess -StartInput (Get-TestStartInput) -RunId $runId `
+          -WarningAction SilentlyContinue
+
+        "$result $($script:stopped -join ',')" | Should -Be "False $($row[1])"
+      }
     }
 
     It "waits for a running process until the time limit of the case, and then stops it" {

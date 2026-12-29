@@ -89,15 +89,23 @@ function Stop-VmBatchOwnRunProcess {
     $paths = Get-VmBatchGuestPath -StartInput $StartInput -RunId $RunId
     return [bool](Invoke-VmBatchWithSession -StartInput $StartInput -Action {
         param($session)
-        # Before the list: a task that is not registered yet is not in it.
-        Invoke-VmVerifySessionGuestStep -Session $session -Name "Set-VmBatchGuestStopRequest" `
-          -ArgumentList @($paths.RunRoot) | Out-Null
+        # Before the list: a task that is not registered yet is not in it. What is
+        # listed is stopped also when this request cannot be left.
+        $requested = $true
+        try {
+          Invoke-VmVerifySessionGuestStep -Session $session -Name "Set-VmBatchGuestStopRequest" `
+            -ArgumentList @($paths.RunRoot) | Out-Null
+        } catch {
+          $requested = $false
+          $why = ConvertTo-VmBatchShownText -Text $_.Exception.Message -Limit 500
+          Write-Warning "The guest could not be told not to start a task: $why"
+        }
         $seen = Get-VmBatchRunProcess -Session $session -RunId $RunId
         if (-not $seen) { return $false }
-        if ($seen.Own.Count -eq 0) { return $true }
+        if ($seen.Own.Count -eq 0) { return $requested }
         Stop-VmBatchRunProcess -Session $session -RunId $RunId -Item $seen.Own
         $seen = Get-VmBatchRunProcess -Session $session -RunId $RunId
-        return [bool]($seen -and $seen.Own.Count -eq 0)
+        return [bool]($requested -and $seen -and $seen.Own.Count -eq 0)
       })
   } catch {
     $why = ConvertTo-VmBatchShownText -Text $_.Exception.Message -Limit 500

@@ -73,6 +73,13 @@ VS Code の判定は変わらない。`read_source` は `"auto"` か `"value"` �
 
 空の値や型の違う値は、target 定義を無効にする。
 
+### 自動化の target を置かないアプリ
+
+| アプリ | 理由 | 確かめ方 |
+|---|---|---|
+| PowerShell ISE | UIA の構成（script pane と console pane の区別、TextPattern）と、所有の判定に使う window class を実機で測っていない。console pane へ打鍵すると Enter でコマンドが実行される。§13.2 の区分は `best-effort` | 実機で UIA を測ってから target を足す |
+| Windows Settings | UWP へ第三者の TIP を読み込ませるには署名が要る（[`docs/msix-packaging-spec.md` §1.7](../docs/msix-packaging-spec.md)）。`ms-settings:` は `launch.executable` で起動できない。ウィンドウは 1 つしか開かないため、利用者が開いていたウィンドウを操作しうる | 署名済みの成果物で人が確かめる |
+
 ### 実機で未確認の target
 
 `targets/unverified/` の定義は、実アプリで確かめていない。`vm-verify-session.ps1 -Run` と VM バッチは

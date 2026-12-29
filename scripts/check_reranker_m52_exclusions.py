@@ -86,16 +86,17 @@ def current_gaps(data: Path, trained: set[str]) -> dict[str, Gap]:
     gaps = {}
     for path in sorted(data.glob("*.jsonl")):
         cases, missing = 0, set()
-        number = 0
+        line = None  # Set while a row is examined, not while the next one is read.
         try:
-            for row in read_jsonl(path):  # One row per line.
-                number += 1
+            for number, row in enumerate(read_jsonl(path), 1):  # One row per line.
+                line = number
                 keys = row_exclusion_keys(row, path.name) - trained
                 cases += bool(keys)
                 missing |= keys
+                line = None
         except ValueError as exc:
             # A line that is not JSON is already named by the reader.
-            where = f"bench/data/{path.name}:{number}" if number else f"bench/data/{path.name}"
+            where = f"bench/data/{path.name}" + (f":{line}" if line else "")
             raise ValueError(
                 f"{where}: {exc}\n"
                 "学習時の除外がこの行を読めません。行の形を直してください。新しい形の評価データなら "

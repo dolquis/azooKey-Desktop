@@ -163,6 +163,15 @@ class ExclusionCheckTest(unittest.TestCase):
                 for text in ("bench/data/new_eval.jsonl:2: ", problem, "row_exclusion_keys"):
                     self.assertIn(text, str(caught.exception))
 
+    def test_broken_line_is_not_reported_as_the_line_before_it(self) -> None:
+        self.write("new_eval.jsonl", case("さん", "三"))
+        with (self.paths.data / "new_eval.jsonl").open("a", encoding="utf-8") as stream:
+            stream.write("not json\n")
+        with self.assertRaises(ValueError) as caught:
+            check_module.check(self.paths)
+        self.assertIn("new_eval.jsonl:2", str(caught.exception))
+        self.assertNotIn("new_eval.jsonl:1", str(caught.exception))
+
     def test_command_exit_codes_and_annotations(self) -> None:
         arguments = [
             "--data", str(self.paths.data), "--baseline", str(self.paths.baseline),

@@ -59,8 +59,10 @@ function Test-VmBatchPackageName {
     [string]$Name
   )
 
+  # Windows drops a trailing '.', so "runs..zip" would be unpacked into runs\.
+  $stem = [System.IO.Path]::GetFileNameWithoutExtension($Name)
   return (Test-VmBatchGuestFileName -Name $Name) -and $Name -like "*.zip" -and
-    @("batch", "runs", "batch-owner.json") -notcontains [System.IO.Path]::GetFileNameWithoutExtension($Name)
+    (Test-VmBatchGuestFileName -Name $stem) -and @("batch", "runs", "batch-owner.json") -notcontains $stem
 }
 
 # The package goes where -Run looks for it, so that a -Run during the wait for a
@@ -194,7 +196,7 @@ function Invoke-VmBatchInteractive {
   if ($output.ok -isnot [bool]) {
     $result.Error = "The interactive task left no result ($($answer.Value.State))."
   } elseif (-not $output.ok) {
-    $result.Error = "The interactive task failed: $($output.error)"
+    $result.Error = "The interactive task failed: $(ConvertTo-VmBatchShownText -Text $output.error -Limit 500)"
   } else {
     $result.Value = $output.value
   }
@@ -220,7 +222,12 @@ function Get-VmBatchInteractiveValue {
 
   $answer = Invoke-VmBatchInteractive -Session $Session -StartInput $StartInput -RunId $RunId `
     -Purpose $Purpose -FunctionName $FunctionName -Argument $Argument -TimeLimitSeconds $TimeLimitSeconds
-  if ($answer.Completion -cne "exited") { throw "The interactive task ended with $($answer.Completion)." }
+  if ($answer.Completion -cne "exited") {
+    $ended = "The interactive task ended with $($answer.Completion)."
+    # A caller can tell from the type that nothing more is to be tried in the guest.
+    if (@("host-timeout", "connection-lost") -ccontains $answer.Completion) { throw [System.TimeoutException]$ended }
+    throw $ended
+  }
   if ($answer.Error) { throw $answer.Error }
   return $answer.Value
 }
@@ -393,7 +400,7 @@ function Invoke-VmBatchPreparationStep {
 }
 
 # Design 4.3. Returns Ok, InputMethodIsAzooKey ($null when it could not be read),
-# and Message.
+# Message, and GuestLost (the guest stopped answering).
 function Test-VmBatchPrecondition {
   [Diagnostics.CodeAnalysis.SuppressMessageAttribute("PSReviewUnusedParameter", "")]
   param($StartInput, $Plan, [string]$RunId)
@@ -403,6 +410,7 @@ function Test-VmBatchPrecondition {
     param($session)
     $problems = @()
     $inputMethod = $null
+    $lost = $false
     try {
       # The console user is checked before the task of the probe is started.
       $probe = Get-VmBatchInteractiveValue -Session $session -StartInput $StartInput -RunId $RunId `
@@ -425,12 +433,15 @@ function Test-VmBatchPrecondition {
         }
       }
     } catch {
-      $problems += $_.Exception.Message
+      $lost = $_.Exception -is [System.TimeoutException] -or
+        $_.Exception -is [System.Management.Automation.Remoting.PSRemotingTransportException]
+      $problems += ConvertTo-VmBatchShownText -Text $_.Exception.Message -Limit 500
     }
     return [pscustomobject]@{
       Ok = $problems.Count -eq 0
       InputMethodIsAzooKey = $inputMethod
       Message = $problems -join " "
+      GuestLost = $lost
     }
   }
 }
@@ -524,14 +535,11 @@ function Get-VmBatchGuestObservation {
       }
     } | Out-Null
   } catch {
-    $unknown.Add("the guest ($($_.Exception.Message))")
+    $unknown.Add("the guest ($(ConvertTo-VmBatchShownText -Text $_.Exception.Message -Limit 500))")
   }
 
   # Names come from the guest, so control characters are removed before display.
-  $seen.Found = [string[]]@($found | ForEach-Object {
-      $text = $_ -replace "[\x00-\x1f\x7f]", " "
-      $text.Substring(0, [Math]::Min(200, $text.Length))
-    })
+  $seen.Found = [string[]]@($found | ForEach-Object { ConvertTo-VmBatchShownText -Text $_ })
   if ($seen.Found.Count -ne 0) {
     $seen.ForeignOperationDetected = $true
     Write-Warning "An operation from outside the batch was found: $($seen.Found -join '; ')"

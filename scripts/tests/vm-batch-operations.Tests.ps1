@@ -276,6 +276,67 @@ Describe "VM batch runner guest operations (vm-batch-runner-design.md 4.2, 4.3, 
   }
 
   Context "what the interactive task does" {
+    It "only reads the input method back in the probe" {
+      $script:activeInputMethod = $tip
+      Mock Invoke-VmVerifyGuestInputMethodActivation {
+        [pscustomobject]@{ ActiveInputMethod = $script:activeInputMethod }
+      }
+      Mock Get-VmBatchGuestHostProcess {
+        [pscustomobject]@{ process_id = [long]4; session_id = [long]2; started_ticks = [long]5 }
+      }
+
+      $probe = Get-VmBatchGuestSessionProbe -PackageRoot "C:\x"
+
+      "$($probe.active_input_method) $($probe.host_session_id)" | Should -Be "$tip 2"
+      Should -Invoke Invoke-VmVerifyGuestInputMethodActivation -Times 1 -Exactly -ParameterFilter { $QueryOnly }
+    }
+
+    It "identifies the Host that serves the pipe, or gives nulls" {
+      $root = Join-Path $TestDrive ([Guid]::NewGuid().ToString("n"))
+      New-Item -ItemType Directory -Path $root | Out-Null
+      Set-Content -LiteralPath (Join-Path $root "verify-bootstrap.ps1") -Encoding ASCII -Value @(
+        'function Get-VmVerifyPipeName { "pipe" }',
+        'function Get-VmVerifyServingHostProcess { param($PipeName) [pscustomobject]@{ Id = $PID } }')
+
+      $serving = Get-VmBatchGuestHostProcess -PackageRoot $root
+      $self = Get-Process -Id $PID
+
+      "$($serving.process_id) $($serving.session_id) $($serving.started_ticks)" |
+        Should -Be "$PID $($self.SessionId) $($self.StartTime.ToUniversalTime().Ticks)"
+      $none = Get-VmBatchGuestHostProcess -PackageRoot (Join-Path $root "none") -WarningAction SilentlyContinue
+      "[$($none.process_id)][$($none.session_id)][$($none.started_ticks)]" | Should -Be "[][][]"
+    }
+
+    It "passes each task the arguments that its entry function takes, with its time limit" {
+      $script:calls = New-Object System.Collections.Generic.List[string]
+      Mock Invoke-VmBatchInteractive {
+        $script:calls.Add("$Purpose $($FunctionName[0]) [$((@($Argument.Keys) | Sort-Object) -join ',')] $TimeLimitSeconds")
+        [pscustomobject]@{ Completion = "exited"; Value = $null; Error = "" }
+      }
+      Mock Invoke-VmVerifySessionGuestStep { "cd" * 32 }
+      $startInput = Get-TestStartInput
+      $plan = Get-TestPlan
+      foreach ($step in 4, 5, 6, 7) {
+        Invoke-VmBatchPreparationStep -StartInput $startInput -Plan $plan -RunId $runId -Step $step | Out-Null
+      }
+      Test-VmBatchPrecondition -StartInput $startInput -Plan $plan -RunId $runId | Out-Null
+
+      ($script:calls -join "; ") | Should -Be (
+        "step-4 Enable-VmBatchGuestTipLog [] 120; " +
+        "step-5 Start-VmBatchGuestInteractiveHost [OutputPath,PackageRoot] 960; " +
+        "step-6 Enable-VmBatchGuestInputMethod [Tip] 120; " +
+        "step-7 Get-VmBatchGuestBaseline [OutputDirectory,PackageRoot] 180; " +
+        "probe Get-VmBatchGuestSessionProbe [PackageRoot] 120")
+      foreach ($pair in @(
+          @("Start-VmBatchGuestInteractiveHost", "OutputPath,PackageRoot"),
+          @("Enable-VmBatchGuestInputMethod", "Tip"),
+          @("Get-VmBatchGuestBaseline", "OutputDirectory,PackageRoot"),
+          @("Get-VmBatchGuestSessionProbe", "PackageRoot"))) {
+        $parameters = (Get-Command -Name $pair[0]).Parameters.Keys
+        foreach ($key in $pair[1].Split(",")) { $parameters | Should -Contain $key }
+      }
+    }
+
     It "sets the TIP log variables of the user" {
       Mock Save-VmBatchGuestUserVariable {}
 
@@ -466,6 +527,11 @@ Describe "VM batch runner guest operations (vm-batch-runner-design.md 4.2, 4.3, 
         @("{`"started_ticks`":$ticks}", 1),
         @("{`"process_id`":9,`"started_ticks`":$ticks}", 1),
         @("{`"process_id`":8,`"started_ticks`":$($ticks + 10)}", 1),
+        # Only a record of two integers counts.
+        @("{`"process_id`":8,`"started_ticks`":`"abc`"}", 1),
+        @("{`"process_id`":8,`"started_ticks`":`"$ticks`"}", 1),
+        @("{`"process_id`":`"8`",`"started_ticks`":$ticks}", 1),
+        @("{`"process_id`":8,`"started_ticks`":[$ticks]}", 1),
         # CIM drops what is below a microsecond; .NET does not.
         @("{`"process_id`":8,`"started_ticks`":$($ticks + 9)}", 0),
         @("{`"process_id`":8,`"started_ticks`":$ticks}", 0))
@@ -602,6 +668,8 @@ Describe "VM batch runner guest operations (vm-batch-runner-design.md 4.2, 4.3, 
         @("ok", [pscustomobject]@{ State = "exited"; Text = '{"ok":true,"value":7}' }, "exited 7 "),
         @("ok", [pscustomobject]@{ State = "exited"; Text = '{"ok":false,"error":"no"}' },
           "exited  The interactive task failed: no"),
+        @("ok", [pscustomobject]@{ State = "exited"; Text = '{"ok":false,"error":"n\u001bo"}' },
+          "exited  The interactive task failed: n o"),
         @("ok", [pscustomobject]@{ State = "exited"; Text = "" }, "exited  The interactive task left no result (exited)."),
         @("ok", [pscustomobject]@{ State = "guest-timeout"; Text = "" }, "guest-timeout  "),
         @("host-timeout", $null, "host-timeout  "),
@@ -613,13 +681,31 @@ Describe "VM batch runner guest operations (vm-batch-runner-design.md 4.2, 4.3, 
           -RunId $runId -Purpose "probe" -FunctionName "Get-VmBatchGuestHostProcess" -TimeLimitSeconds 60
         "$($answer.Completion) $($answer.Value) $($answer.Error)" | Should -Be $row[2]
       }
-      Should -Invoke Invoke-VmBatchGuestLimited -Times 6 -Exactly -ParameterFilter {
+      Should -Invoke Invoke-VmBatchGuestLimited -Times 7 -Exactly -ParameterFilter {
         $LimitSeconds -eq 240 -and $ArgumentList[1] -eq "azooKey-vm-batch-$runId-probe" -and
         $ArgumentList[0] -eq "C:\azookey-verify\batch\$runId\tasks\probe" -and $ArgumentList[5] -eq 60
       }
       { Get-VmBatchInteractiveValue -Session $script:session -StartInput (Get-TestStartInput) -RunId $runId `
           -Purpose "probe" -FunctionName "Get-VmBatchGuestHostProcess" } |
         Should -Throw -ExpectedMessage "*connection-lost*"
+    }
+
+    It "throws a TimeoutException only for a guest that stopped answering" {
+      Mock Invoke-VmBatchInteractive {
+        [pscustomobject]@{ Completion = $script:completion; Value = $null; Error = "" }
+      }
+      foreach ($row in @(@("host-timeout", $true), @("connection-lost", $true), @("guest-timeout", $false))) {
+        $script:completion = $row[0]
+        $thrown = $null
+        try {
+          Get-VmBatchInteractiveValue -Session $script:session -StartInput (Get-TestStartInput) -RunId $runId `
+            -Purpose "probe" -FunctionName "Get-VmBatchGuestHostProcess"
+        } catch {
+          $thrown = $_.Exception
+        }
+        $thrown.Message | Should -BeLike "*$($row[0])*"
+        "$($row[0]) $($thrown -is [System.TimeoutException])" | Should -Be "$($row[0]) $($row[1])"
+      }
     }
 
     It "starts no task when nobody is signed in to the console" {
@@ -813,6 +899,31 @@ Describe "VM batch runner guest operations (vm-batch-runner-design.md 4.2, 4.3, 
       "$($result.Ok) [$($result.InputMethodIsAzooKey)]" | Should -Be "False []"
       $result.Message | Should -BeLike "*nobody is signed in*"
     }
+
+    It "removes control characters from what the guest says, and limits its length" {
+      Mock Get-VmBatchInteractiveValue { throw "bad$([char]27)[2J`r`n$('x' * 2000)" }
+
+      $message = (Invoke-TestPrecondition).Message
+
+      $message | Should -Not -Match "[\x00-\x1f]"
+      $message.Length | Should -BeLessThan 600
+      $message | Should -BeLike "bad*"
+    }
+
+    It "says when the guest stopped answering, so that nothing more is tried in it" {
+      (Invoke-TestPrecondition).GuestLost | Should -Be $false
+
+      Mock Get-VmBatchInteractiveValue { throw (New-Object System.TimeoutException("host-timeout")) }
+      (Invoke-TestPrecondition).GuestLost | Should -Be $true
+
+      Mock Get-VmBatchInteractiveValue {
+        throw (New-Object System.Management.Automation.Remoting.PSRemotingTransportException("lost"))
+      }
+      (Invoke-TestPrecondition).GuestLost | Should -Be $true
+
+      Mock Get-VmBatchInteractiveValue { throw "nobody is signed in" }
+      (Invoke-TestPrecondition).GuestLost | Should -Be $false
+    }
   }
 
   Context "operations from outside the batch (design 5.4)" {
@@ -889,6 +1000,48 @@ Describe "VM batch runner guest operations (vm-batch-runner-design.md 4.2, 4.3, 
 
       Mock Open-VmVerifySessionGuestSession { throw "the VM is off" }
       Find-TestForeign | Should -Be $null
+    }
+
+    It "cannot tell when the guest says that a check was not completed" {
+      foreach ($name in "Get-VmVerifyGuestResidualRun", "Get-VmBatchGuestRunName") {
+        $script:notCompleted = $name
+        Mock Invoke-VmVerifySessionGuestStep {
+          $completed = $Name -ne $script:notCompleted
+          switch ($Name) {
+            "Get-VmVerifyGuestBatchStamp" {
+              return [pscustomobject]@{ State = "present"; Text = (ConvertTo-Json -InputObject $script:stamp) }
+            }
+            "Get-VmVerifyGuestResidualRun" {
+              return [pscustomobject]@{ Completed = $completed; Found = @(); Foreign = @() }
+            }
+            "Get-VmBatchGuestRunName" { return [pscustomobject]@{ Completed = $completed; Names = @("old") } }
+          }
+        }
+        "$name [$(Find-TestForeign)]" | Should -Be "$name []"
+      }
+    }
+
+    It "goes on with the other checks when the checkpoints cannot be listed" {
+      Mock Get-VmVerifySessionCheckpointList { throw "Hyper-V is busy" }
+
+      $seen = Test-VmBatchBeforeCase -StartInput (Get-TestStartInput) -Context (Get-TestContext) `
+        -WarningAction SilentlyContinue
+
+      $seen.ForeignOperationDetected | Should -Be $false
+      @($seen.NewCheckpointIds).Count | Should -Be 0
+    }
+
+    It "removes control characters from why the guest cannot be checked" {
+      $script:warnings = New-Object System.Collections.Generic.List[string]
+      Mock Write-Warning { $script:warnings.Add($Message) }
+      Mock Open-VmVerifySessionGuestSession { throw "off$([char]27)[2J`n$('x' * 2000)" }
+
+      Find-VmBatchForeignOperation -StartInput (Get-TestStartInput) -Context (Get-TestContext) | Out-Null
+
+      $shown = @($script:warnings | Where-Object { $_ -like "It could not be checked*" })[0]
+      $shown | Should -BeLike "*off*"
+      $shown | Should -Not -Match "[\x00-\x1f]"
+      $shown.Length | Should -BeLessThan 700
     }
 
     It "reports checkpoints that are not known, without taking them as an operation" {

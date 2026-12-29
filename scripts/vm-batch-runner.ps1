@@ -239,7 +239,7 @@ function Get-VmBatchGuestStamp {
     }
     return $read.Stamp
   } catch {
-    Write-Warning "The stamp could not be read: $($_.Exception.Message)"
+    Write-Warning "The stamp could not be read: $(ConvertTo-VmBatchShownText -Text $_.Exception.Message -Limit 500)"
     return $null
   }
 }
@@ -615,7 +615,8 @@ function Invoke-VmBatchStart {
       Write-VmBatchGuestStamp -StartInput $StartInput -RunId $runId -Nonce $nonce -Serial $writer.NextSequence
       $context.Serial = $writer.NextSequence
     } catch {
-      Write-Warning "The stamp could not be placed: $($_.Exception.Message)"
+      $why = ConvertTo-VmBatchShownText -Text $_.Exception.Message -Limit 500
+      Write-Warning "The stamp could not be placed: $why"
       $block = "preparation-failed"
     }
     if (-not $block) {
@@ -633,9 +634,13 @@ function Invoke-VmBatchStart {
             $outcome = "ok"
           }
           $record = $result.Record
-          if ($outcome -ceq "failed") { Write-Warning "Preparation step $step failed: $($result.Message)" }
+          if ($outcome -ceq "failed") {
+            $why = ConvertTo-VmBatchShownText -Text $result.Message -Limit 500
+            Write-Warning "Preparation step $step failed: $why"
+          }
         } catch {
-          Write-Warning "Preparation step $step failed: $($_.Exception.Message)"
+          $why = ConvertTo-VmBatchShownText -Text $_.Exception.Message -Limit 500
+          Write-Warning "Preparation step $step failed: $why"
         }
         $ended = @{ step = $step; outcome = $outcome }
         if ($null -ne $record) { $ended.record = $record }
@@ -651,11 +656,13 @@ function Invoke-VmBatchStart {
       try {
         $met = Test-VmBatchPrecondition -StartInput $StartInput -Plan $plan -RunId $runId
         if ($met.Ok -ne $true) {
-          Write-Warning "The guest is not ready for the cases: $($met.Message)"
+          $why = ConvertTo-VmBatchShownText -Text $met.Message -Limit 500
+          Write-Warning "The guest is not ready for the cases: $why"
           $block = "precondition-not-met"
         }
       } catch {
-        Write-Warning "The check before the cases failed: $($_.Exception.Message)"
+        $why = ConvertTo-VmBatchShownText -Text $_.Exception.Message -Limit 500
+        Write-Warning "The check before the cases failed: $why"
         $block = "precondition-not-met"
       }
     }
@@ -772,13 +779,16 @@ function Invoke-VmBatchResume {
     $precondition = $null
     try {
       $precondition = Test-VmBatchPrecondition -StartInput $StartInput -Plan $plan -RunId $runId
-      if ($precondition.InputMethodIsAzooKey -ne $true) {
-        Enable-VmBatchInputMethod -StartInput $StartInput -RunId $runId
+      # Nothing more is tried in a guest that stopped answering.
+      if ($precondition.GuestLost -ne $true -and $precondition.InputMethodIsAzooKey -ne $true) {
+        # Written first: step 6 can change the default input method and then fail.
         Write-VmBatchJournalEvent -Writer $writer -Name "input-method-reactivated" | Out-Null
+        Enable-VmBatchInputMethod -StartInput $StartInput -RunId $runId
         $precondition = Test-VmBatchPrecondition -StartInput $StartInput -Plan $plan -RunId $runId
       }
     } catch {
-      Write-Warning "The check before the cases failed: $($_.Exception.Message)"
+      $why = ConvertTo-VmBatchShownText -Text $_.Exception.Message -Limit 500
+      Write-Warning "The check before the cases failed: $why"
       $precondition = $null
     }
     $block = ""

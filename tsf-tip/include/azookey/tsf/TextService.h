@@ -342,8 +342,9 @@ class TextService final : public ITfTextInputProcessorEx,
   // document, until the next document takes it or the window ends. A timer of
   // its own, as the end of a composition cancels every punctuation timer.
   DelayedActionTimer first_key_hold_timer_;
-  // Set while the edit session that removes that input from the old document
-  // runs, so the session ends the composition without committing its text.
+  // Set while the edit session that removes that input from the old document,
+  // or the input left in the prompt field (DEV-2721), runs, so the session ends
+  // the composition without committing its text.
   bool discarding_first_key_composition_{false};
   // The context a shown first key was taken back from (owned). Until the
   // carried input shows, it goes back there instead of being dropped.
@@ -2134,6 +2135,9 @@ class TextService final : public ITfTextInputProcessorEx,
   void ApplyMagicConversion();
   // Closes the window and drops its request, which the worker then cancels.
   void CancelMagicConversion();
+  // DEV-2721: drops the input left in the prompt field, before the window that
+  // holds it goes. Input in any other field is left alone.
+  void DiscardPromptInput();
   void ApplyTransformOutcome();
   void UpdatePromptDialog();
   bool SendTransformSelectedText(const TransformRequest& request, uint64_t& next_id);

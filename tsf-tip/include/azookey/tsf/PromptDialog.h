@@ -54,6 +54,10 @@ class PromptDialog {
   void Close() noexcept;
   bool IsOpen() const noexcept { return hwnd_ != nullptr; }
   HWND hwnd() const noexcept { return hwnd_; }
+  // Whether `window` is the open window or one of its controls.
+  bool Contains(HWND window) const noexcept {
+    return hwnd_ && window && (window == hwnd_ || IsChild(hwnd_, window));
+  }
 
 #ifdef AZOOKEY_TSF_TESTING
   std::wstring text_for_test(int id) const;

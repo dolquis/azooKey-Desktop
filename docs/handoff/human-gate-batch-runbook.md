@@ -508,7 +508,7 @@ DPI の後に全 target を判定する場合は `-CompatCases C-006` を渡せ�
 .\scripts\vm-verify-session.ps1 -Run -VMName "<VM名>" -CompatCases C-010
 ```
 
-`-Run` は、前の実行のタスクやプロセス（ゲストで直接起動した `compat_test.exe` を含む）がゲストに残っていると、ゲストを変えずに止まる。実行が終わるのを待ってから、次の `-Run` を始める。
+`-Run` は、前の実行のタスクやプロセス（ゲストで直接起動した `compat_test.exe` と `azookey_diag.exe` を含む）がゲストに残っていると、ゲストを変えずに止まる。実行が終わるのを待ってから、次の `-Run` を始める。
 この VM に VM バッチの run が人の確認待ちで残っている場合は、上の `-Run` に `-RunId <run ID>` を付け、run と同じ zip を使う（`hyper-v-tip-verification.md`「操作に共通の条件」）。
 
 C-013 の直接実行前には `hyper-v-tip-verification.md` に従い、対象プロセスを起動し直して TIP の info ログを有効にする。

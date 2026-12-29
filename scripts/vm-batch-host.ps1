@@ -151,6 +151,36 @@ function Copy-VmVerifySessionGuestArtifact {
     -Recurse -Force -ErrorAction Stop
 }
 
+# Like Invoke-VmVerifySessionGuestStep, but returns a job, so that the caller can
+# stop waiting for a guest that does not answer.
+function Start-VmVerifySessionGuestJob {
+  [Diagnostics.CodeAnalysis.SuppressMessageAttribute("PSUseShouldProcessForStateChangingFunctions", "")]
+  param(
+    [Parameter(Mandatory = $true)]
+    $Session,
+    [Parameter(Mandatory = $true)]
+    [string]$Name,
+    [object[]]$ArgumentList = @()
+  )
+
+  $definition = (Get-Command -Name $Name -CommandType Function -ErrorAction Stop).ScriptBlock
+  return Invoke-Command -Session $Session -ScriptBlock $definition `
+    -ArgumentList $ArgumentList -AsJob -ErrorAction Stop
+}
+
+function Copy-VmVerifySessionHostFile {
+  param(
+    [Parameter(Mandatory = $true)]
+    $Session,
+    [Parameter(Mandatory = $true)]
+    [string]$SourcePath,
+    [Parameter(Mandatory = $true)]
+    [string]$GuestPath
+  )
+
+  Copy-Item -ToSession $Session -LiteralPath $SourcePath -Destination $GuestPath -Force -ErrorAction Stop
+}
+
 # Info is what Get-VmVerifyGuestInteractiveUser returned.
 function Assert-VmVerifySessionInteractiveUser {
   param(

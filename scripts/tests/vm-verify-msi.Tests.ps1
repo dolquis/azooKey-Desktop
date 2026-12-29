@@ -73,10 +73,14 @@ Describe "VM verification MSI lane" {
       $results = Join-Path $TestDrive ("results-" + [guid]::NewGuid().ToString("N"))
 
       function Invoke-TestPrepare {
-        param([string]$CleanCheckpointName = "clean-no-vcredist")
+        param(
+          [string]$CleanCheckpointName = "clean-no-vcredist",
+          [string]$ExpectedSha256 = $msi.Sha256,
+          [string]$VMId = $script:vmId
+        )
         Invoke-VmVerifyMsiPrepare -RepositoryRoot $TestDrive -VMName "azooKey-VM" -PackagePath $msi.Path `
           -CleanCheckpointName $CleanCheckpointName -GuestDestination "C:\azookey-verify" `
-          -ResultsDirectory $results
+          -ResultsDirectory $results -ExpectedSha256 $ExpectedSha256 -VMId $VMId
       }
     }
 
@@ -112,6 +116,7 @@ Describe "VM verification MSI lane" {
       $record.kind | Should -Be "msi"
       $record.sha256 | Should -Be $msi.Sha256
       $record.cleanCheckpoint | Should -Be "clean-no-vcredist"
+      "$($record.expectedSha256) $($record.vmId)" | Should -Be "$($msi.Sha256) $($script:vmId)"
       $record.checkpoint | Should -Be $result.CheckpointName
       $result.RecordPath | Should -Be (Join-Path $results "azooKey-0.9.0-$($msi.ShortHash)\msi-record.json")
     }
@@ -123,6 +128,35 @@ Describe "VM verification MSI lane" {
         $Object -eq "  msiexec /i `"C:\azookey-verify\msi-$($msi.ShortHash)\azooKey-0.9.0.msi`" /L*v `"C:\azookey-verify\msi-$($msi.ShortHash)\install.log`""
       }
       Should -Invoke Write-Host -ParameterFilter { $Object -match "does not run msiexec" }
+    }
+
+    It "changes nothing when the expected hash or the VM ID is <Case>" -TestCases @(
+      @{ Case = "a missing hash"; Expected = "*-ExpectedSha256 is required*" }
+      @{ Case = "a hash that is not 64 hex characters"; Expected = "*-ExpectedSha256 is required*" }
+      @{ Case = "the hash of another MSI"; Expected = "*not the expected*" }
+      @{ Case = "a missing VM ID"; Expected = "*-VMId is required*" }
+      @{ Case = "the ID of another VM"; Expected = "*has the ID*" }
+    ) {
+      $parameters = @{}
+      switch ($Case) {
+        "a missing hash" { $parameters.ExpectedSha256 = "" }
+        "a hash that is not 64 hex characters" { $parameters.ExpectedSha256 = "ab" * 8 }
+        "the hash of another MSI" { $parameters.ExpectedSha256 = "ab" * 32 }
+        "a missing VM ID" { $parameters.VMId = "" }
+        "the ID of another VM" { $parameters.VMId = "22222222-2222-2222-2222-222222222222" }
+      }
+
+      { Invoke-TestPrepare @parameters } | Should -Throw -ExpectedMessage $Expected
+
+      Should -Invoke Invoke-VmVerifySessionFileCopy -Times 0 -Exactly
+      Should -Invoke Invoke-VmVerifySessionCheckpoint -Times 0 -Exactly
+    }
+
+    It "points at -Restore, not Restore-VMSnapshot, when the VM left the clean checkpoint" {
+      $script:parent = "pre-azookey-msi-other"
+
+      { Invoke-TestPrepare } |
+        Should -Throw -ExpectedMessage "*vm-verify-session.ps1 -Restore -VMName 'azooKey-VM' -VMId $($script:vmId)*"
     }
 
     It "requires the clean checkpoint name instead of guessing the lane 1 start state" {

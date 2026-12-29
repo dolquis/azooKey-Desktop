@@ -21,9 +21,10 @@
                msiexec /L*v logs.
 
   Passing an .msi to -PackagePath switches to lane 1 (MSI) (vm-verify-msi.ps1).
-  -Prepare confirms the VM derives from the clean checkpoint named by
-  -CleanCheckpointName, takes a checkpoint named from the MSI hash, and then
-  transfers the MSI. A person runs msiexec, so -Run is not available for an MSI.
+  -Prepare requires -VMId and -ExpectedSha256 (the hash recorded when the MSI was
+  built), confirms the VM derives from the clean checkpoint named by
+  -CleanCheckpointName, transfers the MSI, and then takes a checkpoint named from
+  the MSI hash. A person runs msiexec, so -Run is not available for an MSI.
 
   -Prepare, -Run, -Collect, and -Restore take the lock of the VM and follow the
   record of an unfinished VM batch run (docs/vm-batch-runner-design.md 5 and 6).
@@ -67,7 +68,8 @@ param(
   [string[]]$CompatSkip = @(),
   [string]$VMId = "",
   [string]$RunId = "",
-  [switch]$DiscardAwaitingRun
+  [switch]$DiscardAwaitingRun,
+  [string]$ExpectedSha256 = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -929,6 +931,9 @@ if ($MyInvocation.InvocationName -ne ".") {
   if ($DiscardAwaitingRun -and -not $Restore) {
     throw "-DiscardAwaitingRun applies only to -Restore."
   }
+  if ($ExpectedSha256 -and -not ($isMsi -and $Prepare)) {
+    throw "-ExpectedSha256 applies only to -Prepare with an MSI."
+  }
 
   $repositoryRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 
@@ -941,7 +946,8 @@ if ($MyInvocation.InvocationName -ne ".") {
       -CheckpointName $CheckpointName `
       -GuestDestination $GuestDestination `
       -ResultsDirectory $ResultsDirectory `
-      -VMId $VMId | Out-Null
+      -VMId $VMId `
+      -ExpectedSha256 $ExpectedSha256 | Out-Null
   } elseif ($Collect) {
     Invoke-VmVerifyMsiCollect `
       -RepositoryRoot $repositoryRoot `

@@ -300,6 +300,7 @@ lock に対応していない版のセッションスクリプトを持つ workt
 - 名前が `azooKey-vm-verify-` かバッチの接頭辞 `azooKey-vm-batch-` で始まるタスク。
 - `compat_test.exe` のプロセス。
 - `verify-bootstrap.ps1` を実行しているプロセス。セッションスクリプトは bootstrap を `-EncodedCommand` で起動するので、コマンドラインは復号してから調べる。bootstrap が残す常駐の supervisor は、これに含めない。
+- `-Run` の対話タスクの本体（`interactive-runner.ps1`）を実行しているプロセス。タスクの登録が消えた後も、入力方式の切り替えや `azookey_diag` の途中で残りうる。
 
 1 つでもあるか、確かめられなければ止め、見つけたものを表示する。見つけたプロセスやタスクを自動では止めない。
 進めるには、実行が終わるのを待つか、復元する。終わったタスクの登録だけが残っているときは、人がその登録を消せば進める。
@@ -633,7 +634,7 @@ VM も Hyper-V モジュールも使わず、Pester で確かめる。VM の操�
 | 計画の検査 | Host を止めるケース、重複した ID、契約の形に合わない ID、一覧に無い ID、後始末の無い副作用 |
 | 準備 | §4.2 の各手順の失敗と中断。bootstrap を呼ぶのは手順 2 と 5 の 1 回ずつで、再開では手順 6 しか呼ばれない |
 | 排他 | lock を別のプロセスで持つ。持ち主を強制終了した後に取れる |
-| ゲストに残った実行 | lock も未完了の記録も印も無い状態で、`azooKey-vm-verify-*` のタスク、バッチのタスク、`compat_test.exe`、符号化したコマンドラインの bootstrap をそれぞれ 1 つだけ残す。別の run のタスクも含める。`-Run` と新しい run がゲストを変える前に止まり、常駐の supervisor だけなら止まらない |
+| ゲストに残った実行 | lock も未完了の記録も印も無い状態で、`azooKey-vm-verify-*` のタスク、バッチのタスク、`compat_test.exe`、符号化したコマンドラインの bootstrap と `interactive-runner.ps1` をそれぞれ 1 つだけ残す。別の run のタスクも含める。`-Run` と新しい run がゲストを変える前に止まり、常駐の supervisor だけなら止まらない |
 | 再開 | 各段階と、ケースの手順の間のそれぞれで止める。済んだケースを再実行しない。自分の run の `compat_test.exe` とタスクが残った入力では、待つか止めた後に再開する。外部の `compat_test.exe` が残った入力、待つ間だけ現れた入力、コマンドラインを読めない入力では、外部の操作として拒む |
 | 切れた記録 | §7.2 の 2 つの表の各行。判定できない記録でも復元は通る |
 | 未完了の run と操作の組み合わせ | §6 の表の全セル、§6.1 の 3 条件、`awaiting_human` の `-Restore`（指定なし、違う run ID、正しい run ID、確認スイッチ）、未完了の記録が壊れているときの確認スイッチ、§6.2 の復元先（run の checkpoint、開始時にあったほかの checkpoint、開始後の checkpoint、run の checkpoint を消した後の開始後の checkpoint、失敗）、§6.3 の印の有無と操作の組み合わせ |
@@ -686,7 +687,7 @@ pilot は Human Gate として人が立ち会う。見るのはランナーの�
 | ④ | 証跡 JSON の adapter、作成の操作、契約の写しの固定（§8.3、§8.4） | 合成の入力と契約の検査器 | ① |
 | ⑤ | 許可済みの VM での pilot（§9.3）。Human Gate | 実機 | ①〜④ |
 
-②がセッションスクリプトの操作の受け付け方を変えるので、[`handoff/hyper-v-tip-verification.md`](handoff/hyper-v-tip-verification.md) と [`handoff/human-gate-batch-runbook.md`](handoff/human-gate-batch-runbook.md) の該当する手順は、②の PR で直す。対象は、MSI の `-Prepare` に渡す引数、MSI の SHA-256 の控え方（human-gate-batch-runbook の「セッション前にホスト側で用意するもの」は `msi-record.json` の値を使うとしているので、MSI を作った時点の値に改める）、確認待ちの `-Run` と `-Restore` に渡す指定、ゲストに残った実行で止まったときの進め方である。MSI の `-Prepare` は、VM がクリーン checkpoint から派生していないときに `Restore-VMSnapshot` を直接使うよう案内するので、`-Restore` の案内に改める。直接戻すと、未完了の記録が残るためである。
+②がセッションスクリプトの操作の受け付け方を変えるので、[`handoff/hyper-v-tip-verification.md`](handoff/hyper-v-tip-verification.md) と [`handoff/human-gate-batch-runbook.md`](handoff/human-gate-batch-runbook.md) の該当する手順は、②の PR で直す。対象は、MSI の `-Prepare` に渡す引数、MSI の SHA-256 の控え方、確認待ちの `-Run` と `-Restore` に渡す指定、ゲストに残った実行で止まったときの進め方である。
 
 TIP 登録の round-trip を自動で実行する試験は、登録そのものが対象で、昇格も要る。本書の範囲には含めない。
 

@@ -115,6 +115,7 @@ function Enter-VmBatchLock {
       "To restore in a hurry, stop that process first.")
   } else {
     $message = ("The lock of this VM cannot be taken, so it is not treated as free: $reason " +
+      "If an earlier operation ran in an elevated shell, run this one with the same rights. " +
       "A VM can still be returned to the checkpoint of its run in Hyper-V Manager.")
   }
   return [pscustomobject]@{ Acquired = $false; Stream = $null; Message = $message }

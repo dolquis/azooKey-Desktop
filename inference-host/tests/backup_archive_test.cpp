@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -45,6 +46,9 @@ using azookey::host::ReadBackupArchive;
 using azookey::host::ReadUserDataSourceFile;
 using azookey::host::WriteBackupArchive;
 using azookey::host::ZipEntry;
+#ifdef _WIN32
+using azookey::host::detail::ReadUserDataSourceFileWithHooks;
+#endif
 
 namespace {
 
@@ -243,6 +247,39 @@ DWORD SetJunction(const fs::path& directory, const fs::path& target) {
   const DWORD result = set ? ERROR_SUCCESS : GetLastError();
   CloseHandle(handle);
   return result;
+}
+
+// Makes an existing empty file a WSL symbolic link, which needs no privilege,
+// unlike a Win32 one. The Win32 error, or ERROR_SUCCESS.
+DWORD SetWslSymlink(const fs::path& file, const std::string& target) {
+  constexpr DWORD kTagLxSymlink = 0xA000001D;  // IO_REPARSE_TAG_LX_SYMLINK
+  const HANDLE handle = CreateFileW(file.c_str(), GENERIC_WRITE,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                    OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+  if (handle == INVALID_HANDLE_VALUE) return GetLastError();
+  // The tag, the data length and a reserved word, then the data: the layout
+  // version (2) and the target in UTF-8.
+  const DWORD version = 2;
+  const auto data_bytes = static_cast<WORD>(sizeof(version) + target.size());
+  std::vector<unsigned char> buffer(8 + data_bytes, 0);
+  std::memcpy(buffer.data(), &kTagLxSymlink, sizeof(kTagLxSymlink));
+  std::memcpy(buffer.data() + 4, &data_bytes, sizeof(data_bytes));
+  std::memcpy(buffer.data() + 8, &version, sizeof(version));
+  std::memcpy(buffer.data() + 12, target.data(), target.size());
+  DWORD returned = 0;
+  const bool set =
+      DeviceIoControl(handle, FSCTL_SET_REPARSE_POINT, buffer.data(),
+                      static_cast<DWORD>(buffer.size()), nullptr, 0, &returned, nullptr);
+  const DWORD result = set ? ERROR_SUCCESS : GetLastError();
+  CloseHandle(handle);
+  return result;
+}
+
+// The hooks of a file system that does not have the reparse tag query.
+azookey::host::detail::ImportHooks WithoutTheTagQuery() {
+  azookey::host::detail::ImportHooks hooks;
+  hooks.attribute_tag_error = [] { return static_cast<unsigned long>(ERROR_INVALID_PARAMETER); };
+  return hooks;
 }
 
 bool WriteWithHooks(const fs::path& destination, const azookey::host::detail::ExportHooks& hooks,
@@ -561,6 +598,70 @@ TEST(BackupArchiveTest, ReadRefusesALinkAsTheLastComponent) {
 }
 
 #ifdef _WIN32
+// FAT32 and exFAT fail the reparse tag query and have no reparse points: a
+// file there is read, and a directory is still refused.
+TEST(BackupArchiveTest, AFileIsReadWhereTheReparseTagQueryIsNotSupported) {
+  TempDir dir;
+  const auto archive = WriteSample(dir);
+  std::string out;
+  EXPECT_EQ(ReadUserDataSourceFileWithHooks(archive, 1024 * 1024, out, WithoutTheTagQuery()),
+            BackupError::None);
+  EXPECT_EQ(out, ReadBytes(archive));
+  EXPECT_EQ(ReadUserDataSourceFileWithHooks(dir.path(), 1024, out, WithoutTheTagQuery()),
+            BackupError::InvalidPath);
+}
+
+// A reparse point is judged by its tag, and is not read when the tag cannot be
+// asked for.
+TEST(BackupArchiveTest, AReparsePointWhoseTagCannotBeReadIsNotRead) {
+  TempDir dir;
+  const auto real = dir.path() / "real.txt";
+  WriteBytes(real, "abcd");
+  std::string out;
+  std::string not_run;
+  auto hooks = WithoutTheTagQuery();
+  bool opened_to_read = false;
+  hooks.before_read_open = [&] { opened_to_read = true; };
+  const auto wsl_link = dir.path() / "wsl.txt";
+  WriteBytes(wsl_link, "");
+  const DWORD wsl_error = SetWslSymlink(wsl_link, "real.txt");
+  if (wsl_error == ERROR_SUCCESS) {
+    EXPECT_EQ(ReadUserDataSourceFile(wsl_link, 1024, out), BackupError::InvalidPath);
+    EXPECT_EQ(ReadUserDataSourceFileWithHooks(wsl_link, 1024, out, hooks), BackupError::Io);
+    EXPECT_FALSE(opened_to_read);
+    DeleteFileW(wsl_link.c_str());  // The link, not its target.
+  } else {
+    not_run = "could not make a WSL symbolic link here: error " + std::to_string(wsl_error) + "; ";
+  }
+  const auto link = dir.path() / "link.txt";
+  std::error_code ec;
+  fs::create_symlink(real, link, ec);
+  if (ec) GTEST_SKIP() << not_run << "symbolic links are not available: " << ec.message();
+  EXPECT_EQ(ReadUserDataSourceFileWithHooks(link, 1024, out, hooks), BackupError::Io);
+  EXPECT_FALSE(opened_to_read);
+  EXPECT_TRUE(out.empty());
+  if (!not_run.empty()) GTEST_SKIP() << not_run;
+}
+
+// Another file put in the place of the one looked at is not read.
+TEST(BackupArchiveTest, AFileReplacedAfterItIsLookedAtIsRefused) {
+  TempDir dir;
+  const auto path = dir.path() / "dictionary.txt";
+  const auto other = dir.path() / "other.txt";
+  WriteBytes(path, "abcd");
+  WriteBytes(other, "efgh");
+  auto hooks = WithoutTheTagQuery();
+  std::error_code ec;
+  hooks.before_read_open = [&] {
+    fs::rename(path, dir.path() / "moved.txt", ec);
+    if (!ec) fs::rename(other, path, ec);
+  };
+  std::string out;
+  EXPECT_EQ(ReadUserDataSourceFileWithHooks(path, 1024, out, hooks), BackupError::InvalidPath);
+  EXPECT_FALSE(ec) << ec.message();
+  EXPECT_TRUE(out.empty());
+}
+
 TEST(BackupArchiveTest, LocalDriveFinalPathHasADriveLetter) {
   EXPECT_TRUE(azookey::host::IsLocalDriveFinalPath(L"\\\\?\\C:\\a\\b.zip"));
   EXPECT_TRUE(azookey::host::IsLocalDriveFinalPath(L"\\\\?\\d:\\b.zip"));

@@ -131,6 +131,8 @@ class AutoWordStore {
   std::vector<AutoWordPrefixMatch> LookupConfirmedPrefixes(std::string_view normalized_reading) const;
 
   // 古い pending（既定 90 日未昇格）を掃除。host 起動時に 1 回呼ぶ。
+  // 結果の保存は、pipe の待ち受けに成功した後（stdio モードでは要求を読む前）に行う。
+  // 重複起動した Host は保存せずに終わり、先に動いている Host の語を古い表で置き換えない。
   size_t PrunePending(uint64_t now_epoch, uint64_t max_age_sec);
 
   size_t Size() const;

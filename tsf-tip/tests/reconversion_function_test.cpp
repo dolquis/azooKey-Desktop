@@ -2541,8 +2541,8 @@ TEST(ProofreadReconversionTest, EveryEndOfTheMarkKeepsTheText) {
 // Another document or activation gets no kana range to go on from, also when the
 // application lets the mark end only later.
 TEST(ProofreadReconversionTest, LeavingTheDocumentKeepsNoMarkedRange) {
-  enum class Way { Escape, Focus, Pop, Deactivate };
-  for (const Way way : {Way::Escape, Way::Focus, Way::Pop, Way::Deactivate}) {
+  enum class Way { Escape, EscapeThenFocus, Focus, Pop, Deactivate };
+  for (const Way way : {Way::Escape, Way::EscapeThenFocus, Way::Focus, Way::Pop, Way::Deactivate}) {
     for (const bool queued : {false, true}) {
       SCOPED_TRACE(::testing::Message() << static_cast<int>(way) << (queued ? " queued" : ""));
       ProofreadReconversion test(L"今日はあしたの天気");
@@ -2551,13 +2551,14 @@ TEST(ProofreadReconversionTest, LeavingTheDocumentKeepsNoMarkedRange) {
       ASSERT_EQ(test.Select({3, 3, true, {}}), SelectResult::Ok);
       ASSERT_NE(test.context.composition, nullptr);
       test.context.refuse_sync = queued;
-      if (way == Way::Escape) {
+      if (way == Way::Escape || way == Way::EscapeThenFocus) {
         EXPECT_FALSE(test.TestKey(VK_ESCAPE));
-      } else if (way == Way::Focus) {
+      }
+      if (way == Way::Focus || way == Way::EscapeThenFocus) {
         EXPECT_EQ(test.service.OnSetFocus(FALSE), S_OK);
       } else if (way == Way::Pop) {
         EXPECT_EQ(test.service.OnPopContext(&test.context), S_OK);
-      } else {
+      } else if (way == Way::Deactivate) {
         EXPECT_EQ(test.service.Deactivate(), S_OK);
       }
       test.context.refuse_sync = false;
@@ -2764,6 +2765,84 @@ TEST(ProofreadReconversionTest, MovedCaretNoLongerStandsForTheMarkedRange) {
   EXPECT_EQ(test.service.OnEndEdit(&test.context, 1, &record), S_OK);
   EXPECT_TRUE(test.Key(VK_CONVERT));
   EXPECT_EQ(test.service.pending_reconversion_surface_for_test(), "今日はあしたと明日");
+}
+
+// Nor does it once the text before it is no longer the marked one.
+TEST(ProofreadReconversionTest, EditedTextNoLongerStandsForTheMarkedRange) {
+  for (const bool edited : {false, true}) {
+    SCOPED_TRACE(edited ? "edited" : "as it was");
+    ProofreadReconversion test(L"今日はあしたと明日");
+    test.RunInChromium();
+    KeyboardStateGuard keyboard_state;
+    ASSERT_EQ(test.Select({3, 3, true, {}}), SelectResult::Ok);
+    ASSERT_FALSE(test.TestKey(VK_ESCAPE));
+    if (edited) test.text->replace(3, 3, L"みらい");
+    ChangedSelectionRecord record;
+    EXPECT_EQ(test.service.OnEndEdit(&test.context, 1, &record), S_OK);
+    EXPECT_TRUE(test.Key(VK_CONVERT));
+    EXPECT_EQ(test.service.pending_reconversion_surface_for_test(),
+              edited ? "今日はみらいと明日" : "あした");
+  }
+}
+
+// Without any lock for the choice the mark stays the list's: Escape ends it, and
+// another choice still writes in it.
+TEST(ProofreadReconversionTest, RefusedChoiceKeepsTheMarkForTheNextKey) {
+  for (const bool escape : {false, true}) {
+    SCOPED_TRACE(escape ? "escape" : "enter");
+    ProofreadReconversion test;
+    test.RunInChromium();
+    KeyboardStateGuard keyboard_state;
+    test.OpenCandidates();
+    test.context.permit = false;
+    (void)test.Key(VK_RETURN);
+    EXPECT_NE(test.context.composition, nullptr);
+    test.context.permit = true;
+    EXPECT_TRUE(test.Key(escape ? VK_ESCAPE : VK_RETURN));
+    EXPECT_EQ(test.context.composition, nullptr);
+    EXPECT_EQ(test.context.compositions_started, 1);
+    EXPECT_EQ(*test.text, escape ? L"今日は明日の天気" : L"今日はあしたの天気");
+  }
+}
+
+// A context that is gone gives no lock, which must not keep later marks away.
+TEST(ProofreadReconversionTest, PoppedContextLetsTheMarkGo) {
+  // The next document outlives the service, which holds on to its range.
+  TestContext next;
+  const auto text = std::make_shared<std::wstring>(L"今日は明日の天気");
+  TestRange window(&next, text, 0, text->size());
+  ProofreadReconversion test;
+  test.RunInChromium();
+  ASSERT_EQ(test.Select(), SelectResult::Ok);
+  ASSERT_EQ(test.context.compositions_started, 1);
+  test.context.permit = false;
+  EXPECT_EQ(test.service.OnPopContext(&test.context), S_OK);
+  next.selectable = true;
+  next.composable = true;
+  next.view = &test.view;
+  next.page_caret = 0;
+  test.service.set_text_edit_context_for_test(&next);
+  test.service.begin_proofread_session_for_test(&next, &window, *text);
+  EXPECT_EQ(test.Select(), SelectResult::Ok);
+  EXPECT_EQ(next.compositions_started, 1);
+}
+
+// A choice made while the select session waits writes first: no mark over it.
+TEST(ProofreadReconversionTest, QueuedSelectBehindAChoiceGetsNoMark) {
+  ProofreadReconversion test;
+  test.RunInChromium();
+  KeyboardStateGuard keyboard_state;
+  test.context.refuse_composition = true;
+  test.OpenCandidates();
+  ASSERT_EQ(test.context.compositions_started, 0);
+  test.context.refuse_composition = false;
+  test.context.refuse_sync = true;
+  test.service.apply_proofread_selection_for_test(ProofreadReconversion::kToday);
+  test.service.click_candidate_for_test(1);
+  test.context.refuse_sync = false;
+  test.context.RunDeferred();
+  EXPECT_EQ(test.context.compositions_started, 0);
+  EXPECT_EQ(test.context.composition, nullptr);
 }
 
 // A choice still queued is dropped by Escape: its session ends the mark only.

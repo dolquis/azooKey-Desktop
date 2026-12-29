@@ -1585,8 +1585,10 @@ class TextService final : public ITfTextInputProcessorEx,
   // (proofread-view-spec §2.5), and one whose ending session is still queued.
   std::shared_ptr<TipRangeComposition> proofread_mark_;
   std::shared_ptr<TipRangeComposition> proofread_mark_ending_;
+  std::wstring proofread_mark_text_;
   // The range an ended mark left with the caret at its end. While the caret is
-  // there it stands for the range, as the application no longer selects it.
+  // there and the text the marked one, the caret stands for the range, as the
+  // application no longer selects it.
   Microsoft::WRL::ComPtr<ITfRange> proofread_left_range_;
 #ifdef AZOOKEY_TSF_TESTING
   std::optional<ProofreadCapture> proofread_capture_for_test_;

@@ -441,6 +441,11 @@ bool IsCaretAtEnd(ITfRange* selection, ITfRange* range, TfEditCookie cookie) {
          SUCCEEDED(selection->IsEqualEnd(cookie, range, TF_ANCHOR_END, &at_end)) && at_end;
 }
 
+bool HoldsText(ITfRange* range, const std::wstring& text, TfEditCookie cookie) {
+  std::wstring current;
+  return SUCCEEDED(ReadSurface(range, cookie, current)) && current == text;
+}
+
 bool ContainsJapanese(std::wstring_view text) {
   return std::any_of(text.begin(), text.end(), IsJapanese);
 }

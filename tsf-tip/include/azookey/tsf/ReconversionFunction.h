@@ -53,6 +53,9 @@ bool IsTipSelection(ITfRange* range, ITfRange* tip_selection, TfEditCookie cooki
 // leaves it (proofread-view-spec §2.5). False without a `range`.
 bool IsCaretAtEnd(ITfRange* selection, ITfRange* range, TfEditCookie cookie);
 
+// Whether `range` still holds `text`. False when it cannot be read.
+bool HoldsText(ITfRange* range, const std::wstring& text, TfEditCookie cookie);
+
 // Whether reconversion takes `text`: some kana or kanji.
 bool ContainsJapanese(std::wstring_view text);
 

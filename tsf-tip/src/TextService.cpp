@@ -2193,6 +2193,7 @@ HRESULT TextService::UnadviseTextServiceSinks() {
   proofread_launcher_.Destroy();
   proofread_selection_.Reset();
   proofread_left_range_.Reset();
+  proofread_mark_text_.clear();
   if (thread_mgr_ && key_event_sink_advised_) {
     ITfKeystrokeMgr* key_mgr = nullptr;
     HRESULT hr =
@@ -5475,6 +5476,10 @@ STDMETHODIMP TextService::OnPopContext(ITfContext* pic) try {
         SameComIdentity(pic, selected.Get())) {
       proofread_selection_.Reset();
       proofread_left_range_.Reset();
+      // No lock comes from a context that is gone, and a mark kept for a retry
+      // would leave every later select without one.
+      proofread_mark_.reset();
+      proofread_mark_ending_.reset();
     }
   }
   if (pic && SameComIdentity(pic, reconversion_cache_context_)) {
@@ -9576,7 +9581,8 @@ STDMETHODIMP TextService::OnEndEdit(ITfContext* context, TfEditCookie cookie,
     proofread_left_range_.Reset();
     return S_OK;
   }
-  if (!IsCaretAtEnd(selected.range, proofread_left_range_.Get(), cookie))
+  if (!IsCaretAtEnd(selected.range, proofread_left_range_.Get(), cookie) ||
+      !HoldsText(proofread_left_range_.Get(), proofread_mark_text_, cookie))
     proofread_left_range_.Reset();
   BOOL empty = TRUE;
   const HRESULT hr = selected.range->IsEmpty(cookie, &empty);
@@ -10883,6 +10889,8 @@ void TextService::CompleteProofreadSelection(uint64_t generation,
 
 void TextService::MarkProofreadRange(ITfContext* context, ITfRange* range,
                                      const std::wstring& surface, TfEditCookie cookie) {
+  // A choice made while the select session was queued may still write.
+  if (reconversion_select_pending_) return;
   // Only a range that gets candidates is marked (§2.6).
   if (proofread_mark_ || surface.size() > kMaxReconversionUnits || !ContainsJapanese(surface) ||
       !HidesTipSelection(ContextWindow(context)))
@@ -10895,6 +10903,7 @@ void TextService::MarkProofreadRange(ITfContext* context, ITfRange* range,
   // Without a composition the candidates open all the same.
   if (FAILED(mark->Start(context, range, cookie))) return;
   proofread_mark_ = mark;
+  proofread_mark_text_ = surface;
   EnsureDisplayAttributeAtoms();
   if (FAILED(mark->Underline(cookie, static_cast<LONG>(surface.size()), display_attribute_atoms_)))
     RuntimeLog(azookey::logging::RuntimeLogLevel::Warn, "proofread_mark_display_attribute_failed");
@@ -10910,9 +10919,13 @@ void TextService::EndProofreadMark(bool keep_range) {
     if (keep_range && proofread_selection_) {
       AddRef();
       std::shared_ptr<TextService> owner(this, [](TextService* service) { service->Release(); });
-      ended = [owner, range = proofread_selection_](HRESULT hr, TfEditCookie cookie) {
-        // E_ABORT: ended with the text as it was, not by the application.
-        if (hr != E_ABORT || owner->proofread_selection_ != range) return;
+      ended = [owner, range = proofread_selection_, epoch = lifecycle_epoch_](HRESULT hr,
+                                                                              TfEditCookie cookie) {
+        // E_ABORT: ended with the text as it was, not by the application. A
+        // session run only after a focus change brings nothing back.
+        if (hr != E_ABORT || owner->proofread_selection_ != range ||
+            epoch != owner->lifecycle_epoch_)
+          return;
         Microsoft::WRL::ComPtr<ITfContext> context;
         if (FAILED(range->GetContext(&context)) || !context) return;
         TF_SELECTION selection{};
@@ -13430,11 +13443,16 @@ HRESULT TextService::CompleteReconversionSelection(size_t index, bool click,
   reconversion_select_pending_ = true;
   // A mark that still stands is what the text is replaced in.
   auto mark = std::exchange(proofread_mark_, nullptr);
-  if (mark && !mark->alive()) mark.reset();
+  if (mark && !mark->alive()) {
+    (void)TipRangeComposition::RequestEnd(mark, client_id_);  // Only logs and lets go.
+    mark.reset();
+  }
   const HRESULT hr = RequestCandidateReplacement(
       range.Get(), client_id_, std::move(original), std::move(replacement), std::move(still_wanted),
       std::move(done), proofread_selection_.Get(), kMaxReconversionUnits, mark);
-  if (mark && mark->standing()) proofread_mark_ending_ = mark;
+  // Where even the end was refused, the next key or focus change tries again.
+  if (mark && mark->standing())
+    (hr == TF_S_ASYNC ? proofread_mark_ending_ : proofread_mark_) = mark;
   if (hr == TF_S_ASYNC) {
     // Still pending unless the state was cleared meanwhile.
     if (reconversion_select_pending_) LogReconversion(stage, "queued", hr, index);

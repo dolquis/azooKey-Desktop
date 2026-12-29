@@ -2184,8 +2184,15 @@ TEST(ProofreadReconversionTest, NonConvertCyclesThePlacedRangeWhereverThePagesCa
           EXPECT_TRUE(test.PressNonConvert());
           EXPECT_EQ(*test.text, std::wstring(L"今日は") + form + L"の天気");
           EXPECT_EQ(test.context.composition, nullptr);
-          // The report comes between two presses of the same cycle.
-          if (++presses == 3 && app == App::ChromiumReportsLater) test.context.ReportPageCaret();
+          ++presses;
+          const auto* selected = static_cast<TestRange*>(test.context.selection);
+          if (app == App::KeepsSelection || (app == App::ChromiumReportsLater && presses <= 4)) {
+            EXPECT_EQ(selected->start(), 3u);
+            EXPECT_EQ(selected->end(), 3u + std::wstring(form).size());
+          }
+          // The report comes between two presses of the same cycle, after a form
+          // that differs in length from the range the select placed.
+          if (presses == 4 && app == App::ChromiumReportsLater) test.context.ReportPageCaret();
         }
         EXPECT_FALSE(test.service.has_reconversion_ui_for_test());
       }

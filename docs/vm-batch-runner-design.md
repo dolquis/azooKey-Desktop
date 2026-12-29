@@ -76,6 +76,7 @@ defers_to: [docs/handoff/hyper-v-tip-verification.md, docs/handoff/human-gate-ba
 - 副作用があるのに、順番と後始末を書いていないケース。
 - 合成の文字列でない期待値。
 - 証跡 JSON に書ける ID の一覧（§8.3）に無いケースの ID。登録と打鍵を終えてから証跡を作れなくなるのを防ぐ。
+- 参照の語が、不明を表す語（`unknown`、`tbd` など）であるもの。検査器が共有用を拒むためである。
 - 知らないキーと、一覧がそのケースに定める副作用（C-011 はクリップボード）を宣言していないケース。
 
 ケースの ID は、`compat` ならケース ID、`scenario` なら `scenario.<名前>`、`diag` なら `diag`、`human` なら `human.<項目>` とする。
@@ -586,7 +587,8 @@ dry-run（§9.2）の出力は、`environment.class` を `synthetic` とする�
 
 証跡 JSON は、run ID を指定する別の操作でも作れるようにする。この操作は記録と計画の写しだけを読み、VM に触れない。段階 9 とバッチの復元の後には自動で呼ぶ。既存の `-Restore` で閉じた run、`restored_externally` で閉じた run、段階 9 で失敗した run は、後からこの操作で作る。
 
-出力先は `build\vm-verify-results\<run ID>\` とする。既にあるファイルは上書きせず、番号を付けて別に作る。確認待ちに入るときの JSON は途中経過で、共有するのは閉じた run から作ったものだけにする。閉じていない run からは、検査器を渡しても共有用を作らない。
+出力先は `build\vm-verify-results\<run ID>\` とする。既にあるファイルは上書きせず、番号を付けて別に作る。確認待ちに入るときの JSON は途中経過で、共有するのは閉じた run から作ったものだけにする。閉じていない run からは、検査器を渡しても共有用を作らない。閉じていない run のローカル用は、ケースの状態と理由が確定していない。終了していないケースは `case-end-not-recorded`、始めていないケースは `run-closed-before-case` などになるが、実行中か、これから始めるのかもしれない。
+作成の操作は、記録の run ID か VM ID が指定と違えば何も出力しない。
 操作は `scripts/vm-batch-export-evidence.ps1` で、ローカル用の名前は `evidence.local.json`、共有用の名前は `evidence.json` とする。
 
 共有用への変換は、`dolquis/agent-ops` の検査器の `share` で行う。検査器は Python で動くので、この操作を行うホストに Python が要る。検査器のパスはこの操作の入力とし、検査器と、それが読む schema の SHA-256 が、どちらも本 repo で固定した値と一致するときだけ使う。SHA-256 は、改行を LF にそろえた内容から取る。checkout の設定で改行が変わっても、同じ版を同じ値で照らすためである。渡さなければローカル用だけを作り、未検査と表示する。

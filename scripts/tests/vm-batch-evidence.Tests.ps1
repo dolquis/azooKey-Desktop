@@ -45,6 +45,7 @@ Describe "VM batch evidence JSON (vm-batch-runner-design.md 8.3 and 8.4)" {
           os_build = "26100.1234"; display_scale_percent = 150; live_conversion = $true; prediction = $false
         },
         [string]$Ending = "restored",
+        [string]$Cleanup = "done",
         [hashtable]$PlanChange = @{}
       )
 
@@ -67,7 +68,7 @@ Describe "VM batch evidence JSON (vm-batch-runner-design.md 8.3 and 8.4)" {
       }
       if ($Ending) {
         Write-VmBatchJournalEvent -Writer $writer -Name "run-closed" `
-          -Data @{ ending = $Ending; cleanup = "done" } | Out-Null
+          -Data @{ ending = $Ending; cleanup = $Cleanup } | Out-Null
       }
       return [pscustomobject]@{ Run = $run; Results = Join-Path $root "results" }
     }
@@ -318,6 +319,108 @@ Describe "VM batch evidence JSON (vm-batch-runner-design.md 8.3 and 8.4)" {
       @{ Name = "restore-started"; Data = @{} }, @{ Name = "restore-failed"; Data = @{} })
     $result = Export-Synthetic -Record $record
     (Read-Json $result.LocalPath).cleanup | Should -Be "failed"
+  }
+
+  It "refuses each identifier that reaches a copied field" {
+    $plain = @($secretVM, "SECRETHOST", $secretUser, $VmBatchSyntheticVMId, $VmBatchSyntheticCheckpointId)
+    foreach ($identifier in $plain) {
+      $record = Get-SyntheticRecord -Case @("C-002") -PlanChange @{ machine_ref = $identifier }
+      $result = Export-Synthetic -Record $record -Share
+      "$identifier $($result.Ok)" | Should -Be "$identifier False"
+      $result.Message | Should -Match "denied_value /environment/machine_ref"
+    }
+  }
+
+  It "puts the identifiers of this host on the deny list" {
+    # The checker adds the host and user name itself, so the list is read directly.
+    $terms = Get-VmBatchEvidenceDenyTerm -VMName $secretVM -GuestUserName "SECRETHOST\$secretUser" `
+      -Header ([pscustomobject]@{ vm_id = $VmBatchSyntheticVMId; checkpoint_id = $VmBatchSyntheticCheckpointId })
+    foreach ($expected in @($secretVM, "SECRETHOST\$secretUser", "SECRETHOST", $secretUser, $VmBatchSyntheticVMId,
+        $VmBatchSyntheticCheckpointId, [System.Environment]::MachineName, [System.Net.Dns]::GetHostName(),
+        [System.Environment]::UserName)) {
+      "$expected $($terms -contains $expected)" | Should -Be "$expected True"
+    }
+  }
+
+  It "maps the cleanup, the gates, the artifacts, and a stopped run" {
+    $case = Get-VmBatchSyntheticCase -Id "C-002" -Change @{ fixture = @{ path = "f.txt"; sha256 = (Get-Sha "e") } }
+    $record = Get-SyntheticRecord -Case @($case, "C-003") -PlanChange @{ gates = @() } `
+      -Ending "restored_externally" -Cleanup "unknown" -Line @(@{ Name = "run-stopped-by-person"; Data = @{} })
+    $result = Export-Synthetic -Record $record -Share
+    $result.Message | Should -Be ""
+    $shared = Read-Json $result.SharedPath
+    $shared.cleanup | Should -Be "unknown"
+    $shared.human_gate.status | Should -Be "not_required"
+    @($shared.human_gate.gates).Count | Should -Be 0
+    @($shared.artifacts | ForEach-Object { "$($_.role) $($_.sha256)" }) -join "," |
+      Should -Be "package $(Get-Sha "a"),fixture $(Get-Sha "e")"
+    (Get-CaseOf $shared "C-003").status | Should -Be "not_run"
+    (Get-CaseOf $shared "C-003").reason | Should -Be "run-interrupted"
+  }
+
+  It "writes nothing for a journal of another run or VM" {
+    $record = Get-SyntheticRecord -Case @("C-002")
+    foreach ($change in @(@{ RunId = "vm-20000101-ffffffff"; VMId = $VmBatchSyntheticVMId },
+        @{ RunId = $runId; VMId = "99999999-2222-3333-4444-555555555555" })) {
+      $result = Export-Synthetic -Record $record -Change $change
+      $result.Ok | Should -Be $false
+      $result.Message | Should -Match "another"
+      $result.LocalPath | Should -Be ""
+    }
+    (Export-Synthetic -Record $record -Change @{ RunId = $runId; VMId = $VmBatchSyntheticVMId }).Ok |
+      Should -Be $true
+  }
+
+  It "reads a journal while it is written, and lets a line be appended while it is read" {
+    $record = Get-SyntheticRecord -Case @("C-002") -Ending ""
+    $path = Join-Path $record.Run "journal-0001.jsonl"
+    $writing = New-Object System.IO.FileStream(
+      $path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Write, [System.IO.FileShare]::Read)
+    try {
+      (Export-Synthetic -Record $record).Ok | Should -Be $true
+    } finally {
+      $writing.Dispose()
+    }
+    $reading = Open-VmBatchJournalReader -Path $path
+    try {
+      { Write-VmBatchDurableFile -Path $path -Mode ([System.IO.FileMode]::Open) -Bytes ([byte[]]@(10)) } |
+        Should -Not -Throw
+    } finally {
+      $reading.Dispose()
+    }
+  }
+
+  It "runs as the operation that names a run" {
+    $record = Get-SyntheticRecord -Case @("C-002")
+    $refused = Get-SyntheticRecord -Case @("C-002") -PlanChange @{ machine_ref = $secretUser }
+    $script = Join-Path $repoRoot "scripts\vm-batch-export-evidence.ps1"
+    $shell = (Get-Process -Id $PID).Path
+    $programData = $env:ProgramData
+    try {
+      foreach ($entry in @(@{ Record = $record; Exit = 0 }, @{ Record = $refused; Exit = 1 })) {
+        $root = Join-Path $TestDrive ([Guid]::NewGuid().ToString("n"))
+        $runs = Join-Path $root "azookey-vm-verify\$VmBatchSyntheticVMId\runs"
+        New-Item -ItemType Directory -Path $runs -Force | Out-Null
+        Copy-Item -LiteralPath $entry.Record.Run -Destination $runs -Recurse
+        $env:ProgramData = $root
+        # Windows PowerShell 5.1 turns a redirected stderr line into an error.
+        $previous = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        try {
+          & $shell -NoProfile -ExecutionPolicy Bypass -File $script -VMId $VmBatchSyntheticVMId -RunId $runId `
+            -CheckerPath $checker -VMName $secretVM -GuestUserName $secretUser `
+            -ResultsDirectory (Join-Path $root "results") > $null 2>&1
+          $exit = $LASTEXITCODE
+        } finally {
+          $ErrorActionPreference = $previous
+        }
+        $exit | Should -Be $entry.Exit
+        Test-Path -LiteralPath (Join-Path $root "results\$runId\evidence.local.json") | Should -Be $true
+        Test-Path -LiteralPath (Join-Path $root "results\$runId\evidence.json") | Should -Be ($entry.Exit -eq 0)
+      }
+    } finally {
+      $env:ProgramData = $programData
+    }
   }
 
   It "keeps the last attempt when a case could not start after a resume" {

@@ -411,6 +411,9 @@ function Export-VmBatchEvidenceFile {
     [string]$VMName = "",
     [string]$GuestUserName = "",
     [string]$PythonPath = "python",
+    # The run and VM that the caller asked for; the journal must belong to them.
+    [string]$RunId = "",
+    [string]$VMId = "",
     # A dry run on synthetic inputs says so; a real run is preliminary (design 8.3).
     [ValidateSet("preliminary", "synthetic")]
     [string]$EnvironmentClass = "preliminary"
@@ -431,6 +434,10 @@ function Export-VmBatchEvidenceFile {
     $run = Get-VmBatchAbsolutePath -Path $RunDirectory
     $journal = Read-VmBatchJournal -RunDirectory $run
     if (-not $journal.Decidable) { return Get-ExportResult -Ok $false -Message "The journal of the run cannot be judged." }
+    if ($RunId -or $VMId) {
+      $owner = Test-VmBatchJournalOwner -Journal $journal -RunId $RunId -VMId $VMId
+      if ($owner) { return Get-ExportResult -Ok $false -Message "Nothing was written: $($owner.Message)." }
+    }
     $plan = Read-VmBatchPlan -Path (Join-Path $run "plan.json")
     if ($plan.Sha256 -cne $journal.Header.plan_sha256) {
       return Get-ExportResult -Ok $false -Message "The copy of the plan is not the one the run started with."

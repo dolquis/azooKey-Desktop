@@ -26,6 +26,19 @@ function Test-VmBatchPattern {
   return ($Value -is [string]) -and ($Value -cmatch "\A(?:$Pattern)\z")
 }
 
+# True for a word that the evidence checker refuses, because two such values would
+# read as the same condition. The list is the one of the pinned checker.
+function Test-VmBatchUnknownWord {
+  param(
+    [Parameter(Mandatory = $true)]
+    [string]$Value
+  )
+
+  $parts = @($Value.ToLowerInvariant() -split "[^a-z0-9]+" | Where-Object { $_ })
+  return $parts -ccontains "unknown" -or (Test-VmBatchListed -Value ($parts -join "") -List @(
+      "na", "notavailable", "notknown", "null", "tbd", "unavailable", "undefined", "unspecified"))
+}
+
 function Get-VmBatchRandomHex {
   param(
     [Parameter(Mandatory = $true)]
@@ -525,6 +538,8 @@ function Read-VmBatchPlan {
   }
   if (-not (Test-VmBatchPattern -Value $plan.machine_ref -Pattern "[A-Za-z0-9][A-Za-z0-9._-]{0,39}")) {
     $errors += "plan: 'machine_ref' must be a short reference word."
+  } elseif (Test-VmBatchUnknownWord -Value $plan.machine_ref) {
+    $errors += "plan: 'machine_ref' must name the machine; the evidence checker refuses a word for unknown."
   }
 
   $cases = @()

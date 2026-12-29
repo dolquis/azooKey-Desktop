@@ -42,7 +42,7 @@ if (-not $ResultsDirectory) {
 $result = Export-VmBatchEvidenceFile `
   -RunDirectory (Join-Path (Get-VmBatchRunsRoot -VMId $VMId.ToLowerInvariant()) $RunId) `
   -ResultsDirectory (Join-Path (Get-VmBatchAbsolutePath -Path $ResultsDirectory) $RunId) `
-  -CheckerPath $CheckerPath -VMName $VMName -GuestUserName $GuestUserName -PythonPath $PythonPath
+  -RunId $RunId -VMId $VMId -CheckerPath $CheckerPath -VMName $VMName -GuestUserName $GuestUserName -PythonPath $PythonPath
 if ($result.LocalPath) { Write-Output "Local (do not share): $($result.LocalPath)" }
 if ($result.SharedPath) { Write-Output "Shareable: $($result.SharedPath)" }
 if (-not $result.Ok) { throw $result.Message }

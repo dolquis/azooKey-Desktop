@@ -330,6 +330,21 @@ Describe "VM batch evidence JSON (vm-batch-runner-design.md 8.3 and 8.4)" {
     @($case.observations)[0].value | Should -Be 9
   }
 
+  It "keeps the observations of the last attempt after a blocked result" {
+    $events = @()
+    $events += Get-Attempt -CaseId "C-002" -Data @{
+      status = "unobservable"; reason = "focus-lost"; observations = @{ duration_ms = 9 }
+    }
+    $events += Get-Attempt -CaseId "C-002" -Attempt 2 -Data @{
+      status = "blocked"; reason = "baseline-case-excluded"; observations = @{ duration_ms = 4 }
+    }
+    $record = Get-SyntheticRecord -Case @("C-002") -Line $events
+    $case = Get-CaseOf (Read-Json (Export-Synthetic -Record $record).LocalPath) "C-002"
+    $case.status | Should -Be "unobservable"
+    $case.attempts | Should -Be 1
+    @($case.observations)[0].value | Should -Be 9
+  }
+
   It "takes nothing from an earlier attempt when the last one has no end" {
     $events = @()
     $events += Get-Attempt -CaseId "C-002" -Data @{

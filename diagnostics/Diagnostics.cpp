@@ -560,19 +560,18 @@ bool ValidateOnnxGenAi(const std::filesystem::path& directory) {
   return true;
 }
 
-bool ValidateModel(const std::filesystem::path& selected) {
+bool ValidateModel(const std::filesystem::path& path) {
   std::error_code ec;
-  // The Host loads through a selected link, so judge its target. The listing
-  // skips links only to bound its directory walk.
-  auto path = selected;
-  if (std::filesystem::is_symlink(std::filesystem::symlink_status(selected, ec))) {
-    path = std::filesystem::canonical(selected, ec);
-    if (ec) return false;
-  }
-  ec.clear();
   if (std::filesystem::is_regular_file(path, ec) && !ec) {
-    return LowerAscii(core::PathToUtf8(selected.extension())) == ".gguf" &&
-           core::InspectGgufHeader(path).invalid_reason.empty();
+    if (LowerAscii(core::PathToUtf8(path.extension())) != ".gguf") return false;
+    // The Host loads through a selected link, so judge its target. The listing
+    // skips links only to bound its directory walk.
+    auto target = path;
+    if (std::filesystem::is_symlink(std::filesystem::symlink_status(path, ec))) {
+      target = std::filesystem::canonical(path, ec);
+      if (ec) return false;
+    }
+    return core::InspectGgufHeader(target).invalid_reason.empty();
   }
   ec.clear();
   return std::filesystem::is_directory(path, ec) && !ec && ValidateOnnxGenAi(path);

@@ -189,7 +189,8 @@ jobs:
               "${{ github.workspace }}\build\windows-release\tsf-tip\azookey_ime_switch.exe", `
               "$settingsPayload\azookey_settings.exe" `
             -PackagePath "${{ github.workspace }}\pkg\msi\Package.wxs" `
-            -PayloadDirectory "$settingsPayload"
+            -PayloadDirectory "$settingsPayload" `
+            -RequireOnnxRuntimeBeside "${{ github.workspace }}\build\windows-release\inference-host\azookey_inference_host.exe"
       # The PDBs only resolve dumps of this exact build, so they are kept with it (DEV-2758).
       - name: Collect symbols of the shipped binaries
         shell: pwsh

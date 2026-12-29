@@ -19,7 +19,8 @@ struct GgufHeaderInspection {
 };
 
 // Reads at most the first 4 KiB (section 8). A truncated tail is left to the
-// loader. A link is not followed and reads as "unreadable".
+// loader. A link is not opened: it reads as "unreadable", or as
+// "truncated_header" when its target is missing or empty.
 GgufHeaderInspection InspectGgufHeader(const std::filesystem::path& path);
 
 }  // namespace azookey::core

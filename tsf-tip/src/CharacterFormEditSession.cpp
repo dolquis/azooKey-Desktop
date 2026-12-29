@@ -392,6 +392,7 @@ std::optional<CharacterFormRecentCommit> CharacterFormEditSession::RecentCommitO
     recent.context = context;
     recent.cycle = *cycle;
     recent.next_index = core::CharacterFormCycle::kKatakana;
+    recent.from_mark = true;
     return recent;
   } catch (...) {
     return std::nullopt;
@@ -482,6 +483,7 @@ CharacterFormRecentCommitResult CharacterFormEditSession::CycleRecentCommit(
       result.state->caret = next_caret;
       result.state->surface = *replacement;
       result.state->next_index = (previous.next_index + 1) % previous.cycle.forms.size();
+      result.state->from_mark = false;
       return S_OK;
     });
   } catch (const std::bad_alloc&) {

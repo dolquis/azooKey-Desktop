@@ -28,6 +28,8 @@ struct CharacterFormRecentCommit {
   core::CharacterFormCycle cycle;
   std::wstring surface;
   size_t next_index{core::CharacterFormCycle::kHiragana};
+  // RecentCommitOver's: no commit, so it goes with what the caret stands for.
+  bool from_mark{false};
 };
 
 struct CharacterFormCycleResult {

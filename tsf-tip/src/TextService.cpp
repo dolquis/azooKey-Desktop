@@ -2191,8 +2191,8 @@ HRESULT TextService::UnadviseTextServiceSinks() {
   UnregisterDebugPreservedKey();
   EndProofreadSession("deactivate");
   proofread_launcher_.Destroy();
+  ReleaseProofreadRange();
   proofread_selection_.Reset();
-  proofread_left_range_.Reset();
   proofread_mark_text_.clear();
   if (thread_mgr_ && key_event_sink_advised_) {
     ITfKeystrokeMgr* key_mgr = nullptr;
@@ -3147,6 +3147,7 @@ STDMETHODIMP TextService::OnSetFocus(BOOL foreground) try {
   StateAfter state_after{*this};
   AZOOKEY_ASSERT_UI_THREAD();
   if (!foreground) {
+    ReleaseProofreadRange();
     ResetTypoTracking();
     if (HoldsShownFirstKey())
       CommitHeldFirstKey();  // DEV-2733: as in OnKillThreadFocus.
@@ -3178,7 +3179,7 @@ STDMETHODIMP TextService::OnKillThreadFocus() try {
   ClearPrediction();
   // DEV-2733: no document of this app comes next, so the held key commits now.
   if (HoldsShownFirstKey()) CommitHeldFirstKey();
-  EndProofreadMark();
+  ReleaseProofreadRange();
   return S_OK;
 } catch (...) {
   LogComBoundaryException("TextService::OnKillThreadFocus", E_FAIL);
@@ -4142,6 +4143,11 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM l
       return S_OK;
     }
     if (IsActionKey(mode_key, core::UserAction::ToggleHiraKata)) {
+      // A second composition must not start over one that is still to end.
+      if (AwaitsProofreadMarkEnd(context)) {
+        *eaten = TRUE;
+        return S_OK;
+      }
       const auto tip_selection = proofread_selection_;
       // The application's calls may move the focus or deactivate the TIP
       // meanwhile, and what that dropped must not come back.
@@ -5250,7 +5256,7 @@ STDMETHODIMP TextService::OnUninitDocumentMgr(ITfDocumentMgr* pdim) try {
       const bool owns_session = SameComIdentity(document_mgr, pdim);
       document_mgr->Release();
       if (owns_session) {
-        EndProofreadMark(/*keep_range=*/false);
+        ReleaseProofreadRange();
         EndProofreadSession("document_uninit");
       }
     }
@@ -5286,6 +5292,7 @@ STDMETHODIMP TextService::OnSetFocus(ITfDocumentMgr* pdimFocus, ITfDocumentMgr* 
     DropCommitUndoTarget("focus");
     pending_undo_correction_.reset();
     UnadviseTextEditSink();
+    ReleaseProofreadRange();
     const bool log_key_path = KeyPathLogging();
     const bool had_active_context = active_context_ != nullptr;
     const bool had_composition = composition_ != nullptr;
@@ -5466,16 +5473,14 @@ STDMETHODIMP TextService::OnPopContext(ITfContext* pic) try {
     }
   }
   // The document may already be off its manager when OnUninitDocumentMgr runs.
-  if (pic && proofread_context_ && SameComIdentity(pic, proofread_context_.Get())) {
-    EndProofreadMark(/*keep_range=*/false);
+  ReleaseProofreadRange();
+  if (pic && proofread_context_ && SameComIdentity(pic, proofread_context_.Get()))
     EndProofreadSession("context_pop");
-  }
   if (pic && proofread_selection_) {
     Microsoft::WRL::ComPtr<ITfContext> selected;
     if (FAILED(proofread_selection_->GetContext(&selected)) ||
         SameComIdentity(pic, selected.Get())) {
       proofread_selection_.Reset();
-      proofread_left_range_.Reset();
       // No lock comes from a context that is gone, and a mark kept for a retry
       // would leave every later select without one.
       proofread_mark_.reset();
@@ -7050,8 +7055,8 @@ void TextService::CleanupForLifecycleLoss(ITfContext* context, bool release_acti
                                           bool keep_unshown_input) {
   // DEV-2733: the held first key is committed or carried below.
   first_key_hold_timer_.Cancel(kFirstKeyHoldSlot);
+  EndProofreadMark();
   ++lifecycle_epoch_;
-  EndProofreadMark(/*keep_range=*/false);
   InvalidateCandidateExposure();
   ResetTypoTracking();
   // Taken before the candidate state and the final punctuation hold are
@@ -9578,12 +9583,12 @@ STDMETHODIMP TextService::OnEndEdit(ITfContext* context, TfEditCookie cookie,
   ULONG fetched = 0;
   if (FAILED(context->GetSelection(cookie, TF_DEFAULT_SELECTION, 1, &selected, &fetched)) ||
       fetched != 1 || !selected.range) {
-    proofread_left_range_.Reset();
+    DropProofreadLeftRange();
     return S_OK;
   }
   if (!IsCaretAtEnd(selected.range, proofread_left_range_.Get(), cookie) ||
       !HoldsText(proofread_left_range_.Get(), proofread_mark_text_, cookie))
-    proofread_left_range_.Reset();
+    DropProofreadLeftRange();
   BOOL empty = TRUE;
   const HRESULT hr = selected.range->IsEmpty(cookie, &empty);
   selected.range->Release();
@@ -10685,7 +10690,7 @@ class ProofreadSelectSession final : public ITfEditSession {
     selection.style.fInterimChar = FALSE;
     if (FAILED(context_->SetSelection(cookie, 1, &selection))) return SelectResult::Failed;
     owner_->proofread_selection_ = target;
-    owner_->proofread_left_range_.Reset();
+    owner_->DropProofreadLeftRange();
     if (request_.reconvert)
       QueueReconversion(
           cookie, target.Get(),
@@ -10904,27 +10909,30 @@ void TextService::MarkProofreadRange(ITfContext* context, ITfRange* range,
   if (FAILED(mark->Start(context, range, cookie))) return;
   proofread_mark_ = mark;
   proofread_mark_text_ = surface;
+  proofread_mark_epoch_ = proofread_release_epoch_;
   EnsureDisplayAttributeAtoms();
   if (FAILED(mark->Underline(cookie, static_cast<LONG>(surface.size()), display_attribute_atoms_)))
     RuntimeLog(azookey::logging::RuntimeLogLevel::Warn, "proofread_mark_display_attribute_failed");
 }
 
-void TextService::EndProofreadMark(bool keep_range) {
+void TextService::EndProofreadMark() {
   AZOOKEY_ASSERT_UI_THREAD();
   if (!proofread_mark_) return;
+  // Candidates not opened yet would come without the mark they belong to.
+  pending_proofread_reconversion_.reset();
   // Moved out first: ending it reports a selection change, which comes back here.
   const auto mark = std::exchange(proofread_mark_, nullptr);
   std::function<void(HRESULT, TfEditCookie)> ended;
   try {
-    if (keep_range && proofread_selection_) {
+    if (proofread_selection_) {
       AddRef();
       std::shared_ptr<TextService> owner(this, [](TextService* service) { service->Release(); });
-      ended = [owner, range = proofread_selection_, epoch = lifecycle_epoch_](HRESULT hr,
-                                                                              TfEditCookie cookie) {
+      ended = [owner, range = proofread_selection_, release_epoch = proofread_mark_epoch_,
+               lifecycle_epoch = lifecycle_epoch_](HRESULT hr, TfEditCookie cookie) {
         // E_ABORT: ended with the text as it was, not by the application. A
         // session run only after a focus change brings nothing back.
         if (hr != E_ABORT || owner->proofread_selection_ != range ||
-            epoch != owner->lifecycle_epoch_)
+            release_epoch != owner->proofread_release_epoch_)
           return;
         Microsoft::WRL::ComPtr<ITfContext> context;
         if (FAILED(range->GetContext(&context)) || !context) return;
@@ -10937,8 +10945,9 @@ void TextService::EndProofreadMark(bool keep_range) {
         if (FAILED(read_hr) || fetched != 1 || !IsCaretAtEnd(selected.Get(), range.Get(), cookie))
           return;
         owner->proofread_left_range_ = range;
-        owner->recent_character_form_commit_ =
-            CharacterFormEditSession::RecentCommitOver(context.Get(), range.Get(), cookie);
+        if (lifecycle_epoch == owner->lifecycle_epoch_)
+          owner->recent_character_form_commit_ =
+              CharacterFormEditSession::RecentCommitOver(context.Get(), range.Get(), cookie);
       };
     }
   } catch (...) {
@@ -10951,6 +10960,30 @@ void TextService::EndProofreadMark(bool keep_range) {
     proofread_mark_ending_ = mark;
   else if (FAILED(hr) && mark->standing())
     proofread_mark_ = mark;  // The next key or focus change tries again.
+}
+
+bool TextService::AwaitsProofreadMarkEnd(ITfContext* context) {
+  const auto stands = [&](const std::shared_ptr<TipRangeComposition>& mark) {
+    return mark && mark->alive() && SameComIdentity(mark->context(), context);
+  };
+  if (!proofread_mark_ && stands(proofread_mark_ending_)) {
+    // Its session may be lost.
+    proofread_mark_ = std::exchange(proofread_mark_ending_, nullptr);
+    EndProofreadMark();
+  }
+  return stands(proofread_mark_) || stands(proofread_mark_ending_);
+}
+
+void TextService::DropProofreadLeftRange() {
+  proofread_left_range_.Reset();
+  if (recent_character_form_commit_ && recent_character_form_commit_->from_mark)
+    recent_character_form_commit_.reset();
+}
+
+void TextService::ReleaseProofreadRange() {
+  EndProofreadMark();
+  ++proofread_release_epoch_;
+  DropProofreadLeftRange();
 }
 
 void TextService::EndAwaitedProofreadMarkBeforeKey(WPARAM key) {
@@ -13441,8 +13474,14 @@ HRESULT TextService::CompleteReconversionSelection(size_t index, bool click,
     return E_OUTOFMEMORY;
   }
   reconversion_select_pending_ = true;
-  // A mark that still stands is what the text is replaced in.
-  auto mark = std::exchange(proofread_mark_, nullptr);
+  // A mark that still stands is what the text is replaced in, also while the
+  // application holds its end back: a second composition must not cover it.
+  std::shared_ptr<TipRangeComposition> mark;
+  Microsoft::WRL::ComPtr<ITfContext> target;
+  (void)range->GetContext(&target);
+  for (auto* held : {&proofread_mark_, &proofread_mark_ending_})
+    if (!mark && *held && SameComIdentity((*held)->context(), target.Get()))
+      mark = std::exchange(*held, nullptr);
   if (mark && !mark->alive()) {
     (void)TipRangeComposition::RequestEnd(mark, client_id_);  // Only logs and lets go.
     mark.reset();

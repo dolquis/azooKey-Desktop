@@ -81,6 +81,7 @@ class TipRangeComposition {
   bool standing() const { return composition_ != nullptr; }
   // Standing, and not ended by the application meanwhile.
   bool alive() const { return standing() && !*terminated_; }
+  ITfContext* context() const { return context_.Get(); }
   // Runs `write`, if any, on the composition's range and ends the composition
   // whatever comes of it. Returns the outcome of `write`, or E_ABORT without
   // one. Writes nothing once the application ended the composition itself.

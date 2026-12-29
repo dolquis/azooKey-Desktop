@@ -1590,6 +1590,10 @@ class TextService final : public ITfTextInputProcessorEx,
   // there and the text the marked one, the caret stands for the range, as the
   // application no longer selects it.
   Microsoft::WRL::ComPtr<ITfRange> proofread_left_range_;
+  // Counts ReleaseProofreadRange, and its value when the mark was made: a mark
+  // that ends only after one leaves nothing.
+  uint64_t proofread_release_epoch_{0};
+  uint64_t proofread_mark_epoch_{0};
 #ifdef AZOOKEY_TSF_TESTING
   std::optional<ProofreadCapture> proofread_capture_for_test_;
   std::optional<ipc::proofread::SelectResult> last_proofread_select_result_for_test_;
@@ -2466,9 +2470,17 @@ class TextService final : public ITfTextInputProcessorEx,
   // Marks the range a select placed. Runs inside the select session.
   void MarkProofreadRange(ITfContext* context, ITfRange* range, const std::wstring& surface,
                           TfEditCookie cookie);
-  // The one way a mark ends without a choice, leaving the text as it is. With
-  // `keep_range`, the caret it leaves goes on standing for the range.
-  void EndProofreadMark(bool keep_range = true);
+  // The one way a mark ends without a choice, leaving the text as it is and a
+  // caret that goes on standing for the range.
+  void EndProofreadMark();
+  // Tries again to end the mark whose ending session `context` holds back.
+  // Whether one still stands there.
+  bool AwaitsProofreadMarkEnd(ITfContext* context);
+  // The caret an ended mark left no longer stands for its range.
+  void DropProofreadLeftRange();
+  // The document or the thread loses the focus, or the context goes away: ends
+  // the mark, and its range is not taken up again.
+  void ReleaseProofreadRange();
   // Ends the mark while its candidates are awaited, for a key that goes on to
   // the application or the input.
   void EndAwaitedProofreadMarkBeforeKey(WPARAM key);

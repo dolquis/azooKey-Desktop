@@ -565,6 +565,7 @@ WordPad は Windows 11 バージョン 24H2 と Windows Server 2025 以降の Wi
 自動化する target の定義は次のとおりとする。M50 完了ゲートの必須対象は §13.3 が定める。
 下の表の target では、runner は target ごとに新規ウィンドウと一時文書を作り、既存の文書やタブを操作しない。
 `compat-test/targets/unverified/` の定義は実機で未確認で、この表に含めない（扱いは `compat-test/README.md`）。
+Windows Settings と Store apps は、区分にかかわらず自動化 target を置かず、人が確認する（§13.3.2）。
 
 | target | AppId | トップレベル window class | 優先する UI Automation control |
 |---|---|---|---|
@@ -609,8 +610,7 @@ C-013 は DEV-1364 の追加ケースであり、M50 の C-001〜C-012 受け入
 固定 2 候補の入力配列が利用できない場合は
 該当ケースを `failing-skip` として残す。
 ただし M50 完了ゲートの**必須対象は Notepad / VS Code / Edge**（M50 受け入れ
-条件）であり、その他の `full` アプリ（Chrome / Windows Terminal /
-Windows Settings 等）は実行可能な範囲で自動判定する best-effort 対象とする。
+条件）であり、その他の `full` アプリ（Chrome / Windows Terminal 等）は実行可能な範囲で自動判定する best-effort 対象とする。
 `best-effort` / `manual` アプリでは自動化できないケースを §13.3.1 の
 手動チェックリストで補完する。
 TSF の描画責務を見る実機の手動チェックリスト（M3 の表示属性、M5 の `pbShow`）は `compat-test/` に置き、

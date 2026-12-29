@@ -140,7 +140,8 @@ function Invoke-VmVerifyMsiPrepare {
     [Parameter(Mandatory = $true)]
     [string]$GuestDestination,
     [AllowEmptyString()]
-    [string]$ResultsDirectory = ""
+    [string]$ResultsDirectory = "",
+    [string]$VMId = ""
   )
 
   # Lane 1 starts from the clean checkpoint without vc_redist. The VM configuration
@@ -155,39 +156,50 @@ function Invoke-VmVerifyMsiPrepare {
     $checkpoint = $identity.CheckpointName
   }
 
-  $vm = Assert-VmVerifySessionVMRunning -VMName $VMName
+  Assert-VmVerifySessionCheckpointName -CheckpointName $CleanCheckpointName
+  Assert-VmVerifySessionCheckpointName -CheckpointName $checkpoint
+  $vm = Assert-VmVerifySessionVMRunning -VMName $VMName -VMId $VMId
   Assert-VmVerifySessionGuestService -VMName $VMName
-  if (-not (Get-VmVerifySessionCheckpoint -VMName $VMName -CheckpointName $CleanCheckpointName)) {
-    throw ("Clean checkpoint '$CleanCheckpointName' was not found on '$VMName'. " +
-      "List the checkpoints with Get-VMSnapshot -VMName '$VMName'.")
-  }
-  # Existence is not enough. Unless the current state derives from it, the MSI would
-  # go on top of whatever a previous verification left behind.
-  if ([string]$vm.ParentSnapshotName -ne $CleanCheckpointName) {
-    throw (@(
-      "The current state of '$VMName' is based on '$($vm.ParentSnapshotName)', not on the clean checkpoint '$CleanCheckpointName'."
-      "Restore it first so that the MSI goes into a clean guest:"
-      "  Restore-VMSnapshot -VMName '$VMName' -Name '$CleanCheckpointName' -Confirm:`$false; Start-VM -Name '$VMName'"
-    ) -join [Environment]::NewLine)
-  }
-  if (Get-VmVerifySessionCheckpoint -VMName $VMName -CheckpointName $checkpoint) {
-    throw (@(
-      "Checkpoint '$checkpoint' already exists on '$VMName'."
-      "It was created for this same MSI and already holds the copied MSI, so -Prepare is not needed again."
-      "Use -Restore to return to it before a reinstall, or remove it to start over from the clean checkpoint:"
-      "  Remove-VMSnapshot -VMName '$VMName' -Name '$checkpoint'"
-    ) -join [Environment]::NewLine)
-  }
 
-  # Copy first, then take the checkpoint. Restoring it then returns to a guest that
-  # holds the MSI but has not installed it, so a reinstall and -Collect still work.
-  # A failed copy leaves no checkpoint behind, and -Prepare can simply run again.
-  $guest = Get-VmVerifyMsiGuestPath -GuestDestination $GuestDestination -Identity $identity
-  Write-Host "Copying $($identity.MsiPath) to '$VMName':$($guest.Msi) ..."
-  Invoke-VmVerifySessionFileCopy -VMName $VMName -SourcePath $identity.MsiPath `
-    -DestinationPath $guest.Msi | Out-Null
-  Write-Host "Taking checkpoint '$checkpoint' on '$VMName'..."
-  Invoke-VmVerifySessionCheckpoint -VMName $VMName -CheckpointName $checkpoint | Out-Null
+  $lock = Enter-VmBatchLock -VMId ([string]$vm.Id)
+  if (-not $lock.Acquired) { throw $lock.Message }
+  try {
+    $gate = Resolve-VmBatchGate -VMId ([string]$vm.Id) -Operation "prepare"
+    if (-not $gate.Ok) { throw $gate.Message }
+    if (-not (Get-VmVerifySessionNamedCheckpoint -VMName $VMName -CheckpointName $CleanCheckpointName)) {
+      throw ("Clean checkpoint '$CleanCheckpointName' was not found on '$VMName'. " +
+        "List the checkpoints with Get-VMSnapshot -VMName '$VMName'.")
+    }
+    # Existence is not enough. Unless the current state derives from it, the MSI would
+    # go on top of whatever a previous verification left behind.
+    if ([string]$vm.ParentSnapshotName -ne $CleanCheckpointName) {
+      throw (@(
+        "The current state of '$VMName' is based on '$($vm.ParentSnapshotName)', not on the clean checkpoint '$CleanCheckpointName'."
+        "Restore it first so that the MSI goes into a clean guest:"
+        "  Restore-VMSnapshot -VMName '$VMName' -Name '$CleanCheckpointName' -Confirm:`$false; Start-VM -Name '$VMName'"
+      ) -join [Environment]::NewLine)
+    }
+    if (Get-VmVerifySessionCheckpoint -VMName $VMName -CheckpointName $checkpoint) {
+      throw (@(
+        "Checkpoint '$checkpoint' already exists on '$VMName'."
+        "It was created for this same MSI and already holds the copied MSI, so -Prepare is not needed again."
+        "Use -Restore to return to it before a reinstall, or remove it to start over from the clean checkpoint:"
+        "  Remove-VMSnapshot -VMName '$VMName' -Name '$checkpoint'"
+      ) -join [Environment]::NewLine)
+    }
+
+    # Copy first, then take the checkpoint. Restoring it then returns to a guest that
+    # holds the MSI but has not installed it, so a reinstall and -Collect still work.
+    # A failed copy leaves no checkpoint behind, and -Prepare can simply run again.
+    $guest = Get-VmVerifyMsiGuestPath -GuestDestination $GuestDestination -Identity $identity
+    Write-Host "Copying $($identity.MsiPath) to '$VMName':$($guest.Msi) ..."
+    Invoke-VmVerifySessionFileCopy -VMName $VMName -SourcePath $identity.MsiPath `
+      -DestinationPath $guest.Msi | Out-Null
+    Write-Host "Taking checkpoint '$checkpoint' on '$VMName'..."
+    Invoke-VmVerifySessionCheckpoint -VMName $VMName -CheckpointName $checkpoint | Out-Null
+  } finally {
+    Exit-VmBatchLock -Lock $lock
+  }
 
   $resultsRoot = Get-VmVerifyMsiResultsRoot -RepositoryRoot $RepositoryRoot `
     -ResultsDirectory $ResultsDirectory -Identity $identity
@@ -237,12 +249,13 @@ function Invoke-VmVerifyMsiCollect {
     [string]$GuestDestination,
     [System.Management.Automation.PSCredential]$Credential = $null,
     [AllowEmptyString()]
-    [string]$ResultsDirectory = ""
+    [string]$ResultsDirectory = "",
+    [string]$VMId = ""
   )
 
   $identity = Get-VmVerifyMsiIdentity -PackagePath $PackagePath
   $guest = Get-VmVerifyMsiGuestPath -GuestDestination $GuestDestination -Identity $identity
-  Assert-VmVerifySessionVMRunning -VMName $VMName | Out-Null
+  $vm = Assert-VmVerifySessionVMRunning -VMName $VMName -VMId $VMId
   if (-not $Credential) {
     try {
       $Credential = Get-VmVerifySessionCredential -VMName $VMName
@@ -254,40 +267,50 @@ function Invoke-VmVerifyMsiCollect {
       throw "Guest credentials were not provided, so PowerShell Direct cannot be used."
     }
   }
+  $lock = Enter-VmBatchLock -VMId ([string]$vm.Id)
+  if (-not $lock.Acquired) { throw $lock.Message }
   try {
-    $session = Open-VmVerifySessionGuestSession -VMName $VMName -Credential $Credential
-  } catch {
-    throw ("Could not open a PowerShell Direct session to '$VMName'. If the guest is back at the " +
-      "sign-in screen, stop the VM and mount its disk read-only with Mount-VHD to collect the log. " +
-      "Original error: $($_.Exception.Message)")
-  }
-
-  try {
-    $state = Invoke-VmVerifySessionGuestStep -Session $session -Name "Get-VmVerifyGuestMsiState" `
-      -ArgumentList @($guest.Msi, $guest.Directory)
-    if (-not $state.Sha256) {
-      throw "The MSI is not in the guest at $($guest.Msi). Run -Prepare with the same -PackagePath first."
-    }
-    if ($state.Sha256 -ne $identity.Sha256) {
-      throw ("The MSI in the guest ($($state.Sha256)) differs from $($identity.MsiPath) " +
-        "($($identity.Sha256)), so its logs would be attributed to another build.")
-    }
-    $logs = @($state.Logs)
-    if ($logs.Count -eq 0) {
-      throw ("No msiexec log (*.log) was found in '$VMName':$($guest.Directory). " +
-        "Pass /L*v with a path in that directory to msiexec.")
+    try {
+      $session = Open-VmVerifySessionGuestSession -VMName $VMName -Credential $Credential
+    } catch {
+      throw ("Could not open a PowerShell Direct session to '$VMName'. If the guest is back at the " +
+        "sign-in screen, stop the VM and mount its disk read-only with Mount-VHD to collect the log. " +
+        "Original error: $($_.Exception.Message)")
     }
 
-    $resultsRoot = Get-VmVerifyMsiResultsRoot -RepositoryRoot $RepositoryRoot `
-      -ResultsDirectory $ResultsDirectory -Identity $identity
-    $destination = Join-Path $resultsRoot ("logs-" + [DateTime]::UtcNow.ToString("yyyyMMdd-HHmmss"))
-    New-Item -ItemType Directory -Path $destination -Force | Out-Null
-    foreach ($log in $logs) {
-      Copy-VmVerifySessionGuestArtifact -Session $session -GuestPath (Join-Path $guest.Directory $log) `
-        -Destination (Join-Path $destination $log)
+    try {
+      # A batch run that is unfinished on this VM refuses -Collect (design 6).
+      $stamp = Get-VmBatchSessionStamp -Session $session
+      $gate = Resolve-VmBatchGate -VMId ([string]$vm.Id) -Operation "collect" -GuestStamp $stamp.State
+      if (-not $gate.Ok) { throw "$($gate.Message) $($stamp.Message)".Trim() }
+      $state = Invoke-VmVerifySessionGuestStep -Session $session -Name "Get-VmVerifyGuestMsiState" `
+        -ArgumentList @($guest.Msi, $guest.Directory)
+      if (-not $state.Sha256) {
+        throw "The MSI is not in the guest at $($guest.Msi). Run -Prepare with the same -PackagePath first."
+      }
+      if ($state.Sha256 -ne $identity.Sha256) {
+        throw ("The MSI in the guest ($($state.Sha256)) differs from $($identity.MsiPath) " +
+          "($($identity.Sha256)), so its logs would be attributed to another build.")
+      }
+      $logs = @($state.Logs)
+      if ($logs.Count -eq 0) {
+        throw ("No msiexec log (*.log) was found in '$VMName':$($guest.Directory). " +
+          "Pass /L*v with a path in that directory to msiexec.")
+      }
+
+      $resultsRoot = Get-VmVerifyMsiResultsRoot -RepositoryRoot $RepositoryRoot `
+        -ResultsDirectory $ResultsDirectory -Identity $identity
+      $destination = Join-Path $resultsRoot ("logs-" + [DateTime]::UtcNow.ToString("yyyyMMdd-HHmmss"))
+      New-Item -ItemType Directory -Path $destination -Force | Out-Null
+      foreach ($log in $logs) {
+        Copy-VmVerifySessionGuestArtifact -Session $session -GuestPath (Join-Path $guest.Directory $log) `
+          -Destination (Join-Path $destination $log)
+      }
+    } finally {
+      Close-VmVerifySessionGuestSession -Session $session
     }
   } finally {
-    Close-VmVerifySessionGuestSession -Session $session
+    Exit-VmBatchLock -Lock $lock
   }
 
   Write-VmVerifyMsiRecord -Path (Join-Path $destination "msi-identity.json") -Record ([ordered]@{

@@ -421,7 +421,9 @@ OFF のまま）。
   `scripts/check-app-local-runtime.ps1` を実行する。`Package.wxs` の個別ファイルと設定アプリの
   harvest payload を照合先にして、MSI に入らないランタイムの import はジョブを失敗させる。
   build 対象の PR、`main` push、手動 dispatch で実行し、結果を `runtime-llama.log` として
-  build log artifact に残す。同梱契約は `sideload-packaging-spec.md` §4.1 が正典であり、
+  build log artifact に残す。ONNX Runtime の版の固定、build 定義、`pkg/msi/`、検査スクリプトが
+  変わったときは、`AZOOKEY_FETCH_ONNXRUNTIME=ON` で構成し、Host の隣の `onnxruntime.dll` を
+  必須にする。同梱契約は `sideload-packaging-spec.md` §4.1 が正典であり、
   Release workflow の MSI 生成前の検査も維持する。
   配布する TIP・Host・設定アプリに組み込むコードでは、`std::atomic<T>` の `wait`、
   `notify_one`、`notify_all`、および `std::latch`、`std::barrier`、`std::counting_semaphore` を使わない。

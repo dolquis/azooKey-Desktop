@@ -34,6 +34,7 @@ jobs:
       powershell_quality: ${{ steps.filter.outputs.powershell_quality }}
       cpp_tidy: ${{ steps.filter.outputs.cpp_tidy }}
       vulkan_compile: ${{ steps.filter.outputs.vulkan_compile }}
+      onnx_packaging: ${{ steps.filter.outputs.onnx_packaging }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -53,6 +54,7 @@ jobs:
           powershell_quality=false
           cpp_tidy=false
           vulkan_compile=false
+          onnx_packaging=false
           run_all=false
 
           case "$EVENT" in
@@ -87,6 +89,7 @@ jobs:
             powershell_quality=true
             cpp_tidy=true
             vulkan_compile=true
+            onnx_packaging=true
           else
             echo "Classifying files changed since $BASE:"
             while IFS= read -r path; do
@@ -127,6 +130,18 @@ jobs:
                   ;;
               esac
 
+              # onnxruntime.dll の同梱漏れと import の増加は、版の固定、Host の隣への
+              # コピー、preset、MSI の同梱一覧、検査スクリプトの変更から起きる。
+              case "$path" in
+                *.md)
+                  ;;
+                cmake/OnnxRuntime.cmake|CMakeLists.txt|CMakePresets.json|\
+                inference-host/CMakeLists.txt|reranker/CMakeLists.txt|pkg/msi/*|\
+                scripts/check-app-local-runtime.ps1|.github/workflows/windows.yml)
+                  onnx_packaging=true
+                  ;;
+              esac
+
               # Keep this list aligned with the non-document inputs read by Pester:
               # msi-package-consistency / msix-identity-consistency: build definitions,
               # Vulkan add-on MSI definitions, settings project, TIP registration sources, licenses, SBOM and release.
@@ -141,7 +156,8 @@ jobs:
                 settings-app/*.vcxproj|\
                 .github/workflows/release.yml|THIRD_PARTY_LICENSES|scripts/complete-release-sbom.py|\
                 .clangd|justfile|diagnostics/azookey-diagnostics.wprp|diagnostics/Diagnostics.cpp|\
-                tsf-tip/include/azookey/tsf/TextServiceFactory.h|tsf-tip/src/DllMain.cpp|compat-test/cases/C*.cpp)
+                tsf-tip/include/azookey/tsf/TextServiceFactory.h|tsf-tip/src/DllMain.cpp|\
+                compat-test/cases/*.cpp|compat-test/cases/*.h|compat-test/runner/*.cpp|compat-test/runner/*.h)
                   powershell_quality=true
                   ;;
               esac
@@ -159,6 +175,7 @@ jobs:
             echo "powershell_quality=$powershell_quality"
             echo "cpp_tidy=$cpp_tidy"
             echo "vulkan_compile=$vulkan_compile"
+            echo "onnx_packaging=$onnx_packaging"
           } | tee -a "$GITHUB_OUTPUT"
   settings-schema:
     name: Settings JSON Schema
@@ -585,9 +602,11 @@ jobs:
 
       - name: Configure llama.cpp build
         shell: pwsh
+        env:
+          FETCH_ONNXRUNTIME: ${{ needs.changes.outputs.onnx_packaging == 'true' && 'ON' || 'OFF' }}
         run: |
           $cmakeModelPath = $env:AZOOKEY_REAL_MODEL.Replace('\', '/')
-          cmake -DAZOOKEY_USE_COMPILER_CACHE=${{ steps.sccache.outputs.launcher }} -S . -B build/windows-llama -G Ninja -DCMAKE_BUILD_TYPE=Release -DAZOOKEY_BUILD_TESTS=ON -DAZOOKEY_BUILD_BENCH=ON -DAZOOKEY_FETCH_GOOGLETEST=ON -DAZOOKEY_FETCH_WIL=ON -DAZOOKEY_FETCH_LLAMA_CPP=ON "-DAZOOKEY_ZENZAI_TEST_MODEL=$cmakeModelPath" 2>&1 | Tee-Object -FilePath configure-llama.log
+          cmake -DAZOOKEY_USE_COMPILER_CACHE=${{ steps.sccache.outputs.launcher }} -S . -B build/windows-llama -G Ninja -DCMAKE_BUILD_TYPE=Release -DAZOOKEY_BUILD_TESTS=ON -DAZOOKEY_BUILD_BENCH=ON -DAZOOKEY_FETCH_GOOGLETEST=ON -DAZOOKEY_FETCH_WIL=ON -DAZOOKEY_FETCH_LLAMA_CPP=ON "-DAZOOKEY_FETCH_ONNXRUNTIME=$env:FETCH_ONNXRUNTIME" "-DAZOOKEY_ZENZAI_TEST_MODEL=$cmakeModelPath" 2>&1 | Tee-Object -FilePath configure-llama.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build shipped binaries, host tests and Zenzai bench with llama.cpp
@@ -598,15 +617,22 @@ jobs:
 
       - name: Verify the MSI ships every imported MSVC runtime
         shell: pwsh
+        env:
+          ONNX_PACKAGING: ${{ needs.changes.outputs.onnx_packaging }}
         run: |
           $settingsPayload = "${{ github.workspace }}\build\windows-llama\settings-app\Release"
+          $onnxRuntimeHost = @()
+          if ($env:ONNX_PACKAGING -eq 'true') {
+            $onnxRuntimeHost += "${{ github.workspace }}\build\windows-llama\inference-host\azookey_inference_host.exe"
+          }
           ./scripts/check-app-local-runtime.ps1 `
             -BinaryPath `
               "${{ github.workspace }}\build\windows-llama\tsf-tip\azookey_tsf_tip.dll", `
               "${{ github.workspace }}\build\windows-llama\inference-host\azookey_inference_host.exe", `
               "$settingsPayload\azookey_settings.exe" `
             -PackagePath "${{ github.workspace }}\pkg\msi\Package.wxs" `
-            -PayloadDirectory "$settingsPayload" 2>&1 | Tee-Object -FilePath runtime-llama.log
+            -PayloadDirectory "$settingsPayload" `
+            -RequireOnnxRuntimeBeside $onnxRuntimeHost 2>&1 | Tee-Object -FilePath runtime-llama.log
 
       # The same script and binaries as release.yml, which no PR runs.
       - name: Collect symbols of the shipped binaries

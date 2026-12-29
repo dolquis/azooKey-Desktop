@@ -2,6 +2,8 @@ Describe "VM batch runner dry run (vm-batch-runner-design.md 4.1 and 9.2)" {
   BeforeAll {
     $repoRoot = (Resolve-Path (Join-Path (Join-Path $PSScriptRoot "..") "..")).Path
     . (Join-Path $repoRoot "scripts\vm-batch-runner.ps1")
+    . (Join-Path $PSScriptRoot "fixtures\vm-host-stubs.ps1")
+    Mock Get-VmBatchStateRoot { Join-Path $TestDrive "host-state" }
     . (Join-Path $PSScriptRoot "fixtures\vm-batch-synthetic.ps1")
 
     # The operations that change the VM, the guest, or the records of the host.
@@ -1100,16 +1102,11 @@ Describe "VM batch runner dry run (vm-batch-runner-design.md 4.1 and 9.2)" {
 
   Context "operations that later stages add" {
     It "cannot report success while an operation is not implemented" {
-      $run = Get-SyntheticRun
-      { Invoke-SyntheticStart -Run $run } | Should -Throw -ExpectedMessage "*not implemented yet (DEV-2601)*"
-      Test-Path -LiteralPath $run.Runs | Should -Be $false
-
       $operations = @{
-        "Get-VmBatchGuestStamp" = "DEV-2603"
+        "Write-VmBatchGuestStamp" = "DEV-2603"
         "Invoke-VmBatchCase" = "DEV-2603"
         "Find-VmBatchForeignOperation" = "DEV-2603"
         "Export-VmBatchEvidence" = "DEV-2602"
-        "Restore-VmBatchCheckpoint" = "DEV-2601"
       }
       foreach ($name in $operations.Keys) {
         { & $name } | Should -Throw -ExpectedMessage "*not implemented yet ($($operations[$name]))*"

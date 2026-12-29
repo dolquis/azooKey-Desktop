@@ -442,6 +442,7 @@ CTest に載らない検査と、CTest を走らせる CI ジョブが CTest 以
 | `scripts/tests/vm-batch-judge.Tests.ps1` | Pester（CI） | ケースの状態の判定、格下げ、再開の判定、復元で閉じる行（同 §6.2、§7.3、§8.1、§8.2） |
 | `scripts/tests/vm-batch-runner.Tests.ps1` | Pester（CI） | VM、ゲスト、対象アプリの操作を差し替えた dry-run で、段階の進み方、途中の失敗と中断、再開、復元を確かめる（同 §4、§9.2） |
 | `scripts/tests/vm-batch-exclusion.Tests.ps1` | Pester（CI） | VM の lock、未完了の記録、VM・checkpoint・成果物の照合、ゲストに残った実行と印の確認、バッチとセッションスクリプトの操作の拒否と復元を、Hyper-V とゲストの操作を差し替えて確かめる（同 §4.1、§5、§6） |
+| `scripts/tests/vm-batch-operations.Tests.ps1` | Pester（CI） | バッチのゲストの準備、対話タスクの上限時間、ホスト側の待ちの打ち切り、打鍵の前の確認、外部の操作の検出を、タスク、入力方式、PowerShell Direct、ファイル転送を差し替えて確かめる（同 §4.2、§4.3、§5.3〜§5.5） |
 | `scripts/tests/powershell-quality.Tests.ps1` | Pester（CI / 手動、PowerShell quality wrapper） | 指定版の3要素比較、プレリリース除外、指定版不在の拒否、版未指定時の既存選択を検証 |
 | `scripts/tests/test_english_words_porter.py` | Python unittest（Build の `linux-build` ジョブ / 手動） | 英単語辞書 porter の hunspell 展開、linguist の技術語抽出、頻度の写像と並び、同梱 `data/english-words.tsv` の形式・件数・ヘッダ、`THIRD_PARTY_LICENSES` への全文集約を検証 |
 | `scripts/tests/test_rewriter_porters.py` | Python unittest（Build の `linux-build` ジョブ / 手動） | 記号・絵文字リライターの porter の決定性と絞り込み・順位付け、共有文法での破損データの拒否、同梱データの正規化の冪等性を検証。M73 の同音異義語の注記の porter（`docs/homophone-notes-spec.md` §3・§8）について、注記を短くする規則（番号付きの語義、改行の印、`〈〉` と `( )` の外の用例、句点への後戻りと後戻りできない行の除外、末尾の句点）、重複する (読み, 表層) の先勝ちと空の注記の除外、並び順と決定性、ヘッダの帰属、原典の列数と archive の SHA-256 の検査、§3.2 の文法と括弧の対応に合わない出力の拒否、失敗時に前の出力を残すこと、同梱 `data/homophone-notes.tsv` の文法を検証 |

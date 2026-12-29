@@ -1100,12 +1100,135 @@ Describe "VM batch runner dry run (vm-batch-runner-design.md 4.1 and 9.2)" {
     }
   }
 
+  Context "what the guest checks are given (design 5.3 and 5.4)" {
+    BeforeEach {
+      $script:world = Get-SyntheticWorld
+      Register-SyntheticOperation
+      $script:added = "bbbbbbbb-bbbb-cccc-dddd-eeeeeeeeeeee"
+      $script:seen = New-Object System.Collections.Generic.List[string]
+      Mock Invoke-VmBatchPreparationStep {
+        [pscustomobject]@{
+          Ok = $true; Skipped = $false; Message = ""
+          Record = if ($Step -eq 7) { [pscustomobject]@{ runs = @("old") } }
+        }
+      }
+      Mock Test-VmBatchBeforeCase {
+        $script:seen.Add("$($Context.Serial) $($Context.Baseline.runs) $($Context.CheckpointIds.Count)")
+        [pscustomobject]@{
+          ForeignOperationDetected = $false
+          NewCheckpointIds = @($script:added | Where-Object { -not $Context.CheckpointIds.Contains($_) })
+        }
+      }
+      Mock Find-VmBatchForeignOperation {
+        $script:seen.Add("resume $($Context.Serial) $($Context.Baseline.runs) $($Context.CheckpointIds.Count)")
+        $false
+      }
+    }
+
+    It "records a checkpoint that appears once, and goes on" {
+      $run = Get-SyntheticRun -Case @("C-002", "C-003")
+
+      Invoke-SyntheticStart -Run $run | Out-Null
+
+      Get-Summary -Run $run |
+        Should -Be "C-002 pass expected-commit-observed 1; C-003 pass expected-commit-observed 1"
+      $added = @((Get-Journal -Run $run).Events | Where-Object { $_.event -ceq "checkpoints-added" })
+      $added.Count | Should -Be 1
+      $added[0].data.checkpoint_ids | Should -Be $script:added
+    }
+
+    It "gives the next case the serial of the stamp of the case before it" {
+      $run = Get-SyntheticRun -Case @("C-002", "C-003")
+
+      Invoke-SyntheticStart -Run $run | Out-Null
+
+      $started = @((Get-Journal -Run $run).Events | Where-Object { $_.event -ceq "case-started" })
+      ($script:seen[1] -split " ")[0] | Should -Be "$($started[0].seq)"
+    }
+
+    It "gives the serial of the last stamp, the baseline, and the known checkpoints" {
+      $script:world.Observation["C-002"] = @(@{ Status = "failing-skip" })
+      $run = Get-SyntheticRun -Case @("C-002")
+      Invoke-SyntheticStart -Run $run | Out-Null
+      $stamped = $script:world.Stamp.Serial
+      $placed = @((Get-Journal -Run $run).Events | Where-Object { $_.event -ceq "stamp-placed" })[0].seq
+
+      Resume-SyntheticRun -Run $run | Out-Null
+
+      $script:seen[0] | Should -Be "$placed old 1"
+      $script:seen[1] | Should -Be "resume $stamped old 2"
+      Get-EventCount -Run $run -Name "checkpoints-added" | Should -Be 1
+    }
+  }
+
+  Context "a resume in which no case starts (design 5.4)" {
+    BeforeEach {
+      $script:world = Get-SyntheticWorld
+      Register-SyntheticOperation
+    }
+
+    It "records a checkpoint that appeared while the run waited" {
+      $run = Get-WaitingRun
+      $script:world.Recovery = $false
+      Mock Find-VmBatchForeignOperation {
+        $Context.NewCheckpointIds = [string[]]@("bbbbbbbb-bbbb-cccc-dddd-eeeeeeeeeeee")
+        $false
+      }
+
+      Resume-SyntheticRun -Run $run | Out-Null
+
+      Get-CallCount "Invoke-VmBatchCase" | Should -Be 1
+      Get-EventCount -Run $run -Name "checkpoints-added" | Should -Be 1
+    }
+  }
+
+  Context "a resume whose step 6 cannot be done (design 4.3)" {
+    BeforeEach {
+      $script:world = Get-SyntheticWorld
+      Register-SyntheticOperation
+    }
+
+    It "blocks the cases and waits for a person" {
+      $run = Get-WaitingRun
+      $script:world.InputMethod = $false
+      Mock Enable-VmBatchInputMethod { throw "the console is locked" }
+
+      (Resume-SyntheticRun -Run $run).Outcome | Should -Be "awaiting-human"
+
+      $script:world.Stage | Should -Be "awaiting_human"
+      Get-CallCount "Invoke-VmBatchCase" | Should -Be 1
+      Get-EventCount -Run $run -Name "input-method-reactivated" | Should -Be 0
+      @((Get-Journal -Run $run).Events | Where-Object { $_.event -ceq "case-not-started" })[-1].data.reason |
+        Should -Be "precondition-not-met"
+    }
+  }
+
+  Context "the names that become guest paths" {
+    It "refuses a package or a fixture with a name that cannot be used" {
+      $root = Join-Path $TestDrive ([Guid]::NewGuid().ToString("n"))
+      New-Item -ItemType Directory -Path $root | Out-Null
+      $rows = @(@("a b.zip", ""), @("verify.zip", "a&b.json"), @("batch.zip", ""), @("RUNS.zip", ""))
+      foreach ($row in $rows) {
+        $fixture = if ($row[1]) { [pscustomobject]@{ Path = (Join-Path $root $row[1]); Sha256 = "cd" * 32 } }
+        $plan = [pscustomobject]@{ Cases = @([pscustomobject]@{ Id = "C-002"; Fixture = $fixture }) }
+        $startInput = [pscustomobject]@{ PackagePath = Join-Path $root $row[0]; PackageSha256 = "ab" * 32 }
+
+        $result = Test-VmBatchArtifact -StartInput $startInput -Plan $plan
+
+        $result.Ok | Should -BeFalse
+        $result.Message | Should -BeLike "*may hold only letters*"
+      }
+    }
+  }
+
   Context "operations that later stages add" {
     It "cannot report success while an operation is not implemented" {
       $operations = @{
-        "Write-VmBatchGuestStamp" = "DEV-2603"
+        "Test-VmBatchTargetAbsent" = "DEV-2603"
         "Invoke-VmBatchCase" = "DEV-2603"
-        "Find-VmBatchForeignOperation" = "DEV-2603"
+        "Test-VmBatchAfterCase" = "DEV-2603"
+        "Test-VmBatchRecovery" = "DEV-2603"
+        "Wait-VmBatchOwnRunProcess" = "DEV-2603"
         "Export-VmBatchEvidence" = "DEV-2602"
       }
       foreach ($name in $operations.Keys) {

@@ -332,7 +332,7 @@ powershell -ExecutionPolicy Bypass -File .\verify-bootstrap.ps1 `
 ```
 
 - ゲストを変える前に、前の実行がゲストに残っていないこと（`azooKey-vm-verify-*` と `azooKey-vm-batch-*` の
-  タスク、`compat_test.exe`、`verify-bootstrap.ps1` か `interactive-runner.ps1` を実行中のプロセス）と、バッチの印を確かめる。
+  タスク、`compat_test.exe`、`azookey_diag.exe`、`verify-bootstrap.ps1` か `interactive-runner.ps1` を実行中のプロセス）と、バッチの印を確かめる。
   残っているか、確かめられない場合は、見つけたものを表示して止まる。自動では何も止めない。
   実行が終わるのを待つか、復元する。終わったタスクの登録だけが残っているときは、人がその登録を消す。
   バッチの記録が無いホストで、ゲストに印がある場合も止まる。`-Restore` で戻してから使う。

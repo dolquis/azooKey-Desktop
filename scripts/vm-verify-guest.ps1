@@ -137,33 +137,92 @@ function Get-VmVerifyGuestBatchStamp {
 # Design 5.5: what an earlier run, whose host process ended, can have left that
 # still types in the guest. Nothing is stopped here. The resident supervisor that
 # bootstrap leaves does not name verify-bootstrap.ps1 and is not listed.
+# Found lists everything. With the RunId of a batch run, Foreign lists what that
+# run cannot be shown to have started.
 function Get-VmVerifyGuestResidualRun {
   param(
+    [string]$RunId = "",
+    [string]$BatchRoot = "C:\azookey-verify\batch",
     [int]$RereadMilliseconds = 1000
   )
 
   $ErrorActionPreference = "Stop"
   $found = @()
+  $foreign = @()
+  $ownPath = if ($RunId) { [regex]::Escape("$BatchRoot\$RunId\") } else { "" }
   foreach ($task in @(Get-ScheduledTask -ErrorAction Stop)) {
     $name = [string]$task.TaskName
     if ($name -like "azooKey-vm-verify-*" -or $name -like "azooKey-vm-batch-*") {
       $found += "scheduled task $name"
+      if (-not ($RunId -and $name -like "azooKey-vm-batch-$RunId-*")) { $foreign += "scheduled task $name" }
     }
   }
 
-  $unreadable = @()
-  foreach ($process in @(Get-CimInstance -ClassName Win32_Process -ErrorAction Stop)) {
+  # azookey_diag.exe --json takes no output path, so the run records the ID and
+  # the creation time of the process it starts. Both must match. CIM keeps only
+  # microseconds, so the ticks below them are dropped.
+  $diagRecords = @()
+  if ($RunId -and (Test-Path -LiteralPath (Join-Path $BatchRoot $RunId) -PathType Container)) {
+    foreach ($file in @(Get-ChildItem -LiteralPath (Join-Path $BatchRoot $RunId) -Recurse -File `
+          -Filter "diag-process.json" -ErrorAction Stop)) {
+      try {
+        $diagRecords += Get-Content -Raw -Encoding UTF8 -LiteralPath $file.FullName -ErrorAction Stop |
+          ConvertFrom-Json
+      } catch {
+        Write-Warning "A record of a diagnostics process cannot be read."
+      }
+    }
+  }
+
+  # A process that is ending may not give its command line. Read it once more.
+  # Without a RunId, compat_test.exe is listed whatever its command line is.
+  $needsLine = @("powershell.exe", "pwsh.exe")
+  if ($RunId) { $needsLine += "compat_test.exe" }
+  $processes = @(Get-CimInstance -ClassName Win32_Process -ErrorAction Stop)
+  $unread = @($processes | Where-Object { $needsLine -contains $_.Name -and -not $_.CommandLine } |
+      ForEach-Object { $_.ProcessId })
+  if ($unread.Count -ne 0) {
+    Start-Sleep -Milliseconds $RereadMilliseconds
+    $again = @(Get-CimInstance -ClassName Win32_Process -ErrorAction Stop)
+    $processes = @(foreach ($process in $processes) {
+        if ($unread -notcontains $process.ProcessId) {
+          $process
+        } else {
+          $again | Where-Object { $_.ProcessId -eq $process.ProcessId -and $_.Name -eq $process.Name }
+        }
+      })
+  }
+
+  foreach ($process in $processes) {
     $name = [string]$process.Name
+    $line = [string]$process.CommandLine
+    if (-not $line -and $needsLine -contains $name) {
+      $text = "process $name whose command line cannot be read (PID $($process.ProcessId))"
+      $found += $text
+      $foreign += $text
+      continue
+    }
     if ($name -ieq "compat_test.exe") {
-      $found += "process compat_test.exe (PID $($process.ProcessId))"
+      $text = "process compat_test.exe (PID $($process.ProcessId))"
+      $found += $text
+      if (-not ($ownPath -and $line -match ('(?i)\s--output\s+"?' + $ownPath))) { $foreign += $text }
+      continue
+    }
+    if ($name -ieq "azookey_diag.exe") {
+      $text = "process azookey_diag.exe (PID $($process.ProcessId))"
+      $found += $text
+      $own = $false
+      if ($process.CreationDate) {
+        $ticks = $process.CreationDate.ToUniversalTime().Ticks
+        $ticks -= $ticks % 10
+        $own = @($diagRecords | Where-Object {
+            $_.process_id -eq $process.ProcessId -and ($_.started_ticks - $_.started_ticks % 10) -eq $ticks
+          }).Count -ne 0
+      }
+      if (-not $own) { $foreign += $text }
       continue
     }
     if ($name -ine "powershell.exe" -and $name -ine "pwsh.exe") {
-      continue
-    }
-    $line = [string]$process.CommandLine
-    if (-not $line) {
-      $unreadable += $process.ProcessId
       continue
     }
     # -Run starts bootstrap with -EncodedCommand, so the command is decoded first.
@@ -179,29 +238,30 @@ function Get-VmVerifyGuestResidualRun {
         $texts += [System.Text.Encoding]::Unicode.GetString(
           [Convert]::FromBase64String($match.Groups[2].Value))
       } catch {
-        $found += "process $name with a command that cannot be decoded (PID $($process.ProcessId))"
+        $text = "process $name with a command that cannot be decoded (PID $($process.ProcessId))"
+        $found += $text
+        $foreign += $text
       }
     }
     if (@($texts | Where-Object { $_ -like "*verify-bootstrap.ps1*" }).Count -ne 0) {
-      $found += "process $name running verify-bootstrap.ps1 (PID $($process.ProcessId))"
+      $text = "process $name running verify-bootstrap.ps1 (PID $($process.ProcessId))"
+      $found += $text
+      $foreign += $text
     } elseif (@($texts | Where-Object { $_ -like "*interactive-runner.ps1*" }).Count -ne 0) {
-      # The interactive task of -Run. It can outlive the registration of its task.
-      $found += "process $name running interactive-runner.ps1 (PID $($process.ProcessId))"
+      # The interactive task of -Run or of a batch. It can outlive the
+      # registration of its task.
+      $text = "process $name running interactive-runner.ps1 (PID $($process.ProcessId))"
+      $found += $text
+      $pattern = '(?i)' + $ownPath + '[^"'']*interactive-runner\.ps1'
+      if (-not ($ownPath -and @($texts | Where-Object { $_ -match $pattern }).Count -ne 0)) { $foreign += $text }
     }
   }
 
-  # A process that is ending may not give its command line. Read it once more.
-  if ($unreadable.Count -ne 0) {
-    Start-Sleep -Milliseconds $RereadMilliseconds
-    foreach ($process in @(Get-CimInstance -ClassName Win32_Process -ErrorAction Stop)) {
-      if ($unreadable -contains $process.ProcessId -and
-          ($process.Name -ieq "powershell.exe" -or $process.Name -ieq "pwsh.exe")) {
-        $found += "process $($process.Name) whose command line cannot be read (PID $($process.ProcessId))"
-      }
-    }
+  return [pscustomobject][ordered]@{
+    Completed = $true
+    Found = [string[]]$found
+    Foreign = [string[]]$foreign
   }
-
-  return [pscustomobject][ordered]@{ Completed = $true; Found = [string[]]$found }
 }
 
 # Lets -Run stop before it records itself on an unfinished batch run.

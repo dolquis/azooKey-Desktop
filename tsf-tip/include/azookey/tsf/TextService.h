@@ -60,12 +60,6 @@ namespace azookey::tsf {
 inline constexpr GUID kDebugWindowPreservedKeyGuid = {
     0x3b7e9a52, 0x6c1d, 0x4f08, {0x9e, 0x2a, 0x8d, 0x5c, 0x4b, 0x1f, 0x7a, 0x63}};
 
-// TSF preserved key for Ctrl+Shift+Space, the batch correction view
-// (docs/proofread-view-spec.md §2).
-// {C8BE9EA1-D1EA-4A0F-BBCC-0277F468BCB7}
-inline constexpr GUID kProofreadPreservedKeyGuid = {
-    0xc8be9ea1, 0xd1ea, 0x4a0f, {0xbb, 0xcc, 0x02, 0x77, 0xf4, 0x68, 0xbc, 0xb7}};
-
 // What the batch correction hotkey took from the focused document.
 struct ProofreadCapture {
   enum class Status : uint8_t {
@@ -1180,6 +1174,12 @@ class TextService final : public ITfTextInputProcessorEx,
   // Borrowed identity only, never dereferenced; cleared at the next key or cleanup.
   ITfContext* bracket_test_context_{nullptr};
   WPARAM bracket_test_key_{};
+  // What the TIP answered to the Ctrl+Shift+Space that is still down. The probe
+  // or the key itself may end the input that decided it, and WPF marks no
+  // repeat in the key data, so the answer stands until the key up. That may go
+  // to another window, so another key and a focus change end it too.
+  enum class ProofreadPress { None, Taken, Left };
+  ProofreadPress proofread_press_{ProofreadPress::None};
   // `kana`: the kana a key of the kana table types (input-style-spec §4.4).
   // Only 「 and 」 count as brackets then, never the layout's character.
   HRESULT HandleBracketKey(ITfContext* context, WPARAM key, LPARAM key_data, BOOL* eaten,
@@ -1557,7 +1557,6 @@ class TextService final : public ITfTextInputProcessorEx,
   // (secure, detailed_logging_allowed) last handed to debug_window_.
   std::optional<std::pair<bool, bool>> debug_paint_policy_;
   bool debug_preserved_key_registered_{false};
-  bool proofread_preserved_key_registered_{false};
   // The batch correction session (proofread-view-spec §2). The TIP keeps the window range and
   // its hash, not the text, to place the selection the settings app asks for.
   std::unique_ptr<ProofreadSessionServer> proofread_session_;
@@ -2448,9 +2447,16 @@ class TextService final : public ITfTextInputProcessorEx,
   void RecordDebugIpc(DebugIpcLogEntry entry, bool secure, bool detailed_logging_allowed) noexcept;
   void RegisterDebugPreservedKey();
   void UnregisterDebugPreservedKey();
+  // A reading in progress, or a candidate window on screen.
+  bool ShowsInputOrCandidates() const;
   // Ctrl+Shift+Space (proofread-view-spec §2). Taken only with the IME open
   // in kana mode, no reading in progress, and a context that accepts keys.
   bool ClaimsProofreadKey(ITfContext* context) const;
+  // Whether this press or repeat of the key is the TIP's. One it leaves stays
+  // the application's while it is held.
+  bool TakesProofreadKey(ITfContext* context, bool input_at_press);
+  // Records the answer of a press that returned before TakesProofreadKey.
+  void NoteProofreadPress(WPARAM key, ProofreadPress answer);
   ProofreadCapture CaptureProofreadDocument(ITfContext* context);
   // Replaces any session: captures the document, serves it on a new session
   // pipe and asks for the settings app, which another thread starts on it.
@@ -2487,8 +2493,6 @@ class TextService final : public ITfTextInputProcessorEx,
   // Whether the Host cannot answer the reconversion now being awaited.
   bool ReconversionHostUnavailable();
   friend class ProofreadSelectSession;
-  void RegisterProofreadPreservedKey();
-  void UnregisterProofreadPreservedKey();
 
   // M5 commit helpers.
   HRESULT CommitSelected(ITfContext* context);

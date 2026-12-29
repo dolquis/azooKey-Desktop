@@ -269,8 +269,8 @@ pin の正典は `CMakeLists.txt` の
 optional field 追加が必要になり、§B4.1 の「IPC を変更しない」と両立しない。
 
 正常系を含む `reason` の観測先は**構造化ログに一本化する**。これは Track A が
-fallback reason を構造化ログへ出し、M52 ベンチの `fallback_rate` 集計に使う設計
-（Track A §7.2）と同じ流儀であり、IPC を触らずに `fallback_rate` 相当の集計ができる。
+fallback reason を構造化ログへ出す設計（Track A §7.2）と同じ流儀であり、IPC を触らずにログから集計できる。
+ベンチの `fallback_rate`（`docs/conversion-quality-benchmark-spec.md` §6.3）は NLL の `reason` を数えない。
 `QueryDiagnostics` に載せたくなった場合は、後方互換な optional field 追加として
 **別課題で IPC 互換性を含めて設計する**（Track B の範囲外）。
 

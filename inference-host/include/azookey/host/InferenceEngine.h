@@ -647,6 +647,9 @@ class InferenceEngine {
     // MixedConversionOptions::deadline): its candidates are best-so-far or the
     // fallback's (M63-B section 10 leaves such a conversion out).
     bool model_deadline_exceeded{false};
+    // The model converter answered the reading with its fallback's candidates (benchmark spec
+    // section 6.3), whether or not a marked one is still shown.
+    bool model_fell_back{false};
     // The Zenzai decode statistics of the conversion of the reading itself, taken before a later
     // conversion of the same request (the typo-correction-learning-spec section 12.16
     // reconversion, the M35 suggestion) replaces the converter's last ones. nullopt without the

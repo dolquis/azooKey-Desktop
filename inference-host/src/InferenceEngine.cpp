@@ -2618,6 +2618,7 @@ InferenceEngine::CandidatesResult InferenceEngine::QueryCandidatesExImpl(
   const bool nll = nll_requested && !nll_secure;
   if (!nll) converter_lock.unlock();
   model_fell_back = using_model_converter && (model_fell_back || convert_failed);
+  out.model_fell_back = model_fell_back;
   // Whether RerankNll scores this request (zenzai-inference-spec section 7.1 step 7), read under
   // converter_call_mutex_. A cut-off before the first beam step has spent the deadline NLL would
   // score under, so it skips NLL as it did while that cut-off still counted as degraded (DEV-1700).

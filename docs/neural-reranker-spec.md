@@ -443,7 +443,7 @@ M52 ベンチの精度評価を歪めるため、採否条件まで spec で固�
 - Zenzai 由来の NLL スコアラの runtime 失敗だけは、`docs/neural-reranker-nll-spec.md` §B8 のとおり `model_runtime_error_` へ
   `nll-scorer:<reason>` をミラーする（`nll-scorer:infer_error` など。§B8 の `reason`）。
   これに対し、Track A（tiny reranker）の §7.2 の `reason` 群（`timeout` / `infer_error` など）は
-  構造化ログと `fallback_rate` 集計に使い、Health へはミラーしない。
+  構造化ログとベンチの `tiny_reranker` の集計に使い、Health へはミラーしない。
 
 ### 7.2 timeout / 失敗の閾値（決定）
 
@@ -481,8 +481,8 @@ M52 ベンチの精度評価を歪めるため、採否条件まで spec で固�
   返す（circuit breaker の連続失敗にはカウントしない＝入力データ起因のため）。
 - **fallback は失敗ではなく既定パス**: 上記いずれの fallback も
   `tiny_used=false, reason=<load_failed | timeout | infer_error | invalid_input | secure_mode | circuit_open | disabled>`
-  を構造化ログに記録し、M52 ベンチの `fallback_rate`
-  （`docs/conversion-quality-benchmark-spec.md`）集計に使う。各 reason の意味:
+  を構造化ログに記録する。M52 ベンチはこのログの行から理由ごとの件数と `tiny_reranker.fallback_rate`
+  （`docs/conversion-quality-benchmark-spec.md` §6.3）を集計する。各 reason の意味:
   - `load_failed`: ONNX ロード失敗による即時無効化（上記）
   - `timeout` / `infer_error`: runtime 失敗（circuit breaker にカウント）。
     `infer_error` は breaker が開く前の単発推論例外にも用いる（M57 §5.4 と整合）

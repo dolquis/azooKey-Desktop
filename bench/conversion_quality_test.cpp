@@ -14,6 +14,7 @@
 
 #include "ConversionQuality.h"
 #include "TypoLearnedSnapshot.h"
+#include "azookey/core/PlatformPaths.h"
 #include "azookey/ipc/Json.h"
 
 namespace azookey::bench {
@@ -393,6 +394,80 @@ TEST(ConversionQualityTest, ResultWithoutTinyRerankerIsUnchangedAndComparesAsOff
   WriteBytes(model, "another synthetic model");
   EXPECT_FALSE(RunConversionQualityEvaluation(options, query, &error));
   EXPECT_EQ(error, "baseline is incompatible: tiny_reranker_model_sha256");
+#endif
+}
+
+// Spec section 6.3: summary.fallback_rate is the share of the measured requests the model answered
+// with its fallback's candidates, and tiny_reranker.fallback_rate the share of the logged requests
+// the reranker did not reorder. A run or a count they mean nothing for has no key.
+TEST(ConversionQualityTest, FallbackRatesHaveTheirOwnDenominators) {
+#if !defined(_WIN32)
+  GTEST_SKIP() << "SHA-256 uses Windows CNG and NFKC uses the Windows Normaliz API";
+#else
+  ScopedDirectory directory("azookey-conversion-quality-fallback");
+  const auto data = directory.path() / "bench" / "data" / "eval.jsonl";
+  WriteBytes(data,
+             "{\"id\":\"a\",\"input\":\"かな\",\"expected\":\"仮名\",\"category\":[\"general\"],"
+             "\"provenance\":\"authored\"}\n"
+             "{\"id\":\"b\",\"input\":\"もじ\",\"expected\":\"文字\",\"category\":[\"general\"],"
+             "\"provenance\":\"authored\"}\n");
+  const auto model = directory.path() / "model.gguf";
+  WriteBytes(model, "synthetic");
+  ConversionQualityOptions options;
+  options.eval_path = data;
+  options.output_path = directory.path() / "result.json";
+  options.iterations = 2;
+  uint64_t calls = 0;
+  // The second of the four requests falls back: every request counts, not every case.
+  const auto query = [&calls](const std::string&, const std::string&, const std::string&) {
+    CandidateQueryResult result;
+    result.model_fell_back = ++calls == 2;
+    return result;
+  };
+  std::string error;
+  ASSERT_TRUE(RunConversionQualityEvaluation(options, query, &error)) << error;
+  auto report = ipc::json::Parse(ReadText(options.output_path));
+  ASSERT_TRUE(report && report->IsObject());
+  EXPECT_EQ(report->FindObject("summary")->count("fallback_rate"), 0u) << "a run without a model";
+
+  calls = 0;
+  options.model = core::PathToUtf8(model);
+  ASSERT_TRUE(RunConversionQualityEvaluation(options, query, &error)) << error;
+  report = ipc::json::Parse(ReadText(options.output_path));
+  ASSERT_TRUE(report && report->IsObject());
+  EXPECT_DOUBLE_EQ(report->FindObject("summary")->at("fallback_rate").AsNumber(), 0.25);
+  EXPECT_EQ(report->FindObject("by_category")->at("general").AsObject().count("fallback_rate"), 0u);
+
+  auto& run = options.tiny_reranker.emplace();
+  run.enabled = true;
+  run.model_path = model;
+  run.warmup = 3;
+  TinyRerankTally tally;
+  tally.applied = 3;
+  tally.not_applied["timeout"] = 1;
+  tally.not_applied["infer_error"] = 1;
+  // Seven requests, five with a line: the two without one are not in the rate. The warm-up lines
+  // never reach the tally (azookey_conversion_quality_tiny_reranker).
+  run.counts = [&tally] { return std::make_pair(tally, uint64_t{7}); };
+  ASSERT_TRUE(RunConversionQualityEvaluation(options, query, &error)) << error;
+  report = ipc::json::Parse(ReadText(options.output_path));
+  ASSERT_TRUE(report && report->IsObject());
+  EXPECT_DOUBLE_EQ(report->FindObject("tiny_reranker")->at("fallback_rate").AsNumber(), 0.4);
+
+  // Off: every line says disabled, so there is no rate.
+  options.tiny_reranker->enabled = false;
+  ASSERT_TRUE(RunConversionQualityEvaluation(options, query, &error)) << error;
+  report = ipc::json::Parse(ReadText(options.output_path));
+  ASSERT_TRUE(report && report->IsObject());
+  EXPECT_EQ(report->FindObject("tiny_reranker")->count("fallback_rate"), 0u);
+
+  // On, but no measured request wrote a line.
+  options.tiny_reranker->enabled = true;
+  tally = {};
+  ASSERT_TRUE(RunConversionQualityEvaluation(options, query, &error)) << error;
+  report = ipc::json::Parse(ReadText(options.output_path));
+  ASSERT_TRUE(report && report->IsObject());
+  EXPECT_EQ(report->FindObject("tiny_reranker")->count("fallback_rate"), 0u);
 #endif
 }
 

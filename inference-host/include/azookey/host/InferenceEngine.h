@@ -147,7 +147,6 @@ struct DictionaryLayerConfig {
   bool technical_terms_enabled{true};
   bool user_dictionary_enabled{true};
   bool auto_words_enabled{true};
-  bool app_specific_dictionary_enabled{true};
 };
 
 // Where stage 2 places the lattice's paths, always below the model's first candidate

@@ -244,7 +244,6 @@ const std::vector<std::string_view>& DedicatedSettingPaths() {
       "dictionary.technicalTermsEnabled",
       "dictionary.userDictionaryEnabled",
       "dictionary.autoWordsEnabled",
-      "dictionary.appSpecificDictionaryEnabled",
       "safeMode.enabled",
       "profilesByApp",
   };

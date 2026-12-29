@@ -27,7 +27,7 @@ canonical_for: ["新語自動取得", "辞書層再設計"]
 
 §14 以降は M53 の追補章で、`AutoWordStore` を **多層 DictionaryStore**
 の 1 レイヤとして統合し、辞書層全体（base / sudachi / neologd /
-named_entity / technical_terms / user / app_specific）を再設計する。
+named_entity / technical_terms / user）を再設計する。
 M36-A / M36-B の挙動は M53 でも下位互換として維持する。
 
 ## 1. 背景と目的
@@ -624,12 +624,16 @@ DictionaryStore
   ├─ named_entity_lexicon    (bundled curated)
   ├─ technical_terms_lexicon (bundled curated)
   ├─ user_dictionary         (M9 の UserDictionary, local-only)
-  ├─ auto_words              (M36-A の AutoWordStore, local-only)
-  └─ app_specific_dictionary (M48 アプリ別, local-only)
+  └─ auto_words              (M36-A の AutoWordStore, local-only)
 ```
 
 各層は独立にロード / 無効化 / 更新可能。`DictionaryCandidateProvider`
 が全層を query して候補を merge する。
+
+アプリ別の語の層は置かない（DEV-2597）。アプリごとの候補の優先は M48 の
+`candidateTagBoosts`（`docs/app-profile-spec.md` §7）が候補タグの単位で担い、個別の語は
+ユーザー辞書に登録する。この層を設けるには、語の保存形式と書き手、`LookupContext` と IPC の
+照会でのアプリの絞り込み、アプリ名を保存する条件を先に定める。設定キーはそのときに加える。
 
 auto-word の既知語判定（§4-2）が見るのは、この辞書層とフォールバック変換器の
 実辞書だけである。Zenzai モデル自身の語彙は M53 でも判定に含めない。モデルは
@@ -742,7 +746,6 @@ key・別 namespace の辞書層内因子であり、二重適用しない。
 | technical pack | 任意更新（bundled or download） | M53 |
 | user dictionary | 即時反映 | M9 |
 | auto_words | 即時反映（M36-A の confirm / auto） | M36-A |
-| app-specific dictionary | 設定画面で ON / OFF | M48 |
 
 各層のライセンス可否・同梱/別 pack/非配布の判定は §14.9、パッケージング方式と
 第三者帰属（ThirdPartyNotices）は §14.10 を正典とする。
@@ -783,7 +786,7 @@ private:
 ### 14.8 設定スキーマ拡張
 
 設定全体の拡張形を次に示す。`mvp-settings.schema.json`、Host、設定アプリの保存対象は
-このうち7つの `*Enabled` キーとする。`verifyOnLoad` と `categoryBoosts` は後続の
+このうち6つの `*Enabled` キーとする。`verifyOnLoad` と `categoryBoosts` は後続の
 拡張用であり、以下の契約を実装する段階で schema と runtime に追加する。
 
 ```json
@@ -795,7 +798,6 @@ private:
     "technicalTermsEnabled": true,
     "userDictionaryEnabled": true,
     "autoWordsEnabled": true,
-    "appSpecificDictionaryEnabled": true,
     "verifyOnLoad": false,
     "categoryBoosts": {
       "person_name": 1.1,
@@ -819,7 +821,7 @@ private:
 行う（§15.14）。セッション中に `true` へ変えた場合、層は次の起動まで missing-pack のまま
 である。bundled 層（`sudachi` / `named_entity` / `technical_terms`）の既定は `true`。
 
-7つのキーは boolean のみを受け付ける。欠落、型不正、`dictionary` 自体の型不正は
+6つのキーは boolean のみを受け付ける。欠落、型不正、`dictionary` 自体の型不正は
 キーの既定値へ戻し、未知のキーは runtime では無視する。schema は未知キーを拒否する。
 設定アプリは表示していない有効なキーを保存時にも保持し、未知または型不正の値は除去する。
 設定の再読込では Host の `EngineConfig` と `DictionaryStore` の有効層を更新する。
@@ -828,7 +830,7 @@ OFF の層は変換候補、読み前置一致による予測、表層形の逆�
 静的層の OFF は auto-word の既知語判定（§4-2）を変えない。ロードと検証を通過した
 静的層は有効フラグにかかわらず専用経路で `(reading, surface)` を確認し、収録済みの語を
 再マイニングしない。候補の取得経路にはこの有効フラグを無視する判定を使わない。
-Base の切替キーは設けない。`appSpecificDictionaryEnabled` は供給元が空なら候補を増やさない。
+Base の切替キーは設けない。
 
 `verifyOnLoad` の既定は **`false`**。真にすると、静的層アーティファクトのロード時に
 `.azdic` の全バイトハッシュ検証（§15.5）を行う。既定でオフなのは起動レイテンシに
@@ -867,7 +869,7 @@ target を達成可能な scoring 経路を確保する。
 | `neologd_lexicon` | mecab-ipadic-NEologd | Apache-2.0（ただし上流データに個別条件: Hatena キーワード=はてな社条件・要帰属 / 駅名 / 人名 / 郵便 等） | **別 pack DL（同梱不可）** | サイズ大 + 上流データの provenance が個別条件付き。MSIX に含めず SHA256 検証 DL（既定無効）。取り込み経路は §14.10 の neologd pack follow-up（M36-B とは別作業）。DL 時に上流ライセンス/帰属を提示 |
 | `named_entity_lexicon` | Wikidata（CC0）+ GeoNames（CC-BY-4.0）+ 日本郵便 郵便番号データ | CC0 / CC-BY-4.0 / 権利主張なし | **同梱可**（curated 派生） | Wikidata=CC0（人名/組織/製品 + 読み）。GeoNames=CC-BY-4.0（**帰属必須**）。CC-BY-SA の Wikipedia 本文は **不使用**（share-alike 回避）。郵便データは権利主張なし（帰属歓迎） |
 | `technical_terms_lexicon` | プロジェクト自作 + CC0/CC-BY 上流 | Apache-2.0（自作分）/ 上流に従う | **同梱可** | リポジトリ内で手入れ。外部由来分は上流ライセンス・帰属を ThirdPartyNotices に記載 |
-| `user_dictionary` / `auto_words` / `app_specific_dictionary` | ユーザー生成 | N/A（ユーザーデータ） | **非配布**（ローカルのみ） | 配布物に含めない。`%LOCALAPPDATA%` に保存（`docs/msix-packaging-spec.md` §1.4 / `docs/sideload-packaging-spec.md` §9） |
+| `user_dictionary` / `auto_words` | ユーザー生成 | N/A（ユーザーデータ） | **非配布**（ローカルのみ） | 配布物に含めない。`%LOCALAPPDATA%` に保存（`docs/msix-packaging-spec.md` §1.4 / `docs/sideload-packaging-spec.md` §9） |
 
 一次情報（取り込み時に再検証する URL）:
 
@@ -899,7 +901,7 @@ target を達成可能な scoring 経路を確保する。
 |---|---|---|---|
 | **同梱（bundled）** | base / sudachi(core) / named_entity / technical_terms | base MSI がインストール先の `dict\` へ置く read-only データ（`docs/sideload-packaging-spec.md` §4） | アプリ更新時（§14.6） |
 | **別 pack DL（optional）** | neologd | SHA256 検証 DL → `%LOCALAPPDATA%\azooKey\packs\` | neologd pack follow-up・既定無効（下記） |
-| **非配布（local-only）** | user / auto_words / app_specific | `%LOCALAPPDATA%\azooKey\data\` | ランタイム |
+| **非配布（local-only）** | user / auto_words | `%LOCALAPPDATA%\azooKey\data\` | ランタイム |
 
 **`neologd_lexicon` pack の取り込み経路（follow-up。M36-B とは別作業）**:
 M36-B（§5）は `trending-words.json` を WinHTTP で DL → SHA256 検証 →
@@ -957,7 +959,6 @@ pack のファイル名、マニフェスト、生成ツール、検証順序は
 |---|---|
 | `user_dictionary` | 1.00 |
 | `auto_words`（confirm 済み） | 0.85 |
-| `app_specific_dictionary` | 0.70 |
 | `auto_words`（auto mined） | 0.55 |
 | `technical_terms_lexicon` | 0.50 |
 | `named_entity_lexicon` | 0.45 |
@@ -972,7 +973,7 @@ pack のファイル名、マニフェスト、生成ツール、検証順序は
 | `base_frequency` | エントリ `frequency`（§14.2） | 0.00–1.00 |
 | `exact_reading_bonus` | 完全一致 +0.10 / alias 一致 +0.05 / 緩い長音一致 +0.02（§14.3 の評価順） | 0.00–0.10 |
 | `category_bonus` | `clamp(max_c(resolve(c)) − 1.0, 0.00, 0.20)`。エントリの `category[]`（§14.2。§14.12 dedup で union）に対し各 `c` を `resolve(c)` へ解決し**最大値**を採る（集約規則）。**boost-only**: `categoryBoosts` は [1.0, 1.2] に検証し降格に使わない | 0.00–0.20 |
-| `obsolete_penalty` | `0.10 × (1 − 2^(−Δdays / half_life))`。Δdays = 最終使用からの日数。half_life は §14.4 category（一般 30 / 固有名詞 90 / 技術 120 / 新語 60 日）。**usage timestamp を持つ層（user / auto_words / app_specific）のみ**適用。静的同梱層は 0 | 0.00–0.10 |
+| `obsolete_penalty` | `0.10 × (1 − 2^(−Δdays / half_life))`。Δdays = 最終使用からの日数。half_life は §14.4 category（一般 30 / 固有名詞 90 / 技術 120 / 新語 60 日）。**usage timestamp を持つ層（user / auto_words）のみ**適用。静的同梱層は 0 | 0.00–0.10 |
 
 `category_bonus` の **集約規則**: エントリが複数 category を持つ場合
 （§14.2 の `category[]` 配列、§14.12 の dedup union）、各 category `c` を
@@ -1051,9 +1052,6 @@ app-profile-spec §7 が 1 回適用し `dictionary_score` には入れない。
   `named_entity` umbrella、`dictionary_score` 内）** で行い、候補タグ経由では
   ない。M48 タグ boost は候補タグ（前面アプリ文脈）専用で `final_score` 段
   （§7）に作用し、両者は別 setting key・別 namespace・別段（§14.5 と整合）。
-- `app_specific_dictionary` 層自体は §14.11 の `source_priority`（0.70）で
-  スコアされる DictionaryStore 層であり、M48 の `candidateTagBoosts`（§7 の
-  `final_score` 乗算）とは独立に働く（層スコア + タグブーストの二経路）。
 
 ### 14.13 M53 受け入れ条件
 

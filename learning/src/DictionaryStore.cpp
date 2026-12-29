@@ -42,7 +42,7 @@ double Score(const DictionaryEntry& entry, const LookupContext& ctx) {
 }  // namespace
 
 double DictionaryStore::LayerPriority(LayerId layer, bool confirmed) {
-  constexpr std::array<double, 8> values{{.20, .30, .35, .45, .50, 1.0, .85, .70}};
+  constexpr std::array<double, 7> values{{.20, .30, .35, .45, .50, 1.0, .85}};
   if (layer == LayerId::AutoWords && !confirmed) return .55;
   return IndexOf(layer) < values.size() ? values[IndexOf(layer)] : 0;
 }
@@ -109,7 +109,7 @@ std::string DictionaryStore::LayerError(LayerId layer) const {
 }
 void DictionaryStore::ReplaceMutable(LayerId layer, std::vector<DictionaryEntry> entries) {
   const auto i = IndexOf(layer);
-  if (i < 5 || i >= 8) return;
+  if (i < 5 || i >= enabled_.size()) return;
   Index next;
   for (auto& entry : entries) {
     entry.normalized_reading = core::NormalizeReading(entry.reading);

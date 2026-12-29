@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "azookey/host/CandidateTags.h"
@@ -116,7 +117,7 @@ TEST(CandidateTagsTest, DictionaryCategoriesAssignTechnicalBeforeEnglish) {
     entry.reading = "てんそる";
     entry.frequency = .72;
     entry.category_mask = static_cast<uint16_t>(1U << category);
-    store.ReplaceMutable(azookey::learning::LayerId::AppSpecific, {entry});
+    store.ReplaceMutable(azookey::learning::LayerId::AutoWords, {entry});
     for (const auto mode :
          {azookey::learning::LookupMode::Exact, azookey::learning::LookupMode::PredictivePrefix}) {
       auto candidates = azookey::host::DictionaryCandidates(
@@ -205,6 +206,23 @@ TEST(CandidateTagsTest, StyleSuffixesPreserveEveryExistingTagAndRejectInvalidUtf
   EXPECT_EQ(malformed[1].tag, CandidateTag::None);
 }
 
+// auto-word-registration-spec section 14.11. The ids 0-4 are also written in .azdic files.
+TEST(CandidateTagsTest, DictionaryLayerIdsAndPrioritiesMatchTheSpec) {
+  using azookey::learning::DictionaryStore;
+  using azookey::learning::LayerId;
+  const std::pair<LayerId, double> layers[] = {
+      {LayerId::Base, .20},        {LayerId::Sudachi, .30},        {LayerId::Neologd, .35},
+      {LayerId::NamedEntity, .45}, {LayerId::TechnicalTerms, .50}, {LayerId::User, 1.0},
+      {LayerId::AutoWords, .85},
+  };
+  unsigned id = 0;
+  for (const auto& [layer, priority] : layers) {
+    EXPECT_EQ(static_cast<unsigned>(layer), id++);
+    EXPECT_DOUBLE_EQ(DictionaryStore::LayerPriority(layer), priority);
+  }
+  EXPECT_DOUBLE_EQ(DictionaryStore::LayerPriority(LayerId::AutoWords, false), .55);
+}
+
 TEST(CandidateTagsTest, DictionaryCategoryUnionKeepsTechnicalForTheWinningLayer) {
   azookey::learning::DictionaryStore store;
   azookey::learning::DictionaryEntry entry;
@@ -212,7 +230,7 @@ TEST(CandidateTagsTest, DictionaryCategoryUnionKeepsTechnicalForTheWinningLayer)
   entry.reading = "せんもん";
   entry.frequency = .72;
   entry.category_mask = 1U << 5;  // software, from a lower-priority layer.
-  store.ReplaceMutable(azookey::learning::LayerId::AppSpecific, {entry});
+  store.ReplaceMutable(azookey::learning::LayerId::AutoWords, {entry});
   entry.category_mask = 1U << 1;  // person_name; higher-priority user entry wins.
   store.ReplaceMutable(azookey::learning::LayerId::User, {entry});
   auto candidates = azookey::host::DictionaryCandidates(

@@ -412,10 +412,37 @@ j::Value RedactSettingsValue(const j::Value& value, const j::Value* schema,
 struct SettingsProbe {
   bool valid{true};
   bool missing{true};
+  bool migration_available{false};
   bool model_enabled{true};
   std::string selected_path;
   DpapiState dpapi_state{DpapiState::NotRequired};
 };
+
+enum class SettingsFormat { Current, RegisteredLegacy, Invalid };
+
+// The registered older formats of docs/diagnostics-compat-spec.md section 12.2.1. Register one here
+// and there in the change that removes or renames a key. Removes them from `settings`.
+bool RemoveRegisteredLegacySettings(j::Object& settings) {
+  const auto dictionary = settings.find("dictionary");
+  if (dictionary == settings.end() || !dictionary->second.IsObject()) return false;
+  auto keys = dictionary->second.AsObject();
+  const auto retired = keys.find("appSpecificDictionaryEnabled");
+  if (retired == keys.end() || !retired->second.IsBool()) return false;
+  keys.erase(retired);
+  dictionary->second = j::Value(std::move(keys));
+  return true;
+}
+
+SettingsFormat ClassifySettings(const std::optional<j::Value>& settings) {
+  const auto schema = j::Parse(kSettingsSchemaJson);
+  if (!settings || !settings->IsObject() || !schema) return SettingsFormat::Invalid;
+  if (ValidateJsonSchema(*settings, *schema)) return SettingsFormat::Current;
+  auto migrated = settings->AsObject();
+  return RemoveRegisteredLegacySettings(migrated) &&
+                 ValidateJsonSchema(j::Value(std::move(migrated)), *schema)
+             ? SettingsFormat::RegisteredLegacy
+             : SettingsFormat::Invalid;
+}
 
 bool RequiresOpenAiKey(const j::Value& settings) {
   const auto privacy = core::ParseAiPrivacy(settings);
@@ -474,12 +501,13 @@ SettingsProbe ProbeSettings(const std::filesystem::path& path) {
     return result;
   }
   const auto value = j::Parse(*text);
-  const auto schema = j::Parse(kSettingsSchemaJson);
-  if (!value || !value->IsObject() || !schema || !ValidateJsonSchema(*value, *schema)) {
+  const auto format = ClassifySettings(value);
+  if (format == SettingsFormat::Invalid) {
     result.valid = false;
     result.dpapi_state = DpapiState::Unavailable;
     return result;
   }
+  result.migration_available = format == SettingsFormat::RegisteredLegacy;
   result.dpapi_state = ProbeDpapiSettings(*value, learning::DpapiCrypto());
   if (const auto* model = value->FindObject("model")) {
     const auto enabled = model->find("enabled");
@@ -1237,17 +1265,16 @@ void CleanupStaleLogProbeFiles(const std::filesystem::path& directory) {
 
 }  // namespace
 
-bool ProbeSettingsFile(const std::filesystem::path& path) {
+bool ProbeSettingsFile(const std::filesystem::path& path, bool* migration_available) {
   const auto result = ProbeSettings(path);
+  if (migration_available) *migration_available = result.migration_available;
   return result.valid;
 }
 
 DpapiState ProbeDpapiSettingsJson(std::string_view settings_json,
                                   const learning::ByteCrypto& crypto) {
   const auto settings = j::Parse(settings_json);
-  const auto schema = j::Parse(kSettingsSchemaJson);
-  if (!settings || !settings->IsObject() || !schema || !ValidateJsonSchema(*settings, *schema))
-    return DpapiState::Unavailable;
+  if (ClassifySettings(settings) == SettingsFormat::Invalid) return DpapiState::Unavailable;
   return ProbeDpapiSettings(*settings, crypto);
 }
 
@@ -1619,14 +1646,19 @@ Report EvaluateSnapshot(const Snapshot& snapshot, uint64_t timestamp_ms) {
            {{"entries", j::Value(snapshot.user_dict_entries)},
             {"skipped_entries", j::Value(snapshot.user_dict_skipped_entries)}});
 
-  const auto settings_status = snapshot.settings_valid ? Status::Ok : Status::Error;
+  const auto settings_status = !snapshot.settings_valid                ? Status::Error
+                               : snapshot.settings_migration_available ? Status::Warning
+                                                                       : Status::Ok;
+  j::Object settings_details{{"missing", j::Value(snapshot.settings_missing)},
+                             {"valid", j::Value(snapshot.settings_valid)}};
+  if (settings_status == Status::Warning) settings_details.emplace("legacy_format", j::Value(true));
   AddCheck(report, "D-012", "settings", settings_status,
-           settings_status == Status::Error
-               ? "Settings failed schema validation"
-               : (snapshot.settings_missing ? "Settings file is absent; defaults apply"
-                                            : "Settings conform to the embedded schema"),
-           {{"missing", j::Value(snapshot.settings_missing)},
-            {"valid", j::Value(snapshot.settings_valid)}});
+           settings_status == Status::Error ? "Settings failed schema validation"
+           : settings_status == Status::Warning
+               ? "Settings hold a retired key; saving a change in the settings app removes it"
+           : snapshot.settings_missing ? "Settings file is absent; defaults apply"
+                                       : "Settings conform to the embedded schema",
+           std::move(settings_details));
 
   AddCheck(report, "D-013", "logs", snapshot.logs_directory_writable ? Status::Ok : Status::Error,
            snapshot.logs_directory_writable ? "Runtime logs directory is writable"
@@ -1816,6 +1848,7 @@ ProbeResult ProbeSystem() {
     const auto settings = ProbeSettings(paths->settings_path);
     snapshot.settings_valid = settings.valid;
     snapshot.settings_missing = settings.missing;
+    snapshot.settings_migration_available = settings.migration_available;
     snapshot.dpapi_state = settings.dpapi_state;
     snapshot.model_enabled = settings.model_enabled;
     snapshot.selected_model_path = settings.selected_path;

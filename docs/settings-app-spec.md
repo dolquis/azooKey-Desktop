@@ -349,7 +349,7 @@ CLSID を `CoCreateInstance` し `IID_ITfFnConfigure` を要求して
 | `logLevel` | enum `error`/`warn`/`info`/`debug` | `info` | 詳細 | Phase 5（基本） | 即時 | schema / `sideload-packaging-spec` §7 |
 | `model` | object（`model-management-spec.md` §7 が下位フィールドを定義） | — | AI 変換（`enabled` / `selectedPath` / `backendPreference` とモデル一覧〔§3.2〕。`epPreference` は §3.7 の解禁条件まで UI に出さない） | M45（`enabled`/`selectedPath`/`backendPreference` の 3 フィールドは v1.0=M11 で先行露出、§3.7） | モデル再ロード | `model-management-spec.md` §5/§7 |
 | `autoUpdate` | object（`enabled`/`channel`/`checkIntervalHours`） | — | バージョン（結果も同じ節に表示） | M32 | 即時 | `sideload-packaging-spec` §6 |
-| `dictionary` | object（7つの層切替） | 下位キーの既定に従う | 辞書 | M53 | 即時（設定再読込）。`neologdEnabled` を真にしたときの pack 取得だけは Host 起動時 | `auto-word-registration-spec.md` §14.8 / `azdic-physical-layer-spec.md` §15.14 |
+| `dictionary` | object（6つの層切替） | 下位キーの既定に従う | 辞書 | M53 | 即時（設定再読込）。`neologdEnabled` を真にしたときの pack 取得だけは Host 起動時 | `auto-word-registration-spec.md` §14.8 / `azdic-physical-layer-spec.md` §15.14 |
 | `openAiTimeoutMs` | integer（ms、1000–120000） | `30000` | AI サービス | M16 | 即時 | `ai-backend-spec.md` |
 | `inferenceThreads` / `maxCandidates` / `maxContextLength` | integer（0–8 / 1–32 / 0–30） | `0` / `9` / `30` | AI 変換（`inferenceThreads` / `maxContextLength`）/ 候補（`maxCandidates`） | — | 即時 | `windows-tsf-host-architecture.md` |
 | `bracketPairing` ほか `bracket*` の 10 キー | bool / enum / string[] / string（パス） | 各キーの schema 既定 | 候補 | M61 | 即時 | `bracket-pairing-spec.md` |
@@ -573,14 +573,15 @@ debug probe で操作し、v1.x（M30 フル UI / 各機能の UI 化マイル�
   消去しない（直書きワークフローを壊さないため）。一方、**起動時バリデーションで弾いた未知キー / 型不正 / enum 外の
   エントリは write-back で温存しない**（quarantine して書き戻さない）。これらを温存すると、`additionalProperties: false`
   の固定オブジェクト（§3.6）に対して Host 再読込が `ok=false`（§3.3）になり、UI 側の有効な変更まで Host に拒否されるため。
-  すなわち保持対象は「schema-known かつ UI-hidden」に限る。書き込みは破損耐性のため atomic write（一時ファイル → rename、§3.6 永続化）。
+  すなわち保持対象は「schema-known かつ UI-hidden」に限る。schema から削除し、`diagnostics-compat-spec.md` §12.2.1 に
+  旧形式として登録したキーは、登録した値の型なら警告を出さずに読み捨て、書き戻さない。書き込みは破損耐性のため atomic write（一時ファイル → rename、§3.6 永続化）。
 - **UI に露出したキーの書き込み**: 記述子表から生成した UI は、読み込んだ値（有効な値が無ければ schema
   既定）から変えたキーだけを書く。変えたキーも、`settings.json` にそのキーが無く値が schema 既定と等しいときは
   書かない。ユーザーが触れていないキーは、記述子の範囲外の値も含めてディスク上の値のまま残り、欠落キーは
   schema 既定を引き継ぎ続ける（§3.6 拡張方針「欠落キーは schema 既定で補完」）。有効なコントロールの値が
   型・範囲・選択肢に合わないときは何も書かずに保存を失敗させ、該当する設定名を表示し、そのペインを開いて
   コントロールにフォーカスする。数値の入力は範囲へ丸めず、表示のために値を丸めない。依存条件を満たさず
-  無効になっているコントロールの不正な値は、保存の対象から外す。`dictionary` の 7 キーも、読み込んだ値から
+  無効になっているコントロールの不正な値は、保存の対象から外す。`dictionary` の 6 キーも、読み込んだ値から
   変えたスイッチだけを、ディスクにあるか schema 既定と異なるときに書く。
 - Host 側の再読込時バリデーション（無効なら `UpdateConfigResponse.ok=false` + `error`、runtime 設定維持）は
   §3.3 を正典とする。本節は**設定アプリ側の起動時検証**を補い、二重定義しない。

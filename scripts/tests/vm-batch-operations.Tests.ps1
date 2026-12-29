@@ -563,7 +563,10 @@ Describe "VM batch runner guest operations (vm-batch-runner-design.md 4.2, 4.3, 
       foreach ($row in $rows) {
         $script:batch = Join-Path $TestDrive ([Guid]::NewGuid().ToString("n"))
         if ($row[0]) { Write-TestDiagRecord -Run $runId -Text $row[0] }
-        "$($row[0]) $(@((Get-TestForeign).Foreign).Count)" | Should -Be "$($row[0]) $($row[1])"
+        $answer = Get-TestForeign
+        $mine = @($answer.Own | Where-Object { $_.Type -eq "process" } | ForEach-Object { $_.Id }) -join ","
+        "$($row[0]) $(@($answer.Foreign).Count) $mine" |
+          Should -Be "$($row[0]) $($row[1]) $(if ($row[1] -eq 0) { 8 })"
       }
       # The start time of the process is cut the same way.
       $script:processes = @(Get-TestProcess -Name "azookey_diag.exe" -Id 8 -Created $script:created.AddTicks(3))

@@ -168,6 +168,7 @@ Describe "VM batch runner dry run (vm-batch-runner-design.md 4.1 and 9.2)" {
             sha256 = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
           })
         if ($change -and $change.Completion) { $observation.Completion = $change.Completion }
+        if ($change -and $change.ConnectionLost) { $observation.ConnectionLost = $true }
         [pscustomobject]$observation
       }
       Mock Test-VmBatchAfterCase {
@@ -508,8 +509,10 @@ Describe "VM batch runner dry run (vm-batch-runner-design.md 4.1 and 9.2)" {
       $events = (Get-Journal -Run $run).Events
       $first = @($events | Where-Object { $_.event -ceq "case-ended" })[0]
       $first.data.observations.host_restarted | Should -BeTrue
-      @($events | Where-Object { $_.event -ceq "host-baseline-changed" })[0].data.host_process_id |
-        Should -Be 200
+      $changed = @($events | Where-Object { $_.event -ceq "host-baseline-changed" })[0]
+      $changed.data.host_process_id | Should -Be 200
+      # A stop between the two lines must not leave the restart without its Host.
+      $changed.seq | Should -BeLessThan $first.seq
       # The case after the restart is compared with the Host that serves now.
       $script:world.BaselineSeen -join " " | Should -Be "100 200"
       $context = Get-VmBatchResumeContext -Journal (Get-Journal -Run $run) -RunId (Get-RunId -Run $run)
@@ -544,11 +547,15 @@ Describe "VM batch runner dry run (vm-batch-runner-design.md 4.1 and 9.2)" {
 
     It "does not check a guest that does not answer, and blocks the rest" {
       $rows = @(
-        @("host-timeout", "C-002 timeout guest-not-responding 1; C-003 blocked guest-not-responding 0"),
-        @("connection-lost", "C-002 error guest-connection-lost 1; C-003 blocked guest-connection-lost 0"))
+        @(@{ Completion = "host-timeout" },
+          "C-002 timeout guest-not-responding 1; C-003 blocked guest-not-responding 0"),
+        @(@{ Completion = "connection-lost" },
+          "C-002 error guest-connection-lost 1; C-003 blocked guest-connection-lost 0"),
+        @(@{ Completion = "guest-timeout"; ConnectionLost = $true },
+          "C-002 timeout case-time-limit 1; C-003 blocked guest-connection-lost 0"))
       foreach ($row in $rows) {
         $script:world = Get-SyntheticWorld
-        $script:world.Observation["C-002"] = @(@{ Completion = $row[0] })
+        $script:world.Observation["C-002"] = @($row[0])
         $run = Get-SyntheticRun -Case @("C-002", "C-003")
 
         Invoke-SyntheticStart -Run $run | Out-Null
@@ -622,24 +629,6 @@ Describe "VM batch runner dry run (vm-batch-runner-design.md 4.1 and 9.2)" {
     BeforeEach {
       $script:world = Get-SyntheticWorld
       Register-SyntheticOperation
-    }
-
-    It "runs the rest after a person stopped the run, and repeats the interrupted case" {
-      $script:world.Observation["C-002"] = @(@{ Completion = "stopped-by-person" })
-      $run = Get-SyntheticRun -Case @("C-001", "C-002", "C-003")
-
-      Invoke-SyntheticStart -Run $run | Out-Null
-
-      Get-Summary -Run $run | Should -Be (
-        "C-001 pass expected-commit-observed 1; C-002 interrupted stopped-by-person 1; " +
-        "C-003 not_run run-interrupted 0")
-      Get-EventCount -Run $run -Name "run-stopped-by-person" | Should -Be 1
-      # The record comes before anything else is asked of the guest (design 4.5).
-      Get-CallCount "Test-VmBatchAfterCase C-002" | Should -Be 0
-
-      (Resume-SyntheticRun -Run $run).Outcome | Should -Be "awaiting-human"
-      Get-CallCount "Invoke-VmBatchCase C-001" | Should -Be 1
-      Get-Summary -Run $run | Should -BeLike "*C-002 pass * 2; C-003 pass * 1"
     }
 
     It "resumes after the host process ended in a case, without repeating the preparation" {
@@ -1381,6 +1370,49 @@ Describe "VM batch runner dry run (vm-batch-runner-design.md 4.1 and 9.2)" {
       Should -Invoke Invoke-VmBatchRestore -Times 1 -Exactly
       $script:called.RunId | Should -Be "vm-20260101-0000abcd"
       Should -Invoke Get-VmVerifySessionCredential -Times 1 -Exactly
+    }
+
+    # The mocks also replace what the script defines again when it runs. They
+    # take no variable of the test, because the script has a script scope of its
+    # own.
+    It "gives the switch and the arguments of the script to the operation" {
+      Mock Invoke-VmBatchStart { Get-VmBatchOutcome -Outcome "awaiting-human" -Stage 10 }
+      Mock Invoke-VmBatchResume { Get-VmBatchOutcome -Outcome "awaiting-human" -Stage 10 }
+      Mock Invoke-VmBatchRestore { Get-VmBatchOutcome -Outcome "restored" -Stage 12 }
+      $inputs = Get-TestEntryInput
+      $credential = New-Object System.Management.Automation.PSCredential(
+        "given", (New-Object System.Security.SecureString))
+
+      (& $script:entry -Start -Credential $credential @inputs).Outcome | Should -Be "awaiting-human"
+      Should -Invoke Invoke-VmBatchStart -Times 1 -Exactly -ParameterFilter {
+        $StartInput.VMName -ceq "verify-vm" -and $StartInput.VMId -ceq $VmBatchSyntheticVMId -and
+        $StartInput.PackagePath -ceq "C:\host\verify.zip" -and $StartInput.PackageSha256 -eq $VmBatchSyntheticSha -and
+        $StartInput.CheckpointName -ceq "pre-run" -and (Split-Path -Leaf $StartInput.PlanPath) -ceq "plan.json" -and
+        $StartInput.Credential.UserName -ceq "given" -and $ResultsDirectory -ceq "C:\host\results"
+      }
+
+      & $script:entry -Resume -RunId "vm-20260101-0000abcd" -Credential $credential @inputs | Out-Null
+      Should -Invoke Invoke-VmBatchResume -Times 1 -Exactly -ParameterFilter {
+        $StartInput.RunId -ceq "vm-20260101-0000abcd"
+      }
+
+      & $script:entry -Restore -VMName "verify-vm" -VMId $VmBatchSyntheticVMId -RunId "vm-20260101-0000ffff" `
+        -ResultsDirectory "C:\host\results" | Out-Null
+      Should -Invoke Invoke-VmBatchRestore -Times 1 -Exactly -ParameterFilter {
+        $VMName -ceq "verify-vm" -and $VMId -ceq $VmBatchSyntheticVMId -and
+        $RunId -ceq "vm-20260101-0000ffff" -and $ResultsDirectory -ceq "C:\host\results"
+      }
+    }
+
+    It "takes no argument that it does not know, so -WhatIf restores nothing" {
+      $script:outcome = "restored"
+      $restore = @{ Restore = $true; VMName = "verify-vm"; VMId = $VmBatchSyntheticVMId }
+      { & $script:entry @restore -RunId "vm-20260101-0000abcd" -WhatIf } |
+        Should -Throw -ExpectedMessage "*WhatIf*"
+      { & $script:entry @restore -RunId "vm-20260101-0000abcd" extra } |
+        Should -Throw -ExpectedMessage "*extra*"
+
+      Should -Invoke Invoke-VmBatchRestore -Times 0 -Exactly
     }
 
     It "returns the outcome and then fails when the batch did not get through" {

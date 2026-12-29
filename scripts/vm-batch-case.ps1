@@ -102,6 +102,10 @@ function Stop-VmBatchOwnRunProcess {
         }
         $seen = Get-VmBatchRunProcess -Session $session -RunId $RunId
         if (-not $seen) { return $false }
+        if ($seen.Foreign.Count -ne 0) {
+          $others = ConvertTo-VmBatchShownText -Text ($seen.Foreign -join "; ") -Limit 500
+          Write-Warning "Left running, because this run cannot be shown to have started it: $others"
+        }
         if ($seen.Own.Count -eq 0) { return $requested }
         Stop-VmBatchRunProcess -Session $session -RunId $RunId -Item $seen.Own
         $seen = Get-VmBatchRunProcess -Session $session -RunId $RunId
@@ -222,6 +226,7 @@ function Invoke-VmBatchCase {
 
   $observation = [pscustomobject]@{
     Completion = "exited"; ExitCode = $null; ReportText = ""; DiagText = ""; Artifacts = @()
+    ConnectionLost = $false
   }
   try {
     $paths = Get-VmBatchGuestPath -StartInput $StartInput -RunId $RunId
@@ -274,7 +279,12 @@ function Invoke-VmBatchCase {
   } catch [System.Management.Automation.Remoting.PSRemotingTransportException] {
     $why = ConvertTo-VmBatchShownText -Text $_.Exception.Message -Limit 500
     Write-Warning "The connection to the guest was lost: $why"
-    $observation.Completion = "connection-lost"
+    # A time limit that the guest already answered stays the result (design 4.4).
+    if ($observation.Completion -ceq "guest-timeout") {
+      $observation.ConnectionLost = $true
+    } else {
+      $observation.Completion = "connection-lost"
+    }
   } catch {
     # The case ends without a result; the checks after it decide whether to go on.
     $why = ConvertTo-VmBatchShownText -Text $_.Exception.Message -Limit 500

@@ -202,6 +202,19 @@ Describe "VM batch runner case operations (vm-batch-runner-design.md 4.4, 4.5, 5
       }
     }
 
+    It "shows what it leaves running because this run cannot be shown to have started it" {
+      $script:answers = @((Get-TestLeft -Foreign "process compat_test.exe (PID 9)"))
+
+      Mock Write-Warning {}
+
+      Stop-VmBatchOwnRunProcess -StartInput (Get-TestStartInput) -RunId $runId | Out-Null
+
+      Should -Invoke Write-Warning -Times 1 -Exactly -ParameterFilter {
+        $Message -like "Left running*compat_test.exe (PID 9)*"
+      }
+      $script:stopped.Count | Should -Be 0
+    }
+
     It "tells the guest not to start a task before it lists what is left" {
       $script:answers = @((Get-TestLeft))
 
@@ -279,11 +292,15 @@ Describe "VM batch runner case operations (vm-batch-runner-design.md 4.4, 4.5, 5
       New-Item -ItemType Directory -Path $script:output | Out-Null
       $script:completion = "exited"
       $script:listed = @()
+      $script:lostAt = ""
       $script:calls = New-Object System.Collections.Generic.List[string]
       $script:content = '{"schema_version":1}'
       $script:sha = Get-VmBatchSha256 -Bytes ([System.Text.Encoding]::UTF8.GetBytes($script:content))
       Mock Invoke-VmVerifySessionGuestStep {
         $script:calls.Add($Name)
+        if ($Name -eq $script:lostAt) {
+          throw (New-Object System.Management.Automation.Remoting.PSRemotingTransportException("gone"))
+        }
         switch ($Name) {
           "Get-VmBatchGuestOutput" { return [pscustomobject]@{ Completed = $true; Files = $script:listed } }
           "Get-VmVerifyGuestResidualRun" {
@@ -381,12 +398,24 @@ Describe "VM batch runner case operations (vm-batch-runner-design.md 4.4, 4.5, 5
       Should -Invoke Copy-VmVerifySessionGuestArtifact -Times 1 -Exactly
     }
 
+    It "keeps the time limit that the guest answered when the connection is lost after it" {
+      $script:completion = "guest-timeout"
+      foreach ($step in @("Get-VmVerifyGuestResidualRun", "Get-VmBatchGuestOutput")) {
+        $script:lostAt = $step
+
+        $observation = Invoke-TestCase
+
+        "$step $($observation.Completion) $($observation.ConnectionLost)" | Should -Be "$step guest-timeout True"
+      }
+    }
+
     It "tells a lost connection from a case that could not be run" {
       Mock Copy-VmVerifySessionGuestArtifact {
         throw (New-Object System.Management.Automation.Remoting.PSRemotingTransportException("gone"))
       }
       $script:listed = @(Get-TestListed -Path "compat/report.json")
-      (Invoke-TestCase).Completion | Should -Be "connection-lost"
+      $observation = Invoke-TestCase
+      "$($observation.Completion) $($observation.ConnectionLost)" | Should -Be "connection-lost False"
 
       Mock Invoke-VmBatchInteractive { throw "nobody is signed in" }
       $observation = Invoke-TestCase

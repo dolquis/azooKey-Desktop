@@ -436,10 +436,11 @@ function Invoke-VmBatchCaseSequence {
 
     $observation = Invoke-VmBatchCase -StartInput $StartInput -Plan $Plan -RunId $runId `
       -Case $case -Attempt $attempt -OutputDirectory $output
-    # A guest that does not answer cannot be checked either, and after a stop by a
-    # person the record comes first (design 4.5).
+    # A guest that does not answer cannot be checked. ConnectionLost: the
+    # connection ended after the guest had answered that the case timed out.
+    $lost = $observation.Completion -ceq "connection-lost" -or $observation.ConnectionLost -eq $true
     $after = $null
-    if (@("host-timeout", "connection-lost", "stopped-by-person") -cnotcontains $observation.Completion) {
+    if (-not $lost -and $observation.Completion -cne "host-timeout") {
       $after = Test-VmBatchAfterCase -StartInput $StartInput -Plan $Plan -Context $Context
       Write-VmBatchNewCheckpoint -Writer $Writer -Context $Context -Observation $after
     }
@@ -452,7 +453,7 @@ function Invoke-VmBatchCaseSequence {
     if ($after.ForeignOperationDetected -eq $true) {
       Write-VmBatchJournalEvent -Writer $Writer -Name "foreign-operation" | Out-Null
     }
-    Write-VmBatchJournalEvent -Writer $Writer -Name "case-ended" -Data $data | Out-Null
+    # Also before the result: a stop must not leave a restart without its baseline.
     if ($after.HostRestarted -eq $true) {
       $served = @{
         host_process_id = $after.HostProcess.host_process_id
@@ -461,15 +462,13 @@ function Invoke-VmBatchCaseSequence {
       Write-VmBatchJournalEvent -Writer $Writer -Name "host-baseline-changed" -Data $served | Out-Null
       $Context.Baseline = Get-VmBatchNewHostBaseline -Baseline $Context.Baseline -HostProcess $served
     }
+    Write-VmBatchJournalEvent -Writer $Writer -Name "case-ended" -Data $data | Out-Null
 
-    if ($observation.Completion -ceq "stopped-by-person") {
-      Write-VmBatchJournalEvent -Writer $Writer -Name "run-stopped-by-person" | Out-Null
-      $BlockReason = "run-interrupted"
-    } elseif ($after.ForeignOperationDetected -eq $true) {
+    if ($after.ForeignOperationDetected -eq $true) {
       $BlockReason = "foreign-operation-detected"
     } elseif ($observation.Completion -ceq "host-timeout") {
       $BlockReason = "guest-not-responding"
-    } elseif ($observation.Completion -ceq "connection-lost") {
+    } elseif ($lost) {
       $BlockReason = "guest-connection-lost"
     } elseif ($after.InputMethodIsAzooKey -is [bool] -and -not $after.InputMethodIsAzooKey) {
       $BlockReason = "input-method-changed"
@@ -582,9 +581,18 @@ function Complete-VmBatchPersonStop {
         } | Out-Null
       }
       Write-VmBatchJournalEvent -Writer $writer -Name "run-stopped-by-person" | Out-Null
-      $states = Get-VmBatchCaseState -Events (Read-VmBatchJournal -RunDirectory $RunDirectory).Events -Plan $Plan
+      $events = (Read-VmBatchJournal -RunDirectory $RunDirectory).Events
+      $handled = @($events | Where-Object {
+          $_.seq -ge $Since -and @("case-ended", "case-not-started") -ccontains $_.event
+        } | ForEach-Object { $_.data.case_id })
+      $states = Get-VmBatchCaseState -Events $events -Plan $Plan
       foreach ($case in $Plan.Cases) {
-        if ($null -eq $states[$case.Id].Status) {
+        $state = $states[$case.Id]
+        # Also a case that an earlier process left without a result and that this
+        # one was to run again. A tried case keeps its result (design 8.2), and
+        # one that is still open is not closed here (design 4.5).
+        if ($null -eq $state.Status -or ($handled -cnotcontains $case.Id -and -not $state.Open -and
+              (Test-VmBatchCaseRunsOnResume -State $state))) {
           Write-VmBatchCaseNotStarted -Writer $writer -Case $case -Reason "run-interrupted"
         }
       }
@@ -618,13 +626,16 @@ function Invoke-VmBatchStart {
   if ($permission.Ok -ne $true) {
     return Get-VmBatchOutcome -Outcome "stopped" -Stage 1 -Message $permission.Message
   }
-  $exclusion = Enter-VmBatchExclusion -VMId $StartInput.VMId -Operation "start" -StartInput $StartInput
-  if ($exclusion.Ok -ne $true) {
-    return Get-VmBatchOutcome -Outcome "stopped" -Stage 2 -Message $exclusion.Message
-  }
+  # The lock is taken inside try, so that no stop can come between the two. Only
+  # a refusal says that this call holds no lock.
+  $exclusion = $null
   $running = $false
   $failed = $false
   try {
+    $exclusion = Enter-VmBatchExclusion -VMId $StartInput.VMId -Operation "start" -StartInput $StartInput
+    if ($exclusion.Ok -ne $true) {
+      return Get-VmBatchOutcome -Outcome "stopped" -Stage 2 -Message $exclusion.Message
+    }
     # Until stage 6 nothing is written, so the same inputs can simply start again.
     try {
       $plan = Read-VmBatchPlan -Path $StartInput.PlanPath
@@ -743,7 +754,7 @@ function Invoke-VmBatchStart {
           -Since 1
       }
     } finally {
-      Exit-VmBatchExclusion -VMId $StartInput.VMId
+      if ($null -eq $exclusion -or $exclusion.Ok -eq $true) { Exit-VmBatchExclusion -VMId $StartInput.VMId }
     }
   }
 }
@@ -766,16 +777,17 @@ function Invoke-VmBatchResume {
   if ($permission.Ok -ne $true) {
     return Get-VmBatchOutcome -Outcome "stopped" -Stage 1 -Message $permission.Message -RunId $runId
   }
-  $exclusion = Enter-VmBatchExclusion -VMId $StartInput.VMId -Operation "resume" -RunId $runId `
-    -StartInput $StartInput
-  if ($exclusion.Ok -ne $true) {
-    return Get-VmBatchOutcome -Outcome "stopped" -Stage 2 -Message $exclusion.Message -RunId $runId
-  }
+  $exclusion = $null
   # Set once this process has made the run running: a stop while the resume is
   # still being judged changes nothing (design 4.5).
   $running = $false
   $failed = $false
   try {
+    $exclusion = Enter-VmBatchExclusion -VMId $StartInput.VMId -Operation "resume" -RunId $runId `
+      -StartInput $StartInput
+    if ($exclusion.Ok -ne $true) {
+      return Get-VmBatchOutcome -Outcome "stopped" -Stage 2 -Message $exclusion.Message -RunId $runId
+    }
     try {
       $plan = Read-VmBatchPlan -Path $StartInput.PlanPath
     } catch {
@@ -889,7 +901,7 @@ function Invoke-VmBatchResume {
           -Since $journal.NextSequence
       }
     } finally {
-      Exit-VmBatchExclusion -VMId $StartInput.VMId
+      if ($null -eq $exclusion -or $exclusion.Ok -eq $true) { Exit-VmBatchExclusion -VMId $StartInput.VMId }
     }
   }
 }
@@ -918,17 +930,18 @@ function Invoke-VmBatchRestore {
   if ($permission.Ok -ne $true) {
     return Get-VmBatchOutcome -Outcome "stopped" -Stage 1 -Message $permission.Message -RunId $RunId
   }
-  $exclusion = Enter-VmBatchExclusion -VMId $VMId -Operation "restore" -RunId $RunId
-  if ($exclusion.Ok -ne $true) {
-    return Get-VmBatchOutcome -Outcome "stopped" -Stage 2 -Message $exclusion.Message -RunId $RunId
-  }
+  $exclusion = $null
   try {
+    $exclusion = Enter-VmBatchExclusion -VMId $VMId -Operation "restore" -RunId $RunId
+    if ($exclusion.Ok -ne $true) {
+      return Get-VmBatchOutcome -Outcome "stopped" -Stage 2 -Message $exclusion.Message -RunId $RunId
+    }
     $runDirectory = Join-Path (Get-VmBatchAbsolutePath -Path $RunsRoot) $RunId
     $runResults = Join-Path (Get-VmBatchAbsolutePath -Path $ResultsDirectory) $RunId
     return Invoke-VmBatchRestoreSequence -VMId $VMId -RunId $RunId -RunDirectory $runDirectory `
       -Restore { Restore-VmBatchCheckpoint -VMName $VMName -VMId $VMId -RunId $RunId } `
       -Evidence { Invoke-VmBatchEvidenceStep -RunDirectory $runDirectory -ResultsDirectory $runResults }
   } finally {
-    Exit-VmBatchExclusion -VMId $VMId
+    if ($null -eq $exclusion -or $exclusion.Ok -eq $true) { Exit-VmBatchExclusion -VMId $VMId }
   }
 }

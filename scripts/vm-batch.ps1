@@ -27,6 +27,9 @@
 .EXAMPLE
   .\scripts\vm-batch.ps1 -Restore -VMName <VM> -VMId <GUID> -RunId vm-20000101-0123abcd
 #>
+# An argument that is not one of these stops the script: -Restore -WhatIf must
+# not restore.
+[CmdletBinding(PositionalBinding = $false)]
 param(
   [switch]$Start,
   [switch]$Resume,

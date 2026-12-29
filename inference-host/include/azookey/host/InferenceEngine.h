@@ -575,9 +575,9 @@ class InferenceEngine {
   void SetSlowLearningSaveThresholdForTests(std::chrono::milliseconds threshold) {
     slow_learning_save_threshold_ = threshold;
   }
-  // Logs learning_save_stalled with the stage a learning store save is in, once per save, when
-  // the save has been running for a second. Takes no engine lock, so a request may call it
-  // before it waits for that save.
+  // Logs learning_save_stalled with the stage a learning store save is in, when its part under
+  // state_mutex_ or its part without has been running for a second, once for each. Takes no
+  // engine lock, so a request may call it before it waits for that save.
   void LogStalledLearningSave();
   // Test-only: that second. Set it from the thread that calls LogStalledLearningSave.
   void SetStalledLearningSaveThresholdForTests(std::chrono::milliseconds threshold) {
@@ -1133,8 +1133,8 @@ class InferenceEngine {
   learning::AutoWordStore* auto_word_store_{nullptr};
   const learning::ByteCrypto* backup_crypto_{nullptr};
   // Guards the English store and the English dictionary cache. Only the
-  // learning data operations hold it together with state_mutex_ (through one
-  // std::scoped_lock); the conversion path takes it alone.
+  // learning data operations hold it together with state_mutex_ (taken at
+  // once, without an order); the conversion path takes it alone.
   mutable std::mutex english_mutex_;
   learning::LearningStore* english_store_{nullptr};
   // M63-B: the keys IsEnglishSuppressed last found suppressed, for the

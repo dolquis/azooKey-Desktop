@@ -42,13 +42,14 @@ class SaveProgress {
   using Clock = std::chrono::steady_clock;
   struct Stall {
     SaveStage stage{SaveStage::Count};
-    Clock::duration elapsed{};  // Since the save started.
+    Clock::duration elapsed{};  // Since the running part of the save started.
   };
 
   // The stage that began last.
   SaveStage stage() const { return stage_.load(); }
 
-  // The running save once it has taken `threshold`, to the first caller only.
+  // The running save, or the part of it up to SaveStageTimings::End, once it has taken
+  // `threshold`, to the first caller only.
   std::optional<Stall> TakeStall(Clock::duration threshold) {
     const auto started = started_.load();
     if (started == kIdle) return std::nullopt;

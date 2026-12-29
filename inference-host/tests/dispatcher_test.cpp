@@ -386,7 +386,8 @@ TEST_F(DispatcherTest, OnlyTheCommitThatStartedALearningSaveWaitsForIt) {
 }
 
 // learning-data-management-spec section 11.1: any request that arrives while a save is stalled
-// logs it before the save ends, once per save. The engine test covers the stage and threshold.
+// logs it before the save ends, once for its part without the locks. The engine test covers the
+// stage and threshold.
 TEST_F(DispatcherTest, ARequestLogsAStalledLearningSaveOncePerSave) {
   using namespace std::chrono_literals;
   const auto log_path = temp_directory.File("stalled.log");

@@ -62,6 +62,13 @@ target は `workarounds` の `read_source: "value"` で本文を Value だけか
 VS Code の判定は変わらない。`read_source` は `"auto"` か `"value"` だけで、
 それ以外の値（文字列でない値を含む）は target 定義を無効にする。
 
+Edge の textarea は、UIA の `SetFocus` でフォーカスを置くと、確定した文字だけが入り、変換中の文字が
+ページに届かない。Edge の target は `refocus_with_tab: true` で、`SetFocus` の後に Tab →
+Shift+Tab で欄を出て戻り、欄にフォーカスが戻ったことを確かめてから打鍵する。欄がフォーカスを
+保っている間は、`SetFocus` も Tab も送らない。出て戻れないときは打鍵せず、起動時なら
+`editor-focus-failed`、ケースの途中なら `focus-lost` にする。ただし C-009・C-010・C-013 は、欄への復帰や
+入力の失敗を、従来どおりそのケースの fail の理由にすることがある。どの段で止まったかは標準エラーに出す。
+
 次の設定は任意で、省略した target の判定は変わらない。
 
 | 設定 | 意味 |
@@ -70,6 +77,7 @@ VS Code の判定は変わらない。`read_source` は `"auto"` か `"value"` �
 | `window.process_executable` | ウィンドウを持つ process の実行ファイル名。起動する実行ファイルと違う場合に指定する |
 | `window.title_contains` | title にこの文字列を含むウィンドウだけを所有する |
 | `workarounds.clear_method: "escape"` | 本文を Esc だけで消す。`clear_with_keyboard` とは併用できない |
+| `workarounds.refocus_with_tab: true` | UIA の `SetFocus` の後に Tab → Shift+Tab で欄を出て戻る |
 
 空の値や型の違う値は、target 定義を無効にする。
 
@@ -189,6 +197,7 @@ compat-test/
 │   ├── CaseSelection.cpp       # --cases / --skip の選択と C-001 前提の追加
 │   ├── CaseSupport.cpp         # 物理 screen 座標の共通判定
 │   ├── ClipboardIsolation.cpp  # C-011 の退避・固定データ置換・復元
+│   ├── EditorFocus.cpp         # Tab と Shift+Tab で欄を出て戻る順序と確認（refocus_with_tab）
 │   ├── ReadObservation.cpp     # 本文を持たない UIA 読み取り診断と、本文の取得元の選択（read_source）
 │   ├── Scenario.cpp            # 引数解析、scenario の照合と TIP イベント名の抽出
 │   ├── ScreenshotCapture.cpp   # 矩形だけを描く WIC PNG

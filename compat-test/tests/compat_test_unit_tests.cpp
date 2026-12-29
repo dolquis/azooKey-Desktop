@@ -596,6 +596,94 @@ TEST(TargetConfigFilesTest, NotepadAllowsOnlyOwnedTemporaryDocumentInReusedWindo
   EXPECT_TRUE(config->allow_reused_window_for_temporary_document);
 }
 
+TEST(TargetConfigFilesTest, VerifiedTargetsKeepTheDefaultOwnershipAndClearing) {
+  for (const char* id : {"notepad", "vscode", "edge", "chrome"}) {
+    SCOPED_TRACE(id);
+    const auto config = LoadTargetConfig(std::filesystem::path(AZOOKEY_COMPAT_TARGETS_DIR) /
+                                         (std::string(id) + ".json"));
+    ASSERT_TRUE(config);
+    EXPECT_TRUE(config->process_executable.empty());
+    EXPECT_TRUE(config->title_contains.empty());
+    EXPECT_EQ(config->clear_method, ClearMethod::Default);
+    EXPECT_TRUE(IsTargetImage(std::filesystem::path(L"C:\\apps") / config->executable, *config));
+    EXPECT_TRUE(IsTargetTitle(L"", *config));
+    EXPECT_EQ(SelectClearStrategy(*config), config->clear_with_keyboard
+                                                ? ClearStrategy::Keyboard
+                                                : ClearStrategy::ValueThenKeyboard);
+  }
+}
+
+TEST(TargetConfigFilesTest, UnverifiedWindowsTerminalOwnsOnlyItsTitledWindow) {
+  const auto config = LoadTargetConfig(std::filesystem::path(AZOOKEY_COMPAT_TARGETS_DIR) /
+                                       "unverified" / "windows-terminal.json");
+  ASSERT_TRUE(config);
+  EXPECT_EQ(config->id, "windows-terminal");
+  EXPECT_EQ(config->cases, (std::vector<std::string>{"C-001", "C-004"}));
+  EXPECT_FALSE(config->use_temporary_document);
+  EXPECT_EQ(SelectClearStrategy(*config), ClearStrategy::EscapeOnly);
+  EXPECT_TRUE(IsTargetImage(L"C:\\apps\\windowsterminal.exe", *config));
+  EXPECT_FALSE(IsTargetImage(L"C:\\apps\\wt.exe", *config));
+
+  // The title token is the same one the launch arguments carry.
+  ASSERT_FALSE(config->title_contains.empty());
+  EXPECT_EQ(config->title_contains.find(L'{'), std::wstring::npos);
+  const auto title_option =
+      std::find(config->arguments.begin(), config->arguments.end(), L"--title");
+  ASSERT_NE(title_option, config->arguments.end());
+  ASSERT_NE(std::next(title_option), config->arguments.end());
+  EXPECT_EQ(*std::next(title_option), config->title_contains);
+  EXPECT_TRUE(IsTargetTitle(config->title_contains, *config));
+  EXPECT_FALSE(IsTargetTitle(L"Windows PowerShell", *config));
+
+  // The keys are typed into a loop that stores each line and runs nothing.
+  const std::vector<std::wstring> loop{L"cmd.exe", L"/d",   L"/q", L"/v:off", L"/c",
+                                       L"for",     L"/l",   L"%i", L"in",     L"(1,0,2)",
+                                       L"do",      L"@set", L"/p", L"_="};
+  ASSERT_GE(config->arguments.size(), loop.size());
+  EXPECT_TRUE(std::equal(loop.begin(), loop.end(), config->arguments.end() - loop.size()));
+}
+
+TEST(TargetConfigLoaderTest, ReplacesEveryRunToken) {
+  TargetConfig config;
+  config.arguments = {L"{run_token}", L"a-{run_token}-{run_token}", L"plain"};
+  config.title_contains = L"{run_token}";
+
+  ApplyRunToken(config, L"token");
+
+  EXPECT_EQ(config.arguments, (std::vector<std::wstring>{L"token", L"a-token-token", L"plain"}));
+  EXPECT_EQ(config.title_contains, L"token");
+}
+
+TEST(TargetConfigLoaderTest, RejectsUnusableOwnershipAndClearingSettings) {
+  TemporaryDirectory temp;
+  const auto load = [&](std::string_view window_extra, std::string_view workarounds) {
+    const auto path = temp.path() / "target.json";
+    std::ofstream(path, std::ios::binary | std::ios::trunc)
+        << R"({"id":"t","display_name":"T","app_id":"T","automation_level":"full",)"
+        << R"("launch":{"executable":"t.exe"},"window":{"class":"c","edit_control_class":"e",)"
+        << R"("candidate_window_class":"w")" << window_extra << R"(},"cases":["C-001"],)"
+        << R"("workarounds":{)" << workarounds << "}}";
+    return LoadTargetConfig(path);
+  };
+
+  const auto plain = load("", "");
+  ASSERT_TRUE(plain);
+  EXPECT_TRUE(plain->process_executable.empty());
+  EXPECT_TRUE(plain->title_contains.empty());
+  EXPECT_EQ(plain->clear_method, ClearMethod::Default);
+
+  EXPECT_TRUE(
+      load(R"(,"process_executable":"p.exe","title_contains":"x")", R"("clear_method":"escape")"));
+  for (const auto* window_extra : {R"(,"process_executable":"")", R"(,"process_executable":1)",
+                                   R"(,"title_contains":"")", R"(,"title_contains":false)"}) {
+    EXPECT_FALSE(load(window_extra, "")) << window_extra;
+  }
+  for (const auto* workarounds : {R"("clear_method":"keyboard")", R"("clear_method":true)",
+                                  R"("clear_method":"escape","clear_with_keyboard":true)"}) {
+    EXPECT_FALSE(load("", workarounds)) << workarounds;
+  }
+}
+
 TEST(TargetConfigLoaderTest, LoadsTemporaryDocumentEditorIdentityAndCloseGracePeriod) {
   TemporaryDirectory temp;
   const auto path = temp.path() / "target.json";
@@ -857,6 +945,30 @@ TEST(WindowOwnershipTest, ReportsMissingWindowWhenOnlyOtherExecutablesMatchWindo
 
   EXPECT_EQ(selection.ownership, TargetSurfaceOwnership::None);
   EXPECT_EQ(selection.failure, TargetSurfaceFailure::NewWindowNotFound);
+}
+
+TEST(WindowOwnershipTest, RequiresTheTitleForEveryWayOfTakingAWindow) {
+  const std::array observations{
+      TargetWindowObservation{
+          .window_id = 1, .process_id = 42, .executable_matches = true, .title_matches = false},
+      TargetWindowObservation{
+          .window_id = 2, .process_id = 7, .executable_matches = true, .title_matches = false},
+      TargetWindowObservation{.window_id = 3,
+                              .process_id = 7,
+                              .existed_before = true,
+                              .executable_matches = true,
+                              .temporary_document_selected = true,
+                              .title_matches = false},
+  };
+  EXPECT_EQ(SelectTargetSurface(observations, 42, true).ownership, TargetSurfaceOwnership::None);
+
+  const std::array titled{
+      observations[0],
+      TargetWindowObservation{.window_id = 4, .process_id = 7, .executable_matches = true},
+  };
+  const auto selection = SelectTargetSurface(titled, 42, false);
+  EXPECT_EQ(selection.ownership, TargetSurfaceOwnership::Window);
+  EXPECT_EQ(selection.window_id, 4u);
 }
 
 TEST(ReadObservationTest, CensusCountsCharacterClassesWithoutKeepingText) {

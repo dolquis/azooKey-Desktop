@@ -39,6 +39,14 @@ struct CaseResult {
   std::filesystem::path failure_directory;
 };
 
+// How ClearEditor() empties the editor. Default tries UIA SetValue("") and falls back
+// to Ctrl+A and Delete (keyboard only with clear_with_keyboard). EscapeOnly is for a
+// console input line, where Ctrl+A is not "select all".
+enum class ClearMethod {
+  Default,
+  EscapeOnly,
+};
+
 struct TargetConfig {
   std::string id;
   std::string display_name;
@@ -47,6 +55,11 @@ struct TargetConfig {
   std::wstring executable;
   std::vector<std::wstring> arguments;
   std::vector<std::wstring> window_classes;
+  // File name of the process that owns the window when it is not the launched
+  // executable (wt.exe shows its window from WindowsTerminal.exe).
+  std::wstring process_executable;
+  // The window title must contain this to be taken as the launched window.
+  std::wstring title_contains;
   std::wstring edit_control_class;
   std::string editor_control_type{"document"};
   std::wstring editor_name;
@@ -61,6 +74,7 @@ struct TargetConfig {
   bool allow_reused_window_for_temporary_document{false};
   ReadSourcePolicy read_source_policy{ReadSourcePolicy::Auto};
   bool clear_with_keyboard{false};
+  ClearMethod clear_method{ClearMethod::Default};
 };
 
 class AutomationSession {

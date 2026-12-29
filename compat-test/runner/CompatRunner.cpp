@@ -134,12 +134,18 @@ bool TargetExecutableMatches(HWND window, const TargetConfig& target, DWORD laun
   HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, process_id);
   wchar_t image_path[32768]{};
   DWORD image_path_size = static_cast<DWORD>(std::size(image_path));
-  const bool image_matches =
-      process && QueryFullProcessImageNameW(process, 0, image_path, &image_path_size) &&
-      _wcsicmp(std::filesystem::path(image_path).filename().c_str(),
-               std::filesystem::path(target.executable).filename().c_str()) == 0;
+  const bool image_matches = process &&
+                             QueryFullProcessImageNameW(process, 0, image_path, &image_path_size) &&
+                             IsTargetImage(image_path, target);
   if (process) CloseHandle(process);
   return image_matches;
+}
+
+bool TargetTitleMatches(HWND window, const TargetConfig& target) {
+  if (target.title_contains.empty()) return true;
+  wchar_t title[1024]{};
+  const int length = GetWindowTextW(window, title, static_cast<int>(std::size(title)));
+  return length > 0 && IsTargetTitle(std::wstring_view(title, static_cast<size_t>(length)), target);
 }
 
 bool ContainsCaseInsensitive(std::wstring_view text, std::wstring_view needle) {
@@ -246,7 +252,8 @@ std::vector<TargetWindowObservation> ObserveTargetWindows(
              .temporary_document_selected =
                  inspect_existing && executable_matches &&
                  data->target->allow_reused_window_for_temporary_document &&
-                 TemporaryDocumentIsSelected(data->automation, window, *data->temporary_document)});
+                 TemporaryDocumentIsSelected(data->automation, window, *data->temporary_document),
+             .title_matches = TargetTitleMatches(window, *data->target)});
         return TRUE;
       },
       reinterpret_cast<LPARAM>(&data));
@@ -779,10 +786,12 @@ bool AutomationSession::ClearEditor() {
   typed_ascii_.clear();
   if (!FocusEditor() || !DismissPredictionWindow()) return false;
   if (!SendVirtualKey(VK_ESCAPE)) return false;
+  const ClearStrategy strategy = SelectClearStrategy(target_);
+  if (strategy == ClearStrategy::EscapeOnly) return true;
   // clear_with_keyboard のターゲットは UIA の SetValue を使わない。Edge（Chromium）では
   // SetValue の後に composition が文書の外（画面左上の別窓）へ出て、以降の打鍵の判定が狂う。
   IUnknown* unknown = nullptr;
-  if (!target_.clear_with_keyboard &&
+  if (strategy == ClearStrategy::ValueThenKeyboard &&
       SUCCEEDED(editor_->GetCurrentPattern(UIA_ValuePatternId, &unknown)) && unknown) {
     IUIAutomationValuePattern* value_pattern = nullptr;
     if (SUCCEEDED(unknown->QueryInterface(IID_PPV_ARGS(&value_pattern))) && value_pattern) {

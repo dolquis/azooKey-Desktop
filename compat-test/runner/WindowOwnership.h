@@ -23,6 +23,8 @@ struct TargetWindowObservation {
   bool existed_before{false};
   bool executable_matches{false};
   bool temporary_document_selected{false};
+  // False when the target requires a title and this window does not carry it.
+  bool title_matches{true};
 };
 
 struct TargetSurfaceSelection {

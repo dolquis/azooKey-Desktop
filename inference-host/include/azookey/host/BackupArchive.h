@@ -107,6 +107,18 @@ std::optional<std::filesystem::path> DrivePathOfFinalPath(std::wstring_view fina
 // drive) joined with a name in it, in the form GetFinalPathNameByHandleW gives.
 std::wstring JoinFinalPath(std::wstring_view directory, std::wstring_view name);
 
+// Hooks into ReadUserDataSourceFileWithHooks for tests.
+struct ImportHooks {
+  // When set and nonzero, asking for the reparse tag of the file fails with
+  // this Win32 error, as it does on FAT32 and exFAT.
+  std::function<unsigned long()> attribute_tag_error;
+  // After the file is looked at, before it is opened again to be read.
+  std::function<void()> before_read_open;
+};
+// ReadUserDataSourceFile with hooks.
+BackupError ReadUserDataSourceFileWithHooks(const std::filesystem::path& path, size_t max_bytes,
+                                            std::string& out, const ImportHooks& hooks);
+
 // Hooks into WriteBackupArchiveWithHooks for tests.
 struct ExportHooks {
   // After the destination is checked, before the temporary file is created.

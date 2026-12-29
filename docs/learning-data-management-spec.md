@@ -528,7 +528,8 @@ azookey-backup-YYYYMMDD-HHMMSS.zip
   `VOLUME_NAME_DOS`）で判定する。
   - `source_path` の最後の要素が別のファイルを指す reparse point（シンボリックリンク、junction、WSL のシンボリックリンク）
     なら、たどらずに拒否する。ディレクトリも拒否する。クラウドファイル（OneDrive のオンデマンドのファイル）、重複除去、
-    圧縮などの他の reparse point はファイルとして読む。
+    圧縮などの他の reparse point はファイルとして読む。reparse point の種類（タグ）を調べられないときは読まず、`io` とする。
+    reparse point を持たず、タグの問い合わせに対応しないファイルシステム（FAT32、exFAT）のファイルは、そのまま読む。
   - 途中の要素のリンク、junction、`subst` のドライブはたどり、行き先で判定する。Windows では、行き先がドライブ文字を
     持つローカルのボリュームでなければ拒否する。マップドライブ、UNC を指すディレクトリのシンボリックリンク、ドライブ文字の
     無いボリューム（最終パスが取れないものを含む）がこれに当たる。

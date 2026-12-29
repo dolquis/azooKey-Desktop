@@ -9,6 +9,11 @@ add_dependencies(host_engine_tests dictionary_fixtures)
 target_link_libraries(host_engine_tests
   PRIVATE azookey_host GTest::gtest_main azookey_project_options azookey_project_warnings
 )
+# The Debug object of engine_test.cpp exceeds the default COFF section
+# limit (C1128).
+if(MSVC)
+  target_compile_options(host_engine_tests PRIVATE /bigobj)
+endif()
 azookey_discover_tests(host_engine_tests)
 if(AZOOKEY_WITH_LLAMA_CPP AND AZOOKEY_ZENZAI_TEST_MODEL)
   target_compile_definitions(host_engine_tests PRIVATE

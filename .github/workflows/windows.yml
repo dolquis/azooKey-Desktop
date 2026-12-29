@@ -797,10 +797,10 @@ jobs:
     env:
       SCCACHE_GHA_ENABLED: "true"
       SCCACHE_IGNORE_SERVER_IO_ERROR: "1"
-      # DEV-944 の実ビルド検証と同じ SDK 版に固定する。
+      # DEV-2594 の実ビルド検証と同じ SDK 版に固定する。
       # Keep both SDK pins aligned with release.yml / vulkan-addon.
-      VULKAN_SDK_VERSION: "1.4.357.0"
-      VULKAN_SDK_SHA256: "81f474711e9042f4cd22b31b2f7a8870db2e428b21586fb43dd80150be97310d"
+      VULKAN_SDK_VERSION: "1.4.370.0"
+      VULKAN_SDK_SHA256: "05b984f7279c82b5e4cee9db326ade1f759230fa07a37f5f1f486f158f3a4102"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

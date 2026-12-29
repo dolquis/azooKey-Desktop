@@ -306,7 +306,7 @@ subst U: Z:\
 | `Z:\`（マップドライブ） | `invalid_path`。export は何も書かない |
 | `U:\`（マップドライブを指す `subst`） | `invalid_path` |
 | `$root\remote\`（UNC を指すディレクトリのシンボリックリンク） | `invalid_path` |
-| `$root\nowhere\`（無い共有を指すディレクトリのシンボリックリンク。管理者の PowerShell で `New-Item -ItemType SymbolicLink -Path "$root\nowhere" -Target '\\localhost\azk-verify-no-such-share'` で作る） | `invalid_path`（`source_missing` や `io` ではない）。export は何も書かない |
+| `$root\nowhere\`（無い共有を指すディレクトリのシンボリックリンク。管理者の PowerShell で `cmd /c mklink /D "$root\nowhere" '\\localhost\azk-verify-no-such-share'` で作る） | 設定アプリからは、ファイルのダイアログが「ネットワーク名が見つかりません」と出して決定できず、要求は Host まで届かない。export は何も書かない。ダイアログを通らない経路で Host にこのパスが届いたときは `invalid_path`（`source_missing` や `io` ではない） |
 | OneDrive のオンデマンドのファイル（未ダウンロード） | 成功する |
 
 `invalid_path` のときに設定アプリが出す文言も記録する。

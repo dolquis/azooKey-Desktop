@@ -13,6 +13,13 @@
 | Zenzai 推論ベンチ | `docs/zenzai-inference-spec.md`、`azookey-inference-model-workflow` skill | `bench/zenzai_bench.cpp`（target `azookey_zenzai_bench`） | 実モデル label 付き CTest（pin モデルが要る） |
 | NLL 計測 | `docs/decisions/2026-09-08-nll-release-measurement.md`（計測記録。正典ではない）、`docs/modernbert-ja-scoring-spec.md` | `bench/nll_bench.cpp`（target `azookey_nll_bench`）、`bench/data/nll_fixture.*` | 実モデル label 付き CTest |
 | 静的辞書層の予算（ロード、検索、常駐 RSS の増分） | `docs/azdic-physical-layer-spec.md` §15.9 | `bench/dictionary_bench.cpp`（target `azookey_dictionary_bench`）、`bench/MappedMemory.cpp` | `azookey_dictionary_bench_smoke` |
+| typo ストアの保存と照会のコスト | `docs/typo-correction-learning-spec.md` §12.8、§12.11 | `bench/typo_store_bench.cpp`（target `azookey_typo_store_bench`） | なし（手で流す） |
+| lattice の構築と N-best 探索 | `docs/lattice-conversion-spec.md` §9 | `bench/lattice_bench.cpp`（target `azookey_lattice_bench`） | `azookey_lattice_bench_smoke` |
+| 表層形の逆引き | `docs/azdic-physical-layer-spec.md` §15.5（表層形索引 `SIDX`） | `bench/reverse_lookup_bench.cpp`（target `azookey_reverse_lookup_bench`） | `azookey_reverse_lookup_bench_smoke` |
+| `nn` + 母音の 2 通りの読みの選び方 | `docs/legacy-parity-spec.md` §5.4 | `bench/ambiguous_reading_bench.cpp`（target `azookey_ambiguous_reading_bench`） | なし（手で流す） |
+| リッチ候補の機能のベンチ | `docs/conversion-quality-benchmark-spec.md` §3.1 | `bench/rich_features_bench.cpp`（target `azookey_rich_features_bench`） | `azookey_rich_features_bench_smoke` |
+| 英日混在の分割の品質ゲート | `docs/conversion-quality-benchmark-spec.md` §4.4、`docs/mixed-english-auto-conversion-spec.md` §15.2 | `bench/mixed_english_eval.cpp`（target `azookey_mixed_english_eval`） | `azookey_mixed_english_quality_gate` |
+| trace ログの集計 | `docs/observability-spec.md` §7.7 | `bench/azookey_trace_viewer.cpp`（target `azookey_trace_viewer`） | `azookey_trace_viewer_smoke`、`azookey_bench_trace_smoke` |
 | 評価データの出典 | `docs/conversion-quality-benchmark-spec.md` §11、§13 | `bench/data/DATA-LICENSE.md` | なし（レビューで確認） |
 | アプリ互換性ハーネス | `docs/diagnostics-compat-spec.md` §13、`compat-test/README.md` | `compat-test/runner/`、`compat-test/cases/`、`compat-test/targets/`（target `compat_test`） | `compat_test_unit_tests`、対話セッションでの `compat_test.exe` 実行 |
 | MSIX の install / uninstall シナリオ | `docs/sideload-packaging-spec.md`、`azookey-packaging-release-workflow` skill | `compat-test/msix_install_uninstall.ps1` | `scripts/tests/msix-lifecycle-scenarios.Tests.ps1` |

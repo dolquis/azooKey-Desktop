@@ -19870,6 +19870,114 @@ TEST(TsfTipMagicConversionTest, AHeldKeyWhoseRepeatsTheAppKeptDoesNotOpenTheWind
   }
 }
 
+// The first repeat a field gets may have no bit 30: releasing Shift gives the
+// held key another virtual key, and a field that just got the focus may not know
+// the key is down. The next repeat, with bit 30, is no second press.
+TEST(TsfTipMagicConversionTest, AHeldKeyWhoseFirstRepeatHasNoBit30DoesNotOpenTheWindow) {
+  constexpr WPARAM kKatakanaKey = 0xF1;  // VK_DBE_KATAKANA, Shift and the kana key.
+  struct Key {
+    WPARAM key;
+    WPARAM shifted;
+    LPARAM scan;
+  };
+  enum class From { ShiftedRepeats, ShiftedPress, Focus };
+  struct Rate {
+    DWORD speed;
+    uint64_t interval;
+  };
+  constexpr uint64_t kQuiet = 750;  // For the repeat delay of 500 ms.
+  for (const auto& [key, shifted, scan] :
+       {Key{kAlnumKey, VK_CAPITAL, 0x3A}, Key{kKanaKey, kKatakanaKey, 0x70}}) {
+    const LPARAM press = (scan << 16) | 1;
+    const LPARAM repeat = (scan << 16) | kDown;
+    // Whatever the app and the TIP do with the key.
+    const auto send = [](MagicConversionHarness& m, WPARAM sent, uint64_t at, LPARAM key_data) {
+      m.h.service.set_double_tap_now_for_test(at);
+      m.h.keyboard_state.Reapply();
+      BOOL eaten = FALSE;
+      ASSERT_EQ(
+          RecordedKeyDown(m.h.service, &m.h.context, sent, key_data, &eaten, false, m.h.created),
+          S_OK);
+    };
+    for (const From from : {From::ShiftedRepeats, From::ShiftedPress, From::Focus}) {
+      SCOPED_TRACE(::testing::Message() << "key " << key << " from " << static_cast<int>(from));
+      // Leaves the key held under the other key, or unknown, at 11000.
+      const auto hold = [&](MagicConversionHarness& m) {
+        if (from == From::Focus) {
+          m.h.service.set_double_tap_now_for_test(11000);
+          ASSERT_EQ(m.h.service.OnSetFocus(TRUE), S_OK);
+          return;
+        }
+        if (from == From::ShiftedRepeats) {
+          send(m, shifted, 10000, press);
+          for (uint64_t at = 10500; at < 11000; at += 50) send(m, shifted, at, repeat);
+        }
+        send(m, shifted, 11000, from == From::ShiftedRepeats ? repeat : press);
+      };
+      for (const auto& rate : {Rate{31, 33}, Rate{10, 87}, Rate{0, 400}}) {
+        for (const uint64_t interval : {rate.interval, rate.interval * 5 / 4}) {
+          SCOPED_TRACE(interval);
+          MagicConversionHarness m;
+          m.h.service.set_key_repeat_for_test({true, 3, false, rate.speed});
+          hold(m);
+          uint64_t at = 11020;
+          m.PressAt(key, at, press);
+          for (int i = 0; i < 40; ++i) {
+            m.PressAt(key, at += interval, repeat);
+            ASSERT_FALSE(m.Opened()) << "repeat " << i;
+          }
+        }
+      }
+      // Released, a double tap at a usual speed opens the window at once.
+      {
+        MagicConversionHarness m;
+        m.h.service.set_key_repeat_for_test({true, 1, false, 31});
+        hold(m);
+        m.PressAt(key, 11020, press);
+        m.PressAt(key, 11140, repeat);
+        EXPECT_TRUE(m.Opened());
+      }
+      // Without bit 30 on either press the settings do not matter.
+      {
+        MagicConversionHarness m;
+        m.h.service.set_key_repeat_for_test({true, 1, false, 0});
+        hold(m);
+        m.PressAt(key, 11020, press);
+        m.PressAt(key, 11060, press);
+        EXPECT_TRUE(m.Opened());
+      }
+      // A held key would have repeated by now, so the first press is new.
+      for (const uint64_t gap : {kQuiet - 1, kQuiet}) {
+        SCOPED_TRACE(gap);
+        MagicConversionHarness m;
+        m.h.service.set_key_repeat_for_test({true, 1, false, 31});
+        hold(m);
+        m.PressAt(key, 11000 + gap, press);
+        m.PressAt(key, 11040 + gap, repeat);
+        EXPECT_EQ(m.Opened(), gap == kQuiet);
+      }
+    }
+    // Another key before it, or a press of its own long enough ago, is no hold.
+    MagicConversionHarness m;
+    m.h.service.set_key_repeat_for_test({true, 1, false, 31});
+    m.PressAt(key, 10000, press);
+    m.PressAt(key, 10600, press);
+    m.PressAt(key, 10640, repeat);
+    EXPECT_TRUE(m.Opened());
+    m.h.service.cancel_magic_conversion_for_test();
+    send(m, VK_LEFT, 20000, (LPARAM{0x4B} << 16) | 1);
+    m.PressAt(key, 20100, press);
+    m.PressAt(key, 20140, repeat);
+    EXPECT_TRUE(m.Opened());
+    // Keys sent with no scan code are not taken for the same one.
+    m.h.service.cancel_magic_conversion_for_test();
+    send(m, VK_LEFT, 30000, 1);
+    m.PressAt(key, 30100);
+    m.PressAt(key, 30140, kDown);
+    EXPECT_TRUE(m.Opened());
+  }
+}
+
 // After one press the 106 driver leaves the key down, so later both presses of
 // a double tap have bit 30 set. The first counts as new once a held key would
 // have repeated; sooner, it may be a repeat.
@@ -20012,6 +20120,10 @@ TEST(TsfTipMagicConversionTest, ALateOrUnknownMessageTimeNeverMakesAHeldKeyADoub
   };
   // On time: a double tap.
   EXPECT_TRUE(opened({{10000, 10000}, {10120, 10120}}, 1, kDown));
+  // Also with a message time that is one clock tick ahead, but no more.
+  EXPECT_TRUE(opened({{10000, 10016}, {10120, 10136}}, 1, kDown));
+  EXPECT_TRUE(opened({{10000, 10000}, {12000, 12016}, {12120, 12136}}, 1, kDown));
+  EXPECT_FALSE(opened({{10000, 10017}, {10120, 10120}}, 1, kDown));
   // The first press waited 450 ms in a busy app; its repeat came 500 ms after it.
   EXPECT_FALSE(opened({{10450, 10000}, {10510, 10500}}, 1, kDown));
   // The same with a message time that stays the one of an older message.
@@ -20072,6 +20184,11 @@ TEST(TsfTipMagicConversionTest, TheMessageTimeMayWrapBetweenThePresses) {
     m.h.service.cancel_magic_conversion_for_test();
     m.PressAt(kAlnumKey, 4 * kWrap + 5, kDown, static_cast<uint32_t>(4 * kWrap - 5));
     m.PressAt(kAlnumKey, 4 * kWrap + 115, kDown, static_cast<uint32_t>(4 * kWrap + 115));
+    EXPECT_TRUE(m.Opened());
+    // The message time a little ahead, and the only one that has wrapped.
+    m.h.service.cancel_magic_conversion_for_test();
+    m.PressAt(kAlnumKey, 5 * kWrap - 5, kDown, 3);
+    m.PressAt(kAlnumKey, 5 * kWrap + 115, kDown, 115);
     EXPECT_TRUE(m.Opened());
   }
 }

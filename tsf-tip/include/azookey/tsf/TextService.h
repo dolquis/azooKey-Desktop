@@ -1859,9 +1859,17 @@ class TextService final : public ITfTextInputProcessorEx,
   uint64_t double_tap_message_ms_{0};  // When that press was posted, or before.
   bool double_tap_untimed_{false};     // Neither time is that of the press.
   bool double_tap_was_down_{false};    // Bit 30 was set, so it may be a repeat.
+  // Without bit 30 it may still be one if the key was held at this time: see
+  // MayBeHeldSince.
+  std::optional<uint64_t> double_tap_held_ms_;
   // The last time the alnum and the kana key may have been held: a press of it,
   // or the focus arriving, as a key may be held since before that.
   std::array<uint64_t, 2> double_tap_seen_ms_{};
+  std::optional<uint64_t> double_tap_focus_ms_;
+  // The last key-down of any key.
+  WPARAM last_key_{0};
+  UINT last_key_scan_{0};
+  uint64_t last_key_ms_{0};
   bool replaying_waiting_key_{false};  // In a key of ReplayRetryWaitingKeys.
 #ifdef AZOOKEY_TSF_TESTING
   std::optional<uint64_t> double_tap_now_for_test_;
@@ -2155,8 +2163,12 @@ class TextService final : public ITfTextInputProcessorEx,
   void ForgetDoubleTapUnless(WPARAM key) noexcept;
   // The double tap's UserAction when this press is its second, else nullopt.
   std::optional<core::UserAction> TakeDoubleTap(WPARAM key, LPARAM key_data, uint32_t modifiers);
-  void NoteDoubleTapKeySeen(WPARAM key) noexcept;
+  void NoteDoubleTapKeySeen(WPARAM key, LPARAM key_data) noexcept;
   void NoteDoubleTapKeysUnseen() noexcept;
+  // The last time the key of a press without bit 30 may have been held already:
+  // under another virtual key, as the kana key is with Shift, or before the
+  // focus arrived.
+  std::optional<uint64_t> MayBeHeldSince(WPARAM key, LPARAM key_data) const noexcept;
   uint64_t DoubleTapNowMs() const noexcept;
   // When the key's message was posted, on the clock of `now`. An app that gives
   // the key outside its message leaves an older message's time.

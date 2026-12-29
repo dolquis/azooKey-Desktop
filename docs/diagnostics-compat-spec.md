@@ -73,7 +73,7 @@ Host の診断は §12.6 `QueryDiagnostics` を使う。`engine` は実効ラン
 | D-005 | IPC Handshake | Named Pipe 接続 + Handshake 成功 | Host 再起動 |
 | D-006 | IPC Ping | Ping 往復 latency 測定 | pipe / firewall / Host 状態確認 |
 | D-007 | モデルパス | 設定上のモデル（R1=`.gguf` ファイル / R2=ONNX GenAI ディレクトリ）が存在するか | モデル選択 UI（M45）へ誘導 |
-| D-008 | モデル検証 | 形式別検証（R1=GGUF ヘッダ、R2=`genai_config.json` + 参照 ONNX + `tokenizer.json`） | 破損モデル扱い |
+| D-008 | モデル検証 | 形式別検証（R1=GGUF ヘッダ、R2=`genai_config.json` + 参照ファイル + `tokenizer.json`） | 破損モデル扱い |
 | D-009 | fallback 状態 | Zenzai / SimpleConverter / degraded を表示 | モデルロード再試行。`safe_mode` は `safeMode.enabled=false` に変更し、Host を再起動するか `UpdateConfig` を送る（`host-availability-spec.md` §8.5.3） |
 | D-010 | learning store（M55 の typo v2 ストアを含む） | 読み込み可能か、破損していないか、v2 と暗号化 M7 の併存、typo v2 を破損から作り直したか | 保存による M7 cleanup の再試行、破損時はバックアップ後に初期化（typo v2 は Host が起動時に作り直し済みで、修復は要らない） |
 | D-011 | user dict | JSON 読み込み可能か | バックアップ後に修復 |

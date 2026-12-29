@@ -908,6 +908,7 @@ TEST_F(ProofreadHotkeyTest, PressAfterAMissedKeyUpIsANewOne) {
       [&] { EXPECT_EQ(service_.OnKillThreadFocus(), S_OK); },
       [&] { EXPECT_EQ(service_.OnSetFocus(FALSE), S_OK); },
       [&] { EXPECT_EQ(service_.OnSetFocus(other.Get(), nullptr), S_OK); },
+      [&] { EXPECT_EQ(service_.Deactivate(), S_OK); },
       // The modifiers of the next chord come first.
       [&] {
         BOOL eaten = TRUE;
@@ -928,6 +929,24 @@ TEST_F(ProofreadHotkeyTest, PressAfterAMissedKeyUpIsANewOne) {
     EXPECT_TRUE(Press(&context));
     EXPECT_EQ(g_launches, ++launches);
   }
+}
+
+// Turning the IME off gives the held key to the application. Turning it on
+// again makes no press of the key that is still down.
+TEST_F(ProofreadHotkeyTest, TurningTheImeOffWhileTheKeyIsHeldOpensNoOtherSession) {
+  auto& context = NewContext(MakeDocument(L"本文"));
+  context.selection = 0;
+  EXPECT_TRUE(Hold(&context));
+  service_.set_keyboard_open_for_test(false);
+  EXPECT_FALSE(Hold(&context));
+  service_.set_keyboard_open_for_test(true);
+  EXPECT_TRUE(Hold(&context));
+  EXPECT_EQ(g_launches, 1);
+  service_.set_keyboard_open_for_test(false);
+  EXPECT_FALSE(Press(&context));
+  service_.set_keyboard_open_for_test(true);
+  EXPECT_TRUE(Press(&context));
+  EXPECT_EQ(g_launches, 2);
 }
 
 TEST_F(ProofreadHotkeyTest, OtherSpaceChordsOpenNothing) {

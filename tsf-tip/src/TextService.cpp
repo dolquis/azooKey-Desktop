@@ -2047,6 +2047,7 @@ STDMETHODIMP TextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, DWORD d
 STDMETHODIMP TextService::Deactivate() try {
   AZOOKEY_ASSERT_UI_THREAD();
   ++activation_epoch_;
+  proofread_key_held_ = false;
   InvalidateCandidateExposure();
   ResetTypoTracking();
   // The forget record never crosses a focus or activation (legacy-parity-spec §7.2),

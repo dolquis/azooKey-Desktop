@@ -3152,6 +3152,7 @@ HRESULT TextService::HandleOpenCloseKey(OpenCloseKeyAction action, WPARAM key,
 STDMETHODIMP TextService::OnSetFocus(BOOL foreground) try {
   StateAfter state_after{*this};
   AZOOKEY_ASSERT_UI_THREAD();
+  proofread_key_held_ = false;
   if (!foreground) {
     ReleaseProofreadRange();
     ResetTypoTracking();
@@ -3178,6 +3179,7 @@ STDMETHODIMP TextService::OnSetFocus(BOOL foreground) try {
 STDMETHODIMP TextService::OnKillThreadFocus() try {
   StateAfter state_after{*this};
   AZOOKEY_ASSERT_UI_THREAD();
+  proofread_key_held_ = false;
   InvalidateCandidateExposure();
   if (!std::exchange(thread_focus_lost_, true))
     RuntimeLog(azookey::logging::RuntimeLogLevel::Info, "thread_focus_changed",
@@ -3442,6 +3444,7 @@ STDMETHODIMP TextService::OnTestKeyDown(ITfContext* context, WPARAM wParam, LPAR
   // A key between the two presses of a double tap breaks it, even one a host
   // never delivers to OnKeyDown because the probe left it to the app.
   ForgetDoubleTapUnless(wParam);
+  if (wParam != VK_SPACE) proofread_key_held_ = false;
   // DEV-1637: the answer this key leaves with, on every return path.
   struct KeyPathRecord {
     TextService& service;
@@ -3763,9 +3766,9 @@ STDMETHODIMP TextService::OnTestKeyUp(ITfContext* context, WPARAM wParam, LPARAM
                                       BOOL* eaten) {
   AZOOKEY_ASSERT_UI_THREAD();
   UNREFERENCED_PARAMETER(context);
-  UNREFERENCED_PARAMETER(wParam);
   UNREFERENCED_PARAMETER(lParam);
   if (!eaten) return E_INVALIDARG;
+  if (wParam == VK_SPACE) proofread_key_held_ = false;
   *eaten = FALSE;
   return S_OK;
 }
@@ -3776,6 +3779,7 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM l
   if (!eaten) return E_INVALIDARG;
   *eaten = FALSE;
   ForgetDoubleTapUnless(wParam);
+  if (wParam != VK_SPACE) proofread_key_held_ = false;
   struct TraceReset {
     TextService& service;
     std::string previous_id;
@@ -3934,7 +3938,8 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM l
     if (IsProofreadKey(wParam, modifiers) && !proofread_key_left && !input_at_press &&
         ClaimsProofreadKey(context)) {
       // A held key is consumed without opening a session for each repeat.
-      if ((lParam & kKeyWasDown) == 0) StartProofreadSession(context);
+      if (!std::exchange(proofread_key_held_, true) && (lParam & kKeyWasDown) == 0)
+        StartProofreadSession(context);
       *eaten = TRUE;
       return S_OK;
     }
@@ -5225,9 +5230,9 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM l
 STDMETHODIMP TextService::OnKeyUp(ITfContext* context, WPARAM wParam, LPARAM lParam, BOOL* eaten) {
   AZOOKEY_ASSERT_UI_THREAD();
   UNREFERENCED_PARAMETER(context);
-  UNREFERENCED_PARAMETER(wParam);
   UNREFERENCED_PARAMETER(lParam);
   if (!eaten) return E_INVALIDARG;
+  if (wParam == VK_SPACE) proofread_key_held_ = false;
   *eaten = FALSE;
   return S_OK;
 }
@@ -5296,6 +5301,7 @@ STDMETHODIMP TextService::OnUninitDocumentMgr(ITfDocumentMgr* pdim) try {
 STDMETHODIMP TextService::OnSetFocus(ITfDocumentMgr* pdimFocus, ITfDocumentMgr* pdimPrevFocus) try {
   AZOOKEY_ASSERT_UI_THREAD();
   const bool document_changed = !SameComIdentity(pdimFocus, pdimPrevFocus);
+  if (document_changed) proofread_key_held_ = false;
   if (state_log_ && document_changed) state_log_->secure = false;
   // M67 (app-profile-spec §13.4): the previous field ends before the initial
   // open of the new document can act on it. Its mode returns after the input

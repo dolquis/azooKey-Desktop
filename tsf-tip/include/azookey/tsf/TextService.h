@@ -1177,6 +1177,10 @@ class TextService final : public ITfTextInputProcessorEx,
   // The context whose Ctrl+Shift+Space the probe left to the application.
   // Compared only, never dereferenced; every key clears it.
   ITfContext* proofread_key_left_context_{nullptr};
+  // Ctrl+Shift+Space was taken and Space is still down. WPF marks no repeat in
+  // the key data. A key up may go to the settings app instead, so another key
+  // and a focus change end it too.
+  bool proofread_key_held_{false};
   // `kana`: the kana a key of the kana table types (input-style-spec §4.4).
   // Only 「 and 」 count as brackets then, never the layout's character.
   HRESULT HandleBracketKey(ITfContext* context, WPARAM key, LPARAM key_data, BOOL* eaten,

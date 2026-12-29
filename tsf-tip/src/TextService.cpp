@@ -2185,7 +2185,8 @@ HRESULT TextService::UnadviseTextServiceSinks() {
 
   UnregisterProofreadPreservedKey();
   UnregisterDebugPreservedKey();
-  EndProofreadSession();
+  EndProofreadSession("deactivate");
+  proofread_launcher_.Destroy();
   proofread_selection_.Reset();
   if (thread_mgr_ && key_event_sink_advised_) {
     ITfKeystrokeMgr* key_mgr = nullptr;
@@ -5218,7 +5219,7 @@ STDMETHODIMP TextService::OnUninitDocumentMgr(ITfDocumentMgr* pdim) try {
     if (SUCCEEDED(proofread_context_->GetDocumentMgr(&document_mgr)) && document_mgr) {
       const bool owns_session = SameComIdentity(document_mgr, pdim);
       document_mgr->Release();
-      if (owns_session) EndProofreadSession();
+      if (owns_session) EndProofreadSession("document_uninit");
     }
   }
   return S_OK;
@@ -5433,7 +5434,7 @@ STDMETHODIMP TextService::OnPopContext(ITfContext* pic) try {
   }
   // The document may already be off its manager when OnUninitDocumentMgr runs.
   if (pic && proofread_context_ && SameComIdentity(pic, proofread_context_.Get()))
-    EndProofreadSession();
+    EndProofreadSession("context_pop");
   if (pic && proofread_selection_) {
     Microsoft::WRL::ComPtr<ITfContext> selected;
     if (FAILED(proofread_selection_->GetContext(&selected)) || SameComIdentity(pic, selected.Get()))
@@ -10503,6 +10504,19 @@ std::optional<std::string> ProofreadTextToUtf8(const std::wstring& text) {
   return result;
 }
 
+// The session number and a fixed word: neither the token nor the text.
+void LogProofreadSession(std::string_view event, const char* name, std::string_view value,
+                         uint64_t session_id) noexcept {
+  try {
+    RuntimeLog(azookey::logging::RuntimeLogLevel::Info, event,
+               {{name, SafeLogText(std::string(value))},
+                {"session", static_cast<int64_t>(session_id)},
+                {"process_id", static_cast<int64_t>(GetCurrentProcessId())}});
+  } catch (...) {
+    // Diagnostics are best-effort; the session goes on.
+  }
+}
+
 HWND ContextWindow(ITfContext* context) {
   ITfContextView* view = nullptr;
   HWND window = nullptr;
@@ -10649,7 +10663,7 @@ class ProofreadSelectSession final : public ITfEditSession {
 
 void TextService::StartProofreadSession(ITfContext* context) {
   AZOOKEY_ASSERT_UI_THREAD();
-  EndProofreadSession();
+  EndProofreadSession("replaced");
   auto capture = CaptureProofreadDocument(context);
 #ifdef AZOOKEY_TSF_TESTING
   proofread_capture_for_test_ = capture;
@@ -10680,9 +10694,10 @@ void TextService::StartProofreadSession(ITfContext* context) {
   if (g_proofread_idle_timeout_for_test) options.idle_timeout = *g_proofread_idle_timeout_for_test;
 #endif
   auto server = std::make_unique<ProofreadSessionServer>();
-  const bool started =
-      server->Start(*token, ipc::proofread::BuildDocumentMessage(message),
-                    {this, &TextService::OnProofreadSelect, &TextService::OnProofreadEnd}, options);
+  const uint64_t session_id = ++proofread_generation_;
+  const bool started = server->Start(
+      *token, ipc::proofread::BuildDocumentMessage(message),
+      {this, session_id, &TextService::OnProofreadSelect, &TextService::OnProofreadEnd}, options);
   // Only the server keeps the text, until it is sent.
   SecureZeroMemory(message.text.data(), message.text.size());
   const auto length = capture.document.text.size();
@@ -10692,27 +10707,35 @@ void TextService::StartProofreadSession(ITfContext* context) {
     RuntimeLog(azookey::logging::RuntimeLogLevel::Warn, "proofread_session_start_failed");
     return;
   }
-  if (const HRESULT launch_hr = LaunchSettingsApplicationForProofread(window, *token);
-      FAILED(launch_hr)) {
-    RuntimeLog(azookey::logging::RuntimeLogLevel::Warn, "proofread_settings_launch_failed",
-               {{"hr", static_cast<int64_t>(launch_hr)}});
-    return;
-  }
+  // Everything a select needs is in place before the settings app can ask for it.
   proofread_session_ = std::move(server);
-  ++proofread_generation_;
   if (message.status == ipc::proofread::DocumentStatus::Captured) {
     proofread_context_ = context;
     proofread_range_ = std::move(capture.document.range);
     proofread_hash_ = hash;
     proofread_length_ = length;
   }
+  LogProofreadSession("proofread_launch", "stage", "requested", session_id);
+  if (const HRESULT launch_hr = proofread_launcher_.Request(
+          session_id, *token, &TextService::OnProofreadLaunchFailed, this);
+      FAILED(launch_hr)) {
+    EndProofreadSession("launch_failed");
+    RuntimeLog(azookey::logging::RuntimeLogLevel::Warn, "proofread_settings_launch_failed",
+               {{"session", static_cast<int64_t>(session_id)},
+                {"process_id", static_cast<int64_t>(GetCurrentProcessId())},
+                {"hr", static_cast<int64_t>(launch_hr)}});
+  }
 }
 
-void TextService::EndProofreadSession() {
-  ++proofread_generation_;
+void TextService::EndProofreadSession(std::string_view reason) {
+  const uint64_t session_id = proofread_generation_++;
+  proofread_launcher_.CancelPending();
   // Moved out first: this may run inside the server's own end callback.
   auto session = std::move(proofread_session_);
-  if (session) session->Stop();
+  if (session) {
+    session->Stop();
+    LogProofreadSession("proofread_session_end", "reason", reason, session_id);
+  }
   pending_proofread_reconversion_.reset();
   proofread_context_.Reset();
   proofread_range_.Reset();
@@ -10720,16 +10743,32 @@ void TextService::EndProofreadSession() {
   proofread_length_ = 0;
 }
 
-void TextService::OnProofreadSelect(void* context, ipc::proofread::SelectRequest request) noexcept {
+bool TextService::OnProofreadSelect(void* context, uint64_t session_id,
+                                    ipc::proofread::SelectRequest request) noexcept {
+  auto* self = static_cast<TextService*>(context);
+  if (!self->proofread_session_ || session_id != self->proofread_generation_) {
+    LogProofreadSession("proofread_select", "result", "session_lost", session_id);
+    return false;
+  }
   try {
-    static_cast<TextService*>(context)->ApplyProofreadSelection(request);
+    self->ApplyProofreadSelection(request);
   } catch (...) {
     LogComBoundaryException("TextService::OnProofreadSelect", E_FAIL);
+    // Without an answer the settings app waits for its own timeout.
+    if (self->proofread_session_ && session_id == self->proofread_generation_)
+      self->proofread_session_->CompleteSelection(ipc::proofread::SelectResult::Failed);
   }
+  return true;
 }
 
-void TextService::OnProofreadEnd(void* context) noexcept {
-  static_cast<TextService*>(context)->EndProofreadSession();
+void TextService::OnProofreadEnd(void* context, uint64_t session_id) noexcept {
+  auto* self = static_cast<TextService*>(context);
+  if (session_id == self->proofread_generation_) self->EndProofreadSession("server_end");
+}
+
+void TextService::OnProofreadLaunchFailed(void* context, uint64_t session_id) noexcept {
+  auto* self = static_cast<TextService*>(context);
+  if (session_id == self->proofread_generation_) self->EndProofreadSession("launch_failed");
 }
 
 void TextService::ApplyProofreadSelection(ipc::proofread::SelectRequest request) {
@@ -10766,8 +10805,8 @@ void TextService::ApplyProofreadSelection(ipc::proofread::SelectRequest request)
 
 void TextService::CompleteProofreadSelection(uint64_t generation,
                                              ipc::proofread::SelectResult result) {
-  RuntimeLog(azookey::logging::RuntimeLogLevel::Info, "proofread_select",
-             {{"result", SafeLogText(std::string(ipc::proofread::SelectResultName(result)))}});
+  LogProofreadSession("proofread_select", "result", ipc::proofread::SelectResultName(result),
+                      generation);
 #ifdef AZOOKEY_TSF_TESTING
   if (generation == proofread_generation_) last_proofread_select_result_for_test_ = result;
 #endif

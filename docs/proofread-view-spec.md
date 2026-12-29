@@ -90,6 +90,17 @@ logon SID だけを許し、強制ラベル（medium、no-read-up / no-write-up 
 `azookey_settings.exe` であることを確かめ、違えば切断する（8 回で session を終える）。
 この pipe は使い捨てであり、`MessageType` に含めない。
 
+TIP は、pipe を作り、`select` に答えるための状態（文脈、窓の range、長さ、ハッシュ）を保存してから起動を依頼し、
+キー処理から戻る。起動は UI スレッドではなく専用のスレッドで行う。起動の API がアプリのメッセージを回したり
+アプリのコードを呼んだりしても、キー処理の途中のアプリに再入しないようにするためである。起動は 1 つずつ行い、
+前の起動が終わる前に押し直されたら、待っている起動は最後の session のものだけを残す。終わった session の起動は、
+始まっていなければ行わない。始まった起動は取り消さず、TIP の無効化でも待たない。TIP の DLL は、起動の
+スレッドが終わるまで読み込まれたままにする。
+
+起動に失敗したら、その session がまだ続いているときだけ終える（UI スレッドへ失敗を通知できなければ、下の
+10 分の上限で終わる）。失敗のダイアログは出さず、ログ
+（`docs/debugging.md`「校正の session を調べる」）だけに残す。
+
 | メッセージ | 向き | フィールド |
 |---|---|---|
 | `document` | TIP → 設定アプリ（接続直後に 1 回） | `status`（`captured` / `blocked` / `unavailable`）、`text`（`captured` のときだけ非空の UTF-8）、`secure` / `learning_allowed`、`window`（前面へ戻すアプリのウィンドウ） |
@@ -101,7 +112,8 @@ logon SID だけを許し、強制ラベル（medium、no-read-up / no-write-up 
 session は本文を持たず、設定アプリはその理由だけを表示する。
 
 session は、同じ TIP で再び押されたとき（新しい session に置き換える）、設定アプリが切断したとき、文書の
-document manager が破棄されたとき、TIP が無効化されたとき、10 分間 `select` が来なかったときに終わる。
+document manager が破棄されたとき、その文脈が pop されたとき、TIP が無効化されたとき、設定アプリの起動に失敗したとき、10 分間 `select` が
+来なかったときに終わる。
 
 ### 2.5 範囲の選択
 
@@ -111,8 +123,10 @@ TIP は窓の range と、窓の本文の UTF-16 長とハッシュだけを保�
 文書が閉じられるか TIP が無効化されるまで持つ。
 `select` を受けると、範囲が窓に収まらなければ `invalid_range` を返す。収まれば read-write の edit session で
 窓を読み直し、長さとハッシュが取得時と同じときだけ、境界がサロゲートペアの途中でないことを確かめて
-その範囲を選択する。文書が変わっていれば `document_changed`、本文を持たない session や文書が閉じられた
-session では `context_gone`、読みの入力中は `failed` を返す。設定アプリは `select` を送る前に `window` を
+その範囲を選択する。文書が変わっていれば `document_changed`、本文を持たない session と、アプリが窓の読み直しを
+受け付けない session では `context_gone`、読みの入力中は `failed` を返す。文書が閉じられたときなど、終わった
+session では結果を返さず pipe を切断する。pipe が残っているのに TIP がその session を持っていないときも
+`context_gone` を返す。1 つの `select` に返す結果は 1 つだけである。設定アプリは `select` を送る前に `window` を
 前面へ戻す。
 
 Chromium 系のアプリは、TIP が置いた選択を TSF の選択として返すが、ページの選択には反映しない。TIP からは

@@ -786,6 +786,15 @@ class HostStartLogTest : public HostProcessTest {
     return lines;
   }
 
+  // Expects one `event` line, with this result and level.
+  void ExpectOutcome(const std::string& event, const std::string& result,
+                     const std::string& level) const {
+    const auto lines = EventLines(event);
+    ASSERT_EQ(lines.size(), 1u) << event;
+    EXPECT_NE(lines[0].find("\"result\":\"" + result + "\""), std::string::npos) << lines[0];
+    EXPECT_NE(lines[0].find("\"level\":\"" + level + "\""), std::string::npos) << lines[0];
+  }
+
   // Opens `path` so that nothing else can.
   static std::unique_ptr<void, decltype(&CloseHandle)> Hold(const std::filesystem::path& path) {
     return {CreateFileW(path.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING,
@@ -874,14 +883,19 @@ INSTANTIATE_TEST_SUITE_P(
         LearningFile{"V2Plain", "learning.v2.tsv", "learning_load", "error", "warn"},
         LearningFile{"M7Encrypted", "learning.tsv.enc", "learning_load", "error", "warn"},
         LearningFile{"M7Plain", "learning.tsv", "learning_load", "error", "warn"},
+        LearningFile{"V2Backup", "learning.v2.tsv.bak", "learning_load", "error", "warn"},
+        LearningFile{"M7Backup", "learning.tsv.bak", "learning_load", "error", "warn"},
         LearningFile{"None", "", "learning_load", "missing", "info"},
         LearningFile{"English", "english_learning.v2.tsv.enc", "english_learning_load", "error",
                      "warn"},
+        LearningFile{"EnglishBackup", "english_learning.v2.tsv.bak", "english_learning_load",
+                     "error", "warn"},
         LearningFile{"EnglishNone", "", "english_learning_load", "missing", "info"}),
     [](const auto& param) { return param.param.name; });
 
 // A learning file that is there but cannot be read stops the saves, so the
-// start records an error, not a store that has not been written yet.
+// start records an error, not a store that has not been written yet. So does a
+// backup left alone by an unfinished migration (DEV-2910).
 TEST_P(HostLearningLoadLogTest, SaysWhetherAFileCouldNotBeRead) {
   const auto& scenario = GetParam();
   std::unique_ptr<void, decltype(&CloseHandle)> holder(nullptr, &CloseHandle);
@@ -894,12 +908,26 @@ TEST_P(HostLearningLoadLogTest, SaysWhetherAFileCouldNotBeRead) {
 
   ASSERT_TRUE(StartHost()) << "Host failed to listen (exit=" << host_.ExitCode() << ")";
 
-  const auto lines = EventLines(scenario.event);
-  ASSERT_EQ(lines.size(), 1u);
-  EXPECT_NE(lines[0].find(std::string("\"result\":\"") + scenario.result + "\""), std::string::npos)
-      << lines[0];
-  EXPECT_NE(lines[0].find(std::string("\"level\":\"") + scenario.level + "\""), std::string::npos)
-      << lines[0];
+  ExpectOutcome(scenario.event, scenario.result, scenario.level);
+}
+
+// Nor can the start tell whether a file is there when its status cannot be
+// read. A junction to itself fails that way without any special privilege.
+TEST_F(HostStartLogTest, ALearningFileWhoseStatusCannotBeReadIsAnError) {
+  for (const auto* name : {L"learning.v2.tsv.enc", L"english_learning.v2.tsv.enc"}) {
+    const auto path = directory_.root / "data" / name;
+    const auto command =
+        L"cmd.exe /c mklink /J \"" + path.native() + L"\" \"" + path.native() + L"\" >nul 2>&1";
+    if (_wsystem(command.c_str()) != 0) GTEST_SKIP() << "could not create a junction here";
+    std::error_code error;
+    ASSERT_FALSE(std::filesystem::exists(path, error));
+    ASSERT_TRUE(error);
+  }
+
+  ASSERT_TRUE(StartHost()) << "Host failed to listen (exit=" << host_.ExitCode() << ")";
+
+  ExpectOutcome("learning_load", "error", "warn");
+  ExpectOutcome("english_learning_load", "error", "warn");
 }
 
 class HostAutoWordPruneTest : public HostStartLogTest {
@@ -968,9 +996,12 @@ TEST_F(HostAutoWordPruneTest, AHostThatCannotServeKeepsTheWordsOfTheOneThatDoes)
   ChildProcess second;
   ASSERT_TRUE(second.Start(host_executable_, CommonArgs(), CREATE_NO_WINDOW,
                            directory_.root / "second.log"));
-  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-  while (EventLines("auto_word_store_load").size() == loads) {
-    ASSERT_TRUE(second.Running()) << ReadLog(directory_.root / "second.log");
+  const auto loaded = [&] { return EventLines("auto_word_store_load").size() > loads; };
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(kProcessTimeoutMs);
+  while (!loaded()) {
+    // It may have logged the load and ended since the log was read.
+    ASSERT_TRUE(second.Running() || loaded()) << ReadLog(directory_.root / "second.log");
     ASSERT_LT(std::chrono::steady_clock::now(), deadline) << "the second Host did not load";
     Sleep(5);
   }

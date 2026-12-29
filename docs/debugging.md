@@ -539,7 +539,9 @@ ctest --preset windows-debug --no-tests=error
   `HostProcessTest` は失敗時に子 CLI ごとの経路・stderr と Host ログを出力する。
   テストには一時ディレクトリ内の合成データだけを使い、実ユーザーデータを渡さない。
 - **確定の直後に Host の応答が遅い**: `AZOOKEY_LOG=1` のログで `learning_save_slow` を探し、最も長い段を見る。
-  保存が終わらずに応答が止まっているときは `learning_save_stalled` の `stage` が、その時点の段を示す。
+  保存が終わらないときは `learning_save_stalled` の `stage` が、その時点の段を示す。待つのは保存を起こした確定、
+  同じ接続でその後に届いた要求（同じアプリの次の候補照会など）、保存の終わりを待つ処理（忘却・全削除・import など）である。
+  別の接続の要求には応答する。
   条件と項目は `docs/learning-data-management-spec.md` §11.1 が持つ。
 - **学習暴走**: `learning_alpha` を下げる（既定 0.8）。学習を消すときは設定アプリの「全削除」
   （`ResetLearningStore`、`store=learning`。`docs/learning-data-management-spec.md` §4.6）を使う。

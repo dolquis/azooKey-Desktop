@@ -286,6 +286,18 @@ if(AZOOKEY_BUILD_TESTS)
                      "-DWITH_ONNXRUNTIME=$<BOOL:${AZOOKEY_ONNXRUNTIME_DIR}>"
                      -P "${CMAKE_CURRENT_SOURCE_DIR}/AssertTinyRerankerOutput.cmake")
     set_tests_properties(azookey_conversion_quality_tiny_reranker PROPERTIES TIMEOUT 60)
+    # DEV-2637: summary.fallback_rate, with the mock runtime that answers every request with the
+    # fallback. A llama.cpp build cannot load the header-only model.
+    if(NOT AZOOKEY_WITH_LLAMA_CPP)
+      add_test(NAME azookey_conversion_quality_fallback_rate
+               COMMAND "${CMAKE_COMMAND}"
+                       "-DBENCH_EXE=$<TARGET_FILE:azookey_bench>"
+                       "-DEVAL_DATA=${CMAKE_CURRENT_SOURCE_DIR}/data/conversion_quality_smoke.jsonl"
+                       "-DPYTHON=${Python3_EXECUTABLE}"
+                       "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/conversion-quality-fallback-rate"
+                       -P "${CMAKE_CURRENT_SOURCE_DIR}/AssertFallbackRateOutput.cmake")
+      set_tests_properties(azookey_conversion_quality_fallback_rate PROPERTIES TIMEOUT 30)
+    endif()
     # DEV-2233: a learned typo snapshot of other evaluation data, or a missing one, exits 2.
     add_test(NAME azookey_conversion_quality_typo_snapshot_rejected
              COMMAND "${CMAKE_COMMAND}"

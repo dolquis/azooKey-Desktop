@@ -134,7 +134,7 @@ Interval flush は次の observation を待たずに background timer で実行�
 未保存件数を維持して次回 observation または明示 flush で再試行する。
 
 上記 2 つの契機に加えて、静止後の最初の observation を同期保存する（burst 先頭の同期 flush）。
-条件とレート制限、終了経路の区分と損失上限は `docs/learning-data-management-spec.md` §11 が正典。
+条件とレート制限、保存とロックの関係、終了経路の区分と損失上限は `docs/learning-data-management-spec.md` §11 が正典。
 
 本節は学習の永続化パラメータ（flush、GC）の正典であり、`docs/windows-tsf-host-architecture.md`「学習」と
 `docs/learning-data-management-spec.md` §11 から参照される。時間減衰の正典は §5 である。

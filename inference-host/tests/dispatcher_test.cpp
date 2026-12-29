@@ -255,94 +255,139 @@ class DispatcherTest : public ::testing::Test {
   azookey::host::Dispatcher dispatcher;
 };
 
-// DEV-2734: which requests wait while a commit saves the learning store. Each runs on its own
-// connection, and the save is held for 300 ms after the last of them was sent.
-TEST_F(DispatcherTest, RequestsThatWaitForALearningSave) {
+// learning-data-management-spec section 11.1 (DEV-2734): while a commit writes the learning store,
+// every other request is answered, those that read the privacy policy too. Only the commit that
+// started the save is answered after it (section 11.2).
+TEST_F(DispatcherTest, OnlyTheCommitThatStartedALearningSaveWaitsForIt) {
   using namespace std::chrono_literals;
-  std::promise<void> entered;
-  std::promise<void> release;
-  auto released = release.get_future().share();
-  std::atomic<bool> armed{true};
-  engine.SetBeforeLearningSaveForTests([&](std::chrono::milliseconds) {
-    if (!armed.exchange(false)) return;
-    entered.set_value();
-    released.wait();
-  });
-  ipc::HandshakeRequest hello;
-  hello.tip_version = "test";
-  hello.client_id = "connected";
-  const auto handshake = [&](uint64_t id) {
-    return MakeReq(id, ipc::MessageType::Handshake, ipc::BuildHandshakeRequest(hello));
+  using ipc::MessageType;
+  const auto settings_path = temp_directory.File("save_settings.json");
+  std::ofstream(settings_path) << R"({"privacy":{"mode":"normal"}})";
+  azookey::host::SettingsStore settings(settings_path);
+  ASSERT_EQ(settings.Load().status, azookey::host::SettingsLoadStatus::Loaded);
+  azookey::host::EngineConfig engine_config;
+  engine_config.learning_flush_every_n = 1000;
+  engine_config.learning_flush_interval_sec = 1000;
+
+  ipc::CommitObservationRequest observation;
+  observation.observation_id = "first";
+  observation.reading = "かな";
+  observation.chosen.surface = "仮名";
+  observation.secure = false;
+  observation.learning_allowed = true;
+  ipc::CommitSegmentsObservationRequest segments;
+  segments.observation_id = "first";
+  segments.segments.resize(1);
+  segments.segments.front().reading = "かな";
+  segments.segments.front().chosen.surface = "仮名";
+  segments.secure = false;
+  segments.learning_allowed = true;
+  ipc::CommitCorrectionRequest correction;
+  correction.kind = std::string(ipc::kCorrectionKindReconvert);
+  correction.observation_id = "first";
+  correction.reading = "かな";
+  correction.rejected_surface = "カナ";
+  correction.selected_surface = "仮名";
+  correction.secure = false;
+  correction.learning_allowed = true;
+  const std::vector<std::pair<MessageType, std::string>> commits = {
+      {MessageType::CommitObservation, ipc::BuildCommitObservationRequest(observation)},
+      {MessageType::CommitSegmentsObservation,
+       ipc::BuildCommitSegmentsObservationRequest(segments)},
+      {MessageType::CommitCorrection, ipc::BuildCommitCorrectionRequest(correction)},
   };
-  azookey::host::Dispatcher connected(&engine, &scheduler, &user_dict, DefaultDispatcherConfig());
-  ASSERT_TRUE(connected.Dispatch(handshake(9500)));
-  hello.client_id = "new";
-
-  auto commit = std::async(std::launch::async,
-                           [&] { engine.CommitObservation("かな", "仮名", 2'000'000'000); });
-  if (entered.get_future().wait_for(10s) != std::future_status::ready) {
-    release.set_value();
-    FAIL() << "the commit did not reach its save";
-  }
-
+  const auto resend = commits.front().second;
+  observation.observation_id = "second";
+  observation.reading = "かんじ";
+  observation.chosen.surface = "漢字";
+  const auto another = ipc::BuildCommitObservationRequest(observation);
   ipc::QueryCandidatesRequest query;
   query.reading = "かな";
-  struct Probe {
-    const char* name;
-    ipc::Envelope request;
-    bool waits;
-    azookey::host::Dispatcher* target{};
-  };
-  hello.client_id = "connected";
-  const auto again = handshake(9501);
-  hello.client_id = "new";
-  const std::vector<Probe> probes = {
-      {"Ping", MakeReq(9502, ipc::MessageType::Ping, ipc::BuildPing({})), false},
-      {"Handshake of a connected client", again, false, &connected},
-      {"Handshake", handshake(9503), true},
-      {"Health", MakeReq(9504, ipc::MessageType::Health, "{}"), true},
-      {"QueryCandidates",
-       MakeReq(9505, ipc::MessageType::QueryCandidates, ipc::BuildQueryCandidatesRequest(query)),
-       true},
-  };
-  std::atomic<size_t> sent{0};
-  std::vector<std::atomic<bool>> answered(probes.size());
-  std::vector<std::future<void>> replies;
-  for (size_t i = 0; i < probes.size(); ++i) {
-    replies.push_back(std::async(std::launch::async, [&, i] {
-      const auto& probe = probes[i];
-      std::unique_ptr<azookey::host::Dispatcher> own;
-      if (!probe.target) {
-        own = std::make_unique<azookey::host::Dispatcher>(&engine, &scheduler, &user_dict,
-                                                          DefaultDispatcherConfig());
-      }
-      auto& target = probe.target ? *probe.target : *own;
-      ++sent;
-      EXPECT_TRUE(target.Dispatch(probe.request).has_value()) << probe.name;
-      answered[i] = true;
-    }));
-  }
-  const auto deadline = std::chrono::steady_clock::now() + 10s;
-  const auto settled = [&] {
-    if (sent < probes.size()) return false;
-    for (size_t i = 0; i < probes.size(); ++i) {
-      if (!probes[i].waits && !answered[i]) return false;
+
+  for (const auto& [type, payload] : commits) {
+    SCOPED_TRACE(static_cast<int>(type));
+    const auto path =
+        temp_directory.File(("save" + std::to_string(static_cast<int>(type))).c_str());
+    azookey::learning::LearningStore local_store(path, &azookey::learning::test::Crypto());
+    azookey::host::InferenceEngine local_engine(std::make_unique<azookey::core::SimpleConverter>(),
+                                                &local_store, engine_config);
+    std::promise<void> entered;
+    std::promise<void> release;
+    auto released = release.get_future().share();
+    std::atomic<bool> armed{true};
+    local_engine.SetBeforeLearningSaveForTests([&](std::chrono::milliseconds) {
+      if (!armed.exchange(false)) return;
+      entered.set_value();
+      released.wait();
+    });
+    const auto connect = [&](const std::string& client) {
+      auto target = std::make_unique<azookey::host::Dispatcher>(
+          &local_engine, &scheduler, nullptr, DefaultDispatcherConfig(), &settings);
+      ipc::HandshakeRequest hello;
+      hello.tip_version = "test";
+      hello.client_id = client;
+      hello.capabilities = {"secure_flag"};
+      EXPECT_TRUE(target->Dispatch(
+          MakeReq(9500, MessageType::Handshake, ipc::BuildHandshakeRequest(hello))));
+      return target;
+    };
+    const auto committer = connect("committer");
+    auto commit = std::async(std::launch::async, [&, type = type, payload = payload] {
+      return committer->Dispatch(MakeReq(9501, type, payload));
+    });
+    if (entered.get_future().wait_for(10s) != std::future_status::ready) {
+      release.set_value();
+      FAIL() << "the commit did not reach its save";
     }
-    return true;
-  };
-  while (!settled() && std::chrono::steady_clock::now() < deadline)
-    std::this_thread::sleep_for(1ms);
-  std::this_thread::sleep_for(300ms);
-  for (size_t i = 0; i < probes.size(); ++i)
-    EXPECT_EQ(answered[i], !probes[i].waits) << probes[i].name;
-  release.set_value();
-  commit.get();
-  for (auto& reply : replies) reply.get();
-  engine.SetBeforeLearningSaveForTests(nullptr);
+
+    const std::vector<std::pair<const char*, ipc::Envelope>> probes = {
+        {"Health", MakeReq(9502, MessageType::Health, "{}")},
+        {"QueryCandidates",
+         MakeReq(9503, MessageType::QueryCandidates, ipc::BuildQueryCandidatesRequest(query))},
+        {"another commit", MakeReq(9504, MessageType::CommitObservation, another)},
+        {"the same observation again", MakeReq(9505, MessageType::CommitObservation, resend)},
+    };
+    std::vector<std::future<std::optional<ipc::Envelope>>> replies;
+    for (size_t i = 0; i < probes.size(); ++i) {
+      // A new connection each, so its Handshake is measured as well.
+      replies.push_back(std::async(std::launch::async, [&, i] {
+        return connect("probe" + std::to_string(i))->Dispatch(probes[i].second);
+      }));
+    }
+    for (size_t i = 0; i < probes.size(); ++i)
+      EXPECT_EQ(replies[i].wait_for(10s), std::future_status::ready) << probes[i].first;
+    EXPECT_EQ(commit.wait_for(50ms), std::future_status::timeout) << "answered before its save";
+    release.set_value();
+    const auto committed = commit.get();
+    ASSERT_TRUE(committed);
+    const auto accepted = ipc::ParseCommitObservationResponse(committed->payload_json);
+    EXPECT_TRUE(accepted && accepted->ok);
+    for (size_t i = 0; i < probes.size(); ++i) {
+      const auto reply = replies[i].get();
+      ASSERT_TRUE(reply) << probes[i].first;
+      if (reply->type != MessageType::CommitObservation) continue;
+      const auto parsed = ipc::ParseCommitObservationResponse(reply->payload_json);
+      EXPECT_TRUE(parsed && parsed->ok) << probes[i].first;
+    }
+    local_engine.SetBeforeLearningSaveForTests(nullptr);
+
+    // The save held what was learned before it, and the rest is still to be saved.
+    azookey::learning::LearningStore saved(path, &azookey::learning::test::Crypto());
+    ASSERT_TRUE(saved.LoadReadOnly());
+    EXPECT_NE(saved.Rows("かな", "仮名"), nullptr);
+    EXPECT_EQ(saved.Rows("かんじ", "漢字"), nullptr);
+    EXPECT_TRUE(local_store.dirty());
+    // The id is known only to the commit that carried it: resent, it was not learned twice.
+    if (type == MessageType::CommitObservation) {
+      ASSERT_NE(local_store.Rows("かな", "仮名"), nullptr);
+      EXPECT_EQ(local_store.Rows("かな", "仮名")->begin()->second.commit_count, 1u);
+    }
+  }
 }
 
 // learning-data-management-spec section 11.1: any request that arrives while a save is stalled
-// logs it before the save ends, once per save. The engine test covers the stage and threshold.
+// logs it before the save ends, once for its part without the locks. The engine test covers the
+// stage and threshold.
 TEST_F(DispatcherTest, ARequestLogsAStalledLearningSaveOncePerSave) {
   using namespace std::chrono_literals;
   const auto log_path = temp_directory.File("stalled.log");

@@ -32,7 +32,9 @@ VM を起動する前に、2 種類の成果物をホストで作る。
 
 **MSI**：レーン 1 の MSI 配布形態のゲートが使う成果物。同じセッションのレーン 1 のゲートは同一の MSI を使う。
 検証対象の修正を**すべて含む commit** から MSI を作り、ファイル名と SHA-256 を検証メモへ記録する。
-SHA-256 はレーン 1 の `vm-verify-session.ps1 -Prepare` が `msi-record.json` に書く値を使う。
+SHA-256 は MSI を作った時点で `(Get-FileHash -LiteralPath <msi> -Algorithm SHA256).Hash` で計算する。
+レーン 1 の `vm-verify-session.ps1 -Prepare` には、この控えた値を `-ExpectedSha256` で渡す。
+`msi-record.json` の値を控えの出所にしない。`-Prepare` が渡されたファイルから計算した値なので、同じファイルどうしの比較になる。
 対象の修正を欠く MSI で走らせると、修正済みの欠陥を再観測することになる。
 
 **検証 zip**：レーン 2 の全ゲートが使う開発登録用の成果物。
@@ -315,10 +317,13 @@ MSI 配布形態のゲートは VC++ Redistributable 未導入の環境で MSI �
 どちらの checkpoint を使ったかは、検証メモの環境ブロックの checkpoint 名で残す。
 
 MSI の転送とログの回収は、検証 zip と同じ `vm-verify-session.ps1` に MSI を渡して行う。
-`-Prepare` は、VM の現在の状態がクリーン checkpoint から派生していることを確かめる。
+`-Prepare` は、`-ExpectedSha256` と `-VMId`（どちらも必須）を MSI と VM に照合し、違えば何も変えずに止まる。
+次に、VM の現在の状態がクリーン checkpoint から派生していることを確かめる。
+VM ID は、検証対象の VM を決めた時点で `(Get-VM -Name "<VM名>").Id` で調べ、検証メモに控える。
+実行のたびに名前から引いて渡すと、VM 名を間違えても一致するので、照合にならない。
 そのうえで MSI をゲストの `C:\azookey-verify\msi-<12桁>\` へ転送し、MSI の SHA-256 から
 決まる checkpoint（`pre-azookey-msi-<12桁>`）を取って、ホストの結果ディレクトリへ
-`msi-record.json` を書く。この checkpoint は MSI を置いただけで導入していない状態なので、
+`msi-record.json`（照合した SHA-256 と VM ID、checkpoint を含む）を書く。この checkpoint は MSI を置いただけで導入していない状態なので、
 復元すればそのまま再導入でき、`-Prepare` をやり直す必要はない。
 `msiexec` は実行しない。導入は人が行う（`hyper-v-tip-verification.md`「エージェントへの委任」）。
 `-Prepare`、`-Collect`、`-Restore` は、同節の条件のもとでエージェントに任せられる。
@@ -327,7 +332,8 @@ VM の lock と未完了の run の条件は、`hyper-v-tip-verification.md`「�
 ```powershell
 # ホスト側。VM をクリーン checkpoint へ復元し、起動した状態で実行する。
 .\scripts\vm-verify-session.ps1 -Prepare -VMName "<VM名>" `
-  -PackagePath <msi> -CleanCheckpointName "<クリーン checkpoint 名>"
+  -PackagePath <msi> -CleanCheckpointName "<クリーン checkpoint 名>" `
+  -VMId "<控えた VM ID>" -ExpectedSha256 "<MSI を作った時点で控えた SHA-256>"
 # ゲスト側。-Prepare が表示したパスへ、MSI と同じディレクトリにログを出す。
 #   msiexec /i C:\azookey-verify\msi-<12桁>\<msi 名> /L*v C:\azookey-verify\msi-<12桁>\install.log
 # ホスト側。msiexec が返った直後に、ゲストの MSI の hash を照合してログを回収する。
@@ -502,7 +508,7 @@ DPI の後に全 target を判定する場合は `-CompatCases C-006` を渡せ�
 .\scripts\vm-verify-session.ps1 -Run -VMName "<VM名>" -CompatCases C-010
 ```
 
-`-Run` は、前の実行のタスクか `compat_test.exe`（ゲストで直接起動したものを含む）がゲストに残っていると、ゲストを変えずに止まる。実行が終わるのを待ってから、次の `-Run` を始める。
+`-Run` は、前の実行のタスクやプロセス（ゲストで直接起動した `compat_test.exe` を含む）がゲストに残っていると、ゲストを変えずに止まる。実行が終わるのを待ってから、次の `-Run` を始める。
 この VM に VM バッチの run が人の確認待ちで残っている場合は、上の `-Run` に `-RunId <run ID>` を付け、run と同じ zip を使う（`hyper-v-tip-verification.md`「操作に共通の条件」）。
 
 C-013 の直接実行前には `hyper-v-tip-verification.md` に従い、対象プロセスを起動し直して TIP の info ログを有効にする。

@@ -14,6 +14,7 @@
 
 #include "ConversionQuality.h"
 #include "PersonalEval.h"
+#include "azookey/core/PlatformPaths.h"
 #include "azookey/ipc/Json.h"
 #include "azookey/learning/LearningStore.h"
 #include "azookey/learning/Sha256.h"
@@ -436,6 +437,38 @@ TEST(PersonalEvalTest, ReportsSectionFifteenMetricsAndNoPersonalText) {
           << "diagnostics hold a personal string";
     }
   }
+}
+
+// Spec sections 6.3 and 15.6: a personal run has summary.fallback_rate as the other runs do, and
+// none without a case.
+TEST(PersonalEvalTest, ReportsTheFallbackRateOnlyOfMeasuredRequests) {
+  ScopedDirectory directory("azookey-personal-fallback");
+  const auto model = directory.path() / "model.gguf";
+  WriteBytes(model, "synthetic");
+  ConversionQualityOptions options;
+  options.output_path = directory.path() / "result.json";
+  options.iterations = 1;
+  options.model = core::PathToUtf8(model);
+  const auto query = [](const std::string& reading, const std::string&, const std::string&) {
+    CandidateQueryResult result;
+    result.model_fell_back = reading == "あめ";
+    return result;
+  };
+  const auto input = BuildPersonalCases(MetricRows(), 1, NoPrivacySettings(), 0);
+  ASSERT_EQ(input.cases.size(), 3u);
+  std::ostringstream diagnostics;
+  std::string error;
+  ASSERT_TRUE(RunPersonalEvaluation(options, input, query, diagnostics, &error)) << error;
+  auto report = ipc::json::Parse(ReadText(options.output_path));
+  ASSERT_TRUE(report && report->IsObject());
+  EXPECT_DOUBLE_EQ(report->FindObject("summary")->at("fallback_rate").AsNumber(), 1.0 / 3.0);
+
+  ASSERT_TRUE(RunPersonalEvaluation(options, BuildPersonalCases({}, 0, NoPrivacySettings(), 0),
+                                    query, diagnostics, &error))
+      << error;
+  report = ipc::json::Parse(ReadText(options.output_path));
+  ASSERT_TRUE(report && report->IsObject());
+  EXPECT_EQ(report->FindObject("summary")->count("fallback_rate"), 0u);
 }
 
 TEST(PersonalEvalTest, ReportsZeroCasesAsZeroRatios) {

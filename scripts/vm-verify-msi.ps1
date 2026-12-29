@@ -9,8 +9,10 @@
   dot-sources this file and the functions reuse its thin Hyper-V and PowerShell
   Direct wrappers. Nothing runs on its own.
 
-    -Prepare : records the MSI SHA-256, confirms that the VM state derives from the
-               clean checkpoint, copies the MSI into the guest, and then takes the
+    -Prepare : requires the SHA-256 recorded when the MSI was built (-ExpectedSha256)
+               and the ID of the VM (-VMId), and stops before changing anything when
+               either differs. Then it confirms that the VM state derives from the
+               clean checkpoint, copies the MSI into the guest, and takes the
                MSI-specific checkpoint.
     -Collect : matches the hash of the MSI in the guest and collects the msiexec /L*v
                logs to the host.
@@ -141,8 +143,20 @@ function Invoke-VmVerifyMsiPrepare {
     [string]$GuestDestination,
     [AllowEmptyString()]
     [string]$ResultsDirectory = "",
-    [string]$VMId = ""
+    [string]$VMId = "",
+    [AllowEmptyString()]
+    [string]$ExpectedSha256 = ""
   )
+
+  # A hash computed from the file that was passed in would match any file, so the
+  # caller gives the value recorded when the MSI was built (design 4.6).
+  if (-not (Test-VmBatchPattern -Value $ExpectedSha256 -Pattern "[0-9A-Fa-f]{64}")) {
+    throw ("-ExpectedSha256 is required for an MSI: the 64 hexadecimal characters of the SHA-256 " +
+      "that was recorded when the MSI was built. Do not take it from msi-record.json.")
+  }
+  if (-not $VMId) {
+    throw "-VMId is required for an MSI. Get it with (Get-VM -Name '<VM name>').Id."
+  }
 
   # Lane 1 starts from the clean checkpoint without vc_redist. The VM configuration
   # baseline in hyper-v-tip-verification.md already has vc_redist, so there is no default; the caller names it.
@@ -151,6 +165,10 @@ function Invoke-VmVerifyMsiPrepare {
       "without the VC++ Redistributable, which differs from the VM configuration baseline.")
   }
   $identity = Get-VmVerifyMsiIdentity -PackagePath $PackagePath
+  if ($identity.Sha256 -ne $ExpectedSha256) {
+    throw ("The SHA-256 of $($identity.MsiPath) is $($identity.Sha256), not the expected " +
+      "$($ExpectedSha256.ToLowerInvariant()), so nothing was changed.")
+  }
   $checkpoint = $CheckpointName
   if (-not $checkpoint) {
     $checkpoint = $identity.CheckpointName
@@ -175,8 +193,9 @@ function Invoke-VmVerifyMsiPrepare {
     if ([string]$vm.ParentSnapshotName -ne $CleanCheckpointName) {
       throw (@(
         "The current state of '$VMName' is based on '$($vm.ParentSnapshotName)', not on the clean checkpoint '$CleanCheckpointName'."
-        "Restore it first so that the MSI goes into a clean guest:"
-        "  Restore-VMSnapshot -VMName '$VMName' -Name '$CleanCheckpointName' -Confirm:`$false; Start-VM -Name '$VMName'"
+        "Restore it first so that the MSI goes into a clean guest, and start the VM if it is off:"
+        "  .\scripts\vm-verify-session.ps1 -Restore -VMName '$VMName' -VMId $($vm.Id) -CheckpointName '$CleanCheckpointName'"
+        "  Start-VM -Name '$VMName'"
       ) -join [Environment]::NewLine)
     }
     if (Get-VmVerifySessionCheckpoint -VMName $VMName -CheckpointName $checkpoint) {
@@ -210,7 +229,9 @@ function Invoke-VmVerifyMsiPrepare {
       fileName = $identity.FileName
       size = $identity.Size
       sha256 = $identity.Sha256
+      expectedSha256 = $ExpectedSha256.ToLowerInvariant()
       vmName = $VMName
+      vmId = [string]$vm.Id
       cleanCheckpoint = $CleanCheckpointName
       checkpoint = $checkpoint
       guestPath = $guest.Msi

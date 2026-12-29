@@ -1,6 +1,6 @@
 add_executable(host_engine_tests engine_test.cpp nll_scorer_test.cpp rewriter_test.cpp
   candidate_tags_test.cpp english_candidates_test.cpp english_dictionary_files_test.cpp
-  punctuation_inserter_test.cpp engine_lattice_test.cpp)
+  punctuation_inserter_test.cpp engine_lattice_test.cpp engine_learning_save_test.cpp)
 target_compile_definitions(host_engine_tests PRIVATE
   AZOOKEY_REWRITER_DATA_DIR="${PROJECT_SOURCE_DIR}/data"
   AZOOKEY_DICT_FIXTURE="${PROJECT_BINARY_DIR}/dictbuild/fixtures")
@@ -9,6 +9,11 @@ add_dependencies(host_engine_tests dictionary_fixtures)
 target_link_libraries(host_engine_tests
   PRIVATE azookey_host GTest::gtest_main azookey_project_options azookey_project_warnings
 )
+# The Debug object of engine_test.cpp exceeds the default COFF section
+# limit (C1128).
+if(MSVC)
+  target_compile_options(host_engine_tests PRIVATE /bigobj)
+endif()
 azookey_discover_tests(host_engine_tests)
 if(AZOOKEY_WITH_LLAMA_CPP AND AZOOKEY_ZENZAI_TEST_MODEL)
   target_compile_definitions(host_engine_tests PRIVATE

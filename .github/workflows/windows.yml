@@ -507,7 +507,7 @@ jobs:
         continue-on-error: true
         shell: pwsh
         run: |
-          ctest --test-dir build/${{ matrix.preset }}/${{ matrix.test_directory }} --parallel 4 --output-on-failure --no-tests=error 2>&1 | Tee-Object -FilePath test-report-${{ matrix.config }}.md
+          ctest --preset ${{ matrix.preset }} --test-dir build/${{ matrix.preset }}/${{ matrix.test_directory }} --no-tests=error 2>&1 | Tee-Object -FilePath test-report-${{ matrix.config }}.md
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       # Reconfigures the build tree, so it runs after the tests.

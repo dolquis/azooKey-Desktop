@@ -56,7 +56,7 @@ $difference = @(Compare-Object -CaseSensitive -ReferenceObject ($full | Sort-Obj
     -DifferenceObject (($tsfTip + $others) | Sort-Object -CaseSensitive))
 if ($difference.Count -gt 0) {
   $lines = $difference | ForEach-Object {
-    $problem = if ($_.SideIndicator -eq "<=") { "runs in neither part" } else { "runs more than once" }
+    $problem = if ($_.SideIndicator -eq "<=") { "runs in neither part" } else { "runs more often than in the full configuration" }
     "  $($_.InputObject): $problem"
   }
   throw "The windows-build parts do not cover the tests exactly once:`n$($lines -join "`n")"

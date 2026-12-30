@@ -51,6 +51,6 @@ if(NOT AZOOKEY_BUILD_TSF_TIP)
   add_test(NAME tip_test COMMAND cmake -E true)
 endif()
 "@
-    { & $script:checker -BuildDirectory $build } | Should -Throw "*tip_test: runs more than once*"
+    { & $script:checker -BuildDirectory $build } | Should -Throw "*tip_test: runs more often than*"
   }
 }

@@ -17,7 +17,7 @@ export const meta = {
 //   boundary: 'tsf | ipc | conversion | learning-privacy | (none)',
 //   agents: ['diff-auditor', 'spec-drift-checker', 'quality-gate-runner', 'windows-build-runner'],
 //   outOfScope: '<paths / decisions>',           // 任意
-//   build: { preset: 'windows-debug', target: 'azookey_check', tests: '-R ...' },  // windows-build-runner を含むとき必須
+//   build: { preset: 'windows-debug', target: 'core_tests', tests: '-R ...' },  // windows-build-runner を含むとき必須
 // }
 
 const ALLOWED = ['diff-auditor', 'spec-drift-checker', 'quality-gate-runner', 'windows-build-runner']
@@ -39,8 +39,8 @@ if (unknown.length) throw new Error(`args.agents に対象外の agent: ${unknow
 // 同時起動は横断変更でも specialist 3 体 + build runner 1 枠まで（orchestration「管制塔セッションと子セッション」）
 const nonBuild = args.agents.filter(a => a !== 'windows-build-runner')
 if (nonBuild.length > 3) throw new Error('build runner 以外の specialist は 3 体まで')
-if (args.agents.includes('windows-build-runner') && !(args.build && args.build.preset)) {
-  throw new Error('windows-build-runner を使うときは args.build.preset が必要（build directory を共有しないため）')
+if (args.agents.includes('windows-build-runner') && !(args.build && args.build.preset && args.build.target)) {
+  throw new Error('windows-build-runner を使うときは args.build.preset と args.build.target が必要（build directory を共有せず、build の範囲を親が決めるため。全 target なら all）')
 }
 
 const RETURN_SCHEMA = {
@@ -97,7 +97,7 @@ function snapshot(agentName, forVerify) {
     'Validation owned by parent: commit、push、PR、Linear、最終判定',
   ]
   if (agentName === 'windows-build-runner') {
-    lines.push(`Build: preset ${args.build.preset}${args.build.target ? `, target ${args.build.target}` : ''}${args.build.tests ? `, tests ${args.build.tests}` : ''}`)
+    lines.push(`Build: preset ${args.build.preset}, target ${args.build.target}${args.build.tests ? `, tests ${args.build.tests}` : ''}`)
     lines.push('失敗した target / CTest 名は findings に、各フェーズの終了コードは commands に入れる')
   }
   if (agentName === 'quality-gate-runner') {

@@ -16200,6 +16200,16 @@ void CommitLive(DocumentPreeditHarness& h, WPARAM key) {
     h.service.fire_punctuation_timer_for_test(DelayedActionTimer::kFinal);
 }
 
+// The built-in table previews a pending n as ん. This one shows it as typed until
+// the commit, since n is also the start of ni. A custom table is always core's.
+void KeepPendingN(DocumentPreeditHarness& h) {
+  const auto table =
+      azookey::core::CustomRomajiLoader::Parse("ka\tか\nki\tき\nho\tほ\nn\tん\nnn\tん\nni\tに\n")
+          .table;
+  ASSERT_TRUE(table);
+  h.service.set_romaji_table_for_test(table);
+}
+
 struct BracketTranslationGuard {
   BracketTranslationGuard() {
     azookey::tsf::testing::SetTranslateBracketCharacterForTest(&TranslateBracketForTest);
@@ -16375,6 +16385,212 @@ TEST(TsfTipLiveCommitLearningTest, TurnedOffTheShownTextIsCommitted) {
         }
       }
     }
+  }
+}
+
+// Live conversion turned back on has not redrawn the か typed while it was off, so
+// that か is committed and not the earlier answer for it (DEV-2955).
+TEST(TsfTipLiveCommitLearningTest, TurnedBackOnTheReadingStillShownIsCommitted) {
+  OemCompositionTranslationGuard oem_translation(&TranslateUsLayoutForTest);
+  BracketTranslationGuard bracket_translation;
+  for (const bool number_rewriter : {false, true}) {
+    for (const bool segments : {false, true}) {
+      for (const WPARAM key : {WPARAM{VK_RETURN}, WPARAM{VK_OEM_4}, WPARAM{VK_IME_OFF}}) {
+        SCOPED_TRACE(::testing::Message() << "number rewriter " << number_rewriter << " segments "
+                                          << segments << " key " << key);
+        OpenCloseCompartment compartment;  // Outlives the service, which releases it.
+        DocumentPreeditHarness h;
+        h.service.set_keyboard_open_compartment_for_test(&compartment, 7);
+        azookey::core::BracketSettings settings;
+        settings.pairing.enabled = true;
+        h.service.set_bracket_settings_for_test(settings);
+        const auto& readings = h.RecordReadings().readings;
+        StartLiveCommit(h, false);
+        h.service.set_number_rewriter_enabled_for_test(number_rewriter);
+        ASSERT_TRUE(h.Press('K'));
+        ASSERT_TRUE(h.Press('A'));
+        std::vector<azookey::ipc::LiveSegment> answer;
+        if (segments) answer.push_back(LiveSeg("蚊", "か", false));
+        DeliverLiveAnswer(h, "か", "蚊", std::move(answer));
+        ASSERT_EQ(h.context.document->text, L"蚊");
+        ASSERT_EQ(h.service.core_input_active_for_test(), !number_rewriter);
+        h.service.set_live_conversion_for_test(false);
+        for (const WPARAM typed : {WPARAM{'K'}, WPARAM{'I'}, WPARAM{VK_BACK}})
+          ASSERT_TRUE(h.Press(typed));
+        h.service.set_live_conversion_for_test(true);
+        ASSERT_EQ(h.context.document->text, L"か");
+
+        CommitLive(h, key);
+
+        EXPECT_EQ(h.context.document->text, key == VK_OEM_4 ? L"か「」" : L"か");
+        EXPECT_EQ(readings, (std::vector<ReadingRecorder::Write>{{0, 1, L"ｶ"}}));
+        EXPECT_EQ(ObservationCount(h), 0u);
+        EXPECT_TRUE(h.service.learned_pairs_for_test().empty());
+      }
+    }
+  }
+}
+
+// Nor does an Esc that ran out of memory change what is shown.
+TEST(TsfTipLiveCommitLearningTest, AnEscapeRolledBackLeavesTheReadingShownCommitted) {
+  for (const bool number_rewriter : {false, true}) {
+    SCOPED_TRACE(number_rewriter);
+    DocumentPreeditHarness h;
+    StartLiveCommit(h, false);
+    h.service.set_number_rewriter_enabled_for_test(number_rewriter);
+    TypeKaAndShow(h);
+    h.service.set_live_conversion_for_test(false);
+    TypeTypoRomaji(h, "KI\b");
+    h.service.set_live_conversion_for_test(true);
+    azookey::tsf::testing::FailNextComBoundaryAllocationForTest();
+    BOOL eaten = TRUE;
+    ASSERT_EQ(RecordedKeyDown(h.service, &h.context, VK_ESCAPE, 0, &eaten, false), E_OUTOFMEMORY);
+    ASSERT_EQ(h.context.document->text, L"か");
+    CommitLive(h, VK_RETURN);
+    EXPECT_EQ(h.context.document->text, L"か");
+    EXPECT_EQ(ObservationCount(h), 0u);
+  }
+}
+
+// The same by Ctrl+Shift+U, which goes on into Unicode input.
+TEST(TsfTipLiveCommitLearningTest, TurnedBackOnUnicodeInputCommitsTheReadingShown) {
+  DocumentPreeditHarness h;
+  StartLiveCommit(h, false);
+  TypeKaAndShow(h);
+  h.service.set_live_conversion_for_test(false);
+  for (const WPARAM typed : {WPARAM{'K'}, WPARAM{'I'}, WPARAM{VK_BACK}})
+    ASSERT_TRUE(h.Press(typed));
+  h.service.set_live_conversion_for_test(true);
+  ASSERT_EQ(h.context.document->text, L"か");
+  PressCtrlShift(h, 'U');
+  EXPECT_EQ(h.context.document->text, L"かU+");
+  EXPECT_EQ(ObservationCount(h), 0u);
+}
+
+// An n typed after Backspace makes the reading かん again, whose earlier answer was
+// 感. What is shown is committed: core forgets that answer, the number rewriter's
+// path shows it again (DEV-2955).
+TEST(TsfTipLiveCommitLearningTest, RetypedNCommitsWhatIsShownForTheReading) {
+  struct Case {
+    bool number_rewriter;
+    bool custom_table;
+    const wchar_t* shown;
+    const wchar_t* committed;
+  };
+  const Case cases[] = {
+      {false, false, L"かん", L"かん"},
+      {false, true, L"かn", L"かん"},
+      {true, false, L"感", L"感"},
+  };
+  OemCompositionTranslationGuard oem_translation(&TranslateUsLayoutForTest);
+  BracketTranslationGuard bracket_translation;
+  for (const auto& item : cases) {
+    for (const WPARAM key : {WPARAM{VK_RETURN}, WPARAM{VK_OEM_4}}) {
+      SCOPED_TRACE(::testing::Message() << "number rewriter " << item.number_rewriter
+                                        << " custom table " << item.custom_table << " key " << key);
+      DocumentPreeditHarness h;
+      azookey::core::BracketSettings settings;
+      settings.pairing.enabled = true;
+      h.service.set_bracket_settings_for_test(settings);
+      const auto& readings = h.RecordReadings().readings;
+      StartLiveCommit(h, false);
+      if (item.custom_table) KeepPendingN(h);
+      h.service.set_number_rewriter_enabled_for_test(item.number_rewriter);
+      TypeTypoRomaji(h, "KANN");
+      DeliverLiveAnswer(h, "かん", "感");
+      ASSERT_EQ(h.context.document->text, L"感");
+      ASSERT_TRUE(h.Press(VK_BACK));
+      ASSERT_EQ(h.context.document->text, L"か");
+      ASSERT_TRUE(h.Press('N'));
+      ASSERT_EQ(h.context.document->text, item.shown);
+
+      CommitLive(h, key);
+
+      const std::wstring committed = item.committed;
+      EXPECT_EQ(h.context.document->text, key == VK_RETURN ? committed : committed + L"「」");
+      EXPECT_EQ(
+          readings,
+          (std::vector<ReadingRecorder::Write>{{0, static_cast<LONG>(committed.size()), L"ｶﾝ"}}));
+      EXPECT_EQ(ObservationCount(h), 0u);
+    }
+  }
+}
+
+// An app that queues the preedit write still shows か when the answer has come.
+TEST(TsfTipLiveCommitLearningTest, AnAnswerNotYetDrawnIsCommitted) {
+  OemCompositionTranslationGuard oem_translation(&TranslateUsLayoutForTest);
+  BracketTranslationGuard bracket_translation;
+  for (const bool number_rewriter : {false, true}) {
+    for (const WPARAM key : {WPARAM{VK_RETURN}, WPARAM{VK_OEM_4}}) {
+      SCOPED_TRACE(::testing::Message() << "number rewriter " << number_rewriter << " key " << key);
+      DocumentPreeditHarness h;
+      azookey::core::BracketSettings settings;
+      settings.pairing.enabled = true;
+      h.service.set_bracket_settings_for_test(settings);
+      StartLiveCommit(h, false);
+      h.service.set_number_rewriter_enabled_for_test(number_rewriter);
+      ASSERT_TRUE(h.Press('K'));
+      ASSERT_TRUE(h.Press('A'));
+      h.context.defer_write_callback = true;
+      DeliverLiveAnswer(h, "か", "蚊");
+      h.context.defer_write_callback = false;
+      ASSERT_EQ(h.context.deferred_writes.size(), 1u);
+      ASSERT_EQ(h.context.document->text, L"か");
+
+      CommitLive(h, key);
+
+      const std::wstring committed = key == VK_RETURN ? L"蚊" : L"蚊「」";
+      EXPECT_EQ(h.context.document->text, committed);
+      EXPECT_EQ(ObservationCount(h), key == VK_RETURN ? 1u : 0u);
+      // The write that waited finds nothing left to draw.
+      EXPECT_EQ(h.context.RunDeferredWrites(), S_OK);
+      EXPECT_EQ(h.context.document->text, committed);
+    }
+  }
+}
+
+// Off now, the answer drawn before is still shown while the same one waits to be
+// drawn again.
+TEST(TsfTipLiveCommitLearningTest, TurnedOffTheSameAnswerNotYetRedrawnIsCommitted) {
+  for (const bool number_rewriter : {false, true}) {
+    SCOPED_TRACE(number_rewriter);
+    DocumentPreeditHarness h;
+    StartLiveCommit(h, false);
+    h.service.set_number_rewriter_enabled_for_test(number_rewriter);
+    TypeKaAndShow(h);
+    h.context.defer_write_callback = true;
+    DeliverLiveAnswer(h, "か", "蚊");
+    h.context.defer_write_callback = false;
+    h.service.set_live_conversion_for_test(false);
+    ASSERT_EQ(h.context.document->text, L"蚊");
+    CommitLive(h, VK_RETURN);
+    EXPECT_EQ(h.context.document->text, L"蚊");
+    EXPECT_EQ(h.service.learned_pairs_for_test(), (LearnedPairs{{"か", "蚊"}}));
+    (void)h.context.RunDeferredWrites();
+  }
+}
+
+// An answer that could not be written leaves the reading shown to be committed.
+TEST(TsfTipLiveCommitLearningTest, AnAnswerRolledBackLeavesTheReadingShownCommitted) {
+  for (const bool number_rewriter : {false, true}) {
+    SCOPED_TRACE(number_rewriter);
+    DocumentPreeditHarness h;
+    StartLiveCommit(h, false);
+    h.service.set_number_rewriter_enabled_for_test(number_rewriter);
+    TypeKaAndShow(h);
+    h.service.set_live_conversion_for_test(false);
+    for (const WPARAM typed : {WPARAM{'K'}, WPARAM{'I'}, WPARAM{VK_BACK}})
+      ASSERT_TRUE(h.Press(typed));
+    h.service.set_live_conversion_for_test(true);
+    const uint64_t id = h.service.pending_ipc_request_id_for_test();
+    h.service.mark_pending_ipc_query_sent_for_test();
+    h.service.set_live_conversion_result_for_test(id, "か", "課");
+    azookey::tsf::testing::FailNextComBoundaryAllocationForTest();
+    h.service.apply_live_conversion_result_for_test();
+    ASSERT_EQ(h.context.document->text, L"か");
+    CommitLive(h, VK_RETURN);
+    EXPECT_EQ(h.context.document->text, L"か");
+    EXPECT_EQ(ObservationCount(h), 0u);
   }
 }
 
@@ -16897,6 +17113,282 @@ TEST(TsfTipLiveCarryTest, BackspaceToTheCarriedReadingCommitsItsSurfaceWithoutOb
   ASSERT_TRUE(h.Press(VK_RETURN));
   EXPECT_EQ(h.context.document->text, L"蚊");
   EXPECT_FALSE(h.service.last_queued_commit_observation_for_test().has_value());
+}
+
+// DEV-2956: a bracket key commits the text shown before its pair, as Enter does,
+// and learns nothing. The number rewriter's path shows no carried answer, but the
+// custom table of the N case keeps core's.
+TEST(TsfTipLiveCarryTest, ABracketKeyCommitsTheShownText) {
+  struct Case {
+    const char* keys;
+    const wchar_t* shown;
+    const wchar_t* legacy_shown;
+    const wchar_t* committed;
+    const wchar_t* legacy_committed;
+    LONG length;
+    const wchar_t* reading;
+  };
+  const Case cases[] = {
+      {"KI", L"蚊き", L"かき", L"蚊き「」", L"かき「」", 2, L"ｶｷ"},
+      {"N", L"蚊n", L"蚊n", L"蚊ん「」", L"蚊ん「」", 2, L"ｶﾝ"},
+      {"KI\b", L"蚊", L"蚊", L"蚊「」", L"蚊「」", 1, L"ｶ"},
+  };
+  OemCompositionTranslationGuard oem_translation(&TranslateUsLayoutForTest);
+  BracketTranslationGuard bracket_translation;
+  for (const bool number_rewriter : {false, true}) {
+    for (const auto& item : cases) {
+      SCOPED_TRACE(::testing::Message()
+                   << "number rewriter " << number_rewriter << " keys " << item.keys);
+      DocumentPreeditHarness h;
+      azookey::core::BracketSettings settings;
+      settings.pairing.enabled = true;
+      h.service.set_bracket_settings_for_test(settings);
+      const auto& readings = h.RecordReadings().readings;
+      StartLiveCommit(h, false);
+      if (std::string_view(item.keys) == "N") KeepPendingN(h);
+      h.service.set_number_rewriter_enabled_for_test(number_rewriter);
+      TypeKaAndShow(h);
+      ASSERT_EQ(h.context.document->text, L"蚊");
+      TypeTypoRomaji(h, item.keys);
+      ASSERT_EQ(h.context.document->text, number_rewriter ? item.legacy_shown : item.shown);
+
+      ASSERT_TRUE(h.Press(VK_OEM_4));
+
+      EXPECT_EQ(h.context.document->text, number_rewriter ? item.legacy_committed : item.committed);
+      EXPECT_EQ(readings, (std::vector<ReadingRecorder::Write>{{0, item.length, item.reading}}));
+      EXPECT_EQ(ObservationCount(h), 0u);
+      EXPECT_TRUE(h.service.learned_pairs_for_test().empty());
+    }
+  }
+}
+
+// The reading of a shown English word cannot be told, so none is written.
+TEST(TsfTipLiveCarryTest, ABracketKeyWritesNoReadingForACarriedEnglishWord) {
+  OemCompositionTranslationGuard oem_translation(&TranslateUsLayoutForTest);
+  BracketTranslationGuard bracket_translation;
+  DocumentPreeditHarness h;
+  azookey::core::BracketSettings settings;
+  settings.pairing.enabled = true;
+  h.service.set_bracket_settings_for_test(settings);
+  const auto& readings = h.RecordReadings().readings;
+  StartLiveCommit(h, false);
+  TypeTypoRomaji(h, "KAKI");
+  auto english = LiveSeg("key", "key", false);
+  english.tag = kEnglishTag;
+  DeliverLiveAnswer(h, "かき", "蚊key", {LiveSeg("蚊", "か", false), english});
+  TypeTypoRomaji(h, "KU");
+  ASSERT_EQ(h.context.document->text, L"蚊keyく");
+  ASSERT_TRUE(h.Press(VK_OEM_4));
+  EXPECT_EQ(h.context.document->text, L"蚊keyく「」");
+  EXPECT_TRUE(readings.empty());
+  EXPECT_EQ(ObservationCount(h), 0u);
+}
+
+// The commit flushes only the pending n the answer shows as typed. An answer that
+// converted it, into a word that may end in n too, leaves no typed end to replace,
+// so the reading is committed.
+TEST(TsfTipLiveCarryTest, AnAnswerForPendingRomajiKeepsItsConvertedStart) {
+  struct Case {
+    const char* keys;
+    const char* reading;
+    const char* answer;
+    const wchar_t* shown;
+    const wchar_t* committed;
+    const wchar_t* committed_reading;
+  };
+  const Case cases[] = {
+      {"KAN", "かn", "蚊n", L"蚊n", L"蚊ん", L"ｶﾝ"},
+      {"HON", "ほn", "本", L"本", L"ほん", L"ﾎﾝ"},
+      {"HON", "ほn", "hon", L"hon", L"ほん", L"ﾎﾝ"},
+  };
+  OemCompositionTranslationGuard oem_translation(&TranslateUsLayoutForTest);
+  BracketTranslationGuard bracket_translation;
+  for (const WPARAM key : {WPARAM{VK_RETURN}, WPARAM{VK_OEM_4}}) {
+    for (const auto& item : cases) {
+      for (const bool segments : {false, true}) {
+        SCOPED_TRACE(::testing::Message()
+                     << "key " << key << " keys " << item.keys << " segments " << segments);
+        DocumentPreeditHarness h;
+        azookey::core::BracketSettings settings;
+        settings.pairing.enabled = true;
+        h.service.set_bracket_settings_for_test(settings);
+        const auto& readings = h.RecordReadings().readings;
+        StartLiveCommit(h, false);
+        KeepPendingN(h);
+        TypeTypoRomaji(h, item.keys);
+        std::vector<azookey::ipc::LiveSegment> answer;
+        if (segments) answer.push_back(LiveSeg(item.answer, item.reading, false));
+        DeliverLiveAnswer(h, item.reading, item.answer, std::move(answer));
+        ASSERT_EQ(h.context.document->text, item.shown);
+        CommitLive(h, key);
+        const std::wstring committed = item.committed;
+        EXPECT_EQ(h.context.document->text, key == VK_RETURN ? committed : committed + L"「」");
+        EXPECT_EQ(readings, (std::vector<ReadingRecorder::Write>{{0, 2, item.committed_reading}}));
+        EXPECT_EQ(ObservationCount(h), 0u);
+      }
+    }
+  }
+}
+
+// A candidate still on screen after its window closed is no text of the reading,
+// even when the same reading is typed again before the app draws it.
+TEST(TsfTipLiveCarryTest, ACandidateLeftOnScreenIsNotCommittedAsTheReading) {
+  for (const bool number_rewriter : {false, true}) {
+    SCOPED_TRACE(number_rewriter);
+    DocumentPreeditHarness h;
+    StartLiveCommit(h, false);
+    h.service.set_live_conversion_for_test(false);
+    h.service.set_number_rewriter_enabled_for_test(number_rewriter);
+    TypeTypoRomaji(h, "KAKI");
+    ASSERT_TRUE(PressSpaceAndDeliver(
+        h, [&] { h.service.set_cached_candidates_for_test({ModelField("柿", "かき")}); }));
+    ASSERT_EQ(h.context.document->text, L"柿");
+    h.context.defer_write_callback = true;
+    TypeTypoRomaji(h, "\bKI");
+    h.context.defer_write_callback = false;
+    ASSERT_EQ(h.service.preedit_kana_, "かき");
+    ASSERT_EQ(h.context.document->text, L"柿");
+    CommitLive(h, VK_RETURN);
+    EXPECT_EQ(h.context.document->text, L"かき");
+    EXPECT_EQ(ObservationCount(h), 0u);
+  }
+}
+
+// The text drawn for an input that ended is not the next input's, though the app
+// has yet to take it off the screen. Only the number rewriter's path keeps the
+// answer when Backspace empties the reading, and shows it again.
+TEST(TsfTipLiveCarryTest, AnInputEndedBeforeItsDrawLeavesNothingToTheNext) {
+  OemCompositionTranslationGuard oem_translation(&TranslateUsLayoutForTest);
+  BracketTranslationGuard bracket_translation;
+  for (const bool number_rewriter : {false, true}) {
+    for (const WPARAM erase : {WPARAM{VK_ESCAPE}, WPARAM{VK_BACK}}) {
+      for (const WPARAM key : {WPARAM{VK_RETURN}, WPARAM{VK_OEM_4}}) {
+        SCOPED_TRACE(::testing::Message() << "number rewriter " << number_rewriter << " erase "
+                                          << erase << " key " << key);
+        DocumentPreeditHarness h;
+        azookey::core::BracketSettings settings;
+        settings.pairing.enabled = true;
+        h.service.set_bracket_settings_for_test(settings);
+        StartLiveCommit(h, false);
+        h.service.set_number_rewriter_enabled_for_test(number_rewriter);
+        TypeKaAndShow(h);
+        h.context.defer_write_callback = true;
+        ASSERT_TRUE(h.Press(erase));
+        ASSERT_EQ(h.service.preedit_kana_, "");
+        TypeTypoRomaji(h, "KA");
+        h.context.defer_write_callback = false;
+        ASSERT_EQ(h.context.document->text, L"蚊");
+        ASSERT_NE(h.service.composition_, nullptr);
+
+        CommitLive(h, key);
+
+        const std::wstring committed = number_rewriter && erase == VK_BACK ? L"蚊" : L"か";
+        EXPECT_EQ(h.context.document->text, key == VK_RETURN ? committed : committed + L"「」");
+        EXPECT_EQ(ObservationCount(h), 0u);
+      }
+    }
+  }
+}
+
+// A carried word ends before the n typed after it, whatever letter it ends in.
+TEST(TsfTipLiveCarryTest, ACarriedWordInLettersStaysBeforeTheFlushedN) {
+  OemCompositionTranslationGuard oem_translation(&TranslateUsLayoutForTest);
+  BracketTranslationGuard bracket_translation;
+  for (const WPARAM key : {WPARAM{VK_RETURN}, WPARAM{VK_OEM_4}}) {
+    SCOPED_TRACE(key);
+    DocumentPreeditHarness h;
+    azookey::core::BracketSettings settings;
+    settings.pairing.enabled = true;
+    h.service.set_bracket_settings_for_test(settings);
+    StartLiveCommit(h, false);
+    KeepPendingN(h);
+    TypeTypoRomaji(h, "KAKI");
+    DeliverLiveAnswer(h, "かき", "key");
+    TypeTypoRomaji(h, "N");
+    ASSERT_EQ(h.context.document->text, L"keyn");
+    CommitLive(h, key);
+    EXPECT_EQ(h.context.document->text, key == VK_RETURN ? L"keyん" : L"keyん「」");
+    EXPECT_EQ(ObservationCount(h), 0u);
+  }
+}
+
+// An answer with an automatic mark or an English word has no one reading once the
+// commit changed its end, so neither key writes one.
+TEST(TsfTipLiveCarryTest, AFlushedAnswerWithoutOneReadingWritesNone) {
+  auto english = LiveSeg("key", "key", false);
+  english.tag = kEnglishTag;
+  struct Case {
+    const char* keys;
+    const char* reading;
+    const char* answer;
+    std::vector<azookey::ipc::LiveSegment> segments;
+    bool auto_punctuation;
+    const wchar_t* committed;
+  };
+  const Case cases[] = {
+      {"KAKAN",
+       "かかn",
+       "蚊、蚊n",
+       {LiveSeg("蚊", "か", false), LiveSeg("、", "", true), LiveSeg("蚊n", "かn", false)},
+       true,
+       L"蚊、蚊ん"},
+      {"KAKAN", "かかn", "蚊、蚊n", {}, true, L"蚊、蚊ん"},
+      {"KAKIN", "かきn", "keyn", {english, LiveSeg("n", "n", false)}, false, L"keyん"},
+  };
+  OemCompositionTranslationGuard oem_translation(&TranslateUsLayoutForTest);
+  BracketTranslationGuard bracket_translation;
+  for (const auto& item : cases) {
+    for (const WPARAM key : {WPARAM{VK_RETURN}, WPARAM{VK_OEM_4}}) {
+      SCOPED_TRACE(::testing::Message() << "answer " << item.answer << " segments "
+                                        << item.segments.size() << " key " << key);
+      DocumentPreeditHarness h;
+      azookey::core::BracketSettings settings;
+      settings.pairing.enabled = true;
+      h.service.set_bracket_settings_for_test(settings);
+      const auto& readings = h.RecordReadings().readings;
+      StartLiveCommit(h, false);
+      KeepPendingN(h);
+      TypeTypoRomaji(h, item.keys);
+      DeliverLiveAnswer(h, item.reading, item.answer, item.segments, item.auto_punctuation);
+      CommitLive(h, key);
+      const std::wstring committed = item.committed;
+      EXPECT_EQ(h.context.document->text, key == VK_RETURN ? committed : committed + L"「」");
+      EXPECT_TRUE(readings.empty());
+      EXPECT_EQ(ObservationCount(h), 0u);
+    }
+  }
+}
+
+// Keys an app has not drawn yet are committed too: the text on screen lacks them.
+// They are committed as the next draw shows them, so as typed with live
+// conversion off.
+TEST(TsfTipLiveCarryTest, KeysNotYetDrawnAreCommitted) {
+  OemCompositionTranslationGuard oem_translation(&TranslateUsLayoutForTest);
+  BracketTranslationGuard bracket_translation;
+  for (const bool number_rewriter : {false, true}) {
+    for (const WPARAM key : {WPARAM{VK_RETURN}, WPARAM{VK_OEM_4}}) {
+      for (const bool live_off : {false, true}) {
+        SCOPED_TRACE(::testing::Message() << "number rewriter " << number_rewriter << " key " << key
+                                          << " live off " << live_off);
+        DocumentPreeditHarness h;
+        azookey::core::BracketSettings settings;
+        settings.pairing.enabled = true;
+        h.service.set_bracket_settings_for_test(settings);
+        StartLiveCommit(h, false);
+        h.service.set_number_rewriter_enabled_for_test(number_rewriter);
+        TypeKaAndShow(h);
+        h.context.defer_write_callback = true;
+        TypeTypoRomaji(h, "KI");
+        h.context.defer_write_callback = false;
+        if (live_off) h.service.set_live_conversion_for_test(false);
+        ASSERT_EQ(h.context.document->text, L"蚊");
+        CommitLive(h, key);
+        const std::wstring committed = number_rewriter || live_off ? L"かき" : L"蚊き";
+        EXPECT_EQ(h.context.document->text, key == VK_RETURN ? committed : committed + L"「」");
+        EXPECT_EQ(ObservationCount(h), 0u);
+      }
+    }
+  }
 }
 
 // DEV-1806: an earlier answer of the same input still serves a reading that
@@ -24341,6 +24833,30 @@ TEST(TsfTipCommitUndoTest, AutomaticPunctuationIsNeitherPutBackNorNamed) {
   ASSERT_EQ(corrections.size(), 1u);
   EXPECT_EQ(corrections[0].reading, "か");
   EXPECT_EQ(corrections[0].rejected_surface, "蚊");
+}
+
+// DEV-2955: the commit of the reading still shown after live conversion was turned
+// off and on again is what the undo takes back.
+TEST(TsfTipCommitUndoTest, TheReadingShownAfterLiveConversionCameBackIsTakenBack) {
+  for (const bool legacy : {false, true}) {
+    SCOPED_TRACE(legacy);
+    DocumentPreeditHarness h;
+    ConfigureUndoHarness(h, legacy);
+    h.service.set_live_conversion_for_test(true);
+    TypeTypoRomaji(h, "KA");
+    DeliverLiveAnswer(h, "か", "蚊");
+    h.service.set_live_conversion_for_test(false);
+    TypeTypoRomaji(h, "KI\b");
+    h.service.set_live_conversion_for_test(true);
+    ASSERT_EQ(h.context.document->text, L"前か");
+    ASSERT_TRUE(h.Press(VK_RETURN));
+    ASSERT_EQ(h.context.document->text, L"前か");
+    ASSERT_TRUE(h.service.commit_undo_target_for_test());
+    ASSERT_TRUE(PressCtrlBackspace(h));
+    EXPECT_EQ(h.context.document->text, L"前か");
+    EXPECT_EQ(h.service.preedit_kana_, "か");
+    EXPECT_NE(h.service.composition_, nullptr);
+  }
 }
 
 // DEV-2723: the reading a live answer names in its segment is only what is

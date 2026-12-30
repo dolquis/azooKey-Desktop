@@ -5912,6 +5912,7 @@ HRESULT TextService::RequestPreeditUpdate(ITfContext* context, bool* request_acc
   if (!core_input_active_ && live_display_whole_observable_ &&
       CurrentDisplayedPreeditSurface() != live_display_surface_)
     live_display_whole_observable_ = false;
+  const bool input_ended = CurrentDisplayedPreeditSurface().empty();
   ITfEditSession* edit = NewComBoundaryObject<EditSession>(this, context);
   if (!edit) return E_OUTOFMEMORY;
   std::erase(carried_from_contexts_, ComIdentity(context));
@@ -5944,7 +5945,11 @@ HRESULT TextService::RequestPreeditUpdate(ITfContext* context, bool* request_acc
   // callers see real failures. An established asynchronous session reports
   // TF_S_ASYNC in hr_session; it is a success HRESULT and remains safe for
   // callers that use SUCCEEDED/FAILED rather than comparing with S_OK.
-  return SUCCEEDED(hr) ? hr_session : hr;
+  const HRESULT result = SUCCEEDED(hr) ? hr_session : hr;
+  // The text of an input that ended is not the next input's, even while an app
+  // that queued the session still shows it. Callers undo the end on E_OUTOFMEMORY.
+  if (input_ended && result != E_OUTOFMEMORY) composition_range_reading_.clear();
+  return result;
 }
 
 void TextService::HoldRetryWaitingKey(ITfContext* context, WPARAM key, LPARAM key_data) {
@@ -7724,6 +7729,7 @@ HRESULT TextService::CommitPreeditAsIs(ITfContext* context, bool observe_live) {
       batch_raw_romaji_.empty() && emoji_mode_ == EmojiMode::Inactive && !bracket_composition_;
   const std::string raw_romaji = english_raw_romaji_;
 
+  const std::string typed = CurrentPreeditSurface();
   std::string surface;
   if (!batch_raw_romaji_.empty()) {
     surface = BatchReadingForConversion();
@@ -7736,13 +7742,11 @@ HRESULT TextService::CommitPreeditAsIs(ITfContext* context, bool observe_live) {
 
   if (surface.empty()) return S_OK;
   const std::string reading = surface;
-  // A setting switched off since the answer was drawn has not redrawn the
-  // preedit, so the text last written decides, as on the core path.
-  const bool shows_live_answer = live_display_reading_ == reading &&
-                                 !live_display_surface_.empty() &&
-                                 (local_settings_.LiveConversionSnapshot() ||
-                                  composition_range_surface_ == live_display_surface_);
-  if (shows_live_answer) surface = live_display_surface_;
+  std::optional<ShownCommitText> shown;
+  if (batch_raw_romaji_.empty() && emoji_mode_ == EmojiMode::Inactive)
+    shown = ShownTextToCommit(typed, reading);
+  if (shown) surface = shown->surface;
+  const bool shows_live_answer = shown && shown->answered;
 
   candidate_ui_.EndUI();
   selected_candidate_idx_ = 0;
@@ -7777,7 +7781,7 @@ HRESULT TextService::CommitPreeditAsIs(ITfContext* context, bool observe_live) {
     if (shows_live_answer)
       commit_readings_ =
           LiveReadings(live_display_segments_, surface, reading, live_display_auto_punctuation_);
-    else
+    else if (!shown || !shown->omit_reading)
       commit_readings_.push_back(PlainReading(surface, reading));
   }
   pending_commit_observation_.reset();
@@ -11508,38 +11512,21 @@ HRESULT TextService::ApplyInputStateResult(ITfContext* context, core::HandleResu
           !live_display_surface_.empty() && previous_marked == live_display_surface_) {
         core_marked_surface_ = live_display_surface_;
         AdoptLiveCommitObservation(context);
-      } else if (was_composing && previous_marked == previous_state.Reading() &&
+      } else if (was_composing &&
+                 (previous_marked == previous_state.Reading() ||
+                  (previous_marked == live_display_surface_ &&
+                   live_display_reading_ == previous_state.Reading())) &&
                  std::none_of(result.actions.begin(), result.actions.end(), [](const auto& a) {
                    return std::holds_alternative<core::ObserveCommit>(a);
                  })) {
         // DEV-1806: the reading is committed as is (a candidate commit
         // observes its own surface) while the preedit showed it through
-        // LiveShownSurface; that shown text is what gets committed. A setting
-        // switched off since then has not redrawn the preedit, so the text
-        // last written decides. Only the answer for this very reading is a
-        // conversion the Host returned, so a carried one is not observed.
-        // The shown text comes from the reading as displayed; the flush of
-        // pending romaji replaces only the end the preedit showed as typed.
-        bool excluded = false;
-        auto shown = LiveShownSurface(previous_marked, /*require_setting=*/false, &excluded);
-        if (shown &&
-            (local_settings_.LiveConversionSnapshot() || *shown == composition_range_surface_)) {
-          const bool answered =
-              live_display_reading_ == previous_marked && core_marked_surface_ == previous_marked;
-          size_t same = 0;
-          while (same < previous_marked.size() && same < core_marked_surface_.size() &&
-                 previous_marked[same] == core_marked_surface_[same])
-            ++same;
-          while (same > 0 && (static_cast<unsigned char>(previous_marked[same]) & 0xC0) == 0x80)
-            --same;
-          const std::string_view typed_end = std::string_view(previous_marked).substr(same);
-          if (shown->ends_with(typed_end)) {
-            shown->resize(shown->size() - typed_end.size());
-            *shown += core_marked_surface_.substr(same);
-          }
-          omit_carried_reading = excluded && *shown != core_marked_surface_;
-          core_marked_surface_ = *std::move(shown);
-          if (answered) AdoptLiveCommitObservation(context);
+        // LiveShownSurface, or as an answer whose pending romaji the commit
+        // has just flushed; that shown text is what gets committed.
+        if (auto shown = ShownTextToCommit(previous_state.Reading(), core_marked_surface_)) {
+          omit_carried_reading = shown->omit_reading;
+          core_marked_surface_ = std::move(shown->surface);
+          if (shown->answered) AdoptLiveCommitObservation(context);
         }
       }
       // A queued query is dropped and an in-flight one cancelled even when no
@@ -11939,6 +11926,66 @@ std::optional<std::string> TextService::LiveShownSurface(const std::string& read
   }
   if (best.reading_bytes == 0) return std::nullopt;
   return best.surface + reading.substr(best.reading_bytes);
+}
+
+std::string TextService::DrawnReading() const {
+  if (candidate_ui_.IsShowing()) return {};
+  // Ahead of preedit_kana_ inside a key's own session, as in
+  // CurrentDisplayedPreeditSurface.
+  if (core_input_active_ && (input_state_.kind() == core::InputStateKind::Composing ||
+                             input_state_.kind() == core::InputStateKind::Previewing))
+    return input_state_.Reading();
+  return CurrentPreeditSurface();
+}
+
+// `typed` is the reading as the preedit spells it, `reading` the one its flushed
+// romaji gives. The text drawn for `typed` decides, not the live conversion
+// setting: a setting switched since then has not redrawn the preedit. Before
+// this reading is drawn, committing the text on screen would drop the keys typed
+// since, so the text the next draw shows is committed.
+std::optional<TextService::ShownCommitText> TextService::ShownTextToCommit(
+    const std::string& typed, const std::string& reading) const {
+  bool excluded = false;
+  const auto live = LiveShownSurface(typed, /*require_setting=*/false, &excluded);
+  const bool exact = live_display_reading_ == typed;
+  ShownCommitText shown;
+  if (composition_ && !typed.empty() && !composition_range_surface_.empty() &&
+      composition_range_reading_ == typed) {
+    shown.surface = composition_range_surface_;
+  } else if (live && (exact || core_input_active_) &&
+             (local_settings_.LiveConversionSnapshot() || *live == composition_range_surface_)) {
+    // Outside core the preedit shows no carried answer.
+    shown.surface = *live;
+  } else {
+    return std::nullopt;
+  }
+  const bool is_live = live && *live == shown.surface;
+  shown.answered = is_live && exact && typed == reading;
+  // The flush of pending romaji replaces only the end the preedit showed as typed.
+  size_t same = 0;
+  while (same < typed.size() && same < reading.size() && typed[same] == reading[same]) ++same;
+  while (same > 0 && (static_cast<unsigned char>(typed[same]) & 0xC0) == 0x80) --same;
+  const std::string_view typed_end = std::string_view(typed).substr(same);
+  if (!shown.surface.ends_with(typed_end)) return std::nullopt;
+  if (is_live && exact && !typed_end.empty()) {
+    // A letter before that end makes it the end of a word the answer converted.
+    const std::string& tail =
+        live_display_segments_.empty() ? shown.surface : live_display_segments_.back().surface;
+    if (tail.size() > typed_end.size()) {
+      const char before = tail[tail.size() - typed_end.size() - 1];
+      if ((before >= 'a' && before <= 'z') || (before >= 'A' && before <= 'Z')) return std::nullopt;
+    }
+    // Its segments no longer give the reading of a text with a mark or an English word.
+    excluded = (live_display_segments_.empty() && live_display_auto_punctuation_) ||
+               std::any_of(live_display_segments_.begin(), live_display_segments_.end(),
+                           [](const auto& segment) {
+                             return segment.auto_punctuation || segment.tag == kEnglishCandidateTag;
+                           });
+  }
+  shown.surface.resize(shown.surface.size() - typed_end.size());
+  shown.surface += reading.substr(same);
+  shown.omit_reading = excluded && shown.surface != reading;
+  return shown;
 }
 
 void TextService::OnCandidatesReady(void* context) {
@@ -12716,8 +12763,11 @@ std::optional<uint64_t> TextService::ApplyLiveConversionResultImpl() {
       std::none_of(result->reading.begin(), result->reading.end(),
                    [](char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); });
   if (core_input_active_) core_marked_surface_ = result->surface;
+  // An app that queues the write below shows the text before this answer until then.
+  std::string previous_drawn_reading = std::exchange(composition_range_reading_, {});
   const HRESULT update_hr = RequestPreeditUpdate(active_context_);
   if (update_hr == E_OUTOFMEMORY) {
+    composition_range_reading_ = std::move(previous_drawn_reading);
     core_marked_surface_ = previous_marked;
     live_display_reading_ = previous_reading;
     live_display_surface_ = previous_surface;
@@ -15167,6 +15217,7 @@ STDMETHODIMP EditSession::DoEditSession(TfEditCookie ec) {
 
     // Normal preedit update.
     std::string displayed_surface = service_->CurrentDisplayedPreeditSurface();
+    std::string displayed_reading = service_->DrawnReading();
     const std::wstring kana = Utf8ToWide(displayed_surface);
     const std::vector<DisplayedSegment> displayed_segments = service_->DisplayedBatchSegments();
 
@@ -15223,6 +15274,7 @@ STDMETHODIMP EditSession::DoEditSession(TfEditCookie ec) {
     if (service_->composition_range_) service_->composition_range_->Release();
     service_->composition_range_ = saved_range;
     service_->composition_range_surface_ = std::move(displayed_surface);
+    service_->composition_range_reading_ = std::move(displayed_reading);
     // DEV-1845: what the document kept of this write is what OnEndEdit checks.
     {
       service_->composition_range_readback_.reset();

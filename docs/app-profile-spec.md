@@ -86,14 +86,17 @@ IPC リクエスト `QueryCandidates` / `QueryPredictions` に任意フィール
   - `app_profile`: `QueryCandidates.app` からプロファイルを解決し、§7 のタグ boost を
     掛ける。
   - `candidate_tag`: 応答の `CandidateField.tag` を埋める。
-- TIP は `app_profile` を広告する Host にだけ、照会の `app` を載せる。確定と訂正の `app` は広告の有無によらず載せる。
-  広告しない旧 Host に `app` を送っても無視されるだけで、要求は失敗しない。
+- TIP は `app_profile` を広告する Host にだけ、照会の `app` を載せる。
+- 確定と訂正の `app` は、広告の有無によらず載せる。`app` を読まない Host は無視する。学習の行にアプリ名を残さない規則
+  （`docs/user-learning-enhancement-spec.md` §4.4）より前の Host は、`typoCorrection.recordAppName` によらず学習の行の
+  `app_name` に書く。どの Host でも要求は失敗しない。
 
 TIP が `app` を入れるのは、変換窓の `QueryCandidates`（`live = false`。`docs/segment-editing-spec.md` §5.1 の
 先頭文節の要求を含む）だけとする。
 
 - イベント時の判定（`docs/privacy-and-secure-input-spec.md` §5.1.1）が secure のとき、学習を許可しないとき、
-  プロセス名を解決できないときは入れない。
+  プロセス名を解決できないときは入れない。入力欄の種類（InputScope）を読めないだけのときは、secure にも
+  学習不許可にもしない（同 spec §4.3）ので、入れる。
 - 送るのは実行ファイル名だけとし、`window_class` は空にする。ウィンドウクラスはアプリが任意の文字列を付けられるため
   である。このため、`window_class` をキーにしたプロファイル（§5 の 2 番目の層）は、TIP の設定には効くが、
   Host のタグ boost と「もしかして」の枠には効かない。

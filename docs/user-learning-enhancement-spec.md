@@ -459,7 +459,8 @@ app_profile_weight(e_app, ctx_app):
   else                                     → W_diff           // 既定 0.8
 ```
 
-- Host は `app_name` を空で書く（§4.4）ので、この因子は 1.0 になる。`app_name` を持つ行にだけ効く。
+- この因子はどの行でも 1.0 になる。Host は `app_name` を空で書き（§4.4）、並べ替えの呼び出しは `ctx_app` も空で渡す
+  （§7）ので、既に `app_name` を持つ行にも効かない。
 - `e_app` は学習レコードの `app_name` 列（§3.2）、`ctx_app` は変換要求時の
   前面アプリ（M48 `ForegroundAppDetector`）。比較は **正規化後（小文字化 +
   パス除去した実行ファイル名）** で行う。

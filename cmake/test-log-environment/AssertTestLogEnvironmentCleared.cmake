@@ -1,0 +1,6 @@
+include("${CMAKE_CURRENT_LIST_DIR}/TestLogVariables.cmake")
+foreach(name IN LISTS azookey_test_log_variables)
+  if(DEFINED ENV{${name}})
+    message(FATAL_ERROR "${name} is still set in a test process")
+  endif()
+endforeach()

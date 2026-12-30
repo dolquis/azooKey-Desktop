@@ -439,6 +439,8 @@ GoogleTest はまず `find_package` でシステムインストール版を探�
 | `azookey_zenzai_real_model_reading_tail_smoke` | `azookey_zenzai_bench` | 同じ pin モデルの非ライブ複数候補で `けいやくこうしんのじょうけんをきょうぎする` → `契約更新の条件を協議する` の厳密一致、Zenzai 候補あり、`utf8-prefix-trimmed` 不在を検証 |
 | `host_engine_real_model_live_conversion` | `host_engine_tests`（`InferenceEngineTest.RealZenzaiLiveConversionConvertsSentence`、`InferenceEngineTest.RealZenzModelInfersZenzV3PromptFormat`） | 同じ pin モデルで `QueryLiveConversion` に助詞を含む `きょうはいいてんき` を送ると、読みのままでない Zenzai の表層が返ること（DEV-1648）と、語彙からの推定で `promptFormat` が `zenz-v3` になること（`docs/zenzai-inference-spec.md` §2.4.2）を検証 |
 | `azookey_zenzai_real_model_json_smoke` | `azookey_zenzai_bench` | 同じ pin モデルでの JSON 出力の schema 固定と `passed` 真、`status=ok` 行の非混入 |
+| `azookey_test_log_environment_probe` | `cmake/test-log-environment/AssertTestLogEnvironmentCleared.cmake` | 試験のプロセスが `AZOOKEY_LOG*` の変数を引き継いでいないこと |
+| `azookey_test_log_environment` | `ctest`（`azookey_test_log_environment_probe` を `AZOOKEY_LOG*` を設定した環境で実行） | 開発機の環境変数を `ctest` が落とし、試験が実ユーザーのログへ書かないこと |
 
 ## CTest 以外の自動検査
 

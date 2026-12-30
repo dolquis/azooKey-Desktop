@@ -186,6 +186,10 @@ MessageType がないため、同じ ID の組が複数系統に現れた場合�
 [Environment]::SetEnvironmentVariable('AZOOKEY_LOG_LEVEL', $null, 'User')
 ```
 
+`ctest` は起動元の `AZOOKEY_LOG*` を試験へ引き継がない（試験が実ユーザーのログへ書かない
+ため。`cmake/test-log-environment/`）。試験の構造化ログを見るときは、試験の実行ファイルを
+直接起動する。この場合の出力先は上の 2 ファイルと同じである。
+
 Debug ビルドでは、TIP の構造化 JSON レコードを `OutputDebugStringA` でも出力するため、
 DebugView または WinDbg で同じフィールドと redaction ポリシー適用後の値を観測できる。
 Host の stderr も従来どおり残る。

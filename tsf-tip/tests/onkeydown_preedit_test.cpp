@@ -28005,6 +28005,67 @@ TEST(TsfTipProofreadKeyTest, PressEndedWhileItsOwnKeyRunsStaysEnded) {
   }
 }
 
+// Its own commit is refused and goes through on the retry in the same key: the
+// press that ended in the first is still no new one for the second.
+TEST(TsfTipProofreadKeyTest, PressEndedInItsRefusedCommitOpensNothingOnTheRetry) {
+  ProofreadLaunchRefusal no_launch;
+  int retries = 0;
+  for (const auto& [name, end] : kPressEnds) {
+    SCOPED_TRACE(name);
+    DocumentPreeditHarness h;
+    ASSERT_NO_FATAL_FAILURE(TypeUnicodeInput(h));
+    h.context.before_write = [&, end = end] {
+      end(h.service);
+      if (h.service.composition_) EXPECT_EQ(h.ExternallyTerminate(L""), S_OK);
+      h.context.document->fail_write = true;
+      h.context.before_write = [&] {
+        ++retries;
+        h.context.document->fail_write = false;
+      };
+    };
+    SendCtrlShift(h, VK_SPACE, /*probe=*/false);
+    h.context.document->fail_write = false;
+    EXPECT_FALSE(h.service.committing_);
+    ExpectNextPressOpens(h, /*probe=*/false);
+  }
+  // Leaving the window or the TIP drops the commit instead.
+  EXPECT_EQ(retries, 3);
+}
+
+// A waiting key that runs out of memory does not end the press either.
+TEST(TsfTipProofreadKeyTest, WaitingKeyOutOfMemoryDoesNotEndThePress) {
+  ProofreadLaunchRefusal no_launch;
+  // The key is translated right before it asks for its edit session.
+  static bool fail_next;
+  fail_next = false;
+  OemCompositionTranslationGuard oem_translation([](WPARAM key, LPARAM key_data) {
+    if (std::exchange(fail_next, false))
+      azookey::tsf::testing::FailNextComBoundaryAllocationForTest();
+    return TranslateUsLayoutForTest(key, key_data);
+  });
+  DocumentPreeditHarness h;
+  TypeKanji(h, /*legacy=*/false);
+  h.context.reject_write = true;
+  PressForm(h, VK_F7);
+  ASSERT_TRUE(h.service.committing_);
+  ASSERT_TRUE(h.Press(VK_OEM_COMMA));
+  EXPECT_FALSE(SendCtrlShift(h, VK_SPACE).eaten);
+  ASSERT_EQ(h.ExternallyTerminate(L""), S_OK);
+  h.context.reject_write = false;
+  fail_next = true;
+  h.keyboard_state.SetDown(VK_CONTROL, true);
+  h.keyboard_state.SetDown(VK_SHIFT, true);
+  BOOL eaten = FALSE;
+  EXPECT_EQ(RecordedKeyDown(h.service, &h.context, VK_SPACE, 0, &eaten, false, h.created),
+            E_OUTOFMEMORY);
+  h.keyboard_state.SetDown(VK_CONTROL, false);
+  h.keyboard_state.SetDown(VK_SHIFT, false);
+  EXPECT_FALSE(h.service.committing_);
+  EXPECT_NE(h.context.document->text.find(L"カンジ"), std::wstring::npos);
+  ASSERT_TRUE(h.service.preedit_kana_.empty());
+  ExpectHeldChordIsLeftUntilReleased(h, /*probe=*/false);
+}
+
 // dynamic-punctuation-spec §7.3: the held Enter commits first, and the key is
 // then the first one after the commit.
 TEST(TsfTipProofreadKeyTest, HeldEnterCommitsBeforeTheKeyOpensTheView) {

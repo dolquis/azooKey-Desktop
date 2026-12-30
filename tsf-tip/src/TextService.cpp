@@ -3957,6 +3957,8 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM l
     const bool toggle_open = open_close != OpenCloseKeyAction::None;
     const bool takes_proofread_key =
         IsProofreadKey(wParam, modifiers) && TakesProofreadKey(context, input_at_press);
+    // An edit session below may end the press, but this key came before that.
+    const ProofreadPress proofread_press = proofread_press_;
     if ((!keyboard_open_ && !toggle_open) ||
         (alnum_mode_ && !toggle_open && wParam != VK_OEM_ATTN)) {
       LogKeyPassthroughOnce();
@@ -4057,8 +4059,6 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM l
       return S_OK;
 
     if (committing_) {
-      // The press may end inside the retried commit, but this key came before.
-      const ProofreadPress proofread_press = proofread_press_;
       ITfContext* retry_context = commit_context_ ? commit_context_ : active_context_;
       // Segment-editing-spec §4: an off key commits the text shown whole, the
       // remaining reading with the first segment.
@@ -6412,6 +6412,8 @@ HRESULT TextService::ReplayRetryWaitingKeys(ITfContext* context, WPARAM retry_ke
       typo_test_key_ = waiting.key;
       hr = OnKeyDown(context, waiting.key, waiting.key_data, &replay_eaten);
       replaying_waiting_key_ = outer_replay;
+      // Typed before the key that is down now, so it does not end that press.
+      proofread_press_ = proofread_press;
     } catch (...) {
       replaying_waiting_key_ = outer_replay;
       (void)TipSetKeyboardState(current_state.data());
@@ -6423,9 +6425,8 @@ HRESULT TextService::ReplayRetryWaitingKeys(ITfContext* context, WPARAM retry_ke
   BOOL retry_eaten = FALSE;
   typo_test_key_context_ = context;
   typo_test_key_ = retry_key;
-  // The waiting keys were typed before this one, so they do not end its press.
-  // One that ended meanwhile, in the commit or a waiting key, still answers for
-  // this key, which came before that; the OnKeyDown that called this drops it.
+  // A press that ended meanwhile, in a commit or a waiting key, still answers
+  // for this key, which came before that; the OnKeyDown that called this drops it.
   proofread_press_ = proofread_press;
   const HRESULT hr = OnKeyDown(context, retry_key, retry_key_data, &retry_eaten);
   return hr == E_OUTOFMEMORY ? hr : S_OK;

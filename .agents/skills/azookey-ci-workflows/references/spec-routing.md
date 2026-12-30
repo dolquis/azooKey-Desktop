@@ -36,7 +36,7 @@
 | `quality` | 必須 | pre-commit（clang-format、gitleaks、actionlint、zizmor など） |
 | `tiny-reranker-training` | 必須 | Tiny Reranker の学習ツールの全試験と型検査（固定した Python 依存、Windows） |
 | `dependency-review` | 必須 | 依存の変更の検査 |
-| `windows-build` | 必須 | Windows Debug / Release の build と CTest |
+| `windows-build` | 必須 | Windows Debug / Release の build と CTest（`tsf-tip/` とそれ以外の 2 ジョブに分割） |
 | `windows-llama-build` | 必須 | llama.cpp の実モデル smoke |
 | `windows-settings-app` | 必須 | 設定アプリの build と検査（x64 / ARM64） |
 | `windows-vulkan-compile` | 必須 | Vulkan の compile と link だけ |

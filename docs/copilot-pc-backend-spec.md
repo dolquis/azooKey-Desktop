@@ -856,7 +856,6 @@ jobs:
           arch: amd64_arm64        # ARM64 の SDK ヘッダ / import lib / リンカ環境
       - run: cmake --preset windows-release-arm64 -DAZOOKEY_FETCH_GOOGLETEST=ON
       - run: cmake --build --preset windows-release-arm64
-      - run: cmake --build --preset windows-release-arm64 --target azookey_settings
       # ctest は実行しない（x64 ホストで ARM64 バイナリは走らない）。実行は §8.4。
       - uses: actions/upload-artifact@v4
         if: always()
@@ -883,8 +882,8 @@ CFG / DYNAMIC_BASE / NX_COMPAT / HIGH_ENTROPY_VA（必須ビット `0x4160`）�
 `dumpbin` は MSVC cross 環境の `VCToolsInstallDir/bin/Hostx64/arm64/dumpbin.exe` を
 明示して呼ぶ。clang-cl の未知引数・未使用引数は toolchain でエラーにする。
 フラグ適用の正典は `build-ci-spec.md` §2.2、検査対象は同 §4.3 に従う。
-設定アプリも `azookey_settings` ターゲットで ARM64 構成を生成し、PE Machine が
-`0xAA64` であることを検査して `windows-arm64-crossbuild-binaries` に含める。
+設定アプリは `windows-settings-app` ジョブが `azookey_settings` ターゲットで ARM64 構成を生成し、PE Machine が
+`0xAA64` であることを検査して `windows-settings-app-ARM64` に保存する。
 設定アプリの構成と NuGet lock は §8.3 に従い、TIP / Host の緩和策検査とは分ける。
 
 ### 8.2 ARM 最適化フラグ（cross-compile セーフ）

@@ -47,7 +47,7 @@ cache 変数、`binaryDir`、継承関係など各 preset の値は `CMakePreset
 | `windows-release` | 手元・CI の Release。VM 検証パッケージと Release workflow |
 | `windows-vulkan-release` | ggml-vulkan を有効にした Release ビルド（`docs/zenzai-gpu-route.md`）。CI は Host のコンパイル・リンク検証に使う |
 | `windows-release-arm64` | x64 ホストから Windows on Arm へのクロスビルド（`docs/copilot-pc-backend-spec.md` §8.1） |
-| `windows-no-tests` | `AZOOKEY_BUILD_TESTS=OFF` の非テスト target が壊れていないことの検証（§4.3） |
+| `windows-no-tests` | `AZOOKEY_BUILD_TESTS=OFF` の非テスト target が壊れていないことの検証と、CI の設定アプリの x64 ビルド（§4.3） |
 | `linux-debug` | Linux の portable subset の手元・CI ビルドとテスト |
 | `linux-coverage` | Linux の portable subset のカバレッジ計測（§4.3） |
 | `windows-asan` | Windows ASan 手動・定期実行（§4.6） |
@@ -96,9 +96,10 @@ cmake --preset windows-release && cmake --build --preset windows-release && ctes
   MSVC ABI の clang-cl（compiler ID `Clang`、simulate ID `MSVC`）には
   `/utf-8` `/EHsc` `/guard:cf` を適用し、llama.cpp / ggml にも `/guard:cf` を渡す。
   clang-cl に非対応の `/sdl` `/Qspectre` は渡さない。
-- `azookey_project_warnings` — 警告レベル（MSVC `/W4`、非 MSVC
+- `azookey_project_warnings` — 警告レベル（MSVC と clang-cl は `/W4`、Linux の Clang / GCC は
   `-Wall -Wextra -Wpedantic`）。各実体 target が `PRIVATE` でリンク。
-  MSVC の `/W4` は `/WX` を伴わず、新しい警告が出ても CI は失敗しない。
+  clang-cl は `-Wall` を `/Wall`（`-Weverything`）と解釈するため、clang-cl には渡さない。
+  `/W4` は `/WX` を伴わず、新しい警告が出ても CI は失敗しない。
   新しいコードでは、外側のクラススコープにあるメンバーを隠す宣言（C4458）と
   縮小変換（C4244）を増やさない。
 - `azookey_release_symbols` — 配布する `azookey_tsf_tip.dll`、`azookey_inference_host.exe`、
@@ -424,11 +425,11 @@ OFF のまま）。
   `windows.yml` を変える PR と、`main` push、手動 dispatch である。候補の dumper は
   `windows-llama-build` が `AZOOKEY_BUILD_RERANKER_DUMPER=ON` で build する。
 - 配布バイナリの app-local MSVC runtime — `windows-llama-build` は Release / CPU / llama.cpp
-  構成で TIP、Host、self-contained 設定アプリをビルドし、MSVC 開発者環境から
-  `scripts/check-app-local-runtime.ps1` を実行する。`Package.wxs` の個別ファイルと設定アプリの
-  harvest payload を照合先にして、MSI に入らないランタイムの import はジョブを失敗させる。
-  build 対象の PR、`main` push、手動 dispatch で実行し、結果を `runtime-llama.log` として
-  build log artifact に残す。ONNX Runtime の版の固定、build 定義、`pkg/msi/`、検査スクリプトが
+  構成の TIP と Host を、`windows-settings-app` は x64 の self-contained 設定アプリをビルドし、
+  MSVC 開発者環境から `scripts/check-app-local-runtime.ps1` を実行する。`Package.wxs` の個別ファイルと、
+  設定アプリでは harvest payload も照合先にして、MSI に入らないランタイムの import はジョブを失敗させる。
+  build 対象の PR、`main` push、手動 dispatch で実行し、結果を `runtime-llama.log` と
+  `runtime-settings.log` として各ジョブの build log artifact に残す。ONNX Runtime の版の固定、build 定義、`pkg/msi/`、検査スクリプトが
   変わったときは、`AZOOKEY_FETCH_ONNXRUNTIME=ON` で構成し、Host の隣の `onnxruntime.dll` を
   必須にする。同梱契約は `sideload-packaging-spec.md` §4.1 が正典であり、
   Release workflow の MSI 生成前の検査も維持する。
@@ -463,12 +464,14 @@ OFF のまま）。
   分離する（§2.3）
 - Linux 補助ジョブ — `core` / `ipc` / `learning` / `inference-host` の
   非 Windows 依存部分のみをビルド・テストし、移植性回帰を早期検出する
-- Linux coverage ジョブ — Clang の source-based coverage で portable subset
+- Linux coverage ジョブ（`coverage.yml`）— 毎日 1 回と手動で `main` を計測する。PR では Windows coverage
+  と同じ条件でだけ動かす。Clang の source-based coverage で portable subset
   （`core` / `ipc` / `learning` / `inference-host`）の行・分岐カバレッジを測る。
   tests / `third_party` / `build` は集計から除外し、HTML・LCOV・JSON summary を
   `linux-llvm-coverage` artifact として残す。初期段階では数値を可視化する
-  だけで、目標値を下回ってもジョブを失敗させない。一方、profile が生成されない、
-  またはレポート生成に失敗するなど計測基盤が壊れた場合はジョブを失敗させる。
+  だけで、目標値を下回ってもジョブを失敗させない。一方、テストが失敗した場合と、profile が
+  生成されない、またはレポート生成に失敗するなど計測基盤が壊れた場合はジョブを失敗させる。
+  必須チェックには含めない。PR では `linux-build` が同じテストを既定のコンパイラで計測なしに実行する。
 - Windows coverage ジョブ（`coverage.yml`）— 毎日 1 回と手動で `main` を計測する。PR では、
   計測の手順（この workflow、sccache の共通 action、`scripts/windows-coverage.py`）を
   変更したときだけ動かす。同じテストは計測なしの Windows Debug ジョブが PR ごとに実行する。
@@ -495,8 +498,11 @@ OFF のまま）。
   作り直す
 - `AZOOKEY_BUILD_TESTS=OFF` ビルドが壊れていないことの確認ジョブ — Linux の
   移植対象に加え、Windows では `diagnostics` / `compat-test` / `tsf-tip` を
-  含む非テスト target を `windows-no-tests` preset で継続検証する。設定アプリは
-  `AZOOKEY_BUILD_TESTS=OFF` で構成する `windows-arm64-crossbuild` がビルドする
+  含む非テスト target を `windows-no-tests` preset で継続検証する
+- 設定アプリ — `windows-settings-app` ジョブが `azookey_settings` だけを x64 と ARM64 でビルドする。
+  MSBuild のビルドは compiler cache の対象外なので（§4.7）、C++ の target をビルドするジョブから分ける。
+  両方で PE の Machine を確かめ、x64 では app-local MSVC runtime、PDB の収集、binary hardening の
+  各検査も行う
 - dependency review — PR で追加・更新された依存だけを対象にし、既知の脆弱性が
   High または Critical の場合は必須チェックを失敗させる。結果は job summary に残し、
   PR コメントは投稿しないため `pull-requests: write` 権限を付与しない。GitHub の
@@ -505,7 +511,7 @@ OFF のまま）。
   有効化後は High / Critical の検出を必須ゲートとして扱う
 - BinSkim binary hardening analysis — `scripts/check-binary-hardening.ps1` が、Windows Release の
   `azookey_tsf_tip.dll`、`azookey_inference_host.exe`、`azookey_ime_switch.exe`（`windows-build`）と
-  `azookey_settings.exe`（`windows-llama-build`）を
+  `azookey_settings.exe`（`windows-settings-app`）を
   固定版 BinSkim で検査し、Pass を含む SARIF、`dumpbin /loadconfig`、要約を artifact と
   job summary に残す。TIP / Host / IME 切り替えは BinSkim `BA2008` の CFG Pass と
   `Dependent Load Flag 0B00` を確認する。BinSkim には `DependentLoadFlags` のルールが
@@ -559,7 +565,7 @@ BinSkim も既存所見を可視化する段階では **advisory**（`continue-o
 
 ### 4.4 artifact 整理
 
-configure / build / test の各ログ、Release の配布 4 本の `.pdb`（`windows-llama-build`。`scripts/collect-release-symbols.ps1`）、Release binary hardening の
+configure / build / test の各ログ、Release の配布 4 本の `.pdb`（設定アプリは `windows-settings-app`、残り 3 本は `windows-llama-build`。`scripts/collect-release-symbols.ps1`）、Release binary hardening の
 SARIF・`dumpbin` 出力・要約、Linux coverage の HTML・LCOV・JSON summary、
 Windows coverage の HTML・Cobertura を
 artifact として保存する。PR diagnostic コメントは
@@ -819,6 +825,8 @@ llama.cpp と SQLite には付けない。各ジョブ末尾で `sccache --show-
 ヒット率を可視化する。
 
 `windows-llama-build` と `windows-vulkan-compile` はビルドを 2 並列で実行する。
+Windows Debug ジョブは、使わない PDB の書き出しを省くため、configure でリンクの `/debug` を外す。コンパイルの
+オプションは preset のままなので、Windows coverage とオブジェクトのキャッシュを共有する。
 Windows coverage はキャッシュを使用しても最終リンクで PDB を生成し、
 OpenCppCoverage の計測対象と除外条件を維持する。計測するテストは直列に実行する。
 Release workflow の手動 dry-run は `SCCACHE_GHA_VERSION=release-v1` でキャッシュを分離する。

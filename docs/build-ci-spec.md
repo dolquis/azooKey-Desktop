@@ -391,6 +391,8 @@ strategy:
     config: [Debug, Release]
 ```
 
+`windows-build` は `config` に加え、CTest の分担を表す `part` を持つ（§4.3）。
+
 runner は安定性のため、Windows と Linux のどちらもすべての workflow で版を明示した image を使い、
 `windows-latest` / `ubuntu-latest` の暗黙更新を避ける（SBOM は matrix の値として指定する）。
 
@@ -462,6 +464,13 @@ OFF のまま）。
   既存行）では PR を止めない。全体整形 PR とツリー全体の
   `clang-format --dry-run --Werror` 必須化は、既存差分が大きいため別作業として
   分離する（§2.3）
+- Windows Debug / Release の分割 — `windows-build` は、構成ごとに 2 つのジョブで build と CTest を分担する。
+  `tsf-tip` は `tsf-tip/` のターゲットと Host をビルドし、`tsf-tip/` の CTest と、TIP・Host の成果物の検査を
+  行う。`others` は `AZOOKEY_BUILD_TSF_TIP=OFF` で構成し、残りのすべてをビルドして CTest を流す。
+  境界はディレクトリなので、テストを足すときに分担の一覧を直す必要はない。ただし `tsf-tip/` の外で、TIP を
+  ビルドするときだけ登録されるテストを足すと、どちらのジョブでも走らない。`tsf-tip` のジョブは
+  `scripts/check-ctest-split.ps1` で、分けない構成の CTest の一覧と 2 つのジョブの一覧を比べ、抜けか重複が
+  あれば失敗する
 - Linux 補助ジョブ — `core` / `ipc` / `learning` / `inference-host` の
   非 Windows 依存部分のみをビルド・テストし、移植性回帰を早期検出する
 - Linux coverage ジョブ（`coverage.yml`）— 毎日 1 回と手動で `main` を計測する。PR では Windows coverage

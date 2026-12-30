@@ -19581,7 +19581,25 @@ struct MagicConversionHarness {
     ASSERT_TRUE(h.Press(key));
     h.service.process_candidates_ready_for_test();
   }
+  // One press handled at `ms`, whose message was posted then unless given.
+  void PressAt(WPARAM key, uint64_t ms, LPARAM key_data = 1,
+               std::optional<uint32_t> message_ms = std::nullopt) {
+    h.service.set_double_tap_now_for_test(ms);
+    h.service.set_key_message_time_for_test(message_ms);
+    h.keyboard_state.Reapply();
+    BOOL eaten = FALSE;
+    ASSERT_EQ(RecordedKeyDown(h.service, &h.context, key, key_data, &eaten, false, h.created),
+              S_OK);
+    ASSERT_TRUE(eaten);
+  }
+  bool Opened() {
+    h.service.process_candidates_ready_for_test();
+    return h.service.magic_conversion_open_for_test();
+  }
 };
+
+// A key message with bit 30, the key was down before it, and repeat count 1.
+constexpr LPARAM kDown = (LPARAM{1} << 30) | 1;
 
 constexpr WPARAM kAlnumKey = VK_OEM_ATTN;
 constexpr WPARAM kKanaKey = 0xF2;  // VK_DBE_HIRAGANA
@@ -19725,7 +19743,7 @@ TEST(TsfTipMagicConversionTest, NoSessionIsKeptWhenTheOpenCannotBePosted) {
   EXPECT_FALSE(m.h.service.magic_conversion_open_for_test());
 }
 
-// Only two fresh presses of one key within 500 ms, with no key between, count.
+// Two presses of one key within 500 ms, with no key between, count.
 TEST(TsfTipMagicConversionTest, OnlyAQuickPairOfFreshPressesIsADoubleTap) {
   {
     MagicConversionHarness m;
@@ -19746,16 +19764,10 @@ TEST(TsfTipMagicConversionTest, OnlyAQuickPairOfFreshPressesIsADoubleTap) {
   {
     // A held key repeats with bit 30 set.
     MagicConversionHarness m;
-    m.h.service.set_double_tap_now_for_test(1000);
-    ASSERT_TRUE(m.h.Press(kAlnumKey));
-    m.h.service.set_double_tap_now_for_test(1100);
-    BOOL eaten = FALSE;
-    m.h.keyboard_state.Reapply();
-    ASSERT_EQ(RecordedKeyDown(m.h.service, &m.h.context, kAlnumKey, LPARAM{1} << 30, &eaten, false,
-                              m.h.created),
-              S_OK);
-    m.h.service.process_candidates_ready_for_test();
-    EXPECT_FALSE(m.h.service.magic_conversion_open_for_test());
+    m.h.service.set_key_repeat_for_test({true, 0, false});
+    m.PressAt(kAlnumKey, 1000);
+    m.PressAt(kAlnumKey, 1250, kDown);
+    EXPECT_FALSE(m.Opened());
   }
   {
     // The alnum key then the kana key is no pair.
@@ -19767,6 +19779,431 @@ TEST(TsfTipMagicConversionTest, OnlyAQuickPairOfFreshPressesIsADoubleTap) {
     m.h.service.process_candidates_ready_for_test();
     EXPECT_FALSE(m.h.service.magic_conversion_open_for_test());
   }
+}
+
+// DEV-2722 (legacy-parity-spec §4.1): the Japanese 106 driver sends no key-up
+// for these keys until the other one is pressed, so the second press has bit 30
+// set. It counts when it comes sooner than a held key would repeat.
+TEST(TsfTipMagicConversionTest, ASecondPressWithBit30CountsBeforeAHeldKeyWouldRepeat) {
+  struct Case {
+    int delay;  // SPI_GETKEYBOARDDELAY
+    uint64_t limit;
+  };
+  for (const WPARAM key : {kAlnumKey, kKanaKey}) {
+    for (const auto& item : {Case{0, 200}, Case{1, 400}, Case{2, 500}, Case{3, 500}}) {
+      SCOPED_TRACE(::testing::Message() << "key " << key << " delay " << item.delay);
+      for (const uint64_t gap : {uint64_t{120}, item.limit - 1, item.limit, item.limit + 1}) {
+        SCOPED_TRACE(gap);
+        MagicConversionHarness m;
+        m.h.service.set_key_repeat_for_test({true, item.delay, false});
+        m.PressAt(key, 10000);
+        m.PressAt(key, 10000 + gap, kDown);
+        EXPECT_EQ(m.Opened(), gap < item.limit);
+      }
+    }
+  }
+}
+
+// A key held down never opens the window, whichever repeat it is, at the
+// fastest and the slowest rate, and whether or not its press had bit 30 set.
+TEST(TsfTipMagicConversionTest, AHeldKeyNeverOpensTheWindow) {
+  for (const WPARAM key : {kAlnumKey, kKanaKey}) {
+    for (const LPARAM first : {LPARAM{1}, kDown}) {
+      for (const int delay : {0, 1, 2, 3}) {
+        for (const uint64_t rate : {33, 400}) {
+          SCOPED_TRACE(::testing::Message() << "key " << key << " first " << first << " delay "
+                                            << delay << " rate " << rate);
+          MagicConversionHarness m;
+          m.h.service.set_key_repeat_for_test({true, delay, false, rate == 33 ? 31u : 0u});
+          uint64_t at = 10000;
+          m.PressAt(key, at, first);
+          at += (delay + 1) * 250;
+          for (int i = 0; i < 40; ++i, at += rate) {
+            m.PressAt(key, at, kDown);
+            ASSERT_FALSE(m.Opened()) << "repeat " << i;
+          }
+        }
+      }
+    }
+  }
+}
+
+// The app may keep the repeats of a held key to itself for a while with no
+// change of focus, as an open menu does. The first that comes after it looks
+// new; the next one, up to 25 % later than the rate says, is no second press.
+TEST(TsfTipMagicConversionTest, AHeldKeyWhoseRepeatsTheAppKeptDoesNotOpenTheWindow) {
+  struct Rate {
+    DWORD speed;  // SPI_GETKEYBOARDSPEED
+    uint64_t interval;
+  };
+  for (const WPARAM key : {kAlnumKey, kKanaKey}) {
+    for (const auto& rate : {Rate{31, 33}, Rate{10, 87}, Rate{0, 400}}) {
+      for (const uint64_t interval : {rate.interval, rate.interval * 5 / 4}) {
+        SCOPED_TRACE(::testing::Message() << "key " << key << " interval " << interval);
+        MagicConversionHarness m;
+        m.h.service.set_key_repeat_for_test({true, 3, false, rate.speed});
+        m.PressAt(key, 10000);
+        m.PressAt(key, 11000, kDown);
+        uint64_t at = 13000;
+        for (int i = 0; i < 40; ++i, at += interval) {
+          m.PressAt(key, at, kDown);
+          ASSERT_FALSE(m.Opened()) << "repeat " << i;
+        }
+      }
+    }
+    // The interval that tells a press from a repeat at the fastest rate.
+    for (const uint64_t gap : {56, 57}) {
+      SCOPED_TRACE(gap);
+      MagicConversionHarness m;
+      m.h.service.set_key_repeat_for_test({true, 1, false, 31});
+      m.PressAt(key, 10000);
+      m.PressAt(key, 12000, kDown);
+      m.PressAt(key, 12000 + gap, kDown);
+      EXPECT_EQ(m.Opened(), gap == 57);
+    }
+    // Without bit 30 the first press is no repeat, however quick the second.
+    MagicConversionHarness m;
+    m.h.service.set_key_repeat_for_test({true, 1, false, 31});
+    m.PressAt(key, 10000);
+    m.PressAt(key, 10040, kDown);
+    EXPECT_TRUE(m.Opened());
+  }
+}
+
+// The first repeat a field gets may have no bit 30: releasing Shift gives the
+// held key another virtual key, and a field that just got the focus may not know
+// the key is down. The next repeat, with bit 30, is no second press.
+TEST(TsfTipMagicConversionTest, AHeldKeyWhoseFirstRepeatHasNoBit30DoesNotOpenTheWindow) {
+  constexpr WPARAM kKatakanaKey = 0xF1;  // VK_DBE_KATAKANA, Shift and the kana key.
+  struct Key {
+    WPARAM key;
+    WPARAM shifted;
+    LPARAM scan;
+  };
+  enum class From { ShiftedRepeats, ShiftedPress, Focus };
+  struct Rate {
+    DWORD speed;
+    uint64_t interval;
+  };
+  constexpr uint64_t kQuiet = 750;  // For the repeat delay of 500 ms.
+  for (const auto& [key, shifted, scan] :
+       {Key{kAlnumKey, VK_CAPITAL, 0x3A}, Key{kKanaKey, kKatakanaKey, 0x70}}) {
+    const LPARAM press = (scan << 16) | 1;
+    const LPARAM repeat = (scan << 16) | kDown;
+    // Whatever the app and the TIP do with the key.
+    const auto send = [](MagicConversionHarness& m, WPARAM sent, uint64_t at, LPARAM key_data) {
+      m.h.service.set_double_tap_now_for_test(at);
+      m.h.keyboard_state.Reapply();
+      BOOL eaten = FALSE;
+      ASSERT_EQ(
+          RecordedKeyDown(m.h.service, &m.h.context, sent, key_data, &eaten, false, m.h.created),
+          S_OK);
+    };
+    for (const From from : {From::ShiftedRepeats, From::ShiftedPress, From::Focus}) {
+      SCOPED_TRACE(::testing::Message() << "key " << key << " from " << static_cast<int>(from));
+      // Leaves the key held under the other key, or unknown, at 11000.
+      const auto hold = [&](MagicConversionHarness& m) {
+        if (from == From::Focus) {
+          m.h.service.set_double_tap_now_for_test(11000);
+          ASSERT_EQ(m.h.service.OnSetFocus(TRUE), S_OK);
+          return;
+        }
+        if (from == From::ShiftedRepeats) {
+          send(m, shifted, 10000, press);
+          for (uint64_t at = 10500; at < 11000; at += 50) send(m, shifted, at, repeat);
+        }
+        send(m, shifted, 11000, from == From::ShiftedRepeats ? repeat : press);
+      };
+      for (const auto& rate : {Rate{31, 33}, Rate{10, 87}, Rate{0, 400}}) {
+        for (const uint64_t interval : {rate.interval, rate.interval * 5 / 4}) {
+          SCOPED_TRACE(interval);
+          MagicConversionHarness m;
+          m.h.service.set_key_repeat_for_test({true, 3, false, rate.speed});
+          hold(m);
+          uint64_t at = 11020;
+          m.PressAt(key, at, press);
+          for (int i = 0; i < 40; ++i) {
+            m.PressAt(key, at += interval, repeat);
+            ASSERT_FALSE(m.Opened()) << "repeat " << i;
+          }
+        }
+      }
+      // Released, a double tap at a usual speed opens the window at once.
+      {
+        MagicConversionHarness m;
+        m.h.service.set_key_repeat_for_test({true, 1, false, 31});
+        hold(m);
+        m.PressAt(key, 11020, press);
+        m.PressAt(key, 11140, repeat);
+        EXPECT_TRUE(m.Opened());
+      }
+      // Without bit 30 on either press the settings do not matter.
+      {
+        MagicConversionHarness m;
+        m.h.service.set_key_repeat_for_test({true, 1, false, 0});
+        hold(m);
+        m.PressAt(key, 11020, press);
+        m.PressAt(key, 11060, press);
+        EXPECT_TRUE(m.Opened());
+      }
+      // A held key would have repeated by now, so the first press is new.
+      for (const uint64_t gap : {kQuiet - 1, kQuiet}) {
+        SCOPED_TRACE(gap);
+        MagicConversionHarness m;
+        m.h.service.set_key_repeat_for_test({true, 1, false, 31});
+        hold(m);
+        m.PressAt(key, 11000 + gap, press);
+        m.PressAt(key, 11040 + gap, repeat);
+        EXPECT_EQ(m.Opened(), gap == kQuiet);
+      }
+    }
+    // Another key before it, or a press of its own long enough ago, is no hold.
+    MagicConversionHarness m;
+    m.h.service.set_key_repeat_for_test({true, 1, false, 31});
+    m.PressAt(key, 10000, press);
+    m.PressAt(key, 10600, press);
+    m.PressAt(key, 10640, repeat);
+    EXPECT_TRUE(m.Opened());
+    m.h.service.cancel_magic_conversion_for_test();
+    send(m, VK_LEFT, 20000, (LPARAM{0x4B} << 16) | 1);
+    m.PressAt(key, 20100, press);
+    m.PressAt(key, 20140, repeat);
+    EXPECT_TRUE(m.Opened());
+    // Keys sent with no scan code are not taken for the same one.
+    m.h.service.cancel_magic_conversion_for_test();
+    send(m, VK_LEFT, 30000, 1);
+    m.PressAt(key, 30100);
+    m.PressAt(key, 30140, kDown);
+    EXPECT_TRUE(m.Opened());
+  }
+}
+
+// After one press the 106 driver leaves the key down, so later both presses of
+// a double tap have bit 30 set. The first counts as new once a held key would
+// have repeated; sooner, it may be a repeat.
+TEST(TsfTipMagicConversionTest, BothPressesMayHaveBit30AfterAQuietTime) {
+  for (const WPARAM key : {kAlnumKey, kKanaKey}) {
+    for (const int delay : {0, 1, 3}) {
+      const uint64_t quiet = (delay + 1) * 250 + 250;
+      for (const uint64_t gap : {quiet - 1, quiet, uint64_t{60000}}) {
+        SCOPED_TRACE(::testing::Message() << "key " << key << " delay " << delay << " gap " << gap);
+        MagicConversionHarness m;
+        m.h.service.set_key_repeat_for_test({true, delay, false});
+        m.PressAt(key, 10000);
+        m.PressAt(key, 10000 + gap, kDown);
+        EXPECT_FALSE(m.Opened());
+        m.PressAt(key, 10000 + gap + 120, kDown);
+        EXPECT_EQ(m.Opened(), gap >= quiet);
+      }
+    }
+  }
+  // Keys typed between do not matter for the later pair.
+  MagicConversionHarness m;
+  m.h.service.set_key_repeat_for_test({true, 1, false});
+  m.PressAt(kAlnumKey, 10000);
+  (void)ProbeTypoKey(m.h, VK_LEFT);
+  m.PressAt(kAlnumKey, 12000, kDown);
+  m.PressAt(kAlnumKey, 12120, kDown);
+  EXPECT_TRUE(m.Opened());
+}
+
+// A key between the two presses still starts the count again.
+TEST(TsfTipMagicConversionTest, AKeyBetweenBreaksAPairWithBit30) {
+  for (const WPARAM key : {kAlnumKey, kKanaKey}) {
+    for (const WPARAM between : {WPARAM{VK_LEFT}, key == kAlnumKey ? kKanaKey : kAlnumKey}) {
+      SCOPED_TRACE(::testing::Message() << "key " << key << " between " << between);
+      MagicConversionHarness m;
+      m.h.service.set_key_repeat_for_test({true, 1, false});
+      m.PressAt(key, 10000);
+      if (between == VK_LEFT)
+        (void)ProbeTypoKey(m.h, between);
+      else
+        m.PressAt(between, 10050);
+      m.PressAt(key, 10100, kDown);
+      EXPECT_FALSE(m.Opened());
+    }
+  }
+}
+
+// A key held since before the field had the focus repeats there with bit 30
+// set from its first message on.
+TEST(TsfTipMagicConversionTest, AKeyHeldSinceBeforeTheFocusDoesNotOpenTheWindow) {
+  enum class Focus { KeySink, Thread, Document };
+  for (const WPARAM key : {kAlnumKey, kKanaKey}) {
+    for (const Focus focus : {Focus::KeySink, Focus::Thread, Focus::Document}) {
+      SCOPED_TRACE(::testing::Message() << "key " << key << " focus " << static_cast<int>(focus));
+      FakeDocumentMgr document;
+      MagicConversionHarness m;
+      m.h.service.set_key_repeat_for_test({true, 1, false});
+      m.h.service.set_double_tap_now_for_test(10000);
+      if (focus == Focus::KeySink)
+        ASSERT_EQ(m.h.service.OnSetFocus(TRUE), S_OK);
+      else if (focus == Focus::Thread)
+        ASSERT_EQ(m.h.service.OnSetThreadFocus(), S_OK);
+      else
+        ASSERT_EQ(m.h.service.OnSetFocus(&document, nullptr), S_OK);
+      for (uint64_t at = 10020; at < 11500; at += 33) {
+        m.PressAt(key, at, kDown);
+        ASSERT_FALSE(m.Opened()) << at;
+      }
+      // Released and left alone, the key opens it again.
+      m.PressAt(key, 13000, kDown);
+      m.PressAt(key, 13120, kDown);
+      EXPECT_TRUE(m.Opened());
+    }
+  }
+}
+
+// So does a key held since the field left its keys to the app, as a field
+// whose keyboard is disabled does, whether or not OnKeyDown follows the probe.
+TEST(TsfTipMagicConversionTest, AKeyHeldSinceTheAppTookItDoesNotOpenTheWindow) {
+  for (const WPARAM key : {kAlnumKey, kKanaKey}) {
+    for (const bool probe : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << "key " << key << " probe " << probe);
+      ChromiumCompartmentMgr compartments;
+      MagicConversionHarness m;
+      m.h.service.set_key_repeat_for_test({true, 1, false});
+      m.h.context.compartment_mgr = &compartments;
+      compartments.keyboard_disabled.value = 1;
+      m.h.service.set_double_tap_now_for_test(10000);
+      m.h.keyboard_state.Reapply();
+      BOOL eaten = TRUE;
+      ASSERT_EQ(RecordedKeyDown(m.h.service, &m.h.context, key, kDown, &eaten, probe, m.h.created),
+                S_OK);
+      ASSERT_FALSE(eaten);
+      compartments.keyboard_disabled.value = 0;
+      m.PressAt(key, 10033, kDown);
+      m.PressAt(key, 10066, kDown);
+      EXPECT_FALSE(m.Opened());
+    }
+  }
+}
+
+// Without the repeat delay a repeat cannot be told from a press, and FilterKeys
+// repeats after a delay of its own. Presses without bit 30 need neither.
+TEST(TsfTipMagicConversionTest, AnUnknownRepeatDelayCountsNoPressWithBit30) {
+  using Settings = azookey::tsf::TextService::KeyRepeatSettings;
+  for (const WPARAM key : {kAlnumKey, kKanaKey}) {
+    for (const Settings& settings :
+         {Settings{false, 1, false}, Settings{true, -1, false}, Settings{true, 4, false},
+          Settings{true, 1, true}, Settings{true, 1, false, 32}}) {
+      SCOPED_TRACE(::testing::Message() << "key " << key << " read " << settings.read << " delay "
+                                        << settings.delay << " filter " << settings.filter_keys);
+      MagicConversionHarness m;
+      m.h.service.set_key_repeat_for_test(settings);
+      m.PressAt(key, 10000);
+      m.PressAt(key, 10120, kDown);
+      EXPECT_FALSE(m.Opened());
+      m.PressAt(key, 20000, kDown);
+      m.PressAt(key, 20120, kDown);
+      EXPECT_FALSE(m.Opened());
+      m.PressAt(key, 30000);
+      m.PressAt(key, 30499);
+      EXPECT_TRUE(m.Opened());
+    }
+  }
+}
+
+// The app may handle a key late, or outside its message, where GetMessageTime
+// still gives an older message's time. Neither makes a held key a double tap.
+TEST(TsfTipMagicConversionTest, ALateOrUnknownMessageTimeNeverMakesAHeldKeyADoubleTap) {
+  const auto opened = [](std::initializer_list<std::array<uint64_t, 2>> presses, LPARAM first,
+                         LPARAM second) {
+    MagicConversionHarness m;
+    m.h.service.set_key_repeat_for_test({true, 1, false});
+    LPARAM key_data = first;
+    for (const auto& [at, message] : presses) {
+      m.PressAt(kAlnumKey, at, key_data, static_cast<uint32_t>(message));
+      key_data = second;
+    }
+    return m.Opened();
+  };
+  // On time: a double tap.
+  EXPECT_TRUE(opened({{10000, 10000}, {10120, 10120}}, 1, kDown));
+  // Also with a message time that is one clock tick ahead, but no more.
+  EXPECT_TRUE(opened({{10000, 10016}, {10120, 10136}}, 1, kDown));
+  EXPECT_TRUE(opened({{10000, 10000}, {12000, 12016}, {12120, 12136}}, 1, kDown));
+  EXPECT_FALSE(opened({{10000, 10017}, {10120, 10120}}, 1, kDown));
+  // The first press waited 450 ms in a busy app; its repeat came 500 ms after it.
+  EXPECT_FALSE(opened({{10450, 10000}, {10510, 10500}}, 1, kDown));
+  // The same with a message time that stays the one of an older message.
+  EXPECT_FALSE(opened({{10450, 9000}, {10510, 9000}}, 1, kDown));
+  EXPECT_FALSE(opened({{10450, 10000}, {10510, 10000}}, 1, kDown));
+  // An old message time never makes a press new either: the repeats of a key
+  // held at 10000 were handled only from 11000 on.
+  EXPECT_FALSE(opened({{10000, 10000}, {11000, 10500}, {11010, 10533}}, 1, kDown));
+  EXPECT_FALSE(opened({{10000, 10000}, {11000, 10000}, {11010, 10000}}, 1, kDown));
+  EXPECT_FALSE(opened({{10000, 10000}, {10760, 10500}, {10770, 10533}}, 1, kDown));
+  // Repeats the app kept for a while, the later one handled late, or both
+  // handed over at once with the time of another message.
+  EXPECT_FALSE(opened({{10000, 10000}, {12000, 12000}, {12120, 12033}}, 1, kDown));
+  EXPECT_FALSE(opened({{10000, 10000}, {10800, 10800}, {10803, 10803}}, 1, kDown));
+  // Repeats merged into one message (repeat count over 1) are of a held key.
+  constexpr LPARAM kMerged = (LPARAM{1} << 30) | 2;
+  EXPECT_FALSE(opened({{10000, 10000}, {10120, 10120}}, 1, kMerged));
+  EXPECT_FALSE(opened({{10000, 10000}, {10120, 10120}}, 2, kDown));
+}
+
+// DEV-1750: the keys that waited for a refused commit run together when it is
+// retried, so the time says nothing about when they were pressed. Without the
+// consent the window opens for its notice, whatever the commit left selected.
+TEST(TsfTipMagicConversionTest, AHeldKeyThatWaitedForARefusedCommitDoesNotOpenTheWindow) {
+  MagicConversionHarness m;
+  m.h.service.set_key_repeat_for_test({true, 1, false});
+  m.h.service.set_privacy_settings_for_test(R"({"privacy":{"mode":"normal"}})");
+  ASSERT_TRUE(m.h.Press('K'));
+  ASSERT_TRUE(m.h.Press('A'));
+  m.h.context.reject_write = true;
+  ASSERT_TRUE(m.h.Press(VK_RETURN));
+  ASSERT_TRUE(m.h.service.committing_);
+  m.PressAt(kAlnumKey, 10000);
+  m.PressAt(kAlnumKey, 10500, kDown);
+  ASSERT_TRUE(m.h.service.committing_);
+  m.h.context.reject_write = false;
+  m.PressAt(kAlnumKey, 10533, kDown);
+  ASSERT_FALSE(m.h.service.committing_);
+  EXPECT_FALSE(m.Opened());
+  // Released, the key opens it again.
+  m.PressAt(kAlnumKey, 12000, kDown);
+  m.PressAt(kAlnumKey, 12120, kDown);
+  EXPECT_TRUE(m.Opened());
+}
+
+// GetMessageTime wraps every 49.7 days; the interval is right across the wrap.
+TEST(TsfTipMagicConversionTest, TheMessageTimeMayWrapBetweenThePresses) {
+  constexpr uint64_t kWrap = uint64_t{1} << 32;
+  for (const uint64_t gap : {120, 400}) {
+    SCOPED_TRACE(gap);
+    MagicConversionHarness m;
+    m.h.service.set_key_repeat_for_test({true, 1, false});
+    const uint64_t first = 3 * kWrap - 60;
+    m.PressAt(kAlnumKey, first, 1, static_cast<uint32_t>(first - 10));
+    m.PressAt(kAlnumKey, first + gap - 10, kDown, static_cast<uint32_t>(first + gap - 10));
+    EXPECT_EQ(m.Opened(), gap < 400);
+    // The first press handled after the wrap, its message posted before.
+    m.h.service.cancel_magic_conversion_for_test();
+    m.PressAt(kAlnumKey, 4 * kWrap + 5, kDown, static_cast<uint32_t>(4 * kWrap - 5));
+    m.PressAt(kAlnumKey, 4 * kWrap + 115, kDown, static_cast<uint32_t>(4 * kWrap + 115));
+    EXPECT_TRUE(m.Opened());
+    // The message time a little ahead, and the only one that has wrapped.
+    m.h.service.cancel_magic_conversion_for_test();
+    m.PressAt(kAlnumKey, 5 * kWrap - 5, kDown, 3);
+    m.PressAt(kAlnumKey, 5 * kWrap + 115, kDown, 115);
+    EXPECT_TRUE(m.Opened());
+  }
+}
+
+// The settings this machine has can be read.
+TEST(TsfTipMagicConversionTest, TheRepeatDelayOfThisMachineIsRead) {
+  int delay = -1;
+  ASSERT_TRUE(SystemParametersInfoW(SPI_GETKEYBOARDDELAY, 0, &delay, 0));
+  FILTERKEYS filter_keys{};
+  filter_keys.cbSize = sizeof(filter_keys);
+  ASSERT_TRUE(SystemParametersInfoW(SPI_GETFILTERKEYS, sizeof(filter_keys), &filter_keys, 0));
+  MagicConversionHarness m;
+  m.PressAt(kKanaKey, 10000);
+  m.PressAt(kKanaKey, 10120, kDown);
+  EXPECT_EQ(m.Opened(), (filter_keys.dwFlags & FKF_FILTERKEYSON) == 0);
 }
 
 // Without every condition the keys keep only their usual effect.

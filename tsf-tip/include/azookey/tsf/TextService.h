@@ -226,6 +226,14 @@ class TextService final : public ITfTextInputProcessorEx,
                           public ITfMouseSink,
                           public ITfFnConfigure {
  public:
+  // The keyboard settings that time a held key's repeats (legacy-parity-spec §4.1).
+  struct KeyRepeatSettings {
+    bool read{false};  // Every setting below could be read.
+    int delay{0};      // SPI_GETKEYBOARDDELAY: 0 to 3.
+    bool filter_keys{false};
+    DWORD speed{31};  // SPI_GETKEYBOARDSPEED: 0 (slowest) to 31.
+  };
+
   TextService();
   ~TextService();
 
@@ -907,7 +915,15 @@ class TextService final : public ITfTextInputProcessorEx,
   }
   void process_candidates_ready_for_test() { OnCandidatesReady(this); }
   // M16: the prompt window without its HWND, driven through the same calls.
+  // Also the time of the key's message, unless the next one sets it.
   void set_double_tap_now_for_test(uint64_t ms) { double_tap_now_for_test_ = ms; }
+  void set_key_message_time_for_test(std::optional<uint32_t> ms) {
+    key_message_time_for_test_ = ms;
+  }
+  void set_key_repeat_for_test(KeyRepeatSettings settings) { key_repeat_for_test_ = settings; }
+  bool take_double_tap_for_test(WPARAM key, LPARAM key_data) {
+    return TakeDoubleTap(key, key_data, /*modifiers=*/0).has_value();
+  }
   void set_prompt_dialog_headless_for_test(bool headless) {
     prompt_dialog_headless_for_test_ = headless;
   }
@@ -1840,8 +1856,25 @@ class TextService final : public ITfTextInputProcessorEx,
   // The last press of the alnum or kana key, for the double tap (§4.1).
   WPARAM double_tap_key_{0};
   uint64_t double_tap_at_ms_{0};
+  uint64_t double_tap_message_ms_{0};  // When that press was posted, or before.
+  bool double_tap_untimed_{false};     // Neither time is that of the press.
+  bool double_tap_was_down_{false};    // Bit 30 was set, so it may be a repeat.
+  // Without bit 30 it may still be one if the key was held at this time: see
+  // MayBeHeldSince.
+  std::optional<uint64_t> double_tap_held_ms_;
+  // The last time the alnum and the kana key may have been held: a press of it,
+  // or the focus arriving, as a key may be held since before that.
+  std::array<uint64_t, 2> double_tap_seen_ms_{};
+  std::optional<uint64_t> double_tap_focus_ms_;
+  // The last key-down of any key.
+  WPARAM last_key_{0};
+  UINT last_key_scan_{0};
+  uint64_t last_key_ms_{0};
+  bool replaying_waiting_key_{false};  // In a key of ReplayRetryWaitingKeys.
 #ifdef AZOOKEY_TSF_TESTING
   std::optional<uint64_t> double_tap_now_for_test_;
+  std::optional<uint32_t> key_message_time_for_test_;
+  std::optional<KeyRepeatSettings> key_repeat_for_test_;
   bool prompt_dialog_headless_for_test_{false};
   bool prompt_dialog_hidden_for_test_{false};
   std::optional<int> transform_wait_ms_for_test_;
@@ -2130,7 +2163,22 @@ class TextService final : public ITfTextInputProcessorEx,
   void ForgetDoubleTapUnless(WPARAM key) noexcept;
   // The double tap's UserAction when this press is its second, else nullopt.
   std::optional<core::UserAction> TakeDoubleTap(WPARAM key, LPARAM key_data, uint32_t modifiers);
+  void NoteDoubleTapKeySeen(WPARAM key, LPARAM key_data) noexcept;
+  void NoteDoubleTapKeysUnseen() noexcept;
+  // The last time the key of a press without bit 30 may have been held already:
+  // under another virtual key, as the kana key is with Shift, or before the
+  // focus arrived.
+  std::optional<uint64_t> MayBeHeldSince(WPARAM key, LPARAM key_data) const noexcept;
   uint64_t DoubleTapNowMs() const noexcept;
+  // When the key's message was posted, on the clock of `now`. An app that gives
+  // the key outside its message leaves an older message's time.
+  uint64_t KeyMessageMs(uint64_t now) const noexcept;
+  struct KeyRepeatTimes {
+    uint64_t delay_ms;     // How long a key is held before it repeats.
+    uint64_t interval_ms;  // Then the time between two repeats.
+  };
+  // nullopt (logged) if they are unknown.
+  std::optional<KeyRepeatTimes> ReadKeyRepeatTimes() const noexcept;
   // Opens the prompt window for the selection of `context`, if every
   // condition holds; otherwise the key keeps only its usual effect.
   void BeginMagicConversion(ITfContext* context, core::UserAction double_tap);

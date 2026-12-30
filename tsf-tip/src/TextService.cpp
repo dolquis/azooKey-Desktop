@@ -2057,7 +2057,7 @@ STDMETHODIMP TextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, DWORD d
 STDMETHODIMP TextService::Deactivate() try {
   AZOOKEY_ASSERT_UI_THREAD();
   ++activation_epoch_;
-  proofread_press_ = ProofreadPress::None;
+  EndProofreadPress();
   InvalidateCandidateExposure();
   ResetTypoTracking();
   // The forget record never crosses a focus or activation (legacy-parity-spec §7.2),
@@ -3166,7 +3166,7 @@ HRESULT TextService::HandleOpenCloseKey(OpenCloseKeyAction action, WPARAM key,
 STDMETHODIMP TextService::OnSetFocus(BOOL foreground) try {
   StateAfter state_after{*this};
   AZOOKEY_ASSERT_UI_THREAD();
-  proofread_press_ = ProofreadPress::None;
+  EndProofreadPress();
   NoteDoubleTapKeysUnseen();
   if (!foreground) {
     ReleaseProofreadRange();
@@ -3194,7 +3194,7 @@ STDMETHODIMP TextService::OnSetFocus(BOOL foreground) try {
 STDMETHODIMP TextService::OnKillThreadFocus() try {
   StateAfter state_after{*this};
   AZOOKEY_ASSERT_UI_THREAD();
-  proofread_press_ = ProofreadPress::None;
+  EndProofreadPress();
   InvalidateCandidateExposure();
   if (!std::exchange(thread_focus_lost_, true))
     RuntimeLog(azookey::logging::RuntimeLogLevel::Info, "thread_focus_changed",
@@ -3786,7 +3786,7 @@ STDMETHODIMP TextService::OnTestKeyUp(ITfContext* context, WPARAM wParam, LPARAM
   UNREFERENCED_PARAMETER(context);
   UNREFERENCED_PARAMETER(lParam);
   if (!eaten) return E_INVALIDARG;
-  if (wParam == VK_SPACE) proofread_press_ = ProofreadPress::None;
+  if (wParam == VK_SPACE) EndProofreadPress();
   *eaten = FALSE;
   return S_OK;
 }
@@ -3821,15 +3821,21 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM l
     LPARAM key_data;
     const BOOL* eaten;
     bool skip;
+    uint64_t proofread_press_ends;
     ~KeyPathRecord() {
       if (skip) return;
       service.NoteKeyLeftToApp(context, key, *eaten);
-      service.NoteProofreadPress(key, *eaten ? ProofreadPress::Taken : ProofreadPress::Left);
+      // A press that ended while this key ran, as by a focus change inside an
+      // edit session, stays ended, whatever answer the key gave.
+      if (service.proofread_press_ends_ != proofread_press_ends)
+        service.proofread_press_ = ProofreadPress::None;
+      else
+        service.NoteProofreadPress(key, *eaten ? ProofreadPress::Taken : ProofreadPress::Left);
       service.NoteDoubleTapKeySeen(key, key_data);
       service.LogKeyPath("key", context, key, *eaten);
       if (service.state_log_) service.LogState(context);
     }
-  } key_path_record{*this, context, wParam, lParam, eaten, retyped};
+  } key_path_record{*this, context, wParam, lParam, eaten, retyped, proofread_press_ends_};
   if (!retyped) {
     app_edit_key_passed_ = false;
     tip_edit_session_ran_ = false;
@@ -3951,6 +3957,8 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM l
     const bool toggle_open = open_close != OpenCloseKeyAction::None;
     const bool takes_proofread_key =
         IsProofreadKey(wParam, modifiers) && TakesProofreadKey(context, input_at_press);
+    // An edit session below may end the press, but this key came before that.
+    const ProofreadPress proofread_press = proofread_press_;
     if ((!keyboard_open_ && !toggle_open) ||
         (alnum_mode_ && !toggle_open && wParam != VK_OEM_ATTN)) {
       LogKeyPassthroughOnce();
@@ -4064,7 +4072,7 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM l
             finish_hr == E_OUTOFMEMORY)
           return finish_hr;
         *eaten = TRUE;
-        return ReplayRetryWaitingKeys(context, wParam, lParam);
+        return ReplayRetryWaitingKeys(context, wParam, lParam, proofread_press);
       }
       if (SUCCEEDED(retry_hr)) {
         preedit_kana_.clear();
@@ -4078,7 +4086,7 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM l
           retry_waiting_keys_.clear();
           return S_OK;
         }
-        return ReplayRetryWaitingKeys(context, wParam, lParam);
+        return ReplayRetryWaitingKeys(context, wParam, lParam, proofread_press);
       } else {
         // Keep queued commit and preserved preedit isolated from new input;
         // the key waits for the retry instead (DEV-1750).
@@ -5253,7 +5261,7 @@ STDMETHODIMP TextService::OnKeyUp(ITfContext* context, WPARAM wParam, LPARAM lPa
   UNREFERENCED_PARAMETER(context);
   UNREFERENCED_PARAMETER(lParam);
   if (!eaten) return E_INVALIDARG;
-  if (wParam == VK_SPACE) proofread_press_ = ProofreadPress::None;
+  if (wParam == VK_SPACE) EndProofreadPress();
   *eaten = FALSE;
   return S_OK;
 }
@@ -5323,7 +5331,7 @@ STDMETHODIMP TextService::OnSetFocus(ITfDocumentMgr* pdimFocus, ITfDocumentMgr* 
   AZOOKEY_ASSERT_UI_THREAD();
   const bool document_changed = !SameComIdentity(pdimFocus, pdimPrevFocus);
   if (document_changed) {
-    proofread_press_ = ProofreadPress::None;
+    EndProofreadPress();
     NoteDoubleTapKeysUnseen();
   }
   if (state_log_ && document_changed) state_log_->secure = false;
@@ -5906,6 +5914,9 @@ HRESULT TextService::RequestPreeditUpdate(ITfContext* context, bool* request_acc
 }
 
 void TextService::HoldRetryWaitingKey(ITfContext* context, WPARAM key, LPARAM key_data) {
+  // Replayed after its release, a Ctrl+Shift+Space the TIP did not take would
+  // be a press of its own and open the view (proofread-view-spec §2.1).
+  if (IsProofreadKey(key, CurrentKeyModifiers())) return;
   // Only the reason, once per wait: never a key, its count or its timing.
   const auto log_drop = [this](const char* reason) noexcept {
     if (std::exchange(retry_waiting_drop_logged_, true)) return;
@@ -6354,9 +6365,11 @@ HRESULT TextService::ReplayWindowWaitingKeys(ITfContext* context) {
         typo_test_key_ = waiting.key;
       }
       // Typed before the key that is down now, so it does not end that press.
+      // Anything else that ended it meanwhile does.
       const auto proofread_press = proofread_press_;
+      const uint64_t proofread_press_ends = proofread_press_ends_;
       hr = OnKeyDown(context, waiting.key, waiting.key_data, &replay_eaten);
-      proofread_press_ = proofread_press;
+      if (proofread_press_ends_ == proofread_press_ends) proofread_press_ = proofread_press;
     } catch (...) {
       (void)TipSetKeyboardState(current_state.data());
       throw;
@@ -6379,7 +6392,7 @@ void TextService::ReplayWindowWaitingKeysIfReady() {
 // and digit translation) sees, and is put back right after. A key the TIP
 // does not take then is dropped: the host already gave it to the TIP.
 HRESULT TextService::ReplayRetryWaitingKeys(ITfContext* context, WPARAM retry_key,
-                                            LPARAM retry_key_data) {
+                                            LPARAM retry_key_data, ProofreadPress proofread_press) {
   auto keys = std::move(retry_waiting_keys_);
   retry_waiting_keys_.clear();
   std::array<BYTE, 256> current_state{};
@@ -6397,10 +6410,9 @@ HRESULT TextService::ReplayRetryWaitingKeys(ITfContext* context, WPARAM retry_ke
       // The key was tracked for typo and undo when it was pressed.
       typo_test_key_context_ = context;
       typo_test_key_ = waiting.key;
-      // Typed before the key that is down now, so it does not end that press.
-      const auto proofread_press = proofread_press_;
       hr = OnKeyDown(context, waiting.key, waiting.key_data, &replay_eaten);
       replaying_waiting_key_ = outer_replay;
+      // Typed before the key that is down now, so it does not end that press.
       proofread_press_ = proofread_press;
     } catch (...) {
       replaying_waiting_key_ = outer_replay;
@@ -6413,6 +6425,9 @@ HRESULT TextService::ReplayRetryWaitingKeys(ITfContext* context, WPARAM retry_ke
   BOOL retry_eaten = FALSE;
   typo_test_key_context_ = context;
   typo_test_key_ = retry_key;
+  // A press that ended meanwhile, in a commit or a waiting key, still answers
+  // for this key, which came before that; the OnKeyDown that called this drops it.
+  proofread_press_ = proofread_press;
   const HRESULT hr = OnKeyDown(context, retry_key, retry_key_data, &retry_eaten);
   return hr == E_OUTOFMEMORY ? hr : S_OK;
 }
@@ -7665,7 +7680,12 @@ HRESULT TextService::CommitPreeditAsIs(ITfContext* context, bool observe_live) {
 
   if (surface.empty()) return S_OK;
   const std::string reading = surface;
-  const bool shows_live_answer = live_display_reading_ == reading && !live_display_surface_.empty();
+  // A setting switched off since the answer was drawn has not redrawn the
+  // preedit, so the text last written decides, as on the core path.
+  const bool shows_live_answer = live_display_reading_ == reading &&
+                                 !live_display_surface_.empty() &&
+                                 (local_settings_.LiveConversionSnapshot() ||
+                                  composition_range_surface_ == live_display_surface_);
   if (shows_live_answer) surface = live_display_surface_;
 
   candidate_ui_.EndUI();
@@ -7698,7 +7718,7 @@ HRESULT TextService::CommitPreeditAsIs(ITfContext* context, bool observe_live) {
   SetCommitContext(context);
   commit_readings_.clear();
   if (emoji_mode_ == EmojiMode::Inactive) {
-    if (live_display_reading_ == reading)
+    if (shows_live_answer)
       commit_readings_ =
           LiveReadings(live_display_segments_, surface, reading, live_display_auto_punctuation_);
     else
@@ -10611,6 +10631,11 @@ bool TextService::TakesProofreadKey(ITfContext* context, bool input_at_press) {
     return true;
   if (proofread_press_ == ProofreadPress::None) proofread_press_ = ProofreadPress::Left;
   return false;
+}
+
+void TextService::EndProofreadPress() {
+  proofread_press_ = ProofreadPress::None;
+  ++proofread_press_ends_;
 }
 
 void TextService::NoteProofreadPress(WPARAM key, ProofreadPress answer) {

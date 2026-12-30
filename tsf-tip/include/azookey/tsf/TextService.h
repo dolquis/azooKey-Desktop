@@ -1201,6 +1201,8 @@ class TextService final : public ITfTextInputProcessorEx,
   // to another window, so another key and a focus change end it too.
   enum class ProofreadPress { None, Taken, Left };
   ProofreadPress proofread_press_{ProofreadPress::None};
+  // Counts EndProofreadPress, so a key that was running then can tell.
+  uint64_t proofread_press_ends_{0};
   // `kana`: the kana a key of the kana table types (input-style-spec §4.4).
   // Only 「 and 」 count as brackets then, never the layout's character.
   HRESULT HandleBracketKey(ITfContext* context, WPARAM key, LPARAM key_data, BOOL* eaten,
@@ -2386,7 +2388,8 @@ class TextService final : public ITfTextInputProcessorEx,
   bool CheckLiveCompositionText(ITfContext* context, TfEditCookie cookie);
   HRESULT ReplayWindowWaitingKeys(ITfContext* context);
   void ReplayWindowWaitingKeysIfReady();
-  HRESULT ReplayRetryWaitingKeys(ITfContext* context, WPARAM retry_key, LPARAM retry_key_data);
+  HRESULT ReplayRetryWaitingKeys(ITfContext* context, WPARAM retry_key, LPARAM retry_key_data,
+                                 ProofreadPress proofread_press);
   HRESULT AdviseKeyboardOpenCompartment();
   HRESULT UnadviseKeyboardOpenCompartment();
   HRESULT AdviseFunctionProvider();
@@ -2533,6 +2536,9 @@ class TextService final : public ITfTextInputProcessorEx,
   // Whether this press or repeat of the key is the TIP's. One it leaves stays
   // the application's while it is held.
   bool TakesProofreadKey(ITfContext* context, bool input_at_press);
+  // The key went up, the focus moved or the TIP was deactivated. Another key
+  // only resets the answer, as a waiting key replayed later must not end it.
+  void EndProofreadPress();
   // Records the answer of a press that returned before TakesProofreadKey.
   void NoteProofreadPress(WPARAM key, ProofreadPress answer);
   ProofreadCapture CaptureProofreadDocument(ITfContext* context);

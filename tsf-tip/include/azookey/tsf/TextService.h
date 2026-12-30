@@ -2290,7 +2290,8 @@ class TextService final : public ITfTextInputProcessorEx,
     bool omit_reading{false};
   };
   std::optional<ShownCommitText> ShownTextToCommit(const std::string& typed,
-                                                   const std::string& reading) const;
+                                                   const std::string& reading,
+                                                   bool drawn_by_core = false) const;
   // Batch segments as the preedit shows them, in order; empty when the preedit
   // is not a batch conversion with the candidate window open.
   std::vector<DisplayedSegment> DisplayedBatchSegments() const;
@@ -2621,7 +2622,10 @@ class TextService final : public ITfTextInputProcessorEx,
   HRESULT CommitSelected(ITfContext* context);
   // `observe_live`: Enter, or a key that commits as Enter does, learns the live
   // answer it commits (legacy-parity-spec section 2.3.1).
-  HRESULT CommitPreeditAsIs(ITfContext* context, bool observe_live = false);
+  // `drawn_by_core`: core took the custom table's keys before this one, which it
+  // does not take.
+  HRESULT CommitPreeditAsIs(ITfContext* context, bool observe_live = false,
+                            bool drawn_by_core = false);
   // F6-F10 (tsf-deep-integration-spec §3.6): commit the whole reading in one form.
   HRESULT CommitReadingInForm(ITfContext* context, core::CommitForm form);
 

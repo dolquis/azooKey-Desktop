@@ -17534,6 +17534,43 @@ TEST(TsfTipLiveCarryTest, KeysNotYetDrawnAreCommitted) {
   }
 }
 
+// DEV-2971: nor are they with a custom table, whose keys are core's while the
+// number rewriter's Enter is not. Every way to commit gives the next draw's text.
+TEST(TsfTipLiveCarryTest, KeysOfACustomTableNotYetDrawnAreCommitted) {
+  OemCompositionTranslationGuard oem_translation(&TranslateUsLayoutForTest);
+  BracketTranslationGuard bracket_translation;
+  for (const bool number_rewriter : {false, true}) {
+    for (const WPARAM key :
+         {WPARAM{VK_RETURN}, WPARAM{VK_OEM_4}, WPARAM{VK_IME_OFF}, WPARAM{0}}) {  // 0: focus loss
+      SCOPED_TRACE(::testing::Message() << "number rewriter " << number_rewriter << " key " << key);
+      OpenCloseCompartment compartment;  // Outlives the service, which releases it.
+      DocumentPreeditHarness h;
+      h.service.set_keyboard_open_compartment_for_test(&compartment, 7);
+      azookey::core::BracketSettings settings;
+      settings.pairing.enabled = true;
+      h.service.set_bracket_settings_for_test(settings);
+      const auto& readings = h.RecordReadings().readings;
+      StartLiveCommit(h, false);
+      KeepPendingN(h);
+      h.service.set_number_rewriter_enabled_for_test(number_rewriter);
+      TypeKaAndShow(h);
+      h.context.defer_write_callback = true;
+      TypeTypoRomaji(h, "KI");
+      h.context.defer_write_callback = false;
+      ASSERT_EQ(h.context.document->text, L"蚊");
+      ASSERT_TRUE(h.service.core_input_active_for_test());
+      if (key)
+        CommitLive(h, key);
+      else
+        ASSERT_EQ(h.service.OnSetFocus(FALSE), S_OK);
+      EXPECT_EQ(h.context.document->text, key == VK_OEM_4 ? L"蚊き「」" : L"蚊き");
+      EXPECT_EQ(readings, (std::vector<ReadingRecorder::Write>{{0, 2, L"ｶｷ"}}));
+      EXPECT_EQ(ObservationCount(h), 0u);
+      EXPECT_TRUE(h.service.learned_pairs_for_test().empty());
+    }
+  }
+}
+
 // DEV-1806: an earlier answer of the same input still serves a reading that
 // Backspace made shorter than the latest answer's.
 TEST(TsfTipLiveCarryTest, EarlierAnswerServesTheReadingBackspaceRestores) {

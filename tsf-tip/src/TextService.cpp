@@ -4752,6 +4752,7 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM l
         return S_OK;
       }
     }
+    const bool drawn_by_core = core_input_active_ && romaji_.HasCustomTable();
     if (legacy_path) core_input_active_ = false;
     if (IsActionKey(key_event, UserAction::SelectByDigit)) {
       // The n-th candidate of the current page (legacy-parity-spec §1.4).
@@ -5202,7 +5203,7 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM l
       } else if (!preedit_kana_.empty() || romaji_.HasPending()) {
         // With the Host gone a waiting batch never answers, so Enter commits
         // the kana reading; CommitPreeditAsIs withdraws the pending request.
-        const HRESULT commit_hr = CommitPreeditAsIs(context, /*observe_live=*/true);
+        const HRESULT commit_hr = CommitPreeditAsIs(context, /*observe_live=*/true, drawn_by_core);
         if (FAILED(commit_hr)) return commit_hr;
         *eaten = TRUE;
       }
@@ -7736,7 +7737,7 @@ HRESULT TextService::CommitSelected(ITfContext* context) {
   return commit_hr == E_OUTOFMEMORY ? commit_hr : S_OK;
 }
 
-HRESULT TextService::CommitPreeditAsIs(ITfContext* context, bool observe_live) {
+HRESULT TextService::CommitPreeditAsIs(ITfContext* context, bool observe_live, bool drawn_by_core) {
   if (!context) return S_OK;
   // commit-undo-spec §4.1: batch input and the emoji query are not undone.
   const bool records_undo =
@@ -7758,7 +7759,7 @@ HRESULT TextService::CommitPreeditAsIs(ITfContext* context, bool observe_live) {
   const std::string reading = surface;
   std::optional<ShownCommitText> shown;
   if (batch_raw_romaji_.empty() && emoji_mode_ == EmojiMode::Inactive)
-    shown = ShownTextToCommit(typed, reading);
+    shown = ShownTextToCommit(typed, reading, drawn_by_core);
   if (shown) surface = shown->surface;
   const bool shows_live_answer = shown && shown->answered;
 
@@ -11958,7 +11959,7 @@ std::string TextService::DrawnReading() const {
 // this reading is drawn, committing the text on screen would drop the keys typed
 // since, so the text the next draw shows is committed.
 std::optional<TextService::ShownCommitText> TextService::ShownTextToCommit(
-    const std::string& typed, const std::string& reading) const {
+    const std::string& typed, const std::string& reading, bool drawn_by_core) const {
   bool excluded = false;
   const auto live = LiveShownSurface(typed, /*require_setting=*/false, &excluded);
   const bool exact = live_display_reading_ == typed;
@@ -11966,7 +11967,7 @@ std::optional<TextService::ShownCommitText> TextService::ShownTextToCommit(
   if (composition_ && !typed.empty() && !composition_range_surface_.empty() &&
       composition_range_reading_ == typed) {
     shown.surface = composition_range_surface_;
-  } else if (live && (exact || core_input_active_) &&
+  } else if (live && (exact || core_input_active_ || drawn_by_core) &&
              (local_settings_.LiveConversionSnapshot() || *live == composition_range_surface_)) {
     // Outside core the preedit shows no carried answer.
     shown.surface = *live;

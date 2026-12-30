@@ -723,6 +723,50 @@ TEST(InferenceEngineTest, CommitObservationFlushesAfterIntervalWithoutAnotherObs
   RemoveProtectedStoreFile(path);
 }
 
+// learning-data-management-spec section 11.1: a Host that does not serve yet saves neither channel,
+// though both stores have unsaved rows, as after a load of the M7 files.
+TEST(InferenceEngineTest, HeldLearningSavesWaitForTheRelease) {
+  ScopedTempDirectory temp;
+  const auto kana_path = temp.File("learning.tsv");
+  const auto english_path = temp.File("english_learning.tsv");
+  azookey::learning::LearningStore kana(kana_path, &azookey::learning::test::Crypto());
+  azookey::learning::LearningStore english(english_path, &azookey::learning::test::Crypto());
+  kana.Observe("m7", "kana", 0.8, kNowBase);
+  english.Observe("m7", "english", 0.8, kNowBase);
+
+  azookey::host::EngineConfig cfg;
+  // When the flush worker tries a failed save again. The rows above are no observations of the
+  // engine, so it never saves them on its own.
+  cfg.learning_flush_interval_sec = 1;
+  const auto start = [&] {
+    auto engine = MakeEngine(kana, cfg);
+    engine->SetEnglishLearningStore(&english);
+    engine->HoldLearningSaves();
+    return engine;
+  };
+
+  auto engine = start();
+  (void)engine->FlushLearningStore();
+  engine.reset();
+  EXPECT_FALSE(std::filesystem::exists(StoredLearningPath(kana_path)));
+  EXPECT_FALSE(std::filesystem::exists(StoredLearningPath(english_path)));
+  EXPECT_TRUE(kana.dirty());
+  EXPECT_TRUE(english.dirty());
+
+  // The save that came due while they were held follows the release.
+  engine = start();
+  (void)engine->FlushLearningStore();
+  engine->ReleaseLearningSaves();
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  while (!std::filesystem::exists(StoredLearningPath(kana_path)) &&
+         std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  EXPECT_TRUE(std::filesystem::exists(StoredLearningPath(kana_path)));
+  engine.reset();
+  EXPECT_TRUE(std::filesystem::exists(StoredLearningPath(english_path)));
+}
+
 TEST(InferenceEngineTest, FlushLearningStorePersistsPendingObservation) {
   const std::string path = TempPath("azookey_host_engine_learning_flush.tsv");
   RemoveProtectedStoreFile(path);

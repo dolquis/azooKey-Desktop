@@ -528,7 +528,7 @@ std::vector<std::shared_ptr<EnglishDictionaryStore>> InferenceEngine::EnglishDic
 
 bool InferenceEngine::SaveEnglishStoreLocked(std::chrono::milliseconds retry_budget) {
   if (learning_erasure_in_progress_) return false;
-  if (!english_store_ || !english_store_->dirty()) return true;
+  if (learning_saves_held_ || !english_store_ || !english_store_->dirty()) return true;
   if (english_store_->Save(retry_budget)) return true;
   if (runtime_logger_)
     runtime_logger_->Log(logging::RuntimeLogLevel::Warn, "english_learning_save_failed", {});
@@ -883,6 +883,15 @@ bool InferenceEngine::RetractRejectedEnglishWord(const std::string& surface,
     attempted = attempted || result != EnglishRetractResult::NotAdded;
   }
   return attempted;
+}
+
+void InferenceEngine::HoldLearningSaves() { learning_saves_held_ = true; }
+
+void InferenceEngine::ReleaseLearningSaves() {
+  if (!learning_saves_held_.exchange(false)) return;
+  // A save that found them held has recorded its request once this lock is taken.
+  { std::lock_guard<std::mutex> lock(state_mutex_); }
+  learning_flush_cv_.notify_all();
 }
 
 size_t InferenceEngine::BackfillConfirmedEnglishWords(const std::function<bool()>& stop,
@@ -4225,7 +4234,8 @@ bool InferenceEngine::ShouldFlushLearningStoreLocked(uint64_t now_epoch_sec) con
 }
 
 bool InferenceEngine::LearningSaveBlockedLocked() const {
-  return learning_erasure_in_progress_ || learning_save_running_ || learning_save_bars_ > 0;
+  return learning_erasure_in_progress_ || learning_save_running_ || learning_save_bars_ > 0 ||
+         learning_saves_held_;
 }
 
 void InferenceEngine::ClearUnsavedObservationsLocked() {
@@ -4240,6 +4250,10 @@ bool InferenceEngine::BeginLearningSaveLocked(PendingLearningSave& save) {
   if (!store_) return false;
   if (!store_->dirty()) {
     ClearUnsavedObservationsLocked();
+    return false;
+  }
+  if (learning_saves_held_) {
+    learning_save_requested_ = true;
     return false;
   }
   save.timings_.Follow(&learning_save_progress_);

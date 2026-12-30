@@ -451,6 +451,12 @@ class InferenceEngine {
   // M60: the English learning channel (UserDataPaths::english_learning_path).
   // nullptr disables English learning; candidates are still offered.
   void SetEnglishLearningStore(learning::LearningStore* store);
+  // Until ReleaseLearningSaves, neither learning store is saved, not even by the destructor
+  // (learning-data-management-spec section 11.1). For a Host that does not know yet whether it
+  // will serve: another one may be saving to the same files. Called before the first request.
+  void HoldLearningSaves();
+  // Saves the kana store soon if a save came due meanwhile. Later calls do nothing.
+  void ReleaseLearningSaves();
 
   // M60: English candidates for raw_romaji under the current config,
   // dictionary (loaded on first use, reloaded when the file changes) and the
@@ -1066,7 +1072,8 @@ class InferenceEngine {
   // Complete holds no engine mutex.
   bool BeginLearningSaveLocked(PendingLearningSave& save);
   bool CompleteLearningSave(PendingLearningSave& save, std::chrono::milliseconds retry_budget);
-  // Whether a commit and the flush worker have to leave a save for later.
+  // Whether a commit and the flush worker have to leave a save for later. While the saves are held,
+  // Begin itself leaves it, for the callers that do not ask.
   bool LearningSaveBlockedLocked() const;
   std::optional<std::chrono::steady_clock::time_point> LearningFlushDueLocked() const;
   void ClearUnsavedObservationsLocked();
@@ -1246,6 +1253,9 @@ class InferenceEngine {
   size_t learning_save_bars_{0};
   // A save came due while it was blocked: the flush worker starts it as soon as it may.
   bool learning_save_requested_{false};
+  // Raised only before the first request. Atomic, as the English channel reads it under its own
+  // mutex.
+  std::atomic<bool> learning_saves_held_{false};
   std::condition_variable learning_save_cv_;
   std::optional<PersonaSnapshot> persona_;
   std::optional<std::chrono::steady_clock::time_point> persona_computed_steady_;

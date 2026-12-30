@@ -31,6 +31,7 @@
 #include <unistd.h>
 #endif
 
+#include "../../learning/tests/HeldSaveCrypto.h"
 #include "../../learning/tests/TestByteCrypto.h"
 #include "../../reranker/tests/MockTinyRerankerRuntime.h"
 #include "azookey/core/PlatformPaths.h"
@@ -733,6 +734,9 @@ TEST(InferenceEngineTest, HeldLearningSavesWaitForTheRelease) {
   azookey::learning::LearningStore english(english_path, &azookey::learning::test::Crypto());
   kana.Observe("m7", "kana", 0.8, kNowBase);
   english.Observe("m7", "english", 0.8, kNowBase);
+  const azookey::learning::test::HeldSaveCrypto words_crypto;
+  azookey::learning::AutoWordStore words(temp.File("auto_words.tsv"), &words_crypto);
+  words.Observe("新語", "しんご", kNowBase, 3, false);
 
   azookey::host::EngineConfig cfg;
   // When the flush worker tries a failed save again. The rows above are no observations of the
@@ -741,6 +745,7 @@ TEST(InferenceEngineTest, HeldLearningSavesWaitForTheRelease) {
   const auto start = [&] {
     auto engine = MakeEngine(kana, cfg);
     engine->SetEnglishLearningStore(&english);
+    engine->SetAutoWordStore(&words);
     engine->HoldLearningSaves();
     return engine;
   };
@@ -752,6 +757,8 @@ TEST(InferenceEngineTest, HeldLearningSavesWaitForTheRelease) {
   EXPECT_FALSE(std::filesystem::exists(StoredLearningPath(english_path)));
   EXPECT_TRUE(kana.dirty());
   EXPECT_TRUE(english.dirty());
+  EXPECT_TRUE(words.dirty());
+  EXPECT_EQ(words_crypto.saves(), 0u);
 
   // The save that came due while they were held follows the release.
   engine = start();
@@ -765,6 +772,7 @@ TEST(InferenceEngineTest, HeldLearningSavesWaitForTheRelease) {
   EXPECT_TRUE(std::filesystem::exists(StoredLearningPath(kana_path)));
   engine.reset();
   EXPECT_TRUE(std::filesystem::exists(StoredLearningPath(english_path)));
+  EXPECT_FALSE(words.dirty());
 }
 
 TEST(InferenceEngineTest, FlushLearningStorePersistsPendingObservation) {
@@ -8081,7 +8089,7 @@ TEST(EngineAutoWordTest, TrendingIngestCancelledByDisableNeverSurvivesFollowingR
   EXPECT_EQ(engine->IngestTrendingWords(words, kNowBase, true, still_current), Outcome::Cancelled);
   EXPECT_EQ(auto_words.Size(), 0u);
 
-  // The ingestion passed its check and holds the lock in Save when trending is
+  // The ingestion passed its check and is in its save when trending is
   // disabled; the reset requested next runs after it and removes the words.
   current = true;
   crypto.block_next = true;
@@ -8596,6 +8604,17 @@ TEST_F(EngineConfirmedEnglishWordTest, TrendingAutoPromotionUpsertsTheNewlyConfi
   ASSERT_TRUE(engine_->IngestTrendingWords(words, kNowBase + 1, true));
   EXPECT_EQ(Lookup("kotlin").size(), 1u);
   EXPECT_EQ(Lookup("swift").size(), 1u);
+}
+
+TEST_F(EngineConfirmedEnglishWordTest, AWordWhoseConfirmationWasNotSavedIsNotUpserted) {
+  azookey::learning::test::HeldSaveCrypto crypto;
+  azookey::learning::AutoWordStore auto_words(temp_.File("unsaved_words.tsv"), &crypto);
+  engine_->SetAutoWordStore(&auto_words);
+  crypto.EndOthers(azookey::learning::test::HeldSaveCrypto::End::Fails);
+  EXPECT_FALSE(engine_->IngestTrendingWords({{"Kotlin", "ことりん"}}, kNowBase, true));
+  EXPECT_TRUE(Lookup("kotlin").empty());
+  EXPECT_TRUE(auto_words.dirty());
+  engine_->SetAutoWordStore(nullptr);
 }
 
 TEST_F(EngineConfirmedEnglishWordTest, TheUpsertIsLoggedWithItsSourceAndResultButNotTheWord) {

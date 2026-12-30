@@ -375,12 +375,14 @@ InferenceEngine::~InferenceEngine() {
     if (attempt < 2) std::this_thread::sleep_for(std::chrono::milliseconds(50));
   }
   // M60: the English channel saves on every commit; a save that failed then
-  // gets the same bounded retries here.
+  // gets the same bounded retries here, and so does one of the new words.
   for (int attempt = 0; attempt < 3; ++attempt) {
-    {
-      std::lock_guard<std::mutex> lock(english_mutex_);
-      if (SaveEnglishStoreLocked(learning::kTransientFileRetryBudget)) break;
-    }
+    if (SaveEnglishStore(learning::kTransientFileRetryBudget)) break;
+    if (attempt < 2) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
+  for (int attempt = 0; attempt < 3; ++attempt) {
+    // A store that was not read refuses every save.
+    if (SaveAutoWordStore() || auto_word_store_->save_blocked()) break;
     if (attempt < 2) std::this_thread::sleep_for(std::chrono::milliseconds(50));
   }
 }
@@ -431,6 +433,7 @@ void InferenceEngine::SetAutoWordStore(learning::AutoWordStore* store) {
 }
 
 void InferenceEngine::SetEnglishLearningStore(learning::LearningStore* store) {
+  std::lock_guard save_turn(english_save_mutex_);
   std::lock_guard history_lock(learning_history_mutex_);
   std::lock_guard<std::mutex> lock(english_mutex_);
   english_store_ = store;
@@ -526,13 +529,51 @@ std::vector<std::shared_ptr<EnglishDictionaryStore>> InferenceEngine::EnglishDic
   return stores;
 }
 
-bool InferenceEngine::SaveEnglishStoreLocked(std::chrono::milliseconds retry_budget) {
-  if (learning_erasure_in_progress_) return false;
-  if (learning_saves_held_ || !english_store_ || !english_store_->dirty()) return true;
-  if (english_store_->Save(retry_budget)) return true;
-  if (runtime_logger_)
+bool InferenceEngine::SaveEnglishStore(std::chrono::milliseconds retry_budget) {
+  std::lock_guard save_turn(english_save_mutex_);
+  std::optional<learning::LearningStore> copy;
+  {
+    std::lock_guard<std::mutex> lock(english_mutex_);
+    if (learning_saves_held_ || !english_store_ || !english_store_->dirty()) return true;
+    copy.emplace(*english_store_);
+    english_store_->BeginSaveOfCopy();
+  }
+  bool saved = false;
+  try {
+    saved = copy->Save(retry_budget);
+  } catch (...) {
+    // A failed save like any other: reported below, and tried again.
+    saved = false;
+  }
+  {
+    std::lock_guard<std::mutex> lock(english_mutex_);
+    english_store_->EndSaveOfCopy(saved);
+  }
+  if (!saved && runtime_logger_)
     runtime_logger_->Log(logging::RuntimeLogLevel::Warn, "english_learning_save_failed", {});
-  return false;
+  return saved;
+}
+
+bool InferenceEngine::SaveAutoWords(learning::AutoWordStore& store) {
+  if (learning_saves_held_) return true;
+  bool saved = false;
+  try {
+    saved = store.SaveUnsaved();
+  } catch (...) {
+    saved = false;
+  }
+  if (!saved && runtime_logger_)
+    runtime_logger_->Log(logging::RuntimeLogLevel::Warn, "auto_word_store_save_failed", {});
+  return saved;
+}
+
+bool InferenceEngine::SaveAutoWordStore() {
+  learning::AutoWordStore* store = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    store = auto_word_store_;
+  }
+  return !store || SaveAutoWords(*store);
 }
 
 EnglishCandidates InferenceEngine::QueryEnglishCandidates(const std::string& raw_romaji,
@@ -626,7 +667,9 @@ std::vector<std::string> ReleasedEnglishKeys(const std::vector<std::string>& rea
 bool InferenceEngine::CommitEnglishObservation(const std::string& raw_romaji,
                                                const std::string& surface, uint64_t now_epoch_sec,
                                                const std::string& observation_id,
-                                               const Dispatcher* connection) {
+                                               const Dispatcher* connection,
+                                               PendingLearningSave* save) {
+  PendingLearningSave own_save;
   std::lock_guard history_lock(learning_history_mutex_);
   {
     // Without an English store the id must not be consumed: a later resend
@@ -660,10 +703,10 @@ bool InferenceEngine::CommitEnglishObservation(const std::string& raw_romaji,
   english_store_->Prune(max_records, min_weight, now_epoch_sec);
   // The prune may have dropped negative observations.
   ClearEnglishSuppressedCache();
-  // English commits are rare; save now rather than joining the kana store's
-  // burst scheduling. A failed save stays dirty and is retried by the next
-  // English commit and at shutdown.
-  (void)SaveEnglishStoreLocked(std::chrono::milliseconds::zero());
+  // English commits are rare; save after this one rather than joining the kana
+  // store's burst scheduling. A failed save stays dirty and is retried by the
+  // next English commit and at shutdown.
+  NoteEnglishChange(save ? *save : own_save);
   return true;
 }
 
@@ -758,11 +801,12 @@ void InferenceEngine::HoldEnglishLockForTests(const std::function<void()>& while
 
 size_t InferenceEngine::RecordRejectedEnglish(const std::vector<ipc::CandidateField>& shown,
                                               const std::string& chosen_surface,
-                                              uint64_t now_epoch_sec) {
+                                              uint64_t now_epoch_sec, PendingLearningSave* save) {
   // The dictionary lookups run before learning_history_mutex_, as the other
   // dictionary reads of the commit paths do.
   const auto rejected = RejectedEnglishKeys(shown, chosen_surface);
   if (rejected.empty()) return 0;
+  PendingLearningSave own_save;
   std::lock_guard history_lock(learning_history_mutex_);
   size_t max_records = 0;
   double min_weight = 0.0;
@@ -774,7 +818,7 @@ size_t InferenceEngine::RecordRejectedEnglish(const std::vector<ipc::CandidateFi
   std::lock_guard<std::mutex> lock(english_mutex_);
   if (!english_store_) return 0;
   ApplyEnglishNegativesLocked(rejected, {}, now_epoch_sec, max_records, min_weight);
-  (void)SaveEnglishStoreLocked(std::chrono::milliseconds::zero());
+  NoteEnglishChange(save ? *save : own_save);
   return rejected.size();
 }
 
@@ -3638,8 +3682,7 @@ bool InferenceEngine::CommitSegmentsObservation(
   if (mining_store) {
     for (const auto& [word, reading] : mined_words)
       mining_store->Observe(word, reading, now_epoch_sec, mining_min_count, mining_auto_register);
-    if (!mining_store->Save() && runtime_logger_)
-      runtime_logger_->Log(logging::RuntimeLogLevel::Warn, "auto_word_store_save_failed", {});
+    NoteAutoWordChange(save ? *save : own_save, *mining_store);
   }
   // M60 section 6.4: English segments go to the English channel only.
   if (std::any_of(request.segments.begin(), request.segments.end(), english) || !rejected.empty()) {
@@ -3651,7 +3694,7 @@ bool InferenceEngine::CommitSegmentsObservation(
                                   now_epoch_sec);
       }
       ApplyEnglishNegativesLocked(rejected, released, now_epoch_sec, max_records, min_weight);
-      (void)SaveEnglishStoreLocked(std::chrono::milliseconds::zero());
+      NoteEnglishChange(save ? *save : own_save);
     }
   }
   return true;
@@ -3778,28 +3821,19 @@ bool InferenceEngine::CommitObservation(const std::string& reading, const std::s
   if (flush_patterns) (void)FlushTypoStore();
   if (exposure_skipped) LogExposureSkipped(exposure_skipped);
   if (auto_word_store) {
-    // Deliberately outside both engine mutexes: Save() writes a temp file,
-    // flushes it to disk and renames it, and every QueryCandidates takes
-    // converter_call_mutex_ to convert. Holding it across the flush would stall
-    // the next candidate query behind this commit's disk write. AutoWordStore
-    // has its own mutex, so it needs no help from ours.
     // Read before the save that may confirm the word (DEV-1600).
     const auto english_epoch = english_registration_epoch_.load();
     const bool promoted =
         auto_word_store->Observe(surface, corrected.empty() ? reading : corrected, now_epoch_sec,
                                  auto_word_min_count, auto_word_auto_register);
-    const bool saved = auto_word_store->Save();
-    if (!saved && runtime_logger_) {
-      runtime_logger_->Log(logging::RuntimeLogLevel::Warn, "auto_word_store_save_failed", {});
-    }
+    auto& pending = save ? *save : own_save;
+    NoteAutoWordChange(pending, *auto_word_store);
     // DEV-1584: a word this commit promoted to Confirmed, once that is saved.
     // IsMiningCandidateLocked keeps pure ASCII surfaces out, so this enters
-    // the English dictionary only if that filter ever lets one through. The
-    // upsert may wait for the dictionary's writer lock; commits do not queue
-    // behind it.
-    if (promoted && saved) {
-      history_lock.unlock();
-      RegisterConfirmedEnglishWord(surface, "mining", english_epoch);
+    // the English dictionary only if that filter ever lets one through.
+    if (promoted) {
+      pending.promoted_ = surface;
+      pending.english_epoch_ = english_epoch;
     }
   }
   return true;
@@ -4128,10 +4162,12 @@ bool InferenceEngine::FlushLearningStore() {
     }
     ok = CompleteLearningSave(save, learning::kTransientFileRetryBudget);
   }
-  std::lock_guard history_lock(learning_history_mutex_);
-  ok = FlushTypoStore() && ok;
-  std::lock_guard<std::mutex> lock(english_mutex_);
-  return SaveEnglishStoreLocked(learning::kTransientFileRetryBudget) && ok;
+  {
+    std::lock_guard history_lock(learning_history_mutex_);
+    ok = FlushTypoStore() && ok;
+  }
+  ok = SaveEnglishStore(learning::kTransientFileRetryBudget) && ok;
+  return SaveAutoWordStore() && ok;
 }
 
 bool InferenceEngine::SaveTypoStoreLocked() {
@@ -4320,7 +4356,27 @@ bool InferenceEngine::CompleteLearningSave(PendingLearningSave& save,
 }
 
 InferenceEngine::PendingLearningSave::~PendingLearningSave() {
+  // First, since the erasures that hold the turns of the other two wait for this one.
   if (engine_) (void)engine_->CompleteLearningSave(*this, std::chrono::milliseconds::zero());
+  if (english_) (void)noted_by_->SaveEnglishStore(std::chrono::milliseconds::zero());
+  if (auto_words_ && noted_by_->SaveAutoWords(*auto_words_) && promoted_) {
+    try {
+      noted_by_->RegisterConfirmedEnglishWord(*promoted_, "mining", english_epoch_);
+    } catch (...) {
+      // The word stays Confirmed, and the backfill of the next start registers it.
+    }
+  }
+}
+
+void InferenceEngine::NoteEnglishChange(PendingLearningSave& save) {
+  save.noted_by_ = this;
+  save.english_ = true;
+}
+
+void InferenceEngine::NoteAutoWordChange(PendingLearningSave& save,
+                                         learning::AutoWordStore& store) {
+  save.noted_by_ = this;
+  save.auto_words_ = &store;
 }
 
 bool InferenceEngine::SaveLearningStore(std::chrono::milliseconds retry_budget) {

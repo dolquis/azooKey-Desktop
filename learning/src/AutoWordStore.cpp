@@ -214,6 +214,7 @@ bool AutoWordStore::Observe(const std::string& surface, const std::string& readi
     // A rejected word stays rejected: not even its count moves, so it cannot
     // creep back above the promotion threshold.
     if (existing->state == AutoWordState::Rejected) return false;
+    ++revision_;
     if (existing->count < (std::numeric_limits<uint32_t>::max)()) ++existing->count;
     existing->last_seen_epoch = now_epoch;
     if (auto_promote && existing->state == AutoWordState::Pending &&
@@ -236,6 +237,7 @@ bool AutoWordStore::Observe(const std::string& surface, const std::string& readi
   const bool promoted = auto_promote && word.count >= promote_threshold;
   if (promoted) word.state = AutoWordState::Confirmed;
   table_.GetOrAddReading(reading).emplace(surface, std::move(word));
+  ++revision_;
   return promoted;
 }
 
@@ -249,6 +251,7 @@ void AutoWordStore::IngestTrending(const std::vector<AutoWord>& batch, uint64_t 
 
     if (auto* existing = FindLocked(incoming.surface, incoming.reading)) {
       if (existing->state == AutoWordState::Rejected) continue;
+      ++revision_;
       // Source stays Mining when the user has typed the word themselves: local
       // evidence outranks the remote list.
       existing->last_seen_epoch = now_epoch;
@@ -265,6 +268,7 @@ void AutoWordStore::IngestTrending(const std::vector<AutoWord>& batch, uint64_t 
     word.first_seen_epoch = now_epoch;
     word.last_seen_epoch = now_epoch;
     table_.GetOrAddReading(word.reading).emplace(word.surface, std::move(word));
+    ++revision_;
   }
 }
 
@@ -285,6 +289,7 @@ bool AutoWordStore::SetStateLocked(const std::string& surface, const std::string
   if (!word) return false;
   if (word->state == state) return false;
   word->state = state;
+  ++revision_;
   return true;
 }
 
@@ -311,6 +316,7 @@ std::optional<AutoWordState> AutoWordStore::SetState(const std::string& surface,
   if (!word) return std::nullopt;
   const AutoWordState previous = word->state;
   word->state = state;
+  ++revision_;
   return previous;
 }
 
@@ -321,6 +327,7 @@ bool AutoWordStore::CompareAndSetState(const std::string& surface, const std::st
   auto* word = FindLocked(surface, reading);
   if (!word || word->state != expected) return false;
   word->state = desired;
+  ++revision_;
   return true;
 }
 
@@ -397,9 +404,11 @@ void AutoWordStore::Reset() {
   std::lock_guard<std::mutex> lock(mutex_);
   std::lock_guard<std::mutex> table_lock(table_mutex_);
   table_.Swap(empty);
+  ++revision_;
 }
 
 bool AutoWordStore::Load(TransientReadRetry* retry) {
+  const auto turn = TakeSaveTurn();
   std::lock_guard<std::mutex> lock(mutex_);
   Table loaded;
   std::string text;
@@ -415,6 +424,7 @@ bool AutoWordStore::Load(TransientReadRetry* retry) {
   {
     std::lock_guard<std::mutex> table_lock(table_mutex_);
     table_.Swap(loaded);
+    saved_revision_ = ++revision_;
     save_blocked_by_load_failure_ = blocked;
   }
   return !blocked;
@@ -427,6 +437,7 @@ bool AutoWordStore::LoadText(std::string_view text) {
   {
     std::lock_guard<std::mutex> table_lock(table_mutex_);
     table_.Swap(loaded);
+    ++revision_;
   }
   return valid;
 }
@@ -478,13 +489,32 @@ bool AutoWordStore::ParseText(std::string_view text, Table& table) const {
 }
 
 bool AutoWordStore::Save() const {
-  std::lock_guard<std::mutex> lock(mutex_);
+  const auto turn = TakeSaveTurn();
+  return SaveInTurn();
+}
+
+bool AutoWordStore::SaveUnsaved() const {
+  const auto turn = TakeSaveTurn();
+  return !dirty() || SaveInTurn();
+}
+
+bool AutoWordStore::dirty() const {
+  std::lock_guard<std::mutex> lock(table_mutex_);
+  return revision_ != saved_revision_;
+}
+
+bool AutoWordStore::SaveInTurn() const {
   Table snapshot;
+  uint64_t revision = 0;
   {
     std::lock_guard<std::mutex> table_lock(table_mutex_);
     snapshot = table_;
+    revision = revision_;
   }
-  return SaveSnapshot(snapshot);
+  if (!SaveSnapshot(snapshot)) return false;
+  std::lock_guard<std::mutex> table_lock(table_mutex_);
+  saved_revision_ = revision;
+  return true;
 }
 
 bool AutoWordStore::SaveSnapshot(const Table& table) const {
@@ -496,35 +526,36 @@ bool AutoWordStore::SaveSnapshot(const Table& table) const {
 }
 
 AutoWordSaveOutcome AutoWordStore::SetStateAndSave(const std::string& surface,
-                                                   const std::string& reading,
-                                                   AutoWordState state) {
-  std::lock_guard<std::mutex> lock(mutex_);
+                                                   const std::string& reading, AutoWordState state,
+                                                   const SaveTurn&) {
   Table replacement;
+  uint64_t revision = 0;
   {
     std::lock_guard<std::mutex> table_lock(table_mutex_);
     const auto* word = FindLocked(surface, reading);
     if (!word) return AutoWordSaveOutcome::NotFound;
     if (word->state == state) return AutoWordSaveOutcome::Unchanged;
     replacement = table_;
+    revision = revision_;
   }
   replacement.by_reading.at(reading).at(surface).state = state;
   if (!SaveSnapshot(replacement)) return AutoWordSaveOutcome::SaveFailed;
-  {
-    std::lock_guard<std::mutex> table_lock(table_mutex_);
-    table_.Swap(replacement);
-  }
+  // Only the state goes into the table, which may have taken words since the copy.
+  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<std::mutex> table_lock(table_mutex_);
+  if (auto* word = FindLocked(surface, reading)) word->state = state;
+  saved_revision_ = revision;
   return AutoWordSaveOutcome::Changed;
 }
 
-bool AutoWordStore::ResetAndSave() {
+bool AutoWordStore::ResetAndSave(const SaveTurn&) {
   std::lock_guard<std::mutex> lock(mutex_);
   if (save_blocked_by_load_failure_ || !RemovePlaintextMigrationLeftovers(path_)) return false;
   Table empty;
   if (!SaveSnapshot(empty)) return false;
-  {
-    std::lock_guard<std::mutex> table_lock(table_mutex_);
-    table_.Swap(empty);
-  }
+  std::lock_guard<std::mutex> table_lock(table_mutex_);
+  table_.Swap(empty);
+  saved_revision_ = ++revision_;
   return true;
 }
 
@@ -572,6 +603,7 @@ ImportCounts AutoWordStore::Merge(const AutoWordStore& other, ImportConflictPoli
   for (const auto& [reading, surfaces] : other.table_.by_reading) {
     for (const auto& [surface, word] : surfaces) {
       const auto [it, inserted] = table_.GetOrAddReading(reading).emplace(surface, word);
+      if (inserted || policy != ImportConflictPolicy::KeepBoth) ++revision_;
       if (inserted) {
         ++counts.imported;
         continue;

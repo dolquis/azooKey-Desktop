@@ -416,15 +416,18 @@ HRESULT BracketEditSession::Apply(TextService& service, ITfContext* context, TfC
     return PlaceCaretAfterWrite(context, cookie, range.Get(), written, 1);
   });
   if (!tip_composition || service.proofread_mark_ != tip_composition) return result;
-  result = RunSync(context, client_id, TF_ES_READWRITE, [&](TfEditCookie cookie) {
-    return tip_composition->Finish(cookie, [&](ITfRange* range) {
-      if (WrappedText(cookie, range, action) != wrapped) return TF_E_NOCONVERSION;
-      const HRESULT hr =
-          range->SetText(cookie, 0, wrapped.data(), static_cast<LONG>(wrapped.size()));
-      applied = SUCCEEDED(hr);
-      return hr;
+  // An end the application refused leaves the mark held, but the wrap is off.
+  if (!tip_composition->end_requested()) {
+    result = RunSync(context, client_id, TF_ES_READWRITE, [&](TfEditCookie cookie) {
+      return tip_composition->Finish(cookie, [&](ITfRange* range) {
+        if (WrappedText(cookie, range, action) != wrapped) return TF_E_NOCONVERSION;
+        const HRESULT hr =
+            range->SetText(cookie, 0, wrapped.data(), static_cast<LONG>(wrapped.size()));
+        applied = SUCCEEDED(hr);
+        return hr;
+      });
     });
-  });
+  }
   // Lets go of it. Where the second session never ran, the text stays, and so
   // must no composition.
   if (service.proofread_mark_ == tip_composition) service.EndProofreadMark();

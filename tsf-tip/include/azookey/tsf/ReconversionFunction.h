@@ -81,6 +81,8 @@ class TipRangeComposition {
   bool standing() const { return composition_ != nullptr; }
   // Standing, and not ended by the application meanwhile.
   bool alive() const { return standing() && !*terminated_; }
+  // Whether RequestEnd was called for it, also where the application refused.
+  bool end_requested() const { return end_requested_; }
   ITfContext* context() const { return context_.Get(); }
   // Runs `write`, if any, on the composition's range and ends the composition
   // whatever comes of it. Returns the outcome of `write`, or E_ABORT without
@@ -104,6 +106,7 @@ class TipRangeComposition {
   Microsoft::WRL::ComPtr<ITfComposition> composition_;
   Microsoft::WRL::ComPtr<ITfProperty> attribute_;
   std::shared_ptr<bool> terminated_;
+  bool end_requested_{false};
 };
 
 // Replaces `original` in `range` with `replacement` for the TIP's own candidate

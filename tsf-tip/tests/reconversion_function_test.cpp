@@ -3348,6 +3348,43 @@ TEST(ProofreadReconversionTest, WrapIsGivenUpForWhatComesBetweenItsSessions) {
   }
 }
 
+// The same holds where the application refuses to end the composition just then
+// but grants the second session: the wrap is given up, not written late.
+TEST(ProofreadReconversionTest, WrapIsGivenUpAlsoWhereItsEndIsRefusedBetweenItsSessions) {
+  enum class Between { Focus, ThreadFocus, OtherKey };
+  for (const auto between : {Between::Focus, Between::ThreadFocus, Between::OtherKey}) {
+    SCOPED_TRACE(static_cast<int>(between));
+    ProofreadReconversion test;
+    WrapsSelection bracket(test);
+    test.context.page_caret = 0;
+    ASSERT_EQ(test.Select(false), SelectResult::Ok);
+    int locks = 0;
+    std::function<void()> interrupt = [&] {
+      if (++locks == 1) {
+        test.context.after_lock = interrupt;
+        return;
+      }
+      ASSERT_NE(test.context.composition, nullptr);
+      test.context.refused_requests = 100;
+      if (between == Between::Focus) {
+        EXPECT_EQ(test.service.OnSetFocus(FALSE), S_OK);
+      } else if (between == Between::ThreadFocus) {
+        EXPECT_EQ(test.service.OnKillThreadFocus(), S_OK);
+      } else {
+        EXPECT_FALSE(test.TestKey(VK_LEFT));
+      }
+      EXPECT_LT(test.context.refused_requests, 100);
+      EXPECT_NE(test.context.composition, nullptr);
+      test.context.refused_requests = 0;
+    };
+    test.context.after_lock = interrupt;
+    EXPECT_TRUE(test.Key(VK_OEM_4));
+    EXPECT_EQ(locks, 2);
+    EXPECT_EQ(*test.text, L"今日は明日の天気");
+    EXPECT_EQ(test.context.composition, nullptr);
+  }
+}
+
 // A range the user selected, and the placed one's twin in another document, are
 // wrapped in one session as before.
 TEST(ProofreadReconversionTest, BracketOnOtherSelectionsUsesNoComposition) {
@@ -3391,6 +3428,35 @@ TEST(ProofreadReconversionTest, BracketDoesNotComposeOverAMarkStillToEnd) {
   EXPECT_EQ(*test.text, L"今日は明日「」の天気");
   EXPECT_EQ(test.context.composition, nullptr);
   EXPECT_EQ(test.context.compositions_started, 1);
+}
+
+// A mark another document refuses to end holds the wrap back as well, but only
+// until that document is closed: no lock comes from it any more.
+TEST(ProofreadReconversionTest, ClosedDocumentsMarkHoldsNoWrapBack) {
+  Microsoft::WRL::ComPtr<TestContext> other;
+  other.Attach(new TestContext(true));
+  other->selectable = true;
+  other->composable = true;
+  auto text = std::make_shared<std::wstring>(L"今日は明日の天気");
+  TestRange window(other.Get(), text, 0, text->size());
+  ProofreadReconversion test;
+  test.RunInChromium();
+  WrapsSelection bracket(test);
+  ASSERT_EQ(test.Select(), SelectResult::Ok);
+  ASSERT_NE(test.context.composition, nullptr);
+  test.context.refused_requests = 1000;
+  test.service.set_text_edit_context_for_test(other.Get());
+  test.service.begin_proofread_session_for_test(other.Get(), &window, *text);
+  ASSERT_EQ(test.Select(false), SelectResult::Ok);
+  EXPECT_TRUE(bracket.Press(other.Get()));
+  EXPECT_EQ(*text, L"今日は明日の天気");
+  EXPECT_EQ(other->compositions_started, 0);
+
+  EXPECT_EQ(test.service.OnPopContext(&test.context), S_OK);
+  EXPECT_TRUE(bracket.Press(other.Get()));
+  EXPECT_EQ(*text, L"今日は「明日」の天気");
+  EXPECT_EQ(other->composition, nullptr);
+  EXPECT_EQ(*test.text, L"今日は明日の天気");
 }
 
 // A range too long to wrap becomes the bracket alone, in its own place too.

@@ -4045,9 +4045,13 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM l
         hr = AwaitingSegmentCandidates() ? OpenLocalSegmentCandidates(active_context_)
                                          : OpenLocalCandidateWindow(active_context_);
       }
+      // Keys carried here run after the input they follow is asked to show, as at
+      // a switch: a held Space waits for its window in this context.
+      if (!active_context_ && epoch == lifecycle_epoch_ && !window_waiting_keys_.empty())
+        hr = RequestPreeditUpdate(context);
       if (hr != E_OUTOFMEMORY && epoch == lifecycle_epoch_ && !window_waiting_keys_.empty() &&
           !final_punctuation_hold_ && !AwaitingCandidateWindow())
-        hr = ReplayWindowWaitingKeys(active_context_ ? active_context_ : context);
+        hr = ReplayWindowWaitingKeys(active_context_);
       if (wait_key == WindowWaitKey::Hold && moves != replaying_window_key_moves_) {
         *eaten = TRUE;
         return S_OK;

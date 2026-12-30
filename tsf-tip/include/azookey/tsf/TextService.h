@@ -739,6 +739,7 @@ class TextService final : public ITfTextInputProcessorEx,
   }
   // A live conversion answer for `reading`, as the IPC worker leaves it.
   void set_live_display_for_test(std::string reading, std::string surface) {
+    composition_range_reading_.clear();  // As ApplyLiveConversionResultImpl does.
     live_display_reading_ = std::move(reading);
     live_display_surface_ = std::move(surface);
   }
@@ -2289,7 +2290,8 @@ class TextService final : public ITfTextInputProcessorEx,
     bool omit_reading{false};
   };
   std::optional<ShownCommitText> ShownTextToCommit(const std::string& typed,
-                                                   const std::string& reading) const;
+                                                   const std::string& reading,
+                                                   bool drawn_by_core = false) const;
   // Batch segments as the preedit shows them, in order; empty when the preedit
   // is not a batch conversion with the candidate window open.
   std::vector<DisplayedSegment> DisplayedBatchSegments() const;
@@ -2392,6 +2394,9 @@ class TextService final : public ITfTextInputProcessorEx,
   bool RequestLifecycleCommitOrEndComposition(ITfContext* context,
                                               const std::string& shown_surface);
   std::string LifecycleShownSurface(bool* omit_reading = nullptr) const;
+  // The text the composition shows, or the next draw's while keys wait for it,
+  // for an end that no key asks for (legacy-parity-spec section 2.3.1).
+  std::string ShownSurfaceWithoutAKey(bool* omit_reading = nullptr) const;
   void HoldRetryWaitingKey(ITfContext* context, WPARAM key, LPARAM key_data);
   // DEV-1813 (legacy-parity-spec §1.2): what a key does while the candidate
   // window waits for its answer after Space.
@@ -2617,7 +2622,10 @@ class TextService final : public ITfTextInputProcessorEx,
   HRESULT CommitSelected(ITfContext* context);
   // `observe_live`: Enter, or a key that commits as Enter does, learns the live
   // answer it commits (legacy-parity-spec section 2.3.1).
-  HRESULT CommitPreeditAsIs(ITfContext* context, bool observe_live = false);
+  // `drawn_by_core`: core took the custom table's keys before this one, which it
+  // does not take.
+  HRESULT CommitPreeditAsIs(ITfContext* context, bool observe_live = false,
+                            bool drawn_by_core = false);
   // F6-F10 (tsf-deep-integration-spec §3.6): commit the whole reading in one form.
   HRESULT CommitReadingInForm(ITfContext* context, core::CommitForm form);
 

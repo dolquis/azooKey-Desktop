@@ -16452,6 +16452,90 @@ TEST(TsfTipLiveCommitLearningTest, AnEscapeRolledBackLeavesTheReadingShownCommit
   }
 }
 
+// DEV-2971: so does a loss of focus, also in an app that ends the composition
+// before it.
+TEST(TsfTipLiveCommitLearningTest, TurnedBackOnFocusLossCommitsTheReadingStillShown) {
+  enum class End { Focus, Terminated, Refused };
+  for (const bool number_rewriter : {false, true}) {
+    for (const End end : {End::Focus, End::Terminated, End::Refused}) {
+      SCOPED_TRACE(::testing::Message()
+                   << "number rewriter " << number_rewriter << " end " << static_cast<int>(end));
+      DocumentPreeditHarness h;
+      const auto& readings = h.RecordReadings().readings;
+      StartLiveCommit(h, false);
+      h.service.set_number_rewriter_enabled_for_test(number_rewriter);
+      TypeKaAndShow(h);
+      ASSERT_EQ(h.service.core_input_active_for_test(), !number_rewriter);
+      h.service.set_live_conversion_for_test(false);
+      TypeTypoRomaji(h, "KI\b");
+      h.service.set_live_conversion_for_test(true);
+      ASSERT_EQ(h.context.document->text, L"か");
+
+      if (end == End::Terminated) ASSERT_EQ(h.ExternallyTerminate(), S_OK);
+      h.context.reject_write = end == End::Refused;
+      ASSERT_EQ(h.service.OnSetFocus(FALSE), S_OK);
+      h.context.reject_write = false;
+      ASSERT_EQ(h.context.document->text, L"か");
+      if (end == End::Refused) ASSERT_EQ(h.service.OnSetFocus(FALSE), S_OK);
+
+      EXPECT_EQ(h.context.document->text, L"か");
+      EXPECT_EQ(h.service.composition_, nullptr);
+      if (end == End::Focus)
+        EXPECT_EQ(readings, (std::vector<ReadingRecorder::Write>{{0, 1, L"ｶ"}}));
+      EXPECT_EQ(ObservationCount(h), 0u);
+      EXPECT_TRUE(h.service.learned_pairs_for_test().empty());
+    }
+  }
+}
+
+// Off now, the answer is on screen until the preedit is drawn again.
+TEST(TsfTipLiveCommitLearningTest, TurnedOffFocusLossCommitsTheAnswerStillShown) {
+  for (const bool number_rewriter : {false, true}) {
+    for (const bool terminated : {false, true}) {
+      SCOPED_TRACE(::testing::Message()
+                   << "number rewriter " << number_rewriter << " terminated " << terminated);
+      DocumentPreeditHarness h;
+      const auto& readings = h.RecordReadings().readings;
+      StartLiveCommit(h, false);
+      h.service.set_number_rewriter_enabled_for_test(number_rewriter);
+      TypeKaAndShow(h);
+      ASSERT_EQ(h.service.core_input_active_for_test(), !number_rewriter);
+      h.service.set_live_conversion_for_test(false);
+      ASSERT_EQ(h.context.document->text, L"蚊");
+
+      if (terminated) ASSERT_EQ(h.ExternallyTerminate(), S_OK);
+      ASSERT_EQ(h.service.OnSetFocus(FALSE), S_OK);
+
+      EXPECT_EQ(h.context.document->text, L"蚊");
+      EXPECT_EQ(h.service.composition_, nullptr);
+      if (!terminated) EXPECT_EQ(readings, (std::vector<ReadingRecorder::Write>{{0, 1, L"ｶ"}}));
+      EXPECT_EQ(ObservationCount(h), 0u);
+    }
+  }
+}
+
+// An answer the app has yet to draw is committed as by a key, and learned by none.
+TEST(TsfTipLiveCommitLearningTest, FocusLossCommitsAnAnswerNotYetDrawn) {
+  for (const bool number_rewriter : {false, true}) {
+    SCOPED_TRACE(number_rewriter);
+    DocumentPreeditHarness h;
+    StartLiveCommit(h, false);
+    h.service.set_number_rewriter_enabled_for_test(number_rewriter);
+    TypeTypoRomaji(h, "KA");
+    h.context.defer_write_callback = true;
+    DeliverLiveAnswer(h, "か", "蚊");
+    h.context.defer_write_callback = false;
+    ASSERT_EQ(h.context.document->text, L"か");
+
+    ASSERT_EQ(h.service.OnSetFocus(FALSE), S_OK);
+
+    EXPECT_EQ(h.context.document->text, L"蚊");
+    EXPECT_EQ(ObservationCount(h), 0u);
+    EXPECT_EQ(h.context.RunDeferredWrites(), S_OK);
+    EXPECT_EQ(h.context.document->text, L"蚊");
+  }
+}
+
 // The same by Ctrl+Shift+U, which goes on into Unicode input.
 TEST(TsfTipLiveCommitLearningTest, TurnedBackOnUnicodeInputCommitsTheReadingShown) {
   DocumentPreeditHarness h;
@@ -17099,6 +17183,65 @@ TEST(TsfTipLiveCarryTest, SwitchingLiveConversionOffStillCommitsTheShownText) {
   EXPECT_EQ(h.context.document->text, L"蚊き");
 }
 
+// DEV-2971: turned off, a carried answer stays on screen until the next draw, and
+// a loss of focus commits it, also when the app refuses the first attempt.
+TEST(TsfTipLiveCarryTest, SwitchingLiveConversionOffFocusLossCommitsTheShownText) {
+  enum class End { Focus, Terminated, Refused };
+  for (const bool custom_table : {false, true}) {
+    for (const bool english : {false, true}) {
+      for (const End end : {End::Focus, End::Terminated, End::Refused}) {
+        SCOPED_TRACE(::testing::Message() << "custom table " << custom_table << " english "
+                                          << english << " end " << static_cast<int>(end));
+        DocumentPreeditHarness h;
+        const auto& readings = h.RecordReadings().readings;
+        StartLiveCommit(h, false);
+        if (custom_table) KeepPendingN(h);
+        h.service.set_number_rewriter_enabled_for_test(custom_table);
+        TypeTypoRomaji(h, "KA");
+        std::vector<azookey::ipc::LiveSegment> answer{LiveSeg(english ? "key" : "蚊", "か", false)};
+        if (english) answer[0].tag = kEnglishTag;
+        DeliverLiveAnswer(h, "か", answer[0].surface, answer);
+        TypeTypoRomaji(h, "KI");
+        const std::wstring shown = english ? L"keyき" : L"蚊き";
+        ASSERT_EQ(h.context.document->text, shown);
+        ASSERT_TRUE(h.service.core_input_active_for_test());
+        h.service.set_live_conversion_for_test(false);
+
+        if (end == End::Terminated) ASSERT_EQ(h.ExternallyTerminate(), S_OK);
+        h.context.reject_write = end == End::Refused;
+        ASSERT_EQ(h.service.OnSetFocus(FALSE), S_OK);
+        h.context.reject_write = false;
+        EXPECT_EQ(h.context.document->text, shown);
+        if (end == End::Refused) ASSERT_EQ(h.service.OnSetFocus(FALSE), S_OK);
+
+        EXPECT_EQ(h.service.composition_, nullptr);
+        EXPECT_EQ(h.context.document->text, shown);
+        EXPECT_EQ(ObservationCount(h), 0u);
+        if (end == End::Focus) {
+          if (english)
+            EXPECT_EQ(h.context.reading_requests, 0);
+          else
+            EXPECT_EQ(readings, (std::vector<ReadingRecorder::Write>{{0, 2, L"ｶｷ"}}));
+        }
+      }
+    }
+  }
+}
+
+// A field that became secure commits the reading, as it did before.
+TEST(TsfTipLiveCarryTest, FocusLossInAFieldTurnedSecureCommitsTheReading) {
+  DocumentPreeditHarness h;
+  StartPlainLive(h);
+  TypeKaAndShow(h);
+  TypeTypoRomaji(h, "KI");
+  ASSERT_EQ(h.context.document->text, L"蚊き");
+  h.service.set_foreground_app_for_test({"KeePass.exe", "KeePass", true});
+  h.service.resolve_privacy_for_benchmark(&h.context);
+  ASSERT_EQ(h.service.OnSetFocus(FALSE), S_OK);
+  EXPECT_EQ(h.context.document->text, L"かき");
+  EXPECT_EQ(ObservationCount(h), 0u);
+}
+
 TEST(TsfTipLiveCarryTest, BackspaceToTheCarriedReadingCommitsItsSurfaceWithoutObservingIt) {
   DocumentPreeditHarness h;
   StartPlainLive(h);
@@ -17387,6 +17530,43 @@ TEST(TsfTipLiveCarryTest, KeysNotYetDrawnAreCommitted) {
         EXPECT_EQ(h.context.document->text, key == VK_RETURN ? committed : committed + L"「」");
         EXPECT_EQ(ObservationCount(h), 0u);
       }
+    }
+  }
+}
+
+// DEV-2971: nor are they with a custom table, whose keys are core's while the
+// number rewriter's Enter is not. Every way to commit gives the next draw's text.
+TEST(TsfTipLiveCarryTest, KeysOfACustomTableNotYetDrawnAreCommitted) {
+  OemCompositionTranslationGuard oem_translation(&TranslateUsLayoutForTest);
+  BracketTranslationGuard bracket_translation;
+  for (const bool number_rewriter : {false, true}) {
+    for (const WPARAM key :
+         {WPARAM{VK_RETURN}, WPARAM{VK_OEM_4}, WPARAM{VK_IME_OFF}, WPARAM{0}}) {  // 0: focus loss
+      SCOPED_TRACE(::testing::Message() << "number rewriter " << number_rewriter << " key " << key);
+      OpenCloseCompartment compartment;  // Outlives the service, which releases it.
+      DocumentPreeditHarness h;
+      h.service.set_keyboard_open_compartment_for_test(&compartment, 7);
+      azookey::core::BracketSettings settings;
+      settings.pairing.enabled = true;
+      h.service.set_bracket_settings_for_test(settings);
+      const auto& readings = h.RecordReadings().readings;
+      StartLiveCommit(h, false);
+      KeepPendingN(h);
+      h.service.set_number_rewriter_enabled_for_test(number_rewriter);
+      TypeKaAndShow(h);
+      h.context.defer_write_callback = true;
+      TypeTypoRomaji(h, "KI");
+      h.context.defer_write_callback = false;
+      ASSERT_EQ(h.context.document->text, L"蚊");
+      ASSERT_TRUE(h.service.core_input_active_for_test());
+      if (key)
+        CommitLive(h, key);
+      else
+        ASSERT_EQ(h.service.OnSetFocus(FALSE), S_OK);
+      EXPECT_EQ(h.context.document->text, key == VK_OEM_4 ? L"蚊き「」" : L"蚊き");
+      EXPECT_EQ(readings, (std::vector<ReadingRecorder::Write>{{0, 2, L"ｶｷ"}}));
+      EXPECT_EQ(ObservationCount(h), 0u);
+      EXPECT_TRUE(h.service.learned_pairs_for_test().empty());
     }
   }
 }
@@ -26889,6 +27069,63 @@ TEST(TsfTipSegmentEditingTest, EscapeOffKeysAlphanumericModeAndFocusLossEndTheWa
     AnswerLatestQuery(h, KakiCandidates());
     EXPECT_EQ(h.context.document->text, variant == 0 ? L"" : L"かきく");
     EXPECT_FALSE(h.service.candidate_window_showing_for_test());
+  }
+}
+
+// DEV-2971: the candidate window can close while core still selects: a pushed context
+// closes it, and so does a loss of focus whose commit the app refuses. What is selected
+// is still committed then, not the live conversion shown before the window.
+TEST(TsfTipLiveCommitLearningTest, SelectionWhoseWindowClosedIsCommitted) {
+  enum class Closed { Pushed, Refused, RefusedUndrawn, RefusedResizing };
+  enum class End { Focus, ExternalOff, Terminated };
+  for (const Closed closed :
+       {Closed::Pushed, Closed::Refused, Closed::RefusedUndrawn, Closed::RefusedResizing}) {
+    for (const End end : {End::Focus, End::ExternalOff, End::Terminated}) {
+      SCOPED_TRACE(::testing::Message()
+                   << "closed " << static_cast<int>(closed) << " end " << static_cast<int>(end));
+      OpenCloseCompartment compartment;  // Outlives the service, which releases it.
+      DocumentPreeditHarness h;
+      NoopContext other_context;
+      h.service.set_keyboard_open_compartment_for_test(&compartment, 7);
+      StartLiveCommit(h, false);
+      TypeTypoRomaji(h, "KAKI");
+      DeliverLiveAnswer(h, "かき", "書き");
+      ASSERT_EQ(h.context.document->text, L"書き");
+      const bool pushed = closed == Closed::Pushed;
+      h.context.defer_write_callback = closed == Closed::RefusedUndrawn;
+      OpenCandidateWindow(h,
+                          {ModelField(pushed ? "書き" : "かき", "かき"), ModelField("柿", "かき")});
+      if (pushed) ASSERT_TRUE(h.Press(VK_DOWN));
+      h.context.defer_write_callback = false;
+      if (closed == Closed::RefusedResizing) PressShifted(h, VK_LEFT);
+      ASSERT_EQ(h.service.input_state_for_test().kind(), azookey::core::InputStateKind::Selecting);
+      ASSERT_EQ(h.context.document->text, pushed                             ? L"柿"
+                                          : closed == Closed::RefusedUndrawn ? L"書き"
+                                                                             : L"かき");
+      if (pushed) {
+        ASSERT_EQ(h.service.OnPushContext(&other_context), S_OK);
+      } else {
+        h.context.reject_write = true;
+        ASSERT_EQ(h.service.OnSetFocus(FALSE), S_OK);
+        h.context.reject_write = false;
+      }
+      ASSERT_NE(h.service.composition_, nullptr);
+      ASSERT_FALSE(h.service.candidate_window_showing_for_test());
+
+      if (end == End::ExternalOff) {
+        compartment.open = false;
+        ASSERT_EQ(h.service.OnChange(GUID_COMPARTMENT_KEYBOARD_OPENCLOSE), S_OK);
+      } else {
+        if (end == End::Terminated) ASSERT_EQ(h.ExternallyTerminate(), S_OK);
+        ASSERT_EQ(h.service.OnSetFocus(FALSE), S_OK);
+      }
+
+      EXPECT_EQ(h.context.document->text, pushed ? L"柿" : L"かき");
+      EXPECT_EQ(h.service.composition_, nullptr);
+      EXPECT_EQ(ObservationCount(h), 0u);
+      (void)h.context.RunDeferredWrites();
+      EXPECT_EQ(h.context.document->text, pushed ? L"柿" : L"かき");
+    }
   }
 }
 

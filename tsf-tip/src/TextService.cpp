@@ -4752,6 +4752,7 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM l
         return S_OK;
       }
     }
+    const bool drawn_by_core = core_input_active_ && romaji_.HasCustomTable();
     if (legacy_path) core_input_active_ = false;
     if (IsActionKey(key_event, UserAction::SelectByDigit)) {
       // The n-th candidate of the current page (legacy-parity-spec §1.4).
@@ -5202,7 +5203,7 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM l
       } else if (!preedit_kana_.empty() || romaji_.HasPending()) {
         // With the Host gone a waiting batch never answers, so Enter commits
         // the kana reading; CommitPreeditAsIs withdraws the pending request.
-        const HRESULT commit_hr = CommitPreeditAsIs(context, /*observe_live=*/true);
+        const HRESULT commit_hr = CommitPreeditAsIs(context, /*observe_live=*/true, drawn_by_core);
         if (FAILED(commit_hr)) return commit_hr;
         *eaten = TRUE;
       }
@@ -5634,9 +5635,9 @@ STDMETHODIMP TextService::OnCompositionTerminated(TfEditCookie ecWrite,
     // A put-back input the app ended was not committed by the user (commit-undo-spec §7).
     pending_undo_correction_.reset();
   }
-  std::string terminated_surface =
-      external_termination ? (committing_ ? commit_surface_ : CurrentDisplayedPreeditSurface())
-                           : std::string{};
+  std::string terminated_surface = external_termination
+                                       ? (committing_ ? commit_surface_ : ShownSurfaceWithoutAKey())
+                                       : std::string{};
   std::string previous_surface = std::move(composition_range_surface_);
   ITfRange* terminated_range = nullptr;
   if (!terminated_surface.empty()) {
@@ -7062,12 +7063,29 @@ bool TextService::CarriedOriginBelongsToDocumentMgr(ITfDocumentMgr* document_mgr
   return ContextBelongsToDocumentMgr(carried_origin_context_, document_mgr);
 }
 
+// DEV-2971: a live conversion setting switched since the last draw changes what
+// CurrentDisplayedPreeditSurface draws next, not what the document shows.
+std::string TextService::ShownSurfaceWithoutAKey(bool* omit_reading) const {
+  // Core also selects a candidate whose window has closed; neither follows the setting.
+  const auto kind = input_state_.kind();
+  if (!secure_input_.load(std::memory_order_relaxed) &&
+      (!core_input_active_ || kind == core::InputStateKind::Composing ||
+       kind == core::InputStateKind::Previewing)) {
+    const std::string reading = DrawnReading();
+    if (auto shown = ShownTextToCommit(reading, reading)) {
+      if (omit_reading) *omit_reading = shown->omit_reading;
+      return std::move(shown->surface);
+    }
+  }
+  return CurrentDisplayedPreeditSurface(omit_reading);
+}
+
 // DEV-1743: the converted text a composition shows (the live conversion, the
 // highlighted candidate, the batch segments), or empty when it shows the
 // reading. Input no composition shows yet has nothing else to commit.
 std::string TextService::LifecycleShownSurface(bool* omit_reading) const {
   if (!composition_ || committing_ || !terminated_composition_surface_.empty()) return {};
-  std::string shown = CurrentDisplayedPreeditSurface(omit_reading);
+  std::string shown = ShownSurfaceWithoutAKey(omit_reading);
   if (shown == CurrentPreeditSurface()) return {};
   return shown;
 }
@@ -7722,7 +7740,7 @@ HRESULT TextService::CommitSelected(ITfContext* context) {
   return commit_hr == E_OUTOFMEMORY ? commit_hr : S_OK;
 }
 
-HRESULT TextService::CommitPreeditAsIs(ITfContext* context, bool observe_live) {
+HRESULT TextService::CommitPreeditAsIs(ITfContext* context, bool observe_live, bool drawn_by_core) {
   if (!context) return S_OK;
   // commit-undo-spec §4.1: batch input and the emoji query are not undone.
   const bool records_undo =
@@ -7744,7 +7762,7 @@ HRESULT TextService::CommitPreeditAsIs(ITfContext* context, bool observe_live) {
   const std::string reading = surface;
   std::optional<ShownCommitText> shown;
   if (batch_raw_romaji_.empty() && emoji_mode_ == EmojiMode::Inactive)
-    shown = ShownTextToCommit(typed, reading);
+    shown = ShownTextToCommit(typed, reading, drawn_by_core);
   if (shown) surface = shown->surface;
   const bool shows_live_answer = shown && shown->answered;
 
@@ -11944,7 +11962,7 @@ std::string TextService::DrawnReading() const {
 // this reading is drawn, committing the text on screen would drop the keys typed
 // since, so the text the next draw shows is committed.
 std::optional<TextService::ShownCommitText> TextService::ShownTextToCommit(
-    const std::string& typed, const std::string& reading) const {
+    const std::string& typed, const std::string& reading, bool drawn_by_core) const {
   bool excluded = false;
   const auto live = LiveShownSurface(typed, /*require_setting=*/false, &excluded);
   const bool exact = live_display_reading_ == typed;
@@ -11952,7 +11970,7 @@ std::optional<TextService::ShownCommitText> TextService::ShownTextToCommit(
   if (composition_ && !typed.empty() && !composition_range_surface_.empty() &&
       composition_range_reading_ == typed) {
     shown.surface = composition_range_surface_;
-  } else if (live && (exact || core_input_active_) &&
+  } else if (live && (exact || core_input_active_ || drawn_by_core) &&
              (local_settings_.LiveConversionSnapshot() || *live == composition_range_surface_)) {
     // Outside core the preedit shows no carried answer.
     shown.surface = *live;

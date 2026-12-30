@@ -735,8 +735,9 @@ TEST(InferenceEngineTest, HeldLearningSavesWaitForTheRelease) {
   english.Observe("m7", "english", 0.8, kNowBase);
 
   azookey::host::EngineConfig cfg;
-  // Long enough that the flush worker does not save on its own.
-  cfg.learning_flush_interval_sec = 3600;
+  // When the flush worker tries a failed save again. The rows above are no observations of the
+  // engine, so it never saves them on its own.
+  cfg.learning_flush_interval_sec = 1;
   const auto start = [&] {
     auto engine = MakeEngine(kana, cfg);
     engine->SetEnglishLearningStore(&english);

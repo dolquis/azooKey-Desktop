@@ -249,7 +249,8 @@ class HostProcessTest : public ::testing::Test {
                   azookey::core::CandidateTag tag = azookey::core::CandidateTag::None) const {
     const auto request = CommitRequest(id, reading, tag);
     if (!client->Send(request)) return false;
-    const auto response = client->ReceiveWithTimeout(2000);
+    // The answer to the first commit waits for a save.
+    const auto response = client->ReceiveWithTimeout(kProcessTimeoutMs);
     if (!response) return false;
     const auto parsed = azookey::ipc::ParseCommitObservationResponse(response->payload_json);
     return parsed && parsed->ok;

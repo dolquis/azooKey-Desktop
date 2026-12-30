@@ -27845,6 +27845,167 @@ TEST(TsfTipProofreadKeyTest, KeyReplayedAfterARefusedCommitDoesNotEndThePress) {
   ExpectHeldChordIsLeftUntilReleased(h, /*probe=*/true);
 }
 
+// The application refuses the commit while the key it was left is held, so WPF's
+// unmarked repeats reach the retry. None of them is a press of its own when the
+// commit goes through after the release (DEV-2919).
+TEST(TsfTipProofreadKeyTest, KeyHeldOverARefusedCommitOpensNothingAfterItsRelease) {
+  ProofreadLaunchRefusal no_launch;
+  for (const bool probe : {true, false}) {
+    SCOPED_TRACE(probe);
+    DocumentPreeditHarness h;
+    TypeKanji(h, /*legacy=*/false);
+    h.context.reject_write = true;
+    PressForm(h, VK_F7);
+    ASSERT_TRUE(h.service.committing_);
+    EXPECT_FALSE(SendCtrlShift(h, VK_SPACE, probe).eaten);
+    ASSERT_EQ(h.ExternallyTerminate(L""), S_OK);
+    for (int i = 0; i < 3; ++i) {
+      SendCtrlShift(h, VK_SPACE, probe);
+      ASSERT_TRUE(h.service.committing_);
+    }
+    BOOL eaten = TRUE;
+    EXPECT_EQ(h.service.OnKeyUp(&h.context, VK_SPACE, 0, &eaten), S_OK);
+    h.context.reject_write = false;
+
+    ASSERT_TRUE(h.Press('A'));
+
+    EXPECT_FALSE(h.service.committing_);
+    EXPECT_EQ(h.service.preedit_kana_, "あ");
+    EXPECT_NE(h.context.document->text.find(L"カンジ"), std::wstring::npos);
+    EXPECT_FALSE(h.service.proofread_capture_for_test());
+    ASSERT_TRUE(h.Press(VK_RETURN));
+    EXPECT_TRUE(SendCtrlShift(h, VK_SPACE, probe).eaten);
+    EXPECT_TRUE(h.service.proofread_capture_for_test());
+  }
+}
+
+namespace {
+// What ends a press without a key (§2.1), delivered inside the edit session
+// that writes the text `when` holds for.
+const std::pair<const char*, void (*)(azookey::tsf::TextService&)> kPressEnds[] = {
+    {"thread focus",
+     [](azookey::tsf::TextService& service) { EXPECT_EQ(service.OnKillThreadFocus(), S_OK); }},
+    {"window focus",
+     [](azookey::tsf::TextService& service) { EXPECT_EQ(service.OnSetFocus(FALSE), S_OK); }},
+    {"deactivation",
+     [](azookey::tsf::TextService& service) { EXPECT_EQ(service.Deactivate(), S_OK); }},
+    {"probed key up",
+     [](azookey::tsf::TextService& service) {
+       BOOL eaten = TRUE;
+       EXPECT_EQ(service.OnTestKeyUp(nullptr, VK_SPACE, 0, &eaten), S_OK);
+     }},
+    {"key up",
+     [](azookey::tsf::TextService& service) {
+       BOOL eaten = TRUE;
+       EXPECT_EQ(service.OnKeyUp(nullptr, VK_SPACE, 0, &eaten), S_OK);
+     }},
+};
+
+struct EndPressDuringWrite {
+  EndPressDuringWrite(DocumentPreeditHarness& harness,
+                      void (*end_press)(azookey::tsf::TextService&), std::string text = {})
+      : h(harness), end(end_press), committed(std::move(text)) {
+    Arm();
+  }
+  void Arm() {
+    h.context.before_write = [this] {
+      if (!committed.empty() && h.service.commit_surface_ != committed) {
+        Arm();
+        return;
+      }
+      ran = true;
+      end(h.service);
+    };
+  }
+  DocumentPreeditHarness& h;
+  void (*end)(azookey::tsf::TextService&);
+  std::string committed;  // Any write when empty.
+  bool ran{false};
+};
+
+// The key up went elsewhere, yet the next press opens the view.
+void ExpectNextPressOpens(DocumentPreeditHarness& h, bool probe) {
+  EXPECT_FALSE(h.service.proofread_capture_for_test());
+  EXPECT_TRUE(SendCtrlShift(h, VK_SPACE, probe).eaten);
+  EXPECT_TRUE(h.service.proofread_capture_for_test());
+}
+}  // namespace
+
+// A focus change that arrives while a waiting key runs ends the press, though
+// the waiting key itself does not (DEV-2919).
+TEST(TsfTipProofreadKeyTest, PressEndedWhileAWaitingKeyRunsStaysEnded) {
+  ProofreadLaunchRefusal no_launch;
+  for (const auto& [name, end] : kPressEnds) {
+    for (const bool legacy : {false, true}) {
+      SCOPED_TRACE(testing::Message() << name << " legacy " << legacy);
+      DocumentPreeditHarness h;
+      StartWindowWait(h, legacy);
+      PressWhileWaiting(h, VK_RETURN);
+      EXPECT_FALSE(SendCtrlShift(h, VK_SPACE).eaten);
+      EndPressDuringWrite ends(h, end, "蚊");
+      AnswerWindow(h);
+      ASSERT_TRUE(ends.ran);
+      EXPECT_EQ(h.context.document->text, L"蚊");
+      ExpectNextPressOpens(h, /*probe=*/true);
+    }
+  }
+}
+
+// The same while the keys that waited for a refused commit run. The repeat that
+// retried the commit is still one of the ended press and opens nothing.
+TEST(TsfTipProofreadKeyTest, PressEndedWhileARetriedKeyRunsStaysEnded) {
+  ProofreadLaunchRefusal no_launch;
+  // The retried commit itself, and a key that waited for it.
+  for (const std::string during : {"カンジ", "あ"}) {
+    for (const auto& [name, end] : kPressEnds) {
+      SCOPED_TRACE(testing::Message() << name << " during " << during);
+      DocumentPreeditHarness h;
+      TypeKanji(h, /*legacy=*/false);
+      h.context.reject_write = true;
+      PressForm(h, VK_F7);
+      ASSERT_TRUE(h.service.committing_);
+      ASSERT_TRUE(h.Press('A'));
+      ASSERT_TRUE(h.Press(VK_RETURN));
+      EXPECT_FALSE(SendCtrlShift(h, VK_SPACE).eaten);
+      ASSERT_EQ(h.ExternallyTerminate(L""), S_OK);
+      h.context.reject_write = false;
+      EndPressDuringWrite ends(h, end, during);
+      SendCtrlShift(h, VK_SPACE);
+      ASSERT_TRUE(ends.ran);
+      EXPECT_NE(h.context.document->text.find(L"カンジ"), std::wstring::npos);
+      // Leaving the window or the TIP in the commit drops the waiting keys.
+      if (during == "あ") EXPECT_NE(h.context.document->text.find(L"あ"), std::wstring::npos);
+      ExpectNextPressOpens(h, /*probe=*/true);
+    }
+  }
+}
+
+// And while the key itself ends the input it was pressed in, on a host that
+// does not probe: before the answer (the held first key) or after it (Unicode).
+TEST(TsfTipProofreadKeyTest, PressEndedWhileItsOwnKeyRunsStaysEnded) {
+  ProofreadLaunchRefusal no_launch;
+  for (const auto& [name, end] : kPressEnds) {
+    SCOPED_TRACE(name);
+    {
+      DocumentPreeditHarness h;
+      ASSERT_NO_FATAL_FAILURE(TypeUnicodeInput(h));
+      EndPressDuringWrite ends(h, end);
+      EXPECT_FALSE(SendCtrlShift(h, VK_SPACE, /*probe=*/false).eaten);
+      ASSERT_TRUE(ends.ran);
+      EXPECT_EQ(h.context.document->text, L"あ");
+      ExpectNextPressOpens(h, /*probe=*/false);
+    }
+    DocumentSwitch s(/*batch_romaji=*/false);
+    FixDocumentSwitchHarness(s);
+    ASSERT_NO_FATAL_FAILURE(HoldShownFirstKey(s));
+    EndPressDuringWrite ends(s.h, end);
+    EXPECT_FALSE(SendCtrlShift(s.h, VK_SPACE, /*probe=*/false).eaten);
+    ASSERT_TRUE(ends.ran);
+    EXPECT_EQ(s.h.context.document->text, L"k");
+    ExpectNextPressOpens(s.h, /*probe=*/false);
+  }
+}
+
 // dynamic-punctuation-spec §7.3: the held Enter commits first, and the key is
 // then the first one after the commit.
 TEST(TsfTipProofreadKeyTest, HeldEnterCommitsBeforeTheKeyOpensTheView) {

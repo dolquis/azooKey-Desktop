@@ -460,8 +460,8 @@ import を `dumpbin /dependents`（delay load を含む）で読み、MSVC ラ�
 あるかを検査する。Host の隣に `onnxruntime.dll` があれば、import に現れなくても検査対象に加える。
 `-RequireOnnxRuntimeBeside` に渡したバイナリは、隣に `onnxruntime.dll` が無ければ検査を失敗させる。
 指定しなければ、隣に無い場合はその DLL を検査せずに進む。Release workflow は MSI をビルドする前にこれを実行する。
-Build workflow の `windows-llama-build` も、Release / CPU / llama.cpp 構成の TIP・Host・
-self-contained 設定アプリに同じ検査を実行する（実行条件は `build-ci-spec.md` §4.3）。
+Build workflow も、`windows-llama-build` で Release / CPU / llama.cpp 構成の TIP と Host に、
+`windows-settings-app` で self-contained 設定アプリに同じ検査を実行する（実行条件は `build-ci-spec.md` §4.3）。
 本節は同 spec の app-local MSVC runtime 検査から参照される。
 
 base MSI は静的辞書層の `.azdic` と lattice_core（層ではなくラティス変換だけが読む。`lattice-conversion-spec.md` §8.2）を

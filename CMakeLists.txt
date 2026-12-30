@@ -384,10 +384,12 @@ if(AZOOKEY_ENABLE_ASAN AND MSVC)
 endif()
 
 add_library(azookey_project_warnings INTERFACE)
-target_compile_options(azookey_project_warnings INTERFACE
-  $<$<CXX_COMPILER_ID:MSVC>:/W4>
-  $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wall -Wextra -Wpedantic>
-)
+# clang-cl reads -Wall as /Wall, which is -Weverything; its /W4 is -Wall -Wextra.
+if(MSVC)
+  target_compile_options(azookey_project_warnings INTERFACE /W4)
+else()
+  target_compile_options(azookey_project_warnings INTERFACE -Wall -Wextra -Wpedantic)
+endif()
 if(AZOOKEY_ENABLE_MSVC_ANALYZE)
   if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
     message(FATAL_ERROR

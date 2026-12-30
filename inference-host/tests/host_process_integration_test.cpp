@@ -20,6 +20,7 @@
 #include <utility>
 #include <vector>
 
+#include "azookey/core/Candidate.h"
 #include "azookey/core/PlatformPaths.h"
 #include "azookey/host/UserDictCli.h"
 #include "azookey/ipc/NamedPipeTransport.h"
@@ -123,6 +124,9 @@ class ChildProcess {
     return GetExitCodeProcess(process_, &code) ? code : STILL_ACTIVE;
   }
   bool Running() const { return WaitForSingleObject(process_, 0) == WAIT_TIMEOUT; }
+  // Ends the process without any of its own shutdown.
+  bool Terminate() { return TerminateProcess(process_, 1) && Wait() == WAIT_OBJECT_0; }
+  HANDLE handle() const { return process_; }
 
  private:
   HANDLE process_ = nullptr;
@@ -220,10 +224,13 @@ class HostProcessTest : public ::testing::Test {
     return stopped;
   }
 
-  azookey::ipc::Envelope CommitRequest(uint64_t id, const std::string& reading) const {
+  azookey::ipc::Envelope CommitRequest(
+      uint64_t id, const std::string& reading,
+      azookey::core::CandidateTag tag = azookey::core::CandidateTag::None) const {
     azookey::ipc::CommitObservationRequest commit;
     commit.reading = reading;
     commit.chosen = {"chosen-" + reading, reading, 0.5, "fallback"};
+    commit.chosen.tag = static_cast<uint8_t>(tag);
     commit.shown = {commit.chosen};
     commit.secure = false;
     commit.learning_allowed = true;
@@ -238,9 +245,9 @@ class HostProcessTest : public ::testing::Test {
     return request;
   }
 
-  bool SendCommit(azookey::ipc::NamedPipeClient* client, uint64_t id,
-                  const std::string& reading) const {
-    const auto request = CommitRequest(id, reading);
+  bool SendCommit(azookey::ipc::NamedPipeClient* client, uint64_t id, const std::string& reading,
+                  azookey::core::CandidateTag tag = azookey::core::CandidateTag::None) const {
+    const auto request = CommitRequest(id, reading, tag);
     if (!client->Send(request)) return false;
     const auto response = client->ReceiveWithTimeout(2000);
     if (!response) return false;
@@ -1011,6 +1018,206 @@ TEST_F(HostAutoWordPruneTest, AHostThatCannotServeKeepsTheWordsOfTheOneThatDoes)
   ASSERT_EQ(second.Wait(), WAIT_OBJECT_0);
   EXPECT_EQ(second.ExitCode(), 2u) << ReadLog(directory_.root / "second.log");
   EXPECT_EQ(SavedWords(), (std::vector<std::string>{"expired", "fresh"}));
+}
+
+// A named pipe that a Host is given as its --mock-dict. The Host reads that file after it has
+// loaded every store and before it tries to take its own pipe, so it stops there until Release.
+class StartGate {
+ public:
+  explicit StartGate(const std::string& name)
+      : name_(azookey::core::Utf8Path(name).wstring()),
+        pipe_(CreateNamedPipeW(
+            name_.c_str(),
+            PIPE_ACCESS_OUTBOUND | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            PIPE_TYPE_BYTE, 1, 0, 0, 0, nullptr)),
+        opened_(CreateEventW(nullptr, TRUE, FALSE, nullptr)) {}
+  ~StartGate() {
+    Release();
+    if (opened_ != nullptr) CloseHandle(opened_);
+  }
+  StartGate(const StartGate&) = delete;
+  StartGate& operator=(const StartGate&) = delete;
+
+  const std::wstring& name() const { return name_; }
+
+  // Whether `host` got to the gate. False when it ended first.
+  bool WaitFor(const ChildProcess& host) {
+    if (pipe_ == INVALID_HANDLE_VALUE || opened_ == nullptr) return false;
+    OVERLAPPED connect{};
+    connect.hEvent = opened_;
+    if (ConnectNamedPipe(pipe_, &connect)) return true;
+    if (GetLastError() == ERROR_PIPE_CONNECTED) return true;
+    if (GetLastError() != ERROR_IO_PENDING) return false;
+    const HANDLE either[] = {opened_, host.handle()};
+    if (WaitForMultipleObjects(2, either, FALSE, kProcessTimeoutMs) == WAIT_OBJECT_0) return true;
+    CancelIoEx(pipe_, &connect);
+    DWORD transferred = 0;
+    GetOverlappedResult(pipe_, &connect, &transferred, TRUE);
+    return false;
+  }
+
+  // The Host reads the end of the file and goes on.
+  void Release() {
+    if (pipe_ != INVALID_HANDLE_VALUE) CloseHandle(pipe_);
+    pipe_ = INVALID_HANDLE_VALUE;
+  }
+
+ private:
+  std::wstring name_;
+  HANDLE pipe_;
+  HANDLE opened_;
+};
+
+// DEV-2911: Hosts that start while the learning is still in the M7 files. Loading those leaves the
+// store unsaved, so the next save writes the v2 file even without any new learning.
+class HostM7LearningTest : public HostProcessTest {
+ protected:
+  using Surfaces = std::vector<std::string>;
+
+  void SetUp() override {
+    ASSERT_NO_FATAL_FAILURE(HostProcessTest::SetUp());
+    const auto now = std::to_string(std::chrono::duration_cast<std::chrono::seconds>(
+                                        std::chrono::system_clock::now().time_since_epoch())
+                                        .count());
+    for (const auto& path : {LearningPath(), EnglishPath()}) {
+      ASSERT_TRUE(azookey::learning::WriteProtectedText(path, "m7\tchosen-m7\t0.8 " + now + "\n",
+                                                        azookey::learning::DpapiCrypto()));
+    }
+  }
+
+  std::filesystem::path EnglishPath() const {
+    return directory_.root / "data" / "english_learning.tsv";
+  }
+
+  static std::filesystem::path V2File(const std::filesystem::path& path) {
+    return azookey::learning::EncryptedPathFor(azookey::learning::LearningStoreV2PathFor(path));
+  }
+
+  // The learned surfaces in the v2 file, or nullopt when there is none.
+  static std::optional<Surfaces> SavedInV2(const std::filesystem::path& path) {
+    if (!std::filesystem::exists(V2File(path))) return std::nullopt;
+    azookey::learning::LearningStore store(path);
+    if (!store.LoadReadOnly()) return std::nullopt;
+    Surfaces surfaces;
+    for (const auto& entry : store.All()) surfaces.push_back(entry.surface);
+    std::sort(surfaces.begin(), surfaces.end());
+    return surfaces;
+  }
+
+  // Both channels save on this first commit, before they answer.
+  bool CommitToBoth(azookey::ipc::NamedPipeClient* client) const {
+    return SendCommit(client, 2, "new") &&
+           SendCommit(client, 3, "new", azookey::core::CandidateTag::English);
+  }
+
+  // --model saves the learning before it loads the model, here one that does not exist.
+  std::vector<std::wstring> MissingModel() const {
+    return {L"--model", (directory_.root / "missing.gguf").wstring()};
+  }
+
+  const Surfaces kM7{"chosen-m7"};
+  const Surfaces kM7AndNew{"chosen-m7", "chosen-new"};
+};
+
+class HostM7DuplicateTest : public HostM7LearningTest,
+                            public ::testing::WithParamInterface<bool> {};
+
+INSTANTIATE_TEST_SUITE_P(Saves, HostM7DuplicateTest, ::testing::Bool(), [](const auto& param) {
+  return param.param ? "BeforeAModelLoad" : "AtTheEnd";
+});
+
+// A second Host reads the M7 files, the first one saves what it learned to v2, and then the second
+// one finds the pipe taken and ends. What the first one saved stays.
+TEST_P(HostM7DuplicateTest, AHostThatCannotServeKeepsWhatTheOtherOneLearned) {
+  ASSERT_TRUE(StartHost()) << "Host failed to listen (exit=" << host_.ExitCode() << ")";
+  ASSERT_FALSE(std::filesystem::exists(V2File(LearningPath())));
+  ASSERT_FALSE(std::filesystem::exists(V2File(EnglishPath())));
+
+  StartGate gate(pipe_name_ + "-gate");
+  auto args = CommonArgs();
+  args.insert(args.end(), {L"--mock-dict", gate.name()});
+  if (GetParam()) {
+    for (const auto& arg : MissingModel()) args.push_back(arg);
+  }
+  ChildProcess second;
+  ASSERT_TRUE(
+      second.Start(host_executable_, args, CREATE_NO_WINDOW, directory_.root / "second.log"));
+  ASSERT_TRUE(gate.WaitFor(second)) << ReadLog(directory_.root / "second.log");
+
+  azookey::ipc::NamedPipeClient client;
+  ASSERT_TRUE(ConnectLearningClient(&client));
+  ASSERT_TRUE(CommitToBoth(&client));
+  ASSERT_EQ(SavedInV2(LearningPath()), kM7AndNew);
+  ASSERT_EQ(SavedInV2(EnglishPath()), kM7AndNew);
+
+  gate.Release();
+  ASSERT_EQ(second.Wait(), WAIT_OBJECT_0);
+  EXPECT_EQ(second.ExitCode(), 2u) << ReadLog(directory_.root / "second.log");
+  EXPECT_EQ(SavedInV2(LearningPath()), kM7AndNew);
+  EXPECT_EQ(SavedInV2(EnglishPath()), kM7AndNew);
+}
+
+// A Host that cannot take the pipe leaves the files as it found them.
+TEST_F(HostM7LearningTest, AHostThatCannotServeDoesNotMigrate) {
+  const HANDLE taken = CreateNamedPipeW(azookey::core::Utf8Path(pipe_name_).c_str(),
+                                        PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                                        PIPE_TYPE_BYTE, 1, 0, 0, 0, nullptr);
+  ASSERT_NE(taken, INVALID_HANDLE_VALUE);
+  const std::unique_ptr<void, decltype(&CloseHandle)> owner(taken, &CloseHandle);
+  ASSERT_TRUE(
+      host_.Start(host_executable_, CommonArgs(), CREATE_NO_WINDOW, directory_.root / "host.log"));
+  ASSERT_EQ(host_.Wait(), WAIT_OBJECT_0);
+  EXPECT_EQ(host_.ExitCode(), 2u);
+  for (const auto& path : {LearningPath(), EnglishPath()}) {
+    EXPECT_FALSE(std::filesystem::exists(V2File(path)));
+    EXPECT_TRUE(std::filesystem::exists(azookey::learning::EncryptedPathFor(path)));
+  }
+}
+
+// The only Host migrates when it ends, even if it learned nothing and no client ever came.
+TEST_F(HostM7LearningTest, AHostThatServedMigratesAtTheEnd) {
+  const auto log = directory_.root / "host.log";
+  ASSERT_TRUE(host_.Start(host_executable_, CommonArgs(), CREATE_NEW_CONSOLE, log));
+  // StartHost would connect.
+  const auto listening = [&] {
+    return ReadLog(log).find("named pipe listening") != std::string::npos;
+  };
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(kProcessTimeoutMs);
+  while (!listening()) {
+    ASSERT_TRUE(host_.Running());
+    ASSERT_LT(std::chrono::steady_clock::now(), deadline) << "the Host did not listen";
+    Sleep(25);
+  }
+  EXPECT_EQ(SavedInV2(LearningPath()), std::nullopt);
+  EXPECT_EQ(SavedInV2(EnglishPath()), std::nullopt);
+  ASSERT_TRUE(StopHost(CTRL_BREAK_EVENT));
+  for (const auto& path : {LearningPath(), EnglishPath()}) {
+    EXPECT_EQ(SavedInV2(path), kM7);
+    EXPECT_FALSE(std::filesystem::exists(azookey::learning::EncryptedPathFor(path)));
+  }
+}
+
+// The save before a model load comes before the pipe, so it waits for that. It still does not wait
+// for the end, which a Host that is killed never gets to.
+TEST_F(HostM7LearningTest, AModelLoadStillMigratesOnceTheHostServes) {
+  ASSERT_TRUE(StartHost(MissingModel()))
+      << "Host failed to listen (exit=" << host_.ExitCode() << ")";
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  while (SavedInV2(LearningPath()) != kM7 && std::chrono::steady_clock::now() < deadline) Sleep(50);
+  EXPECT_EQ(SavedInV2(LearningPath()), kM7);
+  EXPECT_TRUE(host_.Running());
+}
+
+// What a Host that serves has saved outlives a kill, together with the M7 rows.
+TEST_F(HostM7LearningTest, AKilledHostKeepsWhatItSaved) {
+  ASSERT_TRUE(StartHost()) << "Host failed to listen (exit=" << host_.ExitCode() << ")";
+  azookey::ipc::NamedPipeClient client;
+  ASSERT_TRUE(ConnectLearningClient(&client));
+  ASSERT_TRUE(CommitToBoth(&client));
+  ASSERT_TRUE(host_.Terminate());
+  EXPECT_EQ(SavedInV2(LearningPath()), kM7AndNew);
+  EXPECT_EQ(SavedInV2(EnglishPath()), kM7AndNew);
 }
 
 TEST_F(HostProcessTest, CtrlCFlushesPendingLearning) {

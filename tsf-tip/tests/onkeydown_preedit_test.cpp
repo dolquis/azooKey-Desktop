@@ -15553,6 +15553,245 @@ TEST(TsfTipLiveCarryTest, EnterCommitsTheShownTextWithoutObservingIt) {
   EXPECT_FALSE(h.service.last_queued_commit_observation_for_test().has_value());
 }
 
+// DEV-2723 (docs/legacy-parity-spec.md section 2.3.1): the commit of a live answer
+// without segments is observed as one pair, the whole reading and its surface.
+namespace {
+using LearnedPairs = std::vector<std::pair<std::string, std::string>>;
+
+size_t ObservationCount(DocumentPreeditHarness& h) {
+  return QueuedCount(h, azookey::ipc::MessageType::CommitObservation) +
+         QueuedCount(h, azookey::ipc::MessageType::CommitSegmentsObservation);
+}
+
+// Starts live conversion with the punctuation key converting. `dynamic` is the
+// onPause insertion, whose typed requests ask for no mark.
+void StartLiveCommit(DocumentPreeditHarness& h, bool dynamic) {
+  StartLive(h, dynamic ? DynamicPunctuation() : TipDynamicPunctuationSettings{},
+            /*commit_segments=*/true);
+  StartPunctuationConversion(h);
+}
+
+// Commits with the key. Enter under onPause waits for its final request, which
+// gets no answer here: the displayed surface is committed.
+void CommitLive(DocumentPreeditHarness& h, WPARAM key) {
+  ASSERT_TRUE(h.Press(key));
+  if (h.service.final_punctuation_hold_pending_for_test())
+    h.service.fire_punctuation_timer_for_test(DelayedActionTimer::kFinal);
+}
+}  // namespace
+
+TEST(TsfTipLiveCommitLearningTest, ObservesTheAnswerWithoutSegmentsOnce) {
+  for (const bool dynamic : {false, true}) {
+    for (const WPARAM key : {WPARAM{VK_RETURN}, WPARAM{VK_OEM_PERIOD}}) {
+      SCOPED_TRACE(::testing::Message() << "dynamic " << dynamic << " key " << key);
+      DocumentPreeditHarness h;
+      OemCompositionTranslationGuard oem_translation;
+      StartLiveCommit(h, dynamic);
+      TypeKaAndShow(h);
+      ASSERT_EQ(h.context.document->text, L"蚊");
+      CommitLive(h, key);
+      EXPECT_EQ(h.context.document->text, key == VK_RETURN ? L"蚊" : L"蚊。");
+      ASSERT_EQ(h.service.input_state_for_test().kind(), azookey::core::InputStateKind::Idle);
+      EXPECT_EQ(ObservationCount(h), 1u);
+      const auto observation = h.service.last_queued_commit_observation_for_test();
+      ASSERT_TRUE(observation.has_value());
+      EXPECT_EQ(observation->reading, "か");
+      EXPECT_EQ(observation->chosen.reading, "か");
+      EXPECT_EQ(observation->chosen.surface, "蚊");
+      EXPECT_EQ(observation->chosen.tag, 0u);
+      EXPECT_FALSE(observation->secure);
+      EXPECT_TRUE(observation->learning_allowed);
+      // The pair a later Ctrl+Shift+Backspace forgets (section 7.2).
+      EXPECT_EQ(h.service.learned_pairs_for_test(), (LearnedPairs{{"か", "蚊"}}));
+    }
+  }
+}
+
+TEST(TsfTipLiveCommitLearningTest, TheReadingBeforeItsAnswerIsNotObserved) {
+  for (const bool dynamic : {false, true}) {
+    for (const bool stale : {false, true}) {
+      for (const WPARAM key : {WPARAM{VK_RETURN}, WPARAM{VK_OEM_PERIOD}}) {
+        SCOPED_TRACE(::testing::Message()
+                     << "dynamic " << dynamic << " stale " << stale << " key " << key);
+        DocumentPreeditHarness h;
+        OemCompositionTranslationGuard oem_translation;
+        StartLiveCommit(h, dynamic);
+        ASSERT_TRUE(h.Press('K'));
+        ASSERT_TRUE(h.Press('A'));
+        const uint64_t id = h.service.pending_ipc_request_id_for_test();
+        if (stale) {
+          // The answer for か arrives after the reading became かき.
+          ASSERT_TRUE(h.Press('K'));
+          ASSERT_TRUE(h.Press('I'));
+          h.service.mark_pending_ipc_query_sent_for_test();
+          h.service.set_live_conversion_result_for_test(id, "か", "蚊");
+          h.service.apply_live_conversion_result_for_test();
+        }
+        h.service.mark_pending_ipc_query_sent_for_test();
+        const std::wstring reading = stale ? L"かき" : L"か";
+        ASSERT_EQ(h.context.document->text, reading);
+        CommitLive(h, key);
+        EXPECT_EQ(h.context.document->text, key == VK_RETURN ? reading : reading + L"。");
+        EXPECT_EQ(ObservationCount(h), 0u);
+        EXPECT_TRUE(h.service.learned_pairs_for_test().empty());
+      }
+    }
+  }
+}
+
+TEST(TsfTipLiveCommitLearningTest, SecurePrivateAndUnlearnedContextsAreNotObserved) {
+  for (const char* privacy :
+       {R"({"privacy":{"mode":"secure"}})", R"({"privacy":{"mode":"private"}})",
+        R"({"privacy":{"mode":"custom","custom":{"learning":false}}})"}) {
+    for (const WPARAM key : {WPARAM{VK_RETURN}, WPARAM{VK_OEM_PERIOD}}) {
+      SCOPED_TRACE(::testing::Message() << privacy << " key " << key);
+      DocumentPreeditHarness h;
+      OemCompositionTranslationGuard oem_translation;
+      StartLiveCommit(h, false);
+      TypeKaAndShow(h);
+      // Decided at the commit, even when the answer came before the change.
+      h.service.set_privacy_settings_for_test(privacy);
+      CommitLive(h, key);
+      EXPECT_EQ(ObservationCount(h), 0u);
+      EXPECT_TRUE(h.service.learned_pairs_for_test().empty());
+    }
+  }
+}
+
+// An answer to a request for punctuation without segments may end in a mark
+// that nothing tells apart from the conversion.
+TEST(TsfTipLiveCommitLearningTest, AnInseparableAutomaticMarkIsNotObserved) {
+  DocumentPreeditHarness h;
+  StartLive(h, DynamicPunctuation(true), /*commit_segments=*/true);
+  ASSERT_TRUE(h.Press('K'));
+  ASSERT_TRUE(h.Press('A'));
+  DeliverLiveAnswer(h, "か", "蚊。", {}, true);
+  ASSERT_EQ(h.context.document->text, L"蚊。");
+  ASSERT_TRUE(h.Press(VK_RETURN));
+  EXPECT_EQ(h.context.document->text, L"蚊。");
+  EXPECT_EQ(ObservationCount(h), 0u);
+  EXPECT_TRUE(h.service.learned_pairs_for_test().empty());
+}
+
+// The Host answers with the reading when it has no conversion. Segments, which
+// a request for marks gets, are observed as they are.
+TEST(TsfTipLiveCommitLearningTest, TheReadingAsItsOwnAnswerIsObservedOnlyWithSegments) {
+  for (const bool dynamic : {false, true}) {
+    for (const bool segments : {false, true}) {
+      for (const WPARAM key : {WPARAM{VK_RETURN}, WPARAM{VK_OEM_PERIOD}}) {
+        SCOPED_TRACE(::testing::Message()
+                     << "dynamic " << dynamic << " segments " << segments << " key " << key);
+        DocumentPreeditHarness h;
+        OemCompositionTranslationGuard oem_translation;
+        StartLiveCommit(h, dynamic);
+        ASSERT_TRUE(h.Press('K'));
+        ASSERT_TRUE(h.Press('A'));
+        std::vector<azookey::ipc::LiveSegment> answer;
+        if (segments) answer.push_back(LiveSeg("か", "か", false));
+        DeliverLiveAnswer(h, "か", "か", std::move(answer), segments);
+        CommitLive(h, key);
+        EXPECT_EQ(h.context.document->text, key == VK_RETURN ? L"か" : L"か。");
+        EXPECT_EQ(ObservationCount(h), segments ? 1u : 0u);
+        EXPECT_EQ(h.service.learned_pairs_for_test(),
+                  (segments ? LearnedPairs{{"か", "か"}} : LearnedPairs{}));
+      }
+    }
+  }
+}
+
+// A candidate answer that corrects the reading (M35) keeps the live surface,
+// which was converted from the reading before the correction.
+TEST(TsfTipLiveCommitLearningTest, ASurfaceOfTheReadingBeforeACorrectionIsNotObserved) {
+  DocumentPreeditHarness h;
+  StartLiveCommit(h, false);
+  TypeKaAndShow(h);
+  h.service.set_corrected_candidates_for_test("か", "が", {});
+  ASSERT_TRUE(h.Press(VK_RETURN));
+  EXPECT_EQ(h.context.document->text, L"蚊");
+  EXPECT_EQ(ObservationCount(h), 0u);
+  EXPECT_TRUE(h.service.learned_pairs_for_test().empty());
+}
+
+TEST(TsfTipLiveCommitLearningTest, AReadingWithPendingRomajiIsNotObserved) {
+  for (const WPARAM key : {WPARAM{VK_RETURN}, WPARAM{VK_OEM_PERIOD}}) {
+    SCOPED_TRACE(key);
+    DocumentPreeditHarness h;
+    OemCompositionTranslationGuard oem_translation;
+    StartLiveCommit(h, false);
+    for (const WPARAM typed : {WPARAM{'K'}, WPARAM{'A'}, WPARAM{'K'}}) ASSERT_TRUE(h.Press(typed));
+    DeliverLiveAnswer(h, "かk", "蚊k");
+    ASSERT_EQ(h.context.document->text, L"蚊k");
+    CommitLive(h, key);
+    EXPECT_EQ(h.context.document->text, key == VK_RETURN ? L"蚊k" : L"蚊k。");
+    EXPECT_EQ(ObservationCount(h), 0u);
+  }
+}
+
+// A Host without query_live_conversion answers with candidates. The first one is
+// observed under the conditions of a punctuation key's candidate, and never when
+// it is English or has segments: the display keeps neither.
+TEST(TsfTipLiveCommitLearningTest, OldHostAnswerIsObservedOnlyAsAConversionOfTheReading) {
+  struct Case {
+    const char* name;
+    azookey::ipc::CandidateField first;
+    std::wstring shown;
+    bool observed;
+  };
+  std::vector<Case> cases{
+      {"conversion", {"蚊", "か", 1.0, "model"}, L"蚊", true},
+      {"local fallback", {"カ", "か", 1.0, "fallback"}, L"カ", false},
+      {"privacy fallback", {"カ", "か", 1.0, "privacy-fallback"}, L"カ", false},
+      {"symbol", {"※", "か", 1.0, "symbol"}, L"※", false},
+      {"emoji", {"★", "か", 1.0, "emoji"}, L"★", false},
+      {"llm", {"蚊", "か", 1.0, "llm"}, L"蚊", false},
+      {"another reading", {"画", "が", 1.0, "model"}, L"画", false},
+      {"English", {"Ka", "か", 1.0, "model"}, L"Ka", false},
+      {"segments", {"蚊", "か", 1.0, "model"}, L"蚊", false},
+  };
+  cases[7].first.tag = static_cast<uint8_t>(azookey::core::CandidateTag::English);
+  cases[8].first.segments = {LiveSeg("蚊", "か", false)};
+  cases[8].first.segments[0].end_char = 1;
+  int serial = 0;
+  for (const auto& item : cases) {
+    SCOPED_TRACE(item.name);
+    const std::string pipe_name = "\\\\.\\pipe\\azookey-live-learning-old-host-" +
+                                  std::to_string(GetCurrentProcessId()) + "-" +
+                                  std::to_string(GetTickCount64()) + "-" + std::to_string(++serial);
+    azookey::ipc::NamedPipeServer server;
+    ASSERT_TRUE(server.Start(
+        pipe_name, [&](const azookey::ipc::Envelope& req) -> std::optional<azookey::ipc::Envelope> {
+          auto res = req;
+          if (req.type == azookey::ipc::MessageType::Handshake) {
+            azookey::ipc::HandshakeResponse handshake;
+            handshake.accepted = true;
+            res.payload_json = azookey::ipc::BuildHandshakeResponse(handshake);
+            return res;
+          }
+          if (req.type != azookey::ipc::MessageType::QueryCandidates) return std::nullopt;
+          azookey::ipc::QueryCandidatesResponse response;
+          response.candidates.push_back(item.first);
+          res.payload_json = azookey::ipc::BuildQueryCandidatesResponse(response);
+          return res;
+        }));
+    TextServiceHarness handshake_token_guard;
+    DocumentPreeditHarness h;
+    StartPlainLive(h);
+    h.service.set_ipc_pipe_name_for_test(pipe_name);
+    ASSERT_TRUE(h.Press('K'));
+    ASSERT_TRUE(h.Press('A'));
+    h.service.start_ipc_worker_for_test();
+    ASSERT_TRUE(WaitUntil([&] { return h.service.has_live_conversion_result_for_test(); }));
+    h.service.stop_ipc_worker_for_test();
+    server.Stop();
+    h.service.apply_live_conversion_result_for_test();
+    ASSERT_EQ(h.context.document->text, item.shown);
+    ASSERT_TRUE(h.Press(VK_RETURN));
+    EXPECT_EQ(h.context.document->text, item.shown);
+    EXPECT_EQ(h.service.learned_pairs_for_test(),
+              (item.observed ? LearnedPairs{{"か", item.first.surface}} : LearnedPairs{}));
+  }
+}
+
 TEST(TsfTipCommitReadingTest, PunctuationRequestWithoutAnInsertedMarkNeedsAlignedSegments) {
   for (bool focus_loss : {false, true}) {
     for (int variant = 0; variant < 3; ++variant) {

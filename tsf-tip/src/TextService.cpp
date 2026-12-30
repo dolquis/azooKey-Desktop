@@ -351,6 +351,15 @@ std::vector<azookey::tsf::TipCandidate> BuildTipCandidates(
   return result;
 }
 
+// A candidate the Host converted from `reading`, so its surface may be observed
+// for it without the user having picked it from the window.
+bool IsHostConversionOf(const azookey::tsf::TipCandidate& candidate, const std::string& reading) {
+  const auto& source = candidate.field.source;
+  return !candidate.local && candidate.field.reading == reading && source != "symbol" &&
+         source != "emoji" && source != "llm" && source != "privacy-fallback" &&
+         source != "fallback";
+}
+
 // Candidates the TIP can offer on its own while the Host cannot answer (spec
 // §8.3 degraded mode): the kana reading as typed plus its katakana forms. The
 // reading already went through the TIP's own romaji -> kana conversion, so no
@@ -6866,6 +6875,7 @@ HRESULT TextService::ApplyPendingCorrectedReading(ITfContext* context) {
   auto previous_romaji = romaji_;
   auto previous_marked = core_marked_surface_;
   auto previous_live_reading = live_display_reading_;
+  const bool previous_whole_observable = live_display_whole_observable_;
   input_state_ = input_state_.WithCorrectedReading(pending->corrected_reading);
   preedit_kana_ = pending->corrected_reading;
   romaji_.Reset();
@@ -6877,7 +6887,11 @@ HRESULT TextService::ApplyPendingCorrectedReading(ITfContext* context) {
   if (core_input_active_ && input_state_.kind() != core::InputStateKind::Selecting &&
       !displaying_live_surface)
     core_marked_surface_ = pending->corrected_reading;
-  if (live_display_reading_ == pending->reading) live_display_reading_ = pending->corrected_reading;
+  if (live_display_reading_ == pending->reading) {
+    live_display_reading_ = pending->corrected_reading;
+    // The displayed surface was converted from the reading before the correction.
+    live_display_whole_observable_ = false;
+  }
   const HRESULT hr = RequestPreeditUpdate(context);
   if (hr == E_OUTOFMEMORY) {
     input_state_ = std::move(previous_state);
@@ -6885,6 +6899,7 @@ HRESULT TextService::ApplyPendingCorrectedReading(ITfContext* context) {
     romaji_ = std::move(previous_romaji);
     core_marked_surface_ = std::move(previous_marked);
     live_display_reading_ = std::move(previous_live_reading);
+    live_display_whole_observable_ = previous_whole_observable;
     std::lock_guard<std::mutex> lock(candidates_mtx_);
     if (!corrected_reading_result_) corrected_reading_result_ = std::move(pending);
     return hr;
@@ -9493,8 +9508,13 @@ void TextService::ServeConnection() {
           candidates_trace_start_ = trace_start;
           candidates_trace_pending_ = true;
           if (apply_live_preview && !candidate_window_show_pending_ && !candidates_.empty()) {
-            live_conversion_result_ = LiveConversionResult{
-                req_id, reading, candidates_.front().field.surface, trace_id, trace_start};
+            const auto& first = candidates_.front();
+            live_conversion_result_ =
+                LiveConversionResult{req_id, reading, first.field.surface, trace_id, trace_start};
+            // The display keeps neither the tag nor the segments of a candidate.
+            live_conversion_result_->observable = IsHostConversionOf(first, reading) &&
+                                                  first.field.tag != kEnglishCandidateTag &&
+                                                  first.field.segments.empty();
           }
           cached_batch_segments_.clear();
           cached_batch_notice_.clear();
@@ -12347,15 +12367,26 @@ void TextService::AbortFinalPunctuationHold() {
 // Section 7.4: the commit of a live surface that has segments is observed per
 // segment, with each automatic mark flagged and without a reading, so a mark
 // never reaches learning. The surface of every segment comes from the Host's
-// own strings, never from slicing the UTF-16 offsets (section 5.1).
+// own strings, never from slicing the UTF-16 offsets (section 5.1). One without
+// segments is a single pair with the whole reading (legacy-parity-spec 2.3.1).
 void TextService::AdoptLiveCommitObservation(ITfContext* context) {
-  AdoptLiveSegmentsObservation(context, live_display_segments_, live_display_surface_);
+  AdoptLiveSegmentsObservation(context, live_display_segments_, live_display_surface_,
+                               live_display_reading_);
 }
 
 void TextService::AdoptLiveSegmentsObservation(ITfContext* context,
                                                const std::vector<ipc::LiveSegment>& segments,
-                                               const std::string& surface) {
-  if (segments.empty()) return;
+                                               const std::string& surface,
+                                               const std::string& reading) {
+  if (segments.empty()) {
+    if (!live_display_whole_observable_ || surface.empty() || reading.empty()) return;
+    ipc::LiveSegment whole;
+    whole.score = 1.0;
+    whole.surface = surface;
+    whole.reading = reading;
+    AdoptLiveSegmentsObservation(context, {std::move(whole)}, surface, reading);
+    return;
+  }
   std::string joined;
   for (const auto& segment : segments) {
     if (segment.surface.empty() || (!segment.auto_punctuation && segment.reading.empty())) return;
@@ -12477,16 +12508,13 @@ void TextService::ObservePunctuationConversion(ITfContext* context,
     const auto segments = std::move(*punctuation_live_segments_);
     punctuation_live_segments_.reset();
     commit_readings_ = LiveReadings(segments, observe.surface, observe.reading);
-    AdoptLiveSegmentsObservation(context, segments, observe.surface);
+    AdoptLiveSegmentsObservation(context, segments, observe.surface, observe.reading);
     return;
   }
   if (core_cached_metadata_.empty()) return;
   const auto& chosen = core_cached_metadata_.front();
   if (chosen.field.surface == observe.surface) commit_readings_ = {{chosen.field, {}}};
-  if (chosen.field.surface != observe.surface || chosen.field.reading != observe.reading ||
-      chosen.local || chosen.field.source == "symbol" || chosen.field.source == "emoji" ||
-      chosen.field.source == "llm" || chosen.field.source == "privacy-fallback" ||
-      chosen.field.source == "fallback")
+  if (chosen.field.surface != observe.surface || !IsHostConversionOf(chosen, observe.reading))
     return;
   const auto privacy = ResolvePrivacy(context, false);
   pending_commit_observation_ =
@@ -12556,11 +12584,20 @@ std::optional<uint64_t> TextService::ApplyLiveConversionResultImpl() {
   const std::string previous_surface = live_display_surface_;
   auto previous_segments = std::move(live_display_segments_);
   const bool previous_auto_punctuation = live_display_auto_punctuation_;
+  const bool previous_whole_observable = live_display_whole_observable_;
   auto previous_carries = std::exchange(live_carries_, std::move(carries));
   live_display_reading_ = result->reading;
   live_display_surface_ = result->surface;
   live_display_segments_ = std::move(result->segments);
   live_display_auto_punctuation_ = result->auto_punctuation;
+  // Without segments nothing tells an automatic mark or an English word from the
+  // conversion, so a request for marks and a reading with letters are left out.
+  // An answer equal to the reading is a commit of the reading, not of a conversion.
+  live_display_whole_observable_ =
+      result->observable && live_display_segments_.empty() && !result->auto_punctuation &&
+      result->surface != result->reading &&
+      std::none_of(result->reading.begin(), result->reading.end(),
+                   [](char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); });
   if (core_input_active_) core_marked_surface_ = result->surface;
   const HRESULT update_hr = RequestPreeditUpdate(active_context_);
   if (update_hr == E_OUTOFMEMORY) {
@@ -12569,6 +12606,7 @@ std::optional<uint64_t> TextService::ApplyLiveConversionResultImpl() {
     live_display_surface_ = previous_surface;
     live_display_segments_ = std::move(previous_segments);
     live_display_auto_punctuation_ = previous_auto_punctuation;
+    live_display_whole_observable_ = previous_whole_observable;
     live_carries_ = std::move(previous_carries);
     return consumed;
   }

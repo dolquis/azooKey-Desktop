@@ -858,6 +858,9 @@ privacy 上の意図）、候補ウィンドウの表示中・確定処理中・
 これにより §5.3 の学習不変条件を満たす。host が `commit_segments` capability 非対応のときは
 TIP が `!auto_punctuation` 各文節を既存 `CommitObservation` で順次送る（§6.4.3 フォールバック）。
 単一文節（句読点なし）確定は従来どおり `CommitObservation` を使う。
+`segments` を持たない応答の表層の確定も、読み全体と表層の 1 組を `CommitObservation` で送る。条件は
+`docs/legacy-parity-spec.md` §2.3.1 に従い、句読点の挿入を求めたのに `segments` を持たない応答は、末尾が
+自動句読点か区別できないので観測しない。
 
 ### 7.5 payloads_test 期待値（`ipc/tests/payloads_test.cpp`）
 

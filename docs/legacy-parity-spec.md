@@ -285,7 +285,8 @@ append-only で加える（§1.5.2）。preedit の更新は romaji のかな化
 
 候補確定は `[HideCandidateWindow, ReplaceMarkedText(surface), CommitMarkedText,
 ObserveCommit(reading, surface)]`、as-is 確定は `[ReplaceMarkedText(reading), CommitMarkedText]` の
-列で表す（as-is 確定は学習観測を出さない）。
+列で表す。as-is 確定は読みのままの確定を指し、学習観測を出さない。ライブ変換の応答を表示しているときの Enter も
+この列で届くが、TIP が表示中の表層に置き換えて確定し、学習観測は §2.3.1 の規則で TIP が決める。
 
 ### 1.4 キーバインドマッピング
 
@@ -803,6 +804,18 @@ DisplayAttribute: kInputAttributeGuid (Phase 5 は単一属性)
   表層であるときだけとする。引き継いだ応答から組み立てた表示は Host が返した変換ではないので、
   Backspace で読みが引き継いだ応答の読みに戻った場合も観測しない。表示中にライブ変換を OFF にしても、
   preedit を描き直すまでは表示している文字列を確定する。
+- 現在の読みへの応答の表層を Enter か句読点キー（`docs/tsf-deep-integration-spec.md` §3.5.1）で確定したら、
+  動的句読点の設定によらず学習観測を 1 回送る。候補窓を開かずに確定した誤変換も学習の対象になる。
+  応答に `segments[]` があれば文節ごとに観測し（`docs/dynamic-punctuation-spec.md` §7.4）、なければ読み全体と
+  表層の 1 組を観測する。secure・private・学習不可の文脈での抑止は `docs/privacy-and-secure-input-spec.md` §5 に
+  従う。`segments[]` を持たない応答のうち、次のものは観測しない。
+  - 表層が読みと同じ応答。Host が変換できずに読みを返した場合を含み、読みのままの確定として扱う。
+  - 句読点の挿入を求めた要求への応答。末尾が自動句読点か区別できない。
+  - 英字を含む読みへの応答。未確定ローマ字や英単語の綴りをかなの学習に混ぜない。
+  - `QueryLiveConversion` に対応しない Host が返した `QueryCandidates` の先頭候補のうち、句読点キーで確定しても
+    観測しないもの（TIP が作った候補、記号、絵文字、LLM、Host の代替候補、別の読みの候補）と、
+    English タグか `segments` を持つもの。
+  - 表示した後に読みだけが補正されたもの（`docs/typo-correction-learning-spec.md` §5）。表層は補正前の読みの変換である。
 - 句読点キーで第 1 候補と句読点を確定する経路（`docs/tsf-deep-integration-spec.md` §3.5.1）は、
   候補の表記を確定し、この表示を使わない。
 - 引き継ぎは確定・Esc・secure 入力・フォーカスの移動で破棄し、次の入力へ持ち越さない。

@@ -1922,6 +1922,9 @@ class TextService final : public ITfTextInputProcessorEx,
     // M59: the response segments, and whether the request asked for punctuation.
     std::vector<ipc::LiveSegment> segments;
     bool auto_punctuation{false};
+    // False when the surface of an old Host's candidate is no conversion of the
+    // reading to learn.
+    bool observable{true};
   };
   std::optional<LiveConversionResult> live_conversion_result_;  // candidates_mtx_
   struct PredictionResult {
@@ -1937,6 +1940,10 @@ class TextService final : public ITfTextInputProcessorEx,
   // punctuation (an idle, final or eager request). UI thread only.
   std::vector<ipc::LiveSegment> live_display_segments_;
   bool live_display_auto_punctuation_{false};
+  // DEV-2723: live_display_surface_ came without segments, and its commit is
+  // observed as one pair with the whole reading. Set with the surface; it means
+  // nothing once that is cleared. UI thread only.
+  bool live_display_whole_observable_{false};
   // DEV-1806: the live answers this input showed for readings with no pending
   // romaji, oldest first and one per reading, split as LiveCarry.h describes.
   // They outlive a change of the reading, so the preedit keeps a converted
@@ -2080,7 +2087,7 @@ class TextService final : public ITfTextInputProcessorEx,
   void AdoptLiveCommitObservation(ITfContext* context);
   void AdoptLiveSegmentsObservation(ITfContext* context,
                                     const std::vector<ipc::LiveSegment>& segments,
-                                    const std::string& surface);
+                                    const std::string& surface, const std::string& reading);
   bool PreparePunctuationConversion(const std::string& reading);
   bool BeginPunctuationConversionHold(ITfContext* context, const core::UserActionEvent& event,
                                       const std::string& reading);

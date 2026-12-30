@@ -1058,6 +1058,9 @@ int main(int argc, char** argv) {
                         {{"reason", SafeLogText(std::string(reason))}});
       });
   azookey::host::InferenceEngine engine(std::move(converter), &store, config, &runtime_log);
+  // Rows read from an M7 file are unsaved from the start. A Host that ends because another one has
+  // the pipe must not write them over what that one has saved since (DEV-2911).
+  if (pipe_mode) engine.HoldLearningSaves();
   engine.SetUserDictionary(&user_dict);
   // Section 12.12.2: the published privacy_mode_secure, which is also on
   // for an invalid settings.json (fail closed); HandleUpdateConfig follows
@@ -1593,6 +1596,8 @@ int main(int argc, char** argv) {
     azookey::ipc::NamedPipeServer server;
     if (!server.Start(pipe_name, [&engine, &scheduler, &user_dict, &settings_store,
                                   &auto_word_store, &runtime_log, dconf]() {
+          // A client may connect before Start returns here, and its commits save.
+          engine.ReleaseLearningSaves();
           auto d = std::make_shared<azookey::host::Dispatcher>(&engine, &scheduler, &user_dict,
                                                                dconf, &settings_store,
                                                                &auto_word_store, &runtime_log);
@@ -1611,6 +1616,7 @@ int main(int argc, char** argv) {
     runtime_log.Log(azookey::logging::RuntimeLogLevel::Info, "pipe_listening",
                     {{"result", SafeLogText("ok")}});
     std::cerr << "named pipe listening: " << pipe_name << std::endl;
+    engine.ReleaseLearningSaves();
     save_pruned_auto_words();
     start_neologd_pack();
     start_english_backfill();

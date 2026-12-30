@@ -5169,7 +5169,7 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM l
       } else if (!preedit_kana_.empty() || romaji_.HasPending()) {
         // With the Host gone a waiting batch never answers, so Enter commits
         // the kana reading; CommitPreeditAsIs withdraws the pending request.
-        const HRESULT commit_hr = CommitPreeditAsIs(context);
+        const HRESULT commit_hr = CommitPreeditAsIs(context, /*observe_live=*/true);
         if (FAILED(commit_hr)) return commit_hr;
         *eaten = TRUE;
       }
@@ -5865,6 +5865,11 @@ STDMETHODIMP TextService::Show(HWND parent, LANGID langid, REFGUID profile) try 
 HRESULT TextService::RequestPreeditUpdate(ITfContext* context, bool* request_accepted) {
   if (request_accepted) *request_accepted = false;
   if (!context) return E_INVALIDARG;
+  // Outside core the answer outlives a change of the reading. Once anything else
+  // is drawn it is an earlier answer, even when the reading comes back to it.
+  if (!core_input_active_ && live_display_whole_observable_ &&
+      CurrentDisplayedPreeditSurface() != live_display_surface_)
+    live_display_whole_observable_ = false;
   ITfEditSession* edit = NewComBoundaryObject<EditSession>(this, context);
   if (!edit) return E_OUTOFMEMORY;
   std::erase(carried_from_contexts_, ComIdentity(context));
@@ -7639,7 +7644,7 @@ HRESULT TextService::CommitSelected(ITfContext* context) {
   return commit_hr == E_OUTOFMEMORY ? commit_hr : S_OK;
 }
 
-HRESULT TextService::CommitPreeditAsIs(ITfContext* context) {
+HRESULT TextService::CommitPreeditAsIs(ITfContext* context, bool observe_live) {
   if (!context) return S_OK;
   // commit-undo-spec §4.1: batch input and the emoji query are not undone.
   const bool records_undo =
@@ -7698,8 +7703,7 @@ HRESULT TextService::CommitPreeditAsIs(ITfContext* context) {
       commit_readings_.push_back(PlainReading(surface, reading));
   }
   pending_commit_observation_.reset();
-  // Enter takes this path under the number rewriter and learns as the core commit does.
-  if (shows_live_answer) AdoptLiveCommitObservation(context);
+  if (observe_live && shows_live_answer) AdoptLiveCommitObservation(context);
   // Same deferred-clear pattern as CommitSelected: preserve preedit until the
   // synchronous commit edit session has actually completed.
   const std::string committed_surface = commit_surface_;

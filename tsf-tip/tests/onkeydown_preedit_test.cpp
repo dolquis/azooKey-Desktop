@@ -15646,6 +15646,64 @@ TEST(TsfTipLiveCommitLearningTest, TheNumberRewritersCommitIsObservedToo) {
   EXPECT_EQ(ObservationCount(h), 0u);
 }
 
+// A bracket key commits what is shown before its pair, which is no Enter.
+TEST(TsfTipLiveCommitLearningTest, ABracketKeysCommitIsNotObserved) {
+  OemCompositionTranslationGuard oem_translation(&TranslateUsLayoutForTest);
+  struct BracketTranslationGuard {
+    BracketTranslationGuard() {
+      azookey::tsf::testing::SetTranslateBracketCharacterForTest(&TranslateBracketForTest);
+    }
+    ~BracketTranslationGuard() { azookey::tsf::testing::ClearTranslateBracketCharacterForTest(); }
+  } bracket_translation;
+  for (const bool number_rewriter : {false, true}) {
+    SCOPED_TRACE(number_rewriter);
+    DocumentPreeditHarness h;
+    azookey::core::BracketSettings settings;
+    settings.pairing.enabled = true;
+    h.service.set_bracket_settings_for_test(settings);
+    StartLiveCommit(h, false);
+    h.service.set_number_rewriter_enabled_for_test(number_rewriter);
+    TypeKaAndShow(h);
+    ASSERT_EQ(h.context.document->text, L"蚊");
+    ASSERT_TRUE(h.Press(VK_OEM_4));
+    EXPECT_EQ(h.context.document->text, L"蚊「」");
+    EXPECT_EQ(ObservationCount(h), 0u);
+  }
+}
+
+// The number rewriter's path keeps the answer for か while かき is typed. Back at
+// か it is an earlier answer, and live conversion may be off by then.
+TEST(TsfTipLiveCommitLearningTest, TheNumberRewritersEarlierAnswerIsNotObserved) {
+  for (const bool live_off : {false, true}) {
+    for (const WPARAM key : {WPARAM{VK_RETURN}, WPARAM{VK_OEM_PERIOD}}) {
+      SCOPED_TRACE(::testing::Message() << "live off " << live_off << " key " << key);
+      DocumentPreeditHarness h;
+      OemCompositionTranslationGuard oem_translation;
+      StartLiveCommit(h, false);
+      h.service.set_number_rewriter_enabled_for_test(true);
+      TypeKaAndShow(h);
+      if (live_off) h.service.set_live_conversion_for_test(false);
+      for (const WPARAM typed : {WPARAM{'K'}, WPARAM{'I'}, WPARAM{VK_BACK}})
+        ASSERT_TRUE(h.Press(typed));
+      ASSERT_FALSE(h.service.core_input_active_for_test());
+      ASSERT_EQ(h.context.document->text, live_off ? L"か" : L"蚊");
+      CommitLive(h, key);
+      EXPECT_EQ(ObservationCount(h), 0u);
+      EXPECT_TRUE(h.service.learned_pairs_for_test().empty());
+    }
+  }
+  // The answer that comes after the Backspace is observed again.
+  DocumentPreeditHarness h;
+  StartLiveCommit(h, false);
+  h.service.set_number_rewriter_enabled_for_test(true);
+  TypeKaAndShow(h);
+  for (const WPARAM typed : {WPARAM{'K'}, WPARAM{'I'}, WPARAM{VK_BACK}})
+    ASSERT_TRUE(h.Press(typed));
+  DeliverLiveAnswer(h, "か", "課");
+  CommitLive(h, VK_RETURN);
+  EXPECT_EQ(h.service.learned_pairs_for_test(), (LearnedPairs{{"か", "課"}}));
+}
+
 // Ctrl+Shift+U commits what is shown before it starts, as Enter does.
 TEST(TsfTipLiveCommitLearningTest, StartingUnicodeInputObservesTheShownAnswer) {
   DocumentPreeditHarness h;
@@ -15654,6 +15712,23 @@ TEST(TsfTipLiveCommitLearningTest, StartingUnicodeInputObservesTheShownAnswer) {
   PressCtrlShift(h, 'U');
   EXPECT_EQ(ObservationCount(h), 1u);
   EXPECT_EQ(h.service.learned_pairs_for_test(), (LearnedPairs{{"か", "蚊"}}));
+}
+
+// So does an off key (tsf-deep-integration-spec section 4.2).
+TEST(TsfTipLiveCommitLearningTest, AnOffKeyObservesTheShownAnswer) {
+  for (const bool number_rewriter : {false, true}) {
+    SCOPED_TRACE(number_rewriter);
+    OpenCloseCompartment compartment;  // Outlives the service, which releases it.
+    DocumentPreeditHarness h;
+    h.service.set_keyboard_open_compartment_for_test(&compartment, 7);
+    StartLiveCommit(h, false);
+    h.service.set_number_rewriter_enabled_for_test(number_rewriter);
+    TypeKaAndShow(h);
+    ASSERT_TRUE(h.Press(VK_IME_OFF));
+    EXPECT_FALSE(h.service.keyboard_open());
+    EXPECT_EQ(h.context.document->text, L"蚊");
+    EXPECT_EQ(ObservationCount(h), 1u);
+  }
 }
 
 // An answer that could not be written leaves the one before it to be committed.
@@ -15816,10 +15891,11 @@ TEST(TsfTipLiveCommitLearningTest, AReadingWithPendingRomajiIsNotObserved) {
   }
 }
 
-// A Host without query_live_conversion answers with candidates. The first one is
-// observed under the conditions of a punctuation key's candidate, and never when
-// it is English or has segments: the display keeps neither.
-TEST(TsfTipLiveCommitLearningTest, OldHostAnswerIsObservedOnlyAsAConversionOfTheReading) {
+// The first candidate is shown for a Host without query_live_conversion, and for
+// any Host under the number rewriter. It is observed under the conditions of a
+// punctuation key's candidate, and never when it is English or has segments: the
+// display keeps neither.
+TEST(TsfTipLiveCommitLearningTest, ACandidateAnswerIsObservedOnlyAsAConversionOfTheReading) {
   struct Case {
     const char* name;
     azookey::ipc::CandidateField first;
@@ -15841,8 +15917,10 @@ TEST(TsfTipLiveCommitLearningTest, OldHostAnswerIsObservedOnlyAsAConversionOfThe
   cases[8].first.segments = {LiveSeg("蚊", "か", false)};
   cases[8].first.segments[0].end_char = 1;
   int serial = 0;
-  for (const auto& item : cases) {
-    SCOPED_TRACE(item.name);
+  for (size_t i = 0; i < 2 * cases.size(); ++i) {
+    const auto& item = cases[i / 2];
+    const bool number_rewriter = i % 2 != 0;
+    SCOPED_TRACE(::testing::Message() << item.name << " number rewriter " << number_rewriter);
     const std::string pipe_name = "\\\\.\\pipe\\azookey-live-learning-old-host-" +
                                   std::to_string(GetCurrentProcessId()) + "-" +
                                   std::to_string(GetTickCount64()) + "-" + std::to_string(++serial);
@@ -15853,6 +15931,8 @@ TEST(TsfTipLiveCommitLearningTest, OldHostAnswerIsObservedOnlyAsAConversionOfThe
           if (req.type == azookey::ipc::MessageType::Handshake) {
             azookey::ipc::HandshakeResponse handshake;
             handshake.accepted = true;
+            handshake.number_rewriter = number_rewriter;
+            if (number_rewriter) handshake.capabilities = {"query_live_conversion"};
             res.payload_json = azookey::ipc::BuildHandshakeResponse(handshake);
             return res;
           }
@@ -15865,6 +15945,7 @@ TEST(TsfTipLiveCommitLearningTest, OldHostAnswerIsObservedOnlyAsAConversionOfThe
     TextServiceHarness handshake_token_guard;
     DocumentPreeditHarness h;
     StartPlainLive(h);
+    h.service.set_number_rewriter_enabled_for_test(number_rewriter);
     h.service.set_ipc_pipe_name_for_test(pipe_name);
     ASSERT_TRUE(h.Press('K'));
     ASSERT_TRUE(h.Press('A'));
@@ -15876,6 +15957,7 @@ TEST(TsfTipLiveCommitLearningTest, OldHostAnswerIsObservedOnlyAsAConversionOfThe
     ASSERT_EQ(h.context.document->text, item.shown);
     ASSERT_TRUE(h.Press(VK_RETURN));
     EXPECT_EQ(h.context.document->text, item.shown);
+    EXPECT_EQ(ObservationCount(h), item.observed ? 1u : 0u);
     EXPECT_EQ(h.service.learned_pairs_for_test(),
               (item.observed ? LearnedPairs{{"か", item.first.surface}} : LearnedPairs{}));
   }

@@ -812,17 +812,20 @@ DisplayAttribute: kInputAttributeGuid (Phase 5 は単一属性)
   preedit を描き直すまでは表示している文字列を確定する。
 - 現在の読みへの応答の表層を Enter か句読点キー（`docs/tsf-deep-integration-spec.md` §3.5.1）で確定したら、
   動的句読点と `numberRewriter` の設定によらず学習観測を 1 回送る。Enter と同じく確定するオフのキー
-  （`docs/tsf-deep-integration-spec.md` §4.2）と Unicode 入力の開始（§6）でも送る。候補窓を開かずに確定した
-  誤変換も学習の対象になる。
+  （`docs/tsf-deep-integration-spec.md` §4.2）と Unicode 入力の開始（§6）でも送る。カッコ補完のキーが読みを
+  確定するときは送らない。候補窓を開かずに確定した誤変換も学習の対象になる。
   応答に `segments[]` があれば文節ごとに観測し（`docs/dynamic-punctuation-spec.md` §7.4）、なければ読み全体と
   表層の 1 組を観測する。secure・private・学習不可の文脈での抑止は `docs/privacy-and-secure-input-spec.md` §5 に
   従う。`segments[]` を持たない応答のうち、次のものは観測しない。
   - 表層が読みと同じ応答。Host が変換できずに読みを返した場合を含み、読みのままの確定として扱う。
   - 句読点の挿入を求めた要求への応答。末尾が自動句読点か区別できない。
   - 英字を含む読みへの応答。未確定ローマ字や英単語の綴りをかなの学習に混ぜない。
-  - `QueryLiveConversion` に対応しない Host が返した `QueryCandidates` の先頭候補のうち、句読点キーで確定しても
-    観測しないもの（TIP が作った候補、記号、絵文字、LLM、Host の代替候補、別の読みの候補）と、
-    English タグか `segments` を持つもの。
+  - `QueryCandidates` の先頭候補を表示した応答のうち、候補が、句読点キーで確定しても観測しないもの（TIP が
+    作った候補、記号、絵文字、LLM、Host の代替候補、前方一致や補正による別の読みの候補）と、English タグか
+    `segments` を持つもの。先頭候補を表示するのは、Host が `QueryLiveConversion` に対応しないときと、
+    `numberRewriter` が ON のときである。
+  - 表示した後に別の文字列を描いた応答。`numberRewriter` が ON のときに Backspace で読みが戻って同じ表層を
+    表示しても、その読みへの新しい応答が届くまでは観測しない。
   - 表示した後に読みだけが補正されたもの（`docs/typo-correction-learning-spec.md` §5）。表層は補正前の読みの変換である。
 - 句読点キーで第 1 候補と句読点を確定する経路（`docs/tsf-deep-integration-spec.md` §3.5.1）は、
   候補の表記を確定し、この表示を使わない。

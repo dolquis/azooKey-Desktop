@@ -24287,6 +24287,25 @@ TEST(TsfTipCommitReadingTest, FocusLossCommitsTheSelectedCandidateLiveAnswerOrRe
   }
 }
 
+// DEV-2981: with its window closed alone, the selected candidate keeps its own reading.
+TEST(TsfTipCommitReadingTest, FocusLossAfterTheWindowClosedKeepsTheCandidatesReading) {
+  for (const bool in_core : {true, false}) {
+    SCOPED_TRACE(in_core);
+    DocumentPreeditHarness h;
+    NoopContext other_context;
+    ConfigureTypoHarness(h);
+    h.service.set_number_rewriter_enabled_for_test(!in_core);
+    const auto& readings = h.RecordReadings().readings;
+    TypeTypoRomaji(h, "KANA");
+    OpenCandidateWindow(h, {ModelField("仮名", "かめい"), ModelField("カナ", "かな")});
+    ASSERT_EQ(h.service.OnPushContext(&other_context), S_OK);
+    ASSERT_FALSE(h.service.candidate_window_showing_for_test());
+    ASSERT_EQ(h.service.OnSetFocus(FALSE), S_OK);
+    EXPECT_EQ(h.context.document->text, L"仮名");
+    EXPECT_EQ(readings, (std::vector<ReadingRecorder::Write>{{0, 2, L"ｶﾒｲ"}}));
+  }
+}
+
 TEST(TsfTipCommitReadingTest, TruncatedWriteNeverAnnotatesTheFollowingText) {
   ScopedKeyPathLog log(false);
   DocumentPreeditHarness h;
@@ -27127,6 +27146,339 @@ TEST(TsfTipLiveCommitLearningTest, SelectionWhoseWindowClosedIsCommitted) {
       EXPECT_EQ(h.context.document->text, pushed ? L"柿" : L"かき");
     }
   }
+}
+
+// DEV-2981: the same outside core, where Space opens the window on the TIP's own path,
+// and for the keys that commit. Those observe the selected candidate once, as with its
+// window shown (legacy-parity-spec section 1).
+namespace {
+enum class SpacePath { Core, Number, Symbol, Emoji, English };
+
+void SetSpacePath(DocumentPreeditHarness& h, SpacePath path) {
+  h.service.set_number_rewriter_enabled_for_test(path == SpacePath::Number);
+  h.service.set_symbol_rewriter_for_test(path == SpacePath::Symbol);
+  h.service.set_emoji_rewriter_for_test(path == SpacePath::Emoji);
+  h.service.set_english_candidates_for_test(path == SpacePath::English);
+}
+
+// The window closes over 柿 when a context is pushed; over かき when the app refuses the
+// commit of a focus loss, `Undrawn` before the app has drawn it, `LiveOffUndrawn` with
+// live conversion switched off first.
+enum class WindowLost { Pushed, Refused, Undrawn, LiveOffUndrawn };
+
+void CloseWindowAlone(DocumentPreeditHarness& h, WindowLost lost) {
+  NoopContext other_context;
+  TypeTypoRomaji(h, "KAKI");
+  DeliverLiveAnswer(h, "かき", "書き");
+  ASSERT_EQ(h.context.document->text, L"書き");
+  const bool pushed = lost == WindowLost::Pushed;
+  const bool undrawn = lost == WindowLost::Undrawn || lost == WindowLost::LiveOffUndrawn;
+  if (lost == WindowLost::LiveOffUndrawn) h.service.set_live_conversion_for_test(false);
+  h.context.defer_write_callback = undrawn;
+  OpenCandidateWindow(h, {ModelField(pushed ? "書き" : "かき", "かき"), ModelField("柿", "かき")});
+  if (pushed) ASSERT_TRUE(h.Press(VK_DOWN));
+  h.context.defer_write_callback = false;
+  ASSERT_EQ(h.context.document->text, pushed ? L"柿" : undrawn ? L"書き" : L"かき");
+  if (pushed) {
+    ASSERT_EQ(h.service.OnPushContext(&other_context), S_OK);
+  } else {
+    h.context.reject_write = true;
+    ASSERT_EQ(h.service.OnSetFocus(FALSE), S_OK);
+    h.context.reject_write = false;
+  }
+  ASSERT_NE(h.service.composition_, nullptr);
+  ASSERT_FALSE(h.service.candidate_window_showing_for_test());
+}
+
+enum class InputEnd { Focus, ExternalOff, OffKey, Terminated, Enter, Bracket };
+
+void ExpectClosedWindowSelectionCommitted(SpacePath path, WindowLost lost, InputEnd end) {
+  SCOPED_TRACE(::testing::Message() << "path " << static_cast<int>(path) << " lost "
+                                    << static_cast<int>(lost) << " end " << static_cast<int>(end));
+  OpenCloseCompartment compartment;  // Outlives the service, which releases it.
+  DocumentPreeditHarness h;
+  OemCompositionTranslationGuard oem_translation(&TranslateUsLayoutForTest);
+  BracketTranslationGuard bracket_translation;
+  h.service.set_keyboard_open_compartment_for_test(&compartment, 7);
+  azookey::core::BracketSettings settings;
+  settings.pairing.enabled = true;
+  h.service.set_bracket_settings_for_test(settings);
+  StartLiveCommit(h, false);
+  SetSpacePath(h, path);
+  ASSERT_NO_FATAL_FAILURE(CloseWindowAlone(h, lost));
+
+  switch (end) {
+    case InputEnd::ExternalOff:
+      compartment.open = false;
+      ASSERT_EQ(h.service.OnChange(GUID_COMPARTMENT_KEYBOARD_OPENCLOSE), S_OK);
+      break;
+    case InputEnd::Terminated:
+      ASSERT_EQ(h.ExternallyTerminate(), S_OK);
+      [[fallthrough]];
+    case InputEnd::Focus:
+      ASSERT_EQ(h.service.OnSetFocus(FALSE), S_OK);
+      break;
+    case InputEnd::OffKey:
+      ASSERT_TRUE(h.Press(VK_IME_OFF));
+      break;
+    case InputEnd::Enter:
+      ASSERT_TRUE(h.Press(VK_RETURN));
+      break;
+    case InputEnd::Bracket:
+      ASSERT_TRUE(h.Press(VK_OEM_4));
+      break;
+  }
+
+  const bool pushed = lost == WindowLost::Pushed;
+  const std::wstring committed =
+      std::wstring(pushed ? L"柿" : L"かき") + (end == InputEnd::Bracket ? L"「」" : L"");
+  EXPECT_EQ(h.context.document->text, committed);
+  EXPECT_EQ(h.service.composition_, nullptr);
+  const bool by_key = end == InputEnd::OffKey || end == InputEnd::Enter || end == InputEnd::Bracket;
+  EXPECT_EQ(ObservationCount(h), by_key ? 1u : 0u);
+  if (by_key) {
+    const auto observed = h.service.last_queued_commit_observation_for_test();
+    ASSERT_TRUE(observed.has_value());
+    EXPECT_EQ(observed->reading, "かき");
+    EXPECT_EQ(observed->chosen.surface, pushed ? "柿" : "かき");
+  }
+  (void)h.context.RunDeferredWrites();
+  EXPECT_EQ(h.context.document->text, committed);
+}
+
+constexpr InputEnd kInputEnds[] = {InputEnd::Focus,      InputEnd::ExternalOff, InputEnd::OffKey,
+                                   InputEnd::Terminated, InputEnd::Enter,       InputEnd::Bracket};
+}  // namespace
+
+TEST(TsfTipLiveCommitLearningTest, ClosedWindowSelectionOutsideCoreIsCommitted) {
+  for (const WindowLost lost :
+       {WindowLost::Pushed, WindowLost::Refused, WindowLost::Undrawn, WindowLost::LiveOffUndrawn})
+    for (const InputEnd end : kInputEnds)
+      ExpectClosedWindowSelectionCommitted(SpacePath::Number, lost, end);
+}
+
+TEST(TsfTipLiveCommitLearningTest, ClosedWindowSelectionOfEverySpacePathIsCommitted) {
+  for (const SpacePath path : {SpacePath::Symbol, SpacePath::Emoji, SpacePath::English})
+    for (const InputEnd end : kInputEnds)
+      ExpectClosedWindowSelectionCommitted(path, WindowLost::Pushed, end);
+}
+
+TEST(TsfTipLiveCommitLearningTest, ClosedWindowSelectionInCoreIsCommittedByAKey) {
+  for (const WindowLost lost :
+       {WindowLost::Pushed, WindowLost::Refused, WindowLost::Undrawn, WindowLost::LiveOffUndrawn})
+    for (const InputEnd end : {InputEnd::OffKey, InputEnd::Enter, InputEnd::Bracket})
+      ExpectClosedWindowSelectionCommitted(SpacePath::Core, lost, end);
+}
+
+// The kept selection goes with the next change of the input. A key that only asks for
+// the window again keeps it until the new window opens.
+TEST(TsfTipLiveCommitLearningTest, ClosedWindowSelectionGoesWithTheNextChange) {
+  enum class Next { Backspace, Retype, Letter, Digit, Escape, SpaceWaiting, SpaceAnswered };
+  for (const SpacePath path : {SpacePath::Number, SpacePath::Symbol}) {
+    for (const Next next : {Next::Backspace, Next::Retype, Next::Letter, Next::Digit, Next::Escape,
+                            Next::SpaceWaiting, Next::SpaceAnswered}) {
+      SCOPED_TRACE(::testing::Message()
+                   << "path " << static_cast<int>(path) << " next " << static_cast<int>(next));
+      DocumentPreeditHarness h;
+      StartLiveCommit(h, false);
+      SetSpacePath(h, path);
+      ASSERT_NO_FATAL_FAILURE(CloseWindowAlone(h, WindowLost::Pushed));
+      const bool asks_again = next == Next::SpaceWaiting || next == Next::SpaceAnswered;
+      ASSERT_TRUE(h.Press(next == Next::Letter   ? 'A'
+                          : next == Next::Digit  ? '1'
+                          : next == Next::Escape ? VK_ESCAPE
+                          : asks_again           ? VK_SPACE
+                                                 : VK_BACK));
+      if (next == Next::Retype) TypeTypoRomaji(h, "KI");
+      if (next == Next::Escape) TypeTypoRomaji(h, "KAKI");
+      if (next == Next::SpaceAnswered) {
+        h.service.set_cached_candidates_for_test(
+            {ModelField("垣", "かき"), ModelField("柿", "かき")});
+        h.service.show_candidate_window_from_cache_for_test();
+        ASSERT_TRUE(h.service.candidate_window_showing_for_test());
+      }
+      // The answer shown before the window is drawn again for the reading it is of.
+      const std::wstring expected = next == Next::Backspace       ? L"か"
+                                    : next == Next::Retype        ? L"書き"
+                                    : next == Next::Letter        ? L"かきあ"
+                                    : next == Next::Digit         ? L"かき1"
+                                    : next == Next::Escape        ? L"かき"
+                                    : next == Next::SpaceAnswered ? L"垣"
+                                                                  : L"柿";
+      EXPECT_EQ(h.context.document->text, expected);
+      ASSERT_EQ(h.service.OnSetFocus(FALSE), S_OK);
+      EXPECT_EQ(h.context.document->text, expected);
+      EXPECT_EQ(h.service.composition_, nullptr);
+      EXPECT_EQ(ObservationCount(h), 0u);
+    }
+  }
+}
+
+// Nor does it come back for the next input, though one key gives the same reading.
+TEST(TsfTipLiveCommitLearningTest, ClosedWindowSelectionIsNotTheNextInputs) {
+  enum class End { Focus, FormKey, OffKey, Escape, Backspace, Terminated, RefusedDeactivate };
+  for (const End end : {End::Focus, End::FormKey, End::OffKey, End::Escape, End::Backspace,
+                        End::Terminated, End::RefusedDeactivate}) {
+    SCOPED_TRACE(static_cast<int>(end));
+    OpenCloseCompartment compartment;  // Outlives the service, which releases it.
+    DocumentPreeditHarness h;
+    NoopContext other_context;
+    h.service.set_keyboard_open_compartment_for_test(&compartment, 7);
+    StartLiveCommit(h, false);
+    SetSpacePath(h, SpacePath::Number);
+    ASSERT_TRUE(h.Press('A'));
+    OpenCandidateWindow(h, {ModelField("亜", "あ"), ModelField("吾", "あ")});
+    ASSERT_EQ(h.service.OnPushContext(&other_context), S_OK);
+    ASSERT_EQ(h.context.document->text, L"亜");
+    if (end == End::Focus) {
+      ASSERT_EQ(h.service.OnSetFocus(FALSE), S_OK);
+    } else if (end == End::Terminated) {
+      ASSERT_EQ(h.ExternallyTerminate(), S_OK);
+      ASSERT_EQ(h.service.OnSetFocus(FALSE), S_OK);
+    } else if (end == End::RefusedDeactivate) {
+      h.context.reject_write = true;
+      ASSERT_EQ(h.service.Deactivate(), S_OK);
+      h.context.reject_write = false;
+    } else {
+      ASSERT_TRUE(h.Press(end == End::FormKey  ? VK_F7
+                          : end == End::OffKey ? VK_IME_OFF
+                          : end == End::Escape ? VK_ESCAPE
+                                               : VK_BACK));
+      if (end == End::OffKey) ASSERT_TRUE(h.Press(VK_IME_ON));
+    }
+    ASSERT_EQ(h.service.composition_, nullptr);
+    const std::wstring first = h.context.document->text;
+
+    SetSpacePath(h, SpacePath::Number);  // Deactivate resets it.
+    ASSERT_TRUE(h.Press('A'));
+    EXPECT_EQ(h.context.document->text, first + L"あ");
+    std::wstring second = L"あ";
+    if (end != End::RefusedDeactivate) {
+      DeliverLiveAnswer(h, "あ", "阿");
+      second = L"阿";
+    }
+    EXPECT_EQ(h.context.document->text, first + second);
+    ASSERT_TRUE(h.Press(VK_RETURN));
+    EXPECT_EQ(h.context.document->text, first + second);
+    if (end == End::RefusedDeactivate) continue;
+    const auto observed = h.service.last_queued_commit_observation_for_test();
+    ASSERT_TRUE(observed.has_value());
+    EXPECT_EQ(observed->reading, "あ");
+    EXPECT_EQ(observed->chosen.surface, "阿");
+  }
+}
+
+// A window opened since then has a list of its own, which the end of the kept selection
+// leaves: a corrected reading that is applied under the window, and in core a reading
+// that Backspace changed before it.
+TEST(TsfTipLiveCommitLearningTest, ClosedWindowSelectionLeavesTheNextWindowsList) {
+  for (const bool in_core : {false, true}) {
+    SCOPED_TRACE(in_core);
+    DocumentPreeditHarness h;
+    NoopContext other_context;
+    ConfigureTypoHarness(h);
+    h.service.set_number_rewriter_enabled_for_test(!in_core);
+    TypeTypoRomaji(h, "KANI");
+    OpenCandidateWindow(h, {ModelField("蟹", "かに"), ModelField("カニ", "かに")});
+    ASSERT_EQ(h.service.OnPushContext(&other_context), S_OK);
+    ASSERT_EQ(h.context.document->text, L"蟹");
+    if (in_core) {
+      ASSERT_TRUE(h.Press(VK_BACK));
+      ASSERT_EQ(h.service.preedit_kana_, "か");
+      OpenCandidateWindow(h, {ModelField("蚊", "か"), ModelField("香", "か")});
+      ASSERT_TRUE(h.Press(VK_DOWN));
+    } else {
+      ASSERT_TRUE(h.Press(VK_SPACE));
+      h.service.set_corrected_candidates_for_test("かに", "かみ", CorrectedTypoCandidates());
+      h.service.show_candidate_window_from_cache_for_test();
+      ASSERT_TRUE(h.service.candidate_window_showing_for_test());
+    }
+    ASSERT_TRUE(h.Press(VK_RETURN));
+    EXPECT_EQ(h.context.document->text, in_core ? L"香" : L"神");
+    const auto observed = h.service.last_queued_commit_observation_for_test();
+    EXPECT_TRUE(observed.has_value());
+    if (!observed) continue;
+    EXPECT_EQ(observed->reading, in_core ? "か" : "かみ");
+    EXPECT_EQ(observed->chosen.surface, in_core ? "香" : "神");
+  }
+}
+
+// A focus loss refused over a candidate other than the reading leaves its commit to be
+// finished: the next key does that, unobserved like the focus loss itself.
+TEST(TsfTipLiveCommitLearningTest, RefusedFocusLossCommitIsFinishedUnobserved) {
+  for (const SpacePath path : {SpacePath::Core, SpacePath::Number}) {
+    SCOPED_TRACE(static_cast<int>(path));
+    DocumentPreeditHarness h;
+    StartLiveCommit(h, false);
+    SetSpacePath(h, path);
+    TypeTypoRomaji(h, "KAKI");
+    DeliverLiveAnswer(h, "かき", "書き");
+    OpenCandidateWindow(h, {ModelField("書き", "かき"), ModelField("柿", "かき")});
+    ASSERT_TRUE(h.Press(VK_DOWN));
+    h.context.reject_write = true;
+    ASSERT_EQ(h.service.OnSetFocus(FALSE), S_OK);
+    h.context.reject_write = false;
+    ASSERT_NE(h.service.composition_, nullptr);
+    ASSERT_TRUE(h.Press(VK_RETURN));
+    EXPECT_EQ(h.context.document->text, L"柿");
+    EXPECT_EQ(ObservationCount(h), 0u);
+  }
+}
+
+// A batch window has segments of its own: closed alone, it does not leave the first
+// segment's candidate as the whole input.
+TEST(TsfTipLiveCommitLearningTest, ClosedBatchWindowKeepsTheWholeReading) {
+  DocumentPreeditHarness h;
+  NoopContext other_context;
+  ConfigureTypoHarness(h);
+  h.service.set_batch_romaji_options_for_test(true);
+  TypeTypoRomaji(h, "KANI");
+  ASSERT_TRUE(h.Press(VK_SPACE));
+  h.service.set_cached_batch_segments_for_test(
+      {{"か", {ModelField("蚊", "か")}}, {"に", {ModelField("二", "に")}}});
+  h.service.show_candidate_window_from_cache_for_test();
+  ASSERT_EQ(h.context.document->text, L"蚊二");
+  ASSERT_EQ(h.service.OnPushContext(&other_context), S_OK);
+  ASSERT_EQ(h.service.OnSetFocus(FALSE), S_OK);
+  EXPECT_EQ(h.context.document->text, L"かに");
+}
+
+// A key undone for want of memory leaves the selection as it was.
+TEST(TsfTipLiveCommitLearningTest, ClosedWindowSelectionSurvivesAKeyThatIsRolledBack) {
+  DocumentPreeditHarness h;
+  StartLiveCommit(h, false);
+  SetSpacePath(h, SpacePath::Number);
+  ASSERT_NO_FATAL_FAILURE(CloseWindowAlone(h, WindowLost::Pushed));
+  BOOL eaten = FALSE;
+  h.keyboard_state.Reapply();
+  azookey::tsf::testing::FailNextComBoundaryAllocationForTest();
+  EXPECT_EQ(h.service.OnKeyDown(&h.context, VK_BACK, 0, &eaten), E_OUTOFMEMORY);
+  ASSERT_EQ(h.context.document->text, L"柿");
+  ASSERT_TRUE(h.Press(VK_RETURN));
+  EXPECT_EQ(h.context.document->text, L"柿");
+}
+
+// segment-editing-spec section 4: a bracket after the window of a resized segment has
+// closed commits its candidate and the remaining reading.
+TEST(TsfTipSegmentEditingTest, BracketCommitsTheResizedSegmentWhoseWindowClosed) {
+  DocumentPreeditHarness h;
+  NoopContext other_context;
+  OemCompositionTranslationGuard oem_translation(&TranslateUsLayoutForTest);
+  BracketTranslationGuard bracket_translation;
+  ConfigureTypoHarness(h);
+  azookey::core::BracketSettings settings;
+  settings.pairing.enabled = true;
+  h.service.set_bracket_settings_for_test(settings);
+  OpenKakiku(h);
+  ShrinkToKaki(h);
+  ASSERT_EQ(h.service.OnPushContext(&other_context), S_OK);
+  ASSERT_FALSE(h.service.candidate_window_showing_for_test());
+  ASSERT_TRUE(h.Press(VK_OEM_4));
+  EXPECT_EQ(h.context.document->text, L"柿く「」");
+  const auto observed = h.service.last_queued_commit_observation_for_test();
+  ASSERT_TRUE(observed.has_value());
+  EXPECT_EQ(observed->reading, "かき");
+  EXPECT_EQ(observed->chosen.surface, "柿");
 }
 
 // §4, §8: with the first segment's candidate shown, an off key commits what is

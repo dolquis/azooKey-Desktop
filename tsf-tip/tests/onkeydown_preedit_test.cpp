@@ -15806,6 +15806,13 @@ void CommitLive(DocumentPreeditHarness& h, WPARAM key) {
   if (h.service.final_punctuation_hold_pending_for_test())
     h.service.fire_punctuation_timer_for_test(DelayedActionTimer::kFinal);
 }
+
+struct BracketTranslationGuard {
+  BracketTranslationGuard() {
+    azookey::tsf::testing::SetTranslateBracketCharacterForTest(&TranslateBracketForTest);
+  }
+  ~BracketTranslationGuard() { azookey::tsf::testing::ClearTranslateBracketCharacterForTest(); }
+};
 }  // namespace
 
 TEST(TsfTipLiveCommitLearningTest, ObservesTheAnswerWithoutSegmentsOnce) {
@@ -15877,12 +15884,7 @@ TEST(TsfTipLiveCommitLearningTest, TheNumberRewritersCommitIsObservedToo) {
 // A bracket key commits what is shown before its pair, which is no Enter.
 TEST(TsfTipLiveCommitLearningTest, ABracketKeysCommitIsNotObserved) {
   OemCompositionTranslationGuard oem_translation(&TranslateUsLayoutForTest);
-  struct BracketTranslationGuard {
-    BracketTranslationGuard() {
-      azookey::tsf::testing::SetTranslateBracketCharacterForTest(&TranslateBracketForTest);
-    }
-    ~BracketTranslationGuard() { azookey::tsf::testing::ClearTranslateBracketCharacterForTest(); }
-  } bracket_translation;
+  BracketTranslationGuard bracket_translation;
   for (const bool number_rewriter : {false, true}) {
     SCOPED_TRACE(number_rewriter);
     DocumentPreeditHarness h;
@@ -15930,6 +15932,57 @@ TEST(TsfTipLiveCommitLearningTest, TheNumberRewritersEarlierAnswerIsNotObserved)
   DeliverLiveAnswer(h, "か", "課");
   CommitLive(h, VK_RETURN);
   EXPECT_EQ(h.service.learned_pairs_for_test(), (LearnedPairs{{"か", "課"}}));
+}
+
+// Turned off while か shows its conversion, live conversion leaves the preedit as
+// it is until the next draw, and the keys that commit it as is commit what it
+// shows (DEV-2934). Only the conversion is learned, and only by Enter.
+TEST(TsfTipLiveCommitLearningTest, TurnedOffTheShownTextIsCommitted) {
+  OemCompositionTranslationGuard oem_translation(&TranslateUsLayoutForTest);
+  BracketTranslationGuard bracket_translation;
+  for (const bool number_rewriter : {false, true}) {
+    for (const bool redrawn : {false, true}) {
+      for (const bool segments : {false, true}) {
+        for (const WPARAM key : {WPARAM{VK_RETURN}, WPARAM{VK_OEM_4}}) {
+          SCOPED_TRACE(::testing::Message()
+                       << "number rewriter " << number_rewriter << " redrawn " << redrawn
+                       << " segments " << segments << " key " << key);
+          DocumentPreeditHarness h;
+          azookey::core::BracketSettings settings;
+          settings.pairing.enabled = true;
+          h.service.set_bracket_settings_for_test(settings);
+          const auto& readings = h.RecordReadings().readings;
+          StartLiveCommit(h, false);
+          h.service.set_number_rewriter_enabled_for_test(number_rewriter);
+          ASSERT_TRUE(h.Press('K'));
+          ASSERT_TRUE(h.Press('A'));
+          if (segments)
+            DeliverLiveAnswer(h, "か", "蚊。",
+                              {LiveSeg("蚊", "か", false), LiveSeg("。", "", true)},
+                              /*auto_punctuation=*/true);
+          else
+            DeliverLiveAnswer(h, "か", "蚊");
+          ASSERT_EQ(h.service.core_input_active_for_test(), !number_rewriter);
+          h.service.set_live_conversion_for_test(false);
+          if (redrawn)
+            for (const WPARAM typed : {WPARAM{'K'}, WPARAM{'I'}, WPARAM{VK_BACK}})
+              ASSERT_TRUE(h.Press(typed));
+          const std::wstring shown = redrawn ? L"か" : segments ? L"蚊。" : L"蚊";
+          ASSERT_EQ(h.context.document->text, shown);
+
+          CommitLive(h, key);
+
+          EXPECT_EQ(h.context.document->text, key == VK_RETURN ? shown : shown + L"「」");
+          ASSERT_EQ(readings.size(), 1u);
+          EXPECT_EQ(readings[0], (ReadingRecorder::Write{0, 1, L"ｶ"}));
+          const bool learned = !redrawn && key == VK_RETURN;
+          EXPECT_EQ(ObservationCount(h), learned ? 1u : 0u);
+          EXPECT_EQ(h.service.learned_pairs_for_test(),
+                    (learned ? LearnedPairs{{"か", "蚊"}} : LearnedPairs{}));
+        }
+      }
+    }
+  }
 }
 
 // Ctrl+Shift+U commits what is shown before it starts, as Enter does.
@@ -17447,12 +17500,7 @@ TEST(TsfTipWindowWaitTest, TableSymbolWaitsAndOtherSymbolKeysPass) {
 // pair, as it does while Selecting.
 TEST(TsfTipWindowWaitTest, BracketPairingKeyWaitsAndPairsAfterTheCommit) {
   OemCompositionTranslationGuard oem_translation(&TranslateUsLayoutForTest);
-  struct BracketTranslationGuard {
-    BracketTranslationGuard() {
-      azookey::tsf::testing::SetTranslateBracketCharacterForTest(&TranslateBracketForTest);
-    }
-    ~BracketTranslationGuard() { azookey::tsf::testing::ClearTranslateBracketCharacterForTest(); }
-  } bracket_translation;
+  BracketTranslationGuard bracket_translation;
   DocumentPreeditHarness h;
   azookey::core::BracketSettings settings;
   settings.pairing.enabled = true;

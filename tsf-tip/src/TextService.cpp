@@ -7665,7 +7665,12 @@ HRESULT TextService::CommitPreeditAsIs(ITfContext* context, bool observe_live) {
 
   if (surface.empty()) return S_OK;
   const std::string reading = surface;
-  const bool shows_live_answer = live_display_reading_ == reading && !live_display_surface_.empty();
+  // A setting switched off since the answer was drawn has not redrawn the
+  // preedit, so the text last written decides, as on the core path.
+  const bool shows_live_answer = live_display_reading_ == reading &&
+                                 !live_display_surface_.empty() &&
+                                 (local_settings_.LiveConversionSnapshot() ||
+                                  composition_range_surface_ == live_display_surface_);
   if (shows_live_answer) surface = live_display_surface_;
 
   candidate_ui_.EndUI();
@@ -7698,7 +7703,7 @@ HRESULT TextService::CommitPreeditAsIs(ITfContext* context, bool observe_live) {
   SetCommitContext(context);
   commit_readings_.clear();
   if (emoji_mode_ == EmojiMode::Inactive) {
-    if (live_display_reading_ == reading)
+    if (shows_live_answer)
       commit_readings_ =
           LiveReadings(live_display_segments_, surface, reading, live_display_auto_punctuation_);
     else

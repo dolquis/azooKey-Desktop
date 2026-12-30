@@ -811,7 +811,9 @@ DisplayAttribute: kInputAttributeGuid (Phase 5 は単一属性)
   Backspace で読みが引き継いだ応答の読みに戻った場合も観測しない。表示中にライブ変換を OFF にしても、
   preedit を描き直すまでは表示している文字列を確定する。
 - 現在の読みへの応答の表層を Enter か句読点キー（`docs/tsf-deep-integration-spec.md` §3.5.1）で確定したら、
-  動的句読点の設定によらず学習観測を 1 回送る。候補窓を開かずに確定した誤変換も学習の対象になる。
+  動的句読点と `numberRewriter` の設定によらず学習観測を 1 回送る。Enter と同じく確定するオフのキー
+  （`docs/tsf-deep-integration-spec.md` §4.2）と Unicode 入力の開始（§6）でも送る。候補窓を開かずに確定した
+  誤変換も学習の対象になる。
   応答に `segments[]` があれば文節ごとに観測し（`docs/dynamic-punctuation-spec.md` §7.4）、なければ読み全体と
   表層の 1 組を観測する。secure・private・学習不可の文脈での抑止は `docs/privacy-and-secure-input-spec.md` §5 に
   従う。`segments[]` を持たない応答のうち、次のものは観測しない。

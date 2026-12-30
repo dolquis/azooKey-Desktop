@@ -15607,6 +15607,70 @@ TEST(TsfTipLiveCommitLearningTest, ObservesTheAnswerWithoutSegmentsOnce) {
   }
 }
 
+// The number rewriter keeps Enter on the TIP's own path.
+TEST(TsfTipLiveCommitLearningTest, TheNumberRewritersCommitIsObservedToo) {
+  for (const bool dynamic : {false, true}) {
+    for (const WPARAM key : {WPARAM{VK_RETURN}, WPARAM{VK_OEM_PERIOD}}) {
+      SCOPED_TRACE(::testing::Message() << "dynamic " << dynamic << " key " << key);
+      DocumentPreeditHarness h;
+      OemCompositionTranslationGuard oem_translation;
+      StartLiveCommit(h, dynamic);
+      h.service.set_number_rewriter_enabled_for_test(true);
+      TypeKaAndShow(h);
+      ASSERT_FALSE(h.service.core_input_active_for_test());
+      ASSERT_EQ(h.context.document->text, L"蚊");
+      CommitLive(h, key);
+      EXPECT_EQ(h.context.document->text, key == VK_RETURN ? L"蚊" : L"蚊。");
+      EXPECT_EQ(ObservationCount(h), 1u);
+      EXPECT_EQ(h.service.learned_pairs_for_test(), (LearnedPairs{{"か", "蚊"}}));
+    }
+  }
+  for (const char* privacy :
+       {R"({"privacy":{"mode":"secure"}})", R"({"privacy":{"mode":"private"}})"}) {
+    SCOPED_TRACE(privacy);
+    DocumentPreeditHarness h;
+    StartLiveCommit(h, false);
+    h.service.set_number_rewriter_enabled_for_test(true);
+    TypeKaAndShow(h);
+    h.service.set_privacy_settings_for_test(privacy);
+    CommitLive(h, VK_RETURN);
+    EXPECT_EQ(ObservationCount(h), 0u);
+  }
+  DocumentPreeditHarness h;
+  StartLiveCommit(h, false);
+  h.service.set_number_rewriter_enabled_for_test(true);
+  ASSERT_TRUE(h.Press('K'));
+  ASSERT_TRUE(h.Press('A'));
+  CommitLive(h, VK_RETURN);
+  EXPECT_EQ(h.context.document->text, L"か");
+  EXPECT_EQ(ObservationCount(h), 0u);
+}
+
+// Ctrl+Shift+U commits what is shown before it starts, as Enter does.
+TEST(TsfTipLiveCommitLearningTest, StartingUnicodeInputObservesTheShownAnswer) {
+  DocumentPreeditHarness h;
+  StartLiveCommit(h, false);
+  TypeKaAndShow(h);
+  PressCtrlShift(h, 'U');
+  EXPECT_EQ(ObservationCount(h), 1u);
+  EXPECT_EQ(h.service.learned_pairs_for_test(), (LearnedPairs{{"か", "蚊"}}));
+}
+
+// An answer that could not be written leaves the one before it to be committed.
+TEST(TsfTipLiveCommitLearningTest, AnAnswerRolledBackLeavesTheShownOneObserved) {
+  DocumentPreeditHarness h;
+  StartLiveCommit(h, false);
+  TypeKaAndShow(h);
+  h.service.set_live_conversion_result_with_segments_for_test(
+      h.service.pending_ipc_request_id_for_test(), "か", "課。", {}, true);
+  azookey::tsf::testing::FailNextComBoundaryAllocationForTest();
+  h.service.apply_live_conversion_result_for_test();
+  ASSERT_EQ(h.context.document->text, L"蚊");
+  CommitLive(h, VK_RETURN);
+  EXPECT_EQ(h.context.document->text, L"蚊");
+  EXPECT_EQ(h.service.learned_pairs_for_test(), (LearnedPairs{{"か", "蚊"}}));
+}
+
 TEST(TsfTipLiveCommitLearningTest, TheReadingBeforeItsAnswerIsNotObserved) {
   for (const bool dynamic : {false, true}) {
     for (const bool stale : {false, true}) {
@@ -15723,14 +15787,18 @@ TEST(TsfTipLiveCommitLearningTest, AnAnswerFromAnotherReadingIsObservedForThatRe
 // A candidate answer that corrects the reading (M35) keeps the live surface,
 // which was converted from the reading before the correction.
 TEST(TsfTipLiveCommitLearningTest, ASurfaceOfTheReadingBeforeACorrectionIsNotObserved) {
-  DocumentPreeditHarness h;
-  StartLiveCommit(h, false);
-  TypeKaAndShow(h);
-  h.service.set_corrected_candidates_for_test("か", "が", {});
-  ASSERT_TRUE(h.Press(VK_RETURN));
-  EXPECT_EQ(h.context.document->text, L"蚊");
-  EXPECT_EQ(ObservationCount(h), 0u);
-  EXPECT_TRUE(h.service.learned_pairs_for_test().empty());
+  for (const WPARAM key : {WPARAM{VK_RETURN}, WPARAM{VK_OEM_PERIOD}}) {
+    SCOPED_TRACE(key);
+    DocumentPreeditHarness h;
+    OemCompositionTranslationGuard oem_translation;
+    StartLiveCommit(h, false);
+    TypeKaAndShow(h);
+    h.service.set_corrected_candidates_for_test("か", "が", {});
+    CommitLive(h, key);
+    EXPECT_EQ(h.context.document->text, key == VK_RETURN ? L"蚊" : L"蚊。");
+    EXPECT_EQ(ObservationCount(h), 0u);
+    EXPECT_TRUE(h.service.learned_pairs_for_test().empty());
+  }
 }
 
 TEST(TsfTipLiveCommitLearningTest, AReadingWithPendingRomajiIsNotObserved) {

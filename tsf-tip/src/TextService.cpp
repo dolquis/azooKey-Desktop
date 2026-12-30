@@ -7658,8 +7658,8 @@ HRESULT TextService::CommitPreeditAsIs(ITfContext* context) {
 
   if (surface.empty()) return S_OK;
   const std::string reading = surface;
-  if (live_display_reading_ == reading && !live_display_surface_.empty())
-    surface = live_display_surface_;
+  const bool shows_live_answer = live_display_reading_ == reading && !live_display_surface_.empty();
+  if (shows_live_answer) surface = live_display_surface_;
 
   candidate_ui_.EndUI();
   selected_candidate_idx_ = 0;
@@ -7698,6 +7698,8 @@ HRESULT TextService::CommitPreeditAsIs(ITfContext* context) {
       commit_readings_.push_back(PlainReading(surface, reading));
   }
   pending_commit_observation_.reset();
+  // Enter takes this path under the number rewriter and learns as the core commit does.
+  if (shows_live_answer) AdoptLiveCommitObservation(context);
   // Same deferred-clear pattern as CommitSelected: preserve preedit until the
   // synchronous commit edit session has actually completed.
   const std::string committed_surface = commit_surface_;
@@ -7721,6 +7723,7 @@ HRESULT TextService::CommitPreeditAsIs(ITfContext* context) {
     if (records_undo) RecordCommitUndoTarget(context, reading, committed_surface, raw_romaji);
   } else if (!committing_) {
     commit_surface_.clear();
+    pending_commit_observation_.reset();
   }
   return commit_hr == E_OUTOFMEMORY ? commit_hr : S_OK;
 }

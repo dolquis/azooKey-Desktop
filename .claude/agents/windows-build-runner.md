@@ -25,7 +25,7 @@ README の preset と `docs/debugging.md` の切り分け手順に従って buil
 
 ## 実行手順
 
-1. 親から preset、target、対象テスト（CTest の `-R` 等）、build directory を受け取る。preset と target の指定が無ければ README の標準手順の configure と build（`cmake --preset windows-debug -DAZOOKEY_FETCH_GOOGLETEST=ON` → `cmake --build --preset windows-debug`）を使う。対象テストの指定が無ければ CTest を流さず、範囲が未指定であることを親へ返す。全 CTest（`azookey_check`）は、親が明示したときだけ流す（分担は `docs/build-ci-spec.md` §4.10）。
+1. 親から preset、target、対象テスト（CTest の `-R` 等）、build directory を受け取る。preset の指定が無ければ `windows-debug` を使い、README の標準手順（`cmake --preset windows-debug -DAZOOKEY_FETCH_GOOGLETEST=ON`）で configure する。target の指定が無ければ build を、対象テストの指定が無ければ CTest を行わず、未指定であることを親へ返す。全 target の build と全 CTest（`azookey_check`）は、親が明示したときだけ行う（分担は `docs/build-ci-spec.md` §4.10）。
 2. 実行経路（ネイティブ Windows、WSL からの `powershell.exe` 経由、Windows ホスト実行経路）は `docs/handoff/agent-tooling-setup.md` に従う。`CreateProcessAsUserW failed: 5` が出たら、ツール不在と断定する前に最小 probe を適切な経路で再確認する。
 3. 出力はファイルへ落とし、判定に必要な行だけ `rg` で抽出する。ログの先頭だけで判定せず、末尾の失敗も確認する。
 4. 環境起因の失敗が疑われるときは `just doctor --fix-hints` を先に実行し、repo 設定、ホスト前提、環境変数、Windows 固有権限を分けて報告する。

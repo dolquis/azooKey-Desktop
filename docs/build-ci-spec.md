@@ -945,7 +945,7 @@ GPG / SSH 署名の設定が必要になるためである。GitHub の web merg
 
 ### 4.10 手元の検証と CI の分担
 
-全 CTest は CI が受け持ち、手元では変更に関係する範囲だけを確かめる。
+PR の CI が流す構成の全 CTest は CI が受け持ち、手元では変更に関係する範囲だけを確かめる。
 手元の全 CTest は、同じマシンの他の build や worktree と CPU・ディスクを取り合って長くかかる。
 CI は構成ごとに別の runner で並列に流すので、全件の結果は PR を出したほうが早く得られる。
 
@@ -964,6 +964,9 @@ PR を merge してよいのは、その head で `CI gate` が成功してか�
 
 - PR の CI が流さない構成と試験。Sanitizer（§4.6）、MSVC `/analyze`（§4.6.3）、昇格と環境変数が要る TIP 登録の
   smoke、特別な環境変数や負荷の下での実行が当たる。
+- llama.cpp を有効にした構成の試験。PR の CI がこの構成で流すのは `zenzai-real-model` ラベルの試験だけである。
+  モデルの読み込みや変換など llama.cpp を使う処理を変えたら、`windows-llama-debug` preset で関係する試験を流す。
+- 変換品質の比較。`quality-benchmarks.yml` は PR では動かない。
 - 実機と VM での確認。CI の成功は Human Gate の代わりにならない（`AGENTS.md`「最優先の安全規則」）。
 - 速度の比較や予算の判定に使う計測。共有 runner では測るたびに値が変わる。
 - MSI の作成と、作った MSI の確認。PR の CI は MSI を作らない。

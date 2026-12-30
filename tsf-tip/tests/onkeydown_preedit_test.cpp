@@ -16431,6 +16431,27 @@ TEST(TsfTipLiveCommitLearningTest, TurnedBackOnTheReadingStillShownIsCommitted) 
   }
 }
 
+// Nor does an Esc that ran out of memory change what is shown.
+TEST(TsfTipLiveCommitLearningTest, AnEscapeRolledBackLeavesTheReadingShownCommitted) {
+  for (const bool number_rewriter : {false, true}) {
+    SCOPED_TRACE(number_rewriter);
+    DocumentPreeditHarness h;
+    StartLiveCommit(h, false);
+    h.service.set_number_rewriter_enabled_for_test(number_rewriter);
+    TypeKaAndShow(h);
+    h.service.set_live_conversion_for_test(false);
+    TypeTypoRomaji(h, "KI\b");
+    h.service.set_live_conversion_for_test(true);
+    azookey::tsf::testing::FailNextComBoundaryAllocationForTest();
+    BOOL eaten = TRUE;
+    ASSERT_EQ(RecordedKeyDown(h.service, &h.context, VK_ESCAPE, 0, &eaten, false), E_OUTOFMEMORY);
+    ASSERT_EQ(h.context.document->text, L"か");
+    CommitLive(h, VK_RETURN);
+    EXPECT_EQ(h.context.document->text, L"か");
+    EXPECT_EQ(ObservationCount(h), 0u);
+  }
+}
+
 // The same by Ctrl+Shift+U, which goes on into Unicode input.
 TEST(TsfTipLiveCommitLearningTest, TurnedBackOnUnicodeInputCommitsTheReadingShown) {
   DocumentPreeditHarness h;
@@ -17164,7 +17185,8 @@ TEST(TsfTipLiveCarryTest, ABracketKeyWritesNoReadingForACarriedEnglishWord) {
 }
 
 // The commit flushes only the pending n the answer shows as typed. An answer that
-// converted it leaves no typed end to replace, so the reading is committed.
+// converted it, into a word that may end in n too, leaves no typed end to replace,
+// so the reading is committed.
 TEST(TsfTipLiveCarryTest, AnAnswerForPendingRomajiKeepsItsConvertedStart) {
   struct Case {
     const char* keys;
@@ -17177,6 +17199,7 @@ TEST(TsfTipLiveCarryTest, AnAnswerForPendingRomajiKeepsItsConvertedStart) {
   const Case cases[] = {
       {"KAN", "かn", "蚊n", L"蚊n", L"蚊ん", L"ｶﾝ"},
       {"HON", "ほn", "本", L"本", L"ほん", L"ﾎﾝ"},
+      {"HON", "ほn", "hon", L"hon", L"ほん", L"ﾎﾝ"},
   };
   OemCompositionTranslationGuard oem_translation(&TranslateUsLayoutForTest);
   BracketTranslationGuard bracket_translation;
@@ -17228,6 +17251,111 @@ TEST(TsfTipLiveCarryTest, ACandidateLeftOnScreenIsNotCommittedAsTheReading) {
     CommitLive(h, VK_RETURN);
     EXPECT_EQ(h.context.document->text, L"かき");
     EXPECT_EQ(ObservationCount(h), 0u);
+  }
+}
+
+// The text drawn for an input that ended is not the next input's, though the app
+// has yet to take it off the screen. Only the number rewriter's path keeps the
+// answer when Backspace empties the reading, and shows it again.
+TEST(TsfTipLiveCarryTest, AnInputEndedBeforeItsDrawLeavesNothingToTheNext) {
+  OemCompositionTranslationGuard oem_translation(&TranslateUsLayoutForTest);
+  BracketTranslationGuard bracket_translation;
+  for (const bool number_rewriter : {false, true}) {
+    for (const WPARAM erase : {WPARAM{VK_ESCAPE}, WPARAM{VK_BACK}}) {
+      for (const WPARAM key : {WPARAM{VK_RETURN}, WPARAM{VK_OEM_4}}) {
+        SCOPED_TRACE(::testing::Message() << "number rewriter " << number_rewriter << " erase "
+                                          << erase << " key " << key);
+        DocumentPreeditHarness h;
+        azookey::core::BracketSettings settings;
+        settings.pairing.enabled = true;
+        h.service.set_bracket_settings_for_test(settings);
+        StartLiveCommit(h, false);
+        h.service.set_number_rewriter_enabled_for_test(number_rewriter);
+        TypeKaAndShow(h);
+        h.context.defer_write_callback = true;
+        ASSERT_TRUE(h.Press(erase));
+        ASSERT_EQ(h.service.preedit_kana_, "");
+        TypeTypoRomaji(h, "KA");
+        h.context.defer_write_callback = false;
+        ASSERT_EQ(h.context.document->text, L"蚊");
+        ASSERT_NE(h.service.composition_, nullptr);
+
+        CommitLive(h, key);
+
+        const std::wstring committed = number_rewriter && erase == VK_BACK ? L"蚊" : L"か";
+        EXPECT_EQ(h.context.document->text, key == VK_RETURN ? committed : committed + L"「」");
+        EXPECT_EQ(ObservationCount(h), 0u);
+      }
+    }
+  }
+}
+
+// A carried word ends before the n typed after it, whatever letter it ends in.
+TEST(TsfTipLiveCarryTest, ACarriedWordInLettersStaysBeforeTheFlushedN) {
+  OemCompositionTranslationGuard oem_translation(&TranslateUsLayoutForTest);
+  BracketTranslationGuard bracket_translation;
+  for (const WPARAM key : {WPARAM{VK_RETURN}, WPARAM{VK_OEM_4}}) {
+    SCOPED_TRACE(key);
+    DocumentPreeditHarness h;
+    azookey::core::BracketSettings settings;
+    settings.pairing.enabled = true;
+    h.service.set_bracket_settings_for_test(settings);
+    StartLiveCommit(h, false);
+    KeepPendingN(h);
+    TypeTypoRomaji(h, "KAKI");
+    DeliverLiveAnswer(h, "かき", "key");
+    TypeTypoRomaji(h, "N");
+    ASSERT_EQ(h.context.document->text, L"keyn");
+    CommitLive(h, key);
+    EXPECT_EQ(h.context.document->text, key == VK_RETURN ? L"keyん" : L"keyん「」");
+    EXPECT_EQ(ObservationCount(h), 0u);
+  }
+}
+
+// An answer with an automatic mark or an English word has no one reading once the
+// commit changed its end, so neither key writes one.
+TEST(TsfTipLiveCarryTest, AFlushedAnswerWithoutOneReadingWritesNone) {
+  auto english = LiveSeg("key", "key", false);
+  english.tag = kEnglishTag;
+  struct Case {
+    const char* keys;
+    const char* reading;
+    const char* answer;
+    std::vector<azookey::ipc::LiveSegment> segments;
+    bool auto_punctuation;
+    const wchar_t* committed;
+  };
+  const Case cases[] = {
+      {"KAKAN",
+       "かかn",
+       "蚊、蚊n",
+       {LiveSeg("蚊", "か", false), LiveSeg("、", "", true), LiveSeg("蚊n", "かn", false)},
+       true,
+       L"蚊、蚊ん"},
+      {"KAKAN", "かかn", "蚊、蚊n", {}, true, L"蚊、蚊ん"},
+      {"KAKIN", "かきn", "keyn", {english, LiveSeg("n", "n", false)}, false, L"keyん"},
+  };
+  OemCompositionTranslationGuard oem_translation(&TranslateUsLayoutForTest);
+  BracketTranslationGuard bracket_translation;
+  for (const auto& item : cases) {
+    for (const WPARAM key : {WPARAM{VK_RETURN}, WPARAM{VK_OEM_4}}) {
+      SCOPED_TRACE(::testing::Message() << "answer " << item.answer << " segments "
+                                        << item.segments.size() << " key " << key);
+      DocumentPreeditHarness h;
+      azookey::core::BracketSettings settings;
+      settings.pairing.enabled = true;
+      h.service.set_bracket_settings_for_test(settings);
+      const auto& readings = h.RecordReadings().readings;
+      StartLiveCommit(h, false);
+      KeepPendingN(h);
+      TypeTypoRomaji(h, item.keys);
+      DeliverLiveAnswer(h, item.reading, item.answer, item.segments, item.auto_punctuation);
+      CommitLive(h, key);
+      const std::wstring committed = item.committed;
+      EXPECT_EQ(h.context.document->text, key == VK_RETURN ? committed : committed + L"「」");
+      EXPECT_TRUE(readings.empty());
+      EXPECT_EQ(ObservationCount(h), 0u);
+    }
   }
 }
 

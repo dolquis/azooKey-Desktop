@@ -5912,6 +5912,7 @@ HRESULT TextService::RequestPreeditUpdate(ITfContext* context, bool* request_acc
   if (!core_input_active_ && live_display_whole_observable_ &&
       CurrentDisplayedPreeditSurface() != live_display_surface_)
     live_display_whole_observable_ = false;
+  const bool input_ended = CurrentDisplayedPreeditSurface().empty();
   ITfEditSession* edit = NewComBoundaryObject<EditSession>(this, context);
   if (!edit) return E_OUTOFMEMORY;
   std::erase(carried_from_contexts_, ComIdentity(context));
@@ -5944,7 +5945,11 @@ HRESULT TextService::RequestPreeditUpdate(ITfContext* context, bool* request_acc
   // callers see real failures. An established asynchronous session reports
   // TF_S_ASYNC in hr_session; it is a success HRESULT and remains safe for
   // callers that use SUCCEEDED/FAILED rather than comparing with S_OK.
-  return SUCCEEDED(hr) ? hr_session : hr;
+  const HRESULT result = SUCCEEDED(hr) ? hr_session : hr;
+  // The text of an input that ended is not the next input's, even while an app
+  // that queued the session still shows it. Callers undo the end on E_OUTOFMEMORY.
+  if (input_ended && result != E_OUTOFMEMORY) composition_range_reading_.clear();
+  return result;
 }
 
 void TextService::HoldRetryWaitingKey(ITfContext* context, WPARAM key, LPARAM key_data) {
@@ -11962,6 +11967,21 @@ std::optional<TextService::ShownCommitText> TextService::ShownTextToCommit(
   while (same > 0 && (static_cast<unsigned char>(typed[same]) & 0xC0) == 0x80) --same;
   const std::string_view typed_end = std::string_view(typed).substr(same);
   if (!shown.surface.ends_with(typed_end)) return std::nullopt;
+  if (is_live && exact && !typed_end.empty()) {
+    // A letter before that end makes it the end of a word the answer converted.
+    const std::string& tail =
+        live_display_segments_.empty() ? shown.surface : live_display_segments_.back().surface;
+    if (tail.size() > typed_end.size()) {
+      const char before = tail[tail.size() - typed_end.size() - 1];
+      if ((before >= 'a' && before <= 'z') || (before >= 'A' && before <= 'Z')) return std::nullopt;
+    }
+    // Its segments no longer give the reading of a text with a mark or an English word.
+    excluded = (live_display_segments_.empty() && live_display_auto_punctuation_) ||
+               std::any_of(live_display_segments_.begin(), live_display_segments_.end(),
+                           [](const auto& segment) {
+                             return segment.auto_punctuation || segment.tag == kEnglishCandidateTag;
+                           });
+  }
   shown.surface.resize(shown.surface.size() - typed_end.size());
   shown.surface += reading.substr(same);
   shown.omit_reading = excluded && shown.surface != reading;

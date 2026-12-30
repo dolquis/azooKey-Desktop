@@ -301,8 +301,8 @@ class TextService final : public ITfTextInputProcessorEx,
   ITfRange* composition_range_{nullptr};
   std::string composition_range_surface_;
   // The reading composition_range_surface_ was drawn for, or empty when it is a
-  // candidate or an answer taken since then has not been drawn
-  // (legacy-parity-spec section 2.3.1).
+  // candidate, its input has ended, or an answer taken since then has not been
+  // drawn (legacy-parity-spec section 2.3.1).
   std::string composition_range_reading_;
   ITfRange* terminated_composition_range_{nullptr};
   std::string terminated_composition_surface_;

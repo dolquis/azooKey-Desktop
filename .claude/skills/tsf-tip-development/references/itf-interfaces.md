@@ -150,7 +150,8 @@ TSF/COM object ではないが、thread 境界と責務境界を持つため変�
   directory watch worker で再読込する。worker は TSF/COM object に触らず、`Snapshot` /
   `RewriterSnapshot` の値型だけを UI thread へ渡す。
 - `ForegroundAppDetector` (`ForegroundAppDetector.h`) — アプリ別プロファイル解決のための
-  前面プロセス判定。owner thread 専用で、window title を読まず、identity を IPC へ送らない。
+  入力先プロセスの判定。owner thread 専用で、window title を読まず、IPC は送らない。TIP が IPC に載せるのは
+  実行ファイル名だけで、載せる条件は `docs/app-profile-spec.md` §3.1 に従う。
 - `SettingsLauncher` (`SettingsLauncher.h`) — `ITfFnConfigure::Show` と、入力インジケーターのメニューの「設定を開く」の実体。`--langid` と `--profile` は常に渡し、
   `--pane` はメニューからの起動だけが渡す（`Show` は渡さない）。校正の起動
   （`LaunchSettingsApplicationForProofread`）は `--proofread-session` だけを渡す。

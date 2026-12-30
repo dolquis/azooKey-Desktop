@@ -3,6 +3,7 @@
 #include <Windows.h>
 
 #include <optional>
+#include <string>
 #include <string_view>
 #include <utility>
 
@@ -10,15 +11,19 @@
 
 namespace azookey::tsf {
 
-// Owner-thread only. Never reads window titles or sends identity over IPC.
+// Owner-thread only. Never reads window titles, and returns no directory of the executable.
 class ForegroundAppDetector final {
  public:
   core::ForegroundApp Get();
+  // The executable name alone, empty when it is unknown. Cached until
+  // Invalidate(), and never asks Windows about a window.
+  std::string ProcessName();
   void Invalidate() { cached_ = {}; }
 #ifdef AZOOKEY_TSF_TESTING
   void SetForTest(core::ForegroundApp app) { test_app_ = std::move(app); }
 #endif
  private:
+  bool LoadProcessName();
   core::ForegroundApp cached_;
 #ifdef AZOOKEY_TSF_TESTING
   std::optional<core::ForegroundApp> test_app_;

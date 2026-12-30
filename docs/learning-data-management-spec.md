@@ -180,7 +180,7 @@ Response（host → settings-app）:
   ほかの行と同じく出る。その忘却は英字の抑制を解く。
 - **学習の entry**: 1 つの `(reading, surface)` を 1 entry とし、app 別の行
   （`user-learning-enhancement-spec.md` §3.2）を合算する。`weight` は合計、
-  最終使用は最大、`tags` は app 名、`metadata` は `commit_count` / `accept_count` / `reject_count`。
+  最終使用は最大、`tags` は app 名（Host が書く行では空。同 §4.4）、`metadata` は `commit_count` / `accept_count` / `reject_count`。
   忘却済みの組は出さない。
 - **id**: ストア名、チャネル、読み、表記をそれぞれ長さ付きで連結した文字列の
   SHA-256 の先頭 16 桁（小文字 16 進）。キーから決まるので、Host の再起動後も変わらず、
@@ -394,8 +394,8 @@ counts のキーは archive の item 名（§5.1）である。
   TIP と同じ `{reading, surface}` の形で再試行すると、M7 ファイルの行を除いて `removed = true` を返す。
   移行前にだけ学習した組（M7 ファイルにだけある組）も、この形で除ける。一覧は v2 側の組だけを出す。
 - 確定観測（`CommitObservation` / `CommitSegmentsObservation`）は任意の `app`
-  （`process_name`、`window_class`）を持つ。Host は `process_name` を正規化して学習の app 行とし、
-  `left_context` から `context_hash` を求める（`user-learning-enhancement-spec.md` §3.2、§8.1）。
+  （`process_name`、`window_class`）を持つ。Host は学習の行の `app_name` を空にし
+  （`user-learning-enhancement-spec.md` §4.4）、`left_context` から `context_hash` を求める（同 §8.1）。
 
 ### 4.6 ResetLearningStore
 

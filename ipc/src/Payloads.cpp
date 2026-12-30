@@ -1021,7 +1021,7 @@ std::optional<CommitObservationRequest> ParseCommitObservationRequest(
   p.observation_id = v->GetString("observation_id").value_or(std::string());
   p.secure = v->GetBool("secure").value_or(true);
   p.learning_allowed = v->GetBool("learning_allowed").value_or(false);
-  // Absent for TIPs that predate DEV-1184: unknown app, recorded on the global row.
+  // Absent for TIPs that name no app, and when the TIP must not name it.
   p.app = AppFromJson(*v);
   if (const auto* field = v->Find("shown_at_ms")) {
     const auto shown_at = ParseUnsignedToken<uint64_t>(*field);

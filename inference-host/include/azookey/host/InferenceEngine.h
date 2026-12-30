@@ -766,9 +766,10 @@ class InferenceEngine {
   // that was already applied is ignored so a resend after a pipe drop does not
   // count the same commit twice; an empty id disables dedupe (legacy TIP).
   // Returns false when the observation was dropped as a duplicate.
-  // app_name is the foreground process (normalized by the store) and
-  // left_context the committed text before it; both feed the M54 app row and
-  // context hash and may be empty (global row, empty-context hash).
+  // app_name is the executable that took the text. It reaches only the typo
+  // record (typo-correction-learning-spec §12.12), never a learning row.
+  // left_context, the committed text before it, feeds the M54 context hash.
+  // Both may be empty.
   // A commit that starts a learning store save leaves the write to `save` when given, so that the
   // caller lets go of its own locks first; otherwise it writes before it returns. The same goes
   // for the two commits below.

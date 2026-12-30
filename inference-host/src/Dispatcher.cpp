@@ -1354,7 +1354,11 @@ std::optional<ipc::Envelope> Dispatcher::HandleQueryCandidates(const ipc::Envelo
                      : (rewriters.symbol_enabled ? 4u : 0u) + (rewriters.emoji_enabled ? 4u : 0u);
     const auto ordinary_limit = parsed->max_candidates;
     const size_t merged_limit = ordinary_limit == 0 ? 0 : size_t{ordinary_limit} + reserve;
-    const ipc::json::Value profile(ResolveAppProfile(engine_config, parsed->app));
+    // app-profile-spec section 3.1: a secure or learning-denied request is
+    // answered as one that names no app, whatever the client sent.
+    const auto app =
+        parsed->secure || !parsed->learning_allowed ? std::nullopt : std::move(parsed->app);
+    const ipc::json::Value profile(ResolveAppProfile(engine_config, app));
     const auto tag_boosts = TagBoostsFromProfile(profile.AsObject());
     const auto profile_name = profile.GetString("profileName");
     // M63 (mixed-english-auto-conversion-spec sections 8 and 9.4): the candidate
@@ -1405,7 +1409,7 @@ std::optional<ipc::Envelope> Dispatcher::HandleQueryCandidates(const ipc::Envelo
     // neural-reranker-nll-spec section B13: NLL orders the hypothesis words of a request.
     plain.typo_hypothesis_nll = true;
     if (!parsed->secure) plain.raw_keys = parsed->raw_keys;
-    if (!parsed->secure && parsed->app) plain.app_name = parsed->app->process_name;
+    if (app) plain.app_name = app->process_name;
     const auto* conversion = first_segment          ? &first_segment_options
                              : IsInlineSplit(split) ? &as_typed
                                                     : &plain;

@@ -161,6 +161,7 @@ struct ForegroundApp {                // core/include/azookey/core/AppProfileRes
 class ForegroundAppDetector {
 public:
   core::ForegroundApp Get();          // owner thread から同期取得
+  std::string ProcessName();          // 実行ファイル名だけ。解決できなければ空
   void Invalidate();                  // キャッシュをクリア
 };
 ```
@@ -171,11 +172,12 @@ public:
 
 ### 4.3 キャッシュ戦略・スレッド・解決機構・フェイルクローズ
 
-`Get()` / `Invalidate()` は TIP の owner thread から呼ぶ。検出器は
+`Get()` / `ProcessName()` / `Invalidate()` は TIP の owner thread から呼ぶ。検出器は
 `GetModuleFileNameW(nullptr, ...)` で入力を受け取る同一プロセスの実行ファイルを取得し、
 UTF-8 の basename を `Invalidate()` までキャッシュする。各 `Get()` で
 `GetFocus()` と `GetAncestor(..., GA_ROOT)` を使い、同一プロセスのウィンドウだけを
 対象に `GetClassNameW` でクラス名を取得する。クラスを取得できなければ空文字列とする。
+`ProcessName()` はウィンドウを問い合わせず、キャッシュした basename だけを返す。IPC の `app` にはこれを使う。
 500ms TTL や前面ウィンドウの WinEventHook は設けない。
 
 モジュールパス取得失敗・バッファ不足・basename の UTF-8 変換失敗では
@@ -310,6 +312,12 @@ app profile の `privacyMode = normal` でも解除できない。
 `QueryCandidates` にも両フラグを載せる。Host の候補要求処理は `secure` が true の要求を補正せず、
 `learning_allowed` は補正適用の判定に用いない（`docs/typo-correction-learning-spec.md` §12.12.2）。wire 契約は
 `docs/typo-correction-learning-spec.md` §12.13 と payload 定義を参照する。
+
+入力先の実行ファイル名（`app`）は、`QueryCandidates`・確定・訂正の要求にだけ載せる。TIP は secure のとき、学習を許可しない
+とき、プロセス名を解決できないときには載せず、フルパス、ウィンドウクラス、タイトルは常に載せない。Host は `secure` が true か
+`learning_allowed` が false の `QueryCandidates` の `app` を使わず、記録を許可しない確定・訂正からは何も残さない。Host が
+名前をディスクに残すのは、`typoCorrection.recordAppName` が true の間の打ち間違いの記録だけとし
+（`docs/typo-correction-learning-spec.md` §12.12）、ログには出さない。
 
 Host は `SettingsStore::LockPrivacyPolicy()` の `PrivacyGuard` を学習判定から
 メモリ上の学習ストアへの記録まで保持する。同じ専用 mutex を使う `PublishPrivacyPolicy()` と直列化し、

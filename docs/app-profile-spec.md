@@ -86,8 +86,41 @@ IPC リクエスト `QueryCandidates` / `QueryPredictions` に任意フィール
   - `app_profile`: `QueryCandidates.app` からプロファイルを解決し、§7 のタグ boost を
     掛ける。
   - `candidate_tag`: 応答の `CandidateField.tag` を埋める。
-- TIP はこの 2 つを見て、`app` の送出とタグの表示を有効にする。広告しない旧 Host に
-  `app` を送っても無視されるだけで、要求は失敗しない。
+- TIP は `app_profile` を広告する Host にだけ、照会の `app` を載せる。
+- 確定と訂正の `app` は、広告の有無によらず載せる。`app` を読まない Host は無視する。学習の行にアプリ名を残さない規則
+  （`docs/user-learning-enhancement-spec.md` §4.4）より前の Host は、`typoCorrection.recordAppName` によらず学習の行の
+  `app_name` に書く。どの Host でも要求は失敗しない。
+
+TIP が `app` を入れるのは、変換窓の `QueryCandidates`（`live = false`。`docs/segment-editing-spec.md` §5.1 の
+先頭文節の要求を含む）だけとする。
+
+- イベント時の判定（`docs/privacy-and-secure-input-spec.md` §5.1.1）が secure のとき、学習を許可しないとき、
+  プロセス名を解決できないときは入れない。入力欄の種類（InputScope）を読めないだけのときは、secure にも
+  学習不許可にもしない（同 spec §4.3）ので、入れる。
+- 送るのは実行ファイル名だけとし、`window_class` は空にする。ウィンドウクラスはアプリが任意の文字列を付けられるため
+  である。このため、`window_class` をキーにしたプロファイル（§5 の 2 番目の層）は、TIP の設定には効くが、
+  Host のタグ boost と「もしかして」の枠には効かない。
+- 打鍵ごとの要求、絵文字の検索、再変換の照会、`QueryPredictions` には入れない。
+
+Host も、`secure = true` か `learning_allowed = false` の `QueryCandidates` では、`app` があっても無いものとして扱い、
+プロファイル（`default` を含む）も、typo の補正の app の加点（`docs/typo-correction-learning-spec.md` §12.9）も使わない。
+
+`QueryLiveConversion` と `QueryBatchConversion` は `app` の欄を持たないので、ライブ変換の表示と一括変換の結果は
+プロファイルによらない。タグ boost で 1 位が変わる読みでは、ライブ変換が見せていた表記と、Space で開いた窓の 1 位が
+違うことがある。
+
+次の 2 つの場面の Space は、打鍵中の応答の候補列が届いていれば、変換窓の `QueryCandidates` を送らずにその候補列で
+窓を開く。その窓には、アプリ別の優先（タグ boost、「もしかして」の枠、typo の補正の app の加点）が効かない。
+
+- TIP の前処理を通る理由が数字リライター（`numberRewriter`）だけのとき（`docs/legacy-parity-spec.md` §1.2
+  「候補窓の取得」の例外）。
+- 記号・絵文字の rewriter がオフで、英単語候補（`inlineEnglishCandidates`）の要求を送った Space の後、読みに戻って入力を
+  続け、ローマ字が読みと合わなくなったとき（数字を足したときなど）。その未確定文字列が空になるまで、TIP の前処理を
+  通り続けるためである。
+
+どちらも、Space が残りのローマ字をかなにしたときは `QueryCandidates` を送るので、優先が効く。
+
+確定と訂正の要求に入れる `app` は `docs/user-learning-enhancement-spec.md` §4.1 が定める。
 
 ## 4. 設定スキーマ
 

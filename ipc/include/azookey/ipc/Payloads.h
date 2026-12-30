@@ -385,8 +385,8 @@ struct CommitObservationRequest {
   // Missing or invalid event privacy is denied (protocol v1 additive fields).
   bool secure{true};
   bool learning_allowed{false};
-  // Foreground app at commit (M54 app rows, DEV-1184). Absent means unknown,
-  // which records the global row.
+  // The app that took the text (DEV-1184). Only the typo record can keep it;
+  // learning rows never name an app (user-learning-enhancement-spec §4.4).
   std::optional<AppIdentity> app;
   // M56: the native display time (Unix epoch milliseconds) and the zero-based
   // positions of rendered rows in the identified QueryCandidates response.
@@ -414,8 +414,8 @@ struct CommitSegmentsObservationRequest {
   // Missing or invalid event privacy is denied (protocol v1 additive fields).
   bool secure{true};
   bool learning_allowed{false};
-  // Foreground app at commit (M54 app rows, DEV-1184). Absent means unknown,
-  // which records the global row.
+  // The app that took the text (DEV-1184). Only the typo record can keep it;
+  // learning rows never name an app (user-learning-enhancement-spec §4.4).
   std::optional<AppIdentity> app;
 };
 

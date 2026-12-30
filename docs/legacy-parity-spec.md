@@ -1092,8 +1092,7 @@ enum class PredictionMode : uint8_t {
 
 要求のフィールドは `kana` / `leftSideContext` / `mode` / `app` / `secure`（§3.5）のままで、段落文脈は
 `leftSideContext` に載せる。`secure` の欠落は secure とみなす（`docs/privacy-and-secure-input-spec.md` §5.1.1）。
-`app` は `{process_name, window_class}`（`docs/app-profile-spec.md` §3.1）で、値は `ForegroundAppDetector` が返す
-`process_name` / `window_class`（`docs/privacy-and-secure-input-spec.md` §4.2）である。
+`app` の形は `docs/app-profile-spec.md` §3.1 に従う。同節のとおり、TIP は `QueryPredictions` には `app` を入れない。
 
 ### 3.9 ラベル付き候補（M15 の横断項目）
 

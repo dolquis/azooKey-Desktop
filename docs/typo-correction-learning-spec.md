@@ -1061,9 +1061,18 @@ confidence = clamp(raw_conf, min_confidence, max_confidence)
   変わるのは枠の中の順と、その順で決まるもの（上限の内に入る語、NLL の対象の語、§12.16 で変換し直す枠の先頭の
   語）だけである。
 - `current_app` は、`QueryCandidates` の要求の `app` のプロセス名を、記録するとき（§12.12）と同じ規則で正規化した
-  名前とする。要求に `app` が無いとき、§12.12 で NULL にする名前のとき、secure の要求では加点しない。`live` の要求、
-  区切りの変換、`QueryBatchConversion` も加点しない。TIP は `QueryCandidates` にも確定の
-  要求（`docs/user-learning-enhancement-spec.md` §4.1）にも `app` を入れないので、TIP からの要求には加点が働かない。
+  名前とする。要求に `app` が無いとき、§12.12 で NULL にする名前のとき、`secure` か学習不許可
+  （`learning_allowed = false`）の要求では加点しない。`live` の要求、区切りの変換、`QueryBatchConversion` も加点しない。
+  TIP が `app` を入れる要求は、照会が `docs/app-profile-spec.md` §3.1、確定と訂正が
+  `docs/user-learning-enhancement-spec.md` §4.1 に従う。
+- app ごとの採用の数（§12.8）は、Host の起動後か `recordAppName` を true にした後の最初の照会が全体を読むので、その
+  1 回だけ遅くなる。DEV-2635 では、モデル無しの Release build で、開発機で 1 回ずつ、条件ごとに 2 回実行して測った
+  （2 回目の実行は全体に遅く、値はばらつく。以下は「1 回目 / 2 回目」の p50）。
+  - 読み取りだけの時間は、イベント 100 件で 0.17 / 0.18 ms、10000 件・1000 パターンで 21 / 35 ms、10000 件・10000
+    パターンで 21 / 33 ms だった（最大 80 ms）。
+  - 最初の照会は、`recordAppName` が false から true で、それぞれ 3.1 → 3.8 / 4.1 → 4.4 ms、5.3 → 21.7 / 7.5 → 27.5 ms、
+    33 → 45 / 77 → 83 ms になった。10000 パターンでは false でも遅い回が 50 ms を超えた（p95 55 / 269 ms）。
+  - 2 回目以降の照会は 2.7〜4.3 ms だった。
 - `last_used_at` は採用（`typo_accept`）で更新し、拒否（`typo_reject`）では更新しない。拒否で
   `recency_bonus` が上がらないようにするためである。採用の無いパターン（`last_used_at` が NULL）は
   `recency_bonus` を 0 とする。
@@ -1297,6 +1306,7 @@ overcorrection_penalty =
 - false の間と、要求にアプリが無いときは NULL を入れる。
 - 正規化した名前が 260 バイトを超えるか制御文字を含むときは、その行の `app_name` だけを NULL にし、イベントは記録する。
 - 記録するかどうかは §12.9.1 の記録の条件 1〜4 で決まり、このキーは条件を足さない。
+- 通常の学習ストアの行には、true の間もアプリ名を残さない（`docs/user-learning-enhancement-spec.md` §4.4）。
 - true の間は、照会の要求のアプリを同じ規則で正規化し、`typo_score` の加点（§12.9 の `B_app`）にも使う。正規化した
   名前はログに出さない。
 - false に戻しても、既存の行の `app_name` は消さない。§12.8 の保持上限、忘却、全削除で行ごと消える。残った行は、

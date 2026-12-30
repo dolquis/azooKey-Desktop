@@ -530,14 +530,19 @@ AutoWordSaveOutcome AutoWordStore::SetStateAndSave(const std::string& surface,
                                                    const SaveTurn&) {
   Table replacement;
   uint64_t revision = 0;
+  bool unchanged = false;
   {
     std::lock_guard<std::mutex> table_lock(table_mutex_);
     const auto* word = FindLocked(surface, reading);
     if (!word) return AutoWordSaveOutcome::NotFound;
-    if (word->state == state) return AutoWordSaveOutcome::Unchanged;
-    replacement = table_;
+    unchanged = word->state == state;
+    if (unchanged && revision_ == saved_revision_) return AutoWordSaveOutcome::Unchanged;
+    if (!unchanged) replacement = table_;
     revision = revision_;
   }
+  // The state may be one that a commit or an import recorded and has not saved yet.
+  if (unchanged)
+    return SaveInTurn() ? AutoWordSaveOutcome::Unchanged : AutoWordSaveOutcome::SaveFailed;
   replacement.by_reading.at(reading).at(surface).state = state;
   if (!SaveSnapshot(replacement)) return AutoWordSaveOutcome::SaveFailed;
   // Only the state goes into the table, which may have taken words since the copy.

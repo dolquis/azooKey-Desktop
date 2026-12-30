@@ -461,9 +461,10 @@ class InferenceEngine {
   // M60: the English learning channel (UserDataPaths::english_learning_path).
   // nullptr disables English learning; candidates are still offered.
   void SetEnglishLearningStore(learning::LearningStore* store);
-  // Until ReleaseLearningSaves, neither learning store is saved, not even by the destructor
-  // (learning-data-management-spec section 11.1). For a Host that does not know yet whether it
-  // will serve: another one may be saving to the same files. Called before the first request.
+  // Until ReleaseLearningSaves, neither the two learning stores nor the new words are saved, not
+  // even by the destructor (learning-data-management-spec section 11.1). For a Host that does not
+  // know yet whether it will serve: another one may be saving to the same files. Called before the
+  // first request.
   void HoldLearningSaves();
   // Saves the kana store soon if a save came due meanwhile. Later calls do nothing.
   void ReleaseLearningSaves();
@@ -849,8 +850,9 @@ class InferenceEngine {
   // On SaveFailed the in-memory contents are put back as they were.
   enum class ResetOutcome { Reset, Unavailable, SaveFailed };
   ResetOutcome ResetLearningStore(LearningDataStore store);
-  // Serializes the ingest/save transaction with reset and its failure rollback.
-  // A failed save retains valid ingested words in memory for the next retry.
+  // The ingestion is serialized with a reset by the history lock, and its save by the turn of the
+  // new words, so a reset after the ingestion is never undone by that save. A failed save retains
+  // valid ingested words in memory for the next retry.
   bool IngestTrendingWords(const std::vector<learning::AutoWord>& words, uint64_t now_epoch,
                            bool auto_promote);
   // Cancelled when still_current is false under the same lock, before anything changes,

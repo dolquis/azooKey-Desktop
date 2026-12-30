@@ -1861,8 +1861,8 @@ std::optional<ipc::Envelope> Dispatcher::HandleResolveNewWord(const ipc::Envelop
                                                              : UserDictionaryEditResult::Ok;
   LogPersistentEdit(runtime_logger_, req, "new_word_resolve", report);
   if (outcome == learning::AutoWordSaveOutcome::NotFound) return fail(ipc::kNewWordErrorNotFound);
-  // A repeated click is a success that changed nothing, and it does not
-  // rewrite the file.
+  // A repeated click is a success that changed nothing, and it rewrites the
+  // file only when something is unsaved.
   if (outcome == learning::AutoWordSaveOutcome::Unchanged) {
     res.ok = true;
     return reply();

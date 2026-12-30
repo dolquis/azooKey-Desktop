@@ -598,6 +598,55 @@ TEST_F(DispatcherTest, EnglishAndNewWordSavesHoldUpNoOtherConnection) {
   }
 }
 
+// auto-word-registration-spec section 7-1: ok means that the file holds the state, also for a word
+// that a commit promoted and has not saved yet, as it writes the kana learning first (DEV-2888).
+TEST_F(DispatcherTest, ConfirmingAWordThatACommitHasNotSavedYetSavesIt) {
+  using ipc::MessageType;
+  azookey::learning::test::HeldSaveCrypto held;
+  const azookey::learning::test::TestByteCrypto plain;
+  azookey::learning::LearningStore kana(temp_directory.File("promoted_kana.tsv"), &held);
+  azookey::learning::AutoWordStore words(temp_directory.File("promoted_words.tsv"), &plain);
+  azookey::host::EngineConfig config;
+  config.auto_word_auto_register = true;
+  config.auto_word_min_count = 1;
+  azookey::host::InferenceEngine local_engine(std::make_unique<azookey::core::SimpleConverter>(),
+                                              &kana, config);
+  local_engine.SetAutoWordStore(&words);
+  azookey::host::Dispatcher other(&local_engine, &scheduler, nullptr, DefaultDispatcherConfig(),
+                                  nullptr, &words);
+  ipc::HandshakeRequest hello;
+  hello.tip_version = "test";
+  hello.client_id = "settings";
+  ASSERT_TRUE(
+      other.Dispatch(MakeReq(9510, MessageType::Handshake, ipc::BuildHandshakeRequest(hello))));
+
+  held.HoldNext();
+  std::future<bool> commit;
+  const azookey::learning::test::ReleaseOnExit release{held};
+  commit = std::async(std::launch::async, [&] {
+    return local_engine.CommitObservation("しんご", "新語", 1'700'000'000);
+  });
+  ASSERT_TRUE(held.WaitUntilHeld());
+  ASSERT_TRUE(words.dirty());
+
+  ipc::ResolveNewWordRequest resolve;
+  resolve.surface = "新語";
+  resolve.reading = "しんご";
+  resolve.action = "confirm";
+  const auto reply = other.Dispatch(
+      MakeReq(9511, MessageType::ResolveNewWord, ipc::BuildResolveNewWordRequest(resolve)));
+  ASSERT_TRUE(reply);
+  const auto parsed = ipc::ParseResolveNewWordResponse(reply->payload_json);
+  ASSERT_TRUE(parsed);
+  EXPECT_TRUE(parsed->ok);
+  EXPECT_FALSE(parsed->changed);
+  azookey::learning::AutoWordStore saved(words.path(), &plain);
+  ASSERT_TRUE(saved.Load());
+  EXPECT_EQ(saved.ListByState(azookey::learning::AutoWordState::Confirmed).size(), 1u);
+  held.Release();
+  EXPECT_TRUE(commit.get());
+}
+
 // learning-data-management-spec section 11.1: any request that arrives while a save is stalled
 // logs it before the save ends, once for its part without the locks. The engine test covers the
 // stage and threshold.

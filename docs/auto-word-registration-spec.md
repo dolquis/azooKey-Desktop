@@ -155,7 +155,8 @@ class AutoWordStore {
   その語の状態だけで、保存中の観測は残る。`ResetAndSave` は writer の mutex も保存の終わりまで持つ。
   保存失敗時は公開済みの表を変更せず、同時操作の更新を上書きしない。
   `AutoWordSaveOutcome` は変更・保存成功を `Changed`、同じ状態を `Unchanged`、
-  キー無しを `NotFound`、保存失敗を `SaveFailed` として返す。同じ状態は保存し直さない。
+  キー無しを `NotFound`、保存失敗を `SaveFailed` として返す。同じ状態は、未保存の変更が無ければ保存し直さない。
+  未保存の変更があれば、その状態がまだファイルに無いことがあるので、保存してから `Unchanged` を返す。
 
 ## 4. マイニング検出（M36-A）
 
@@ -455,7 +456,7 @@ parser の受理条件:
 - `ResolveNewWordResponse.ok` は「呼び出し後に対象語が要求した状態にあり、
   その状態がファイルに保存されている」を表す。`changed` はこの呼び出しで
   状態が変わった場合だけ `true` になる。既に同じ状態の語への同じ操作は
-  `ok=true, changed=false` を返し、ファイルを書き直さない。
+  `ok=true, changed=false` を返す。未保存の変更が無ければファイルを書き直さない。
 - `ok=false` のときは `error` に次のいずれかを入れる。
 
 | `error` | 意味 |
@@ -480,8 +481,8 @@ parser の受理条件:
 - `HandleListNewWordCandidates`: `auto_word_store_->ListByState(...)` の結果を
   `last_seen_epoch` の新しい順に並べ、`max_items` 件で切って `NewWordField` に変換。
 - `HandleResolveNewWord`: action に応じた目標状態を `AutoWordStore::SetStateAndSave`
-  へ渡す。`Changed` は `ok=true, changed=true`、`Unchanged` は保存せず
-  `ok=true, changed=false` を返す。`NotFound` は `not_found`、`SaveFailed` は
+  へ渡す。`Changed` は `ok=true, changed=true`、`Unchanged` は
+  `ok=true, changed=false` を返す。確定や import が付けた状態の保存がまだなら、同じ状態でも保存してから答える。`NotFound` は `not_found`、`SaveFailed` は
   `save_failed` を返す。保存中は保存の番で別の接続の承認・却下を待たせ、
   成功時だけ状態を公開する。失敗時の状態は操作前のままである。
 

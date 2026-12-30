@@ -86,7 +86,8 @@ class AutoWordStore {
   void Reset();
   // Both publish their change only once it is saved, and readers see the table without it until
   // then. A reset also keeps the other writers waiting. A change of state does not: what they
-  // record meanwhile stays.
+  // record meanwhile stays. Unchanged and Changed both mean that the file holds the state: a word
+  // that has it already is saved when something is unsaved.
   bool ResetAndSave() { return ResetAndSave(TakeSaveTurn()); }
   bool ResetAndSave(const SaveTurn& turn);
   AutoWordSaveOutcome SetStateAndSave(const std::string& surface, const std::string& reading,

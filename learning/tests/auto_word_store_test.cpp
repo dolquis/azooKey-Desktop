@@ -145,8 +145,10 @@ TEST(AutoWordStoreTest, StateAndResetTransactionsRestoreMemoryOnSaveFailure) {
   const auto before = store.SerializeText();
   EXPECT_EQ(store.SetStateAndSave("なし", "なし", AutoWordState::Confirmed),
             azookey::learning::AutoWordSaveOutcome::NotFound);
+  // The observation is not saved, so even the state it already has needs a write.
   EXPECT_EQ(store.SetStateAndSave("語", "ご", AutoWordState::Pending),
-            azookey::learning::AutoWordSaveOutcome::Unchanged);
+            azookey::learning::AutoWordSaveOutcome::SaveFailed);
+  EXPECT_EQ(store.SerializeText(), before);
   EXPECT_EQ(store.SetStateAndSave("語", "ご", AutoWordState::Rejected),
             azookey::learning::AutoWordSaveOutcome::SaveFailed);
   EXPECT_EQ(store.SerializeText(), before);
@@ -367,6 +369,39 @@ TEST(AutoWordStoreTest, ObservationsDuringASaveWaitForTheNextOne) {
                               [](const auto& word) { return word.count == 2; }),
                 1);
     }
+  }
+}
+
+// A word that has the state already may have it from a commit or an import whose save is still to
+// come, so the answer waits for the file too (auto-word-registration-spec section 7-1).
+TEST(AutoWordStoreTest, AnUnchangedStateIsSavedWhenItIsNot) {
+  using azookey::learning::AutoWordSaveOutcome;
+  using azookey::learning::test::HeldSaveCrypto;
+  for (const auto state : {AutoWordState::Confirmed, AutoWordState::Rejected}) {
+    SCOPED_TRACE(static_cast<int>(state));
+    ScopedTempDirectory temp;
+    HeldSaveCrypto crypto;
+    AutoWordStore source(temp.File("source.tsv"), &crypto);
+    source.Observe("語", "ご", kNow, 3, false);
+    ASSERT_TRUE(source.SetState("語", "ご", state));
+    AutoWordStore store(temp.File("auto_words.tsv"), &crypto);
+    store.Merge(source, azookey::learning::ImportConflictPolicy::Merge);
+
+    crypto.EndOthers(HeldSaveCrypto::End::Fails);
+    EXPECT_EQ(store.SetStateAndSave("語", "ご", state), AutoWordSaveOutcome::SaveFailed);
+    EXPECT_TRUE(store.dirty());
+    EXPECT_EQ(store.ListByState(state).size(), 1u);
+
+    crypto.EndOthers(HeldSaveCrypto::End::Succeeds);
+    EXPECT_EQ(store.SetStateAndSave("語", "ご", state), AutoWordSaveOutcome::Unchanged);
+    EXPECT_FALSE(store.dirty());
+    AutoWordStore reloaded(store.path(), &crypto);
+    ASSERT_TRUE(reloaded.Load());
+    EXPECT_EQ(reloaded.ListByState(state).size(), 1u);
+
+    const auto saves = crypto.saves();
+    EXPECT_EQ(store.SetStateAndSave("語", "ご", state), AutoWordSaveOutcome::Unchanged);
+    EXPECT_EQ(crypto.saves(), saves);
   }
 }
 

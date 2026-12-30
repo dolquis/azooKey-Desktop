@@ -4610,7 +4610,9 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM l
       core_input_active_ = true;
     }
     if (!legacy_path && !core_input_active_ && punctuation_conversion_key) {
-      // The legacy preedit is imported below like a reading typed in core.
+      // The legacy preedit is imported below like a reading typed in core, without
+      // the selection the TIP kept for it.
+      DropClosedSelection();
       input_state_ = input_state_.Reset();
       core_marked_surface_ = CurrentPreeditSurface();
       core_input_active_ = true;
@@ -4761,7 +4763,11 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM l
       }
     }
     const bool drawn_by_core = core_input_active_ && romaji_.HasCustomTable();
-    if (legacy_path) core_input_active_ = false;
+    if (legacy_path) {
+      // A resized segment's candidate is not the whole input the TIP would commit.
+      if (core_input_active_ && input_state_.resizing_segment()) DropClosedSelection();
+      core_input_active_ = false;
+    }
     if (IsActionKey(key_event, UserAction::SelectByDigit)) {
       // The n-th candidate of the current page (legacy-parity-spec §1.4).
       const int idx = candidate_ui_.DigitTarget(key_event->digit);
@@ -5151,6 +5157,7 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM l
               }
               candidate_window_show_pending_ = false;
               shown_candidates_ = candidates_;
+              closed_selection_reading_.reset();
               snapshot = shown_candidates_;
             }
             const auto items = BuildCandidateViews(snapshot);
@@ -6570,8 +6577,6 @@ bool TextService::ShowsClosedSelection() const {
 void TextService::DropClosedSelection() {
   if (!closed_selection_reading_) return;
   closed_selection_reading_.reset();
-  // A window opened since then has a list of its own.
-  if (candidate_ui_.IsShowing()) return;
   selected_candidate_idx_ = 0;
   shown_candidates_.clear();
 }
@@ -11309,6 +11314,7 @@ HRESULT TextService::ApplyClientAction(ITfContext* context, const core::ClientAc
     // The TIP snapshot retains IPC metadata; InputState owns the logical
     // candidate list and selected index. Both are captured at the same point.
     shown_candidates_ = core_cached_metadata_;
+    closed_selection_reading_.reset();
     if (shown_candidates_.size() != show->candidates.size()) return E_UNEXPECTED;
     for (size_t i = 0; i < shown_candidates_.size(); ++i)
       if (shown_candidates_[i].field.surface != show->candidates[i].surface) return E_UNEXPECTED;
@@ -11684,7 +11690,10 @@ HRESULT TextService::ApplyInputStateResult(ITfContext* context, core::HandleResu
       preedit_kana_ = input_state_.confirmed_kana();
       romaji_ = input_state_.pending_romaji();
       selected_candidate_idx_ = static_cast<int>(input_state_.selected_index());
-      if (input_state_.kind() != core::InputStateKind::Selecting) shown_candidates_.clear();
+      if (input_state_.kind() != core::InputStateKind::Selecting) {
+        shown_candidates_.clear();
+        closed_selection_reading_.reset();
+      }
     }
     // Standalone punctuation never asks the Host: the fixed local candidates the
     // QueryCandidates action stored answer the window query at once.
@@ -14191,6 +14200,7 @@ bool TextService::ShowCandidateWindowFromCache() {
     candidate_window_show_pending_ = false;
     if (candidates_.empty()) return false;
     shown_candidates_ = candidates_;
+    closed_selection_reading_.reset();
     shown_batch_segments_ = cached_batch_segments_;
     shown_batch_notice_ = cached_batch_notice_;
     batch_segment_selections_.assign(shown_batch_segments_.size(), 0);

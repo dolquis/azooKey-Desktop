@@ -27403,6 +27403,147 @@ TEST(TsfTipLiveCommitLearningTest, ClosedWindowSelectionLeavesTheNextWindowsList
   }
 }
 
+// A punctuation mark moves the input to core, which takes the reading: the kept selection
+// ends there, for the text committed next and for the answer the mark commits.
+TEST(TsfTipLiveCommitLearningTest, ClosedWindowSelectionEndsWhenAMarkMovesTheInputToCore) {
+  for (const bool answered : {false, true}) {
+    SCOPED_TRACE(answered);
+    DocumentPreeditHarness h;
+    OemCompositionTranslationGuard oem_translation(&TranslateUsLayoutForTest);
+    NoopContext other_context;
+    StartLiveCommit(h, false);
+    SetSpacePath(h, SpacePath::Number);
+    TypeTypoRomaji(h, "KA");
+    DeliverLiveAnswer(h, "か", "蚊");
+    TypeTypoRomaji(h, "KI");
+    if (answered) DeliverLiveAnswer(h, "かき", "書き", {LiveSeg("書き", "かき", false)});
+    ASSERT_EQ(h.context.document->text, answered ? L"書き" : L"かき");
+    OpenCandidateWindow(h, {ModelField("書き", "かき"), ModelField("柿", "かき")});
+    ASSERT_TRUE(h.Press(VK_DOWN));
+    ASSERT_EQ(h.service.OnPushContext(&other_context), S_OK);
+    ASSERT_EQ(h.context.document->text, L"柿");
+    ASSERT_TRUE(h.Press(VK_OEM_PERIOD));
+    if (!answered) {
+      ASSERT_TRUE(h.service.final_punctuation_hold_pending_for_test());
+      h.service.fire_punctuation_timer_for_test(DelayedActionTimer::kFinal);
+      ASSERT_EQ(h.context.document->text, L"蚊き。");
+      ASSERT_NO_FATAL_FAILURE(CommitLive(h, VK_RETURN));
+    }
+    EXPECT_EQ(h.context.document->text, answered ? L"書き。" : L"蚊き。");
+    EXPECT_EQ(h.service.composition_, nullptr);
+    EXPECT_EQ(ObservationCount(h), answered ? 1u : 0u);
+    if (!answered) continue;
+    const auto observed = h.service.last_queued_commit_observation_for_test();
+    ASSERT_TRUE(observed.has_value());
+    EXPECT_EQ(observed->reading, "かき");
+    EXPECT_EQ(observed->chosen.surface, "書き");
+  }
+}
+
+// Core's Backspace ends the selection it holds. Nothing of it comes back when a setting
+// changed since then moves the next key out of core, or is off for the next draw.
+TEST(TsfTipLiveCommitLearningTest, ClosedWindowSelectionEndedInCoreIsNotKept) {
+  for (const bool leaves_core : {true, false}) {
+    SCOPED_TRACE(leaves_core);
+    DocumentPreeditHarness h;
+    NoopContext other_context;
+    StartLiveCommit(h, false);
+    TypeTypoRomaji(h, "KYOU");
+    DeliverLiveAnswer(h, "きょう", "今日");
+    TypeTypoRomaji(h, "HA");
+    DeliverLiveAnswer(h, "きょうは", "今日は");
+    OpenCandidateWindow(h, {ModelField("今日は", "きょうは"), ModelField("京は", "きょうは")});
+    ASSERT_EQ(h.service.OnPushContext(&other_context), S_OK);
+    ASSERT_TRUE(h.Press(VK_BACK));
+    ASSERT_EQ(h.context.document->text, L"今日");
+    if (leaves_core) {
+      SetSpacePath(h, SpacePath::Symbol);
+      ASSERT_TRUE(h.Press(VK_SPACE));
+    } else {
+      h.service.set_live_conversion_for_test(false);
+    }
+    ASSERT_EQ(h.service.OnSetFocus(FALSE), S_OK);
+    EXPECT_EQ(h.context.document->text, L"今日");
+    EXPECT_EQ(ObservationCount(h), 0u);
+  }
+}
+
+// The candidate of a resized first segment is not the whole input: a key that a setting
+// moves out of core commits the reading, not that candidate alone.
+TEST(TsfTipSegmentEditingTest, ResizedSegmentWhoseWindowClosedIsNotTheWholeInputOutsideCore) {
+  for (const bool enter : {true, false}) {
+    SCOPED_TRACE(enter);
+    DocumentPreeditHarness h;
+    NoopContext other_context;
+    ConfigureTypoHarness(h);
+    OpenKakiku(h);
+    ShrinkToKaki(h);
+    ASSERT_EQ(h.service.OnPushContext(&other_context), S_OK);
+    SetSpacePath(h, SpacePath::Number);
+    ASSERT_TRUE(h.Press(enter ? VK_RETURN : VK_SPACE));
+    if (!enter) ASSERT_EQ(h.service.OnSetFocus(FALSE), S_OK);
+    EXPECT_EQ(h.context.document->text, L"かきく");
+    EXPECT_EQ(ObservationCount(h), 0u);
+  }
+}
+
+// A correction that came with the closed window's list is stale once the window has
+// closed: it neither changes the reading under the kept selection nor ends it.
+TEST(TsfTipLiveCommitLearningTest, ClosedWindowSelectionOfACorrectedReadingIsCommitted) {
+  for (const bool in_core : {false, true}) {
+    SCOPED_TRACE(in_core);
+    DocumentPreeditHarness h;
+    NoopContext other_context;
+    ConfigureTypoHarness(h);
+    h.service.set_number_rewriter_enabled_for_test(!in_core);
+    TypeTypoRomaji(h, "KANI");
+    ASSERT_TRUE(h.Press(VK_SPACE));
+    h.service.set_corrected_candidates_for_test("かに", "かみ", CorrectedTypoCandidates());
+    h.service.show_candidate_window_from_cache_for_test();
+    ASSERT_TRUE(h.service.candidate_window_showing_for_test());
+    ASSERT_EQ(h.service.OnPushContext(&other_context), S_OK);
+    ASSERT_FALSE(h.service.candidate_window_showing_for_test());
+    ASSERT_TRUE(h.Press(VK_RETURN));
+    EXPECT_EQ(h.context.document->text, L"神");
+    EXPECT_EQ(ObservationCount(h), 1u);
+  }
+}
+
+// The kept selection is over once the next window opens, though the app refuses to draw it.
+TEST(TsfTipLiveCommitLearningTest, ClosedWindowSelectionEndsWithARefusedNextWindow) {
+  DocumentPreeditHarness h;
+  StartLiveCommit(h, false);
+  SetSpacePath(h, SpacePath::Number);
+  ASSERT_NO_FATAL_FAILURE(CloseWindowAlone(h, WindowLost::Pushed));
+  ASSERT_TRUE(h.Press(VK_SPACE));
+  h.service.set_cached_candidates_for_test({ModelField("垣", "かき"), ModelField("柿", "かき")});
+  h.context.request_result = E_FAIL;
+  h.service.show_candidate_window_from_cache_for_test();
+  h.context.request_result = S_OK;
+  ASSERT_FALSE(h.service.candidate_window_showing_for_test());
+  ASSERT_EQ(h.service.OnSetFocus(FALSE), S_OK);
+  EXPECT_EQ(h.context.document->text, L"書き");
+}
+
+// The same for a window that Space opens at once, from the answer the TIP already holds.
+TEST(TsfTipLiveCommitLearningTest, ClosedWindowSelectionLeavesTheListOfAWindowOpenedAtOnce) {
+  DocumentPreeditHarness h;
+  NoopContext other_context;
+  ConfigureTypoHarness(h);
+  h.service.set_number_rewriter_enabled_for_test(true);
+  TypeTypoRomaji(h, "KANI");
+  OpenCandidateWindow(h, {ModelField("蟹", "かに"), ModelField("可児", "かに")});
+  ASSERT_EQ(h.service.OnPushContext(&other_context), S_OK);
+  h.service.set_cached_candidates_for_test({ModelField("蟹", "かに"), ModelField("可児", "かに")});
+  ASSERT_TRUE(h.Press(VK_SPACE));
+  ASSERT_TRUE(h.service.candidate_window_showing_for_test());
+  h.service.set_corrected_candidates_for_test("かに", "かみ", CorrectedTypoCandidates());
+  ASSERT_TRUE(h.Press(VK_DOWN));
+  ASSERT_EQ(h.service.preedit_kana_, "かみ");
+  ASSERT_TRUE(h.Press(VK_RETURN));
+  EXPECT_EQ(h.context.document->text, L"可児");
+}
+
 // A focus loss refused over a candidate other than the reading leaves its commit to be
 // finished: the next key does that, unobserved like the focus loss itself.
 TEST(TsfTipLiveCommitLearningTest, RefusedFocusLossCommitIsFinishedUnobserved) {

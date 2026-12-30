@@ -160,7 +160,7 @@ Interval flush は次の observation を待たずに background timer で実行�
 | `commit_count` | 確定回数。`correction_accept` と `typo_accept` も確定として数える |
 | `accept_count` | `correction_accept` と `typo_accept` の累計（§6.2） |
 | `reject_count` | `correction_reject` と `typo_reject` の累計（§6.2） |
-| `app_name` | 確定時の前面アプリ（M48）を §6.1 の規則で正規化した値。空文字列 = グローバル |
+| `app_name` | 確定時の前面アプリ（M48）を §6.1 の規則で正規化した値。空文字列 = グローバル。Host はどの設定でも空で書く（§4.4） |
 | `event_type` | 最後のイベント。`commit` / `correction_accept` / `correction_reject` / `typo_accept` / `typo_reject`。M7 から移行した行は空 |
 | `context_hash` | 最後のイベントの左文脈 hash（§8.1）。M7 から移行した行は空 |
 
@@ -228,7 +228,7 @@ Host は以下のイベントを `LearningStore::ObserveEvent` で記録する�
 | 再変換（`recommit`） | 変更前の `correction_reject` と変更後の `correction_accept` | `-alpha` / `+alpha` | `reject_count` / `commit_count` と `accept_count` |
 | typo 補正候補の採用（M55。補正の語の確定） | 補正後の読みの行に `typo_accept`（`commit` の代わり） | `+0.25` | `commit_count` と `accept_count` |
 | typo 補正候補の拒否（M55） | `typo_reject`（M55 の経路は記録しない。下記） | `-0.45`（0 で止める） | `reject_count += 1` |
-| アプリ別確定 | 上記の各 event を `app_name` の行に記録 | — | — |
+| アプリ別確定 | 上記の各 event を `app_name` の行に記録する形式だけを持つ。Host はどの event も `app_name` が空の行に記録する（§4.4） | — | — |
 
 補正の語の確定（`docs/typo-correction-learning-spec.md` §12.9.1 で補正の語の控えと照合できた確定。文節の確定では文節ごと）は、
 打った読み（要求または文節の `reading`）ではなく補正後の読み（`chosen` の読み）の行に `typo_accept` を記録し、変換器の
@@ -280,8 +280,11 @@ TIP は次のときに送る。
   Host の候補として扱い、選べば送る。
 - 送るかは送信時に判定する。secure の文脈、または学習が許可されない文脈では送らない
   （`privacy-and-secure-input-spec.md` §5.1.1。`PostIpcSend` も secure では落とす）。
-  `observation_id` は訂正ごとに新しく採番する。`left_context` と `app` は `CommitObservation` と
-  同じく TIP がまだ送らない（空 / 欠落。Host は大域行に記録する）。
+  `observation_id` は訂正ごとに新しく採番する。`left_context` は `CommitObservation` と
+  同じく TIP がまだ送らない（空）。
+- `app` には、`CommitObservation` / `CommitSegmentsObservation` と同じく、入力先の実行ファイル名を
+  `process_name` に入れ、`window_class` は空にする。`typoCorrection.recordAppName` によらず入れ、残すかは Host が
+  決める（§4.4）。secure、学習不許可、プロセス名が解決できないときは入れない。
 
 | フィールド | 型 | 意味 |
 |---|---|---|
@@ -294,7 +297,7 @@ TIP は次のときに送る。
 | `observation_id` | str | 再送の重複排除キー。訂正イベントごとに固有の値とし、訂正対象の確定に付けた id を再利用しない（Host は `CommitObservation` と同じ集合で重複を判定する） |
 | `target_observation_id` | str（任意） | 露出トレースのための元確定 ID。照合と欠落時の規則は [TSF・Host アーキテクチャ](windows-tsf-host-architecture.md)「露出トレースの任意フィールド」に従う |
 | `secure` / `learning_allowed` | bool | `CommitObservation` と同じ event privacy。欠落時は `true` / `false` |
-| `app` | `{process_name, window_class}`（任意） | 前面アプリ。欠落時は大域行に記録する |
+| `app` | `{process_name, window_class}`（任意） | 前面アプリ。打ち間違いの記録だけに使う（§4.4） |
 
 `kind` と `selected_surface` は一致しなければならない。`undo` に `selected_surface` がある要求、
 `reconvert` に `selected_surface` が無い、空、または `rejected_surface` と同じ要求は不正とし、
@@ -303,7 +306,7 @@ Host は何も記録せず `ok: false` を返す。
 Host は `CommitObservation` と同じ判定（Handshake の `secure_flag`、要求の `secure` /
 `learning_allowed`、Host の privacy 設定）で学習を許すかを決め、許さないときは `ok: false` を返す。
 許すときは、`observation_id` が既に適用済みなら記録せずに `ok: true` を返す。それ以外は、
-`app` の行と `left_context` の `context_hash` で次を記録する。
+`app_name` が空の行に、`left_context` の `context_hash` で次を記録する。
 
 - `undo`: `rejected_surface` の `correction_reject` だけを記録する。変換器には何も教えない。
 - `reconvert`: `selected_surface` の `correction_accept` と `rejected_surface` の
@@ -349,6 +352,20 @@ commit の後に短い助詞（「を / に / が / は / で / と / も」）�
 
 安全策: 差し替えの後 5 秒間は、ユーザーの Backspace で元に戻す undo を維持する
 （TIP プロセス内の `pending_reselection_` キュー）。
+
+### 4.4 学習の行とアプリ名
+
+確定と訂正の要求は入力先のアプリ名を運ぶ（§4.1）が、Host は学習ストアのどの行にも残さず、`app_name` を空で書く。
+`typoCorrection.recordAppName` が true でも変えない。アプリ名を残すのは打ち間違いの記録（`typo_events`）だけである
+（`docs/typo-correction-learning-spec.md` §12.12）。理由は次のとおり。
+
+- 並べ替えはアプリごとの行を区別しない（§6.1・§7）ので、行を分けても候補の順は良くならない。
+- 行を分けると、訂正の `-alpha` は訂正したアプリの行にだけ効く。別のアプリで確定した同じ語の weight が残り、
+  拒否した表記が下がりにくくなる。
+- `learning_max_records` は `app_name` ごとに 1 行と数えるので、同じ語をいくつものアプリで使うと、残せる語が減る。
+- 学習の行は backup に入るので、アプリ名も端末の外へ持ち出せるようになる。
+
+`app_name` の列とその読み方は残す。既に `app_name` を持つ行は、読み込み、集計、忘却で今までどおり扱う。
 
 ## 5. 時間減衰
 
@@ -442,6 +459,7 @@ app_profile_weight(e_app, ctx_app):
   else                                     → W_diff           // 既定 0.8
 ```
 
+- Host は `app_name` を空で書く（§4.4）ので、この因子は 1.0 になる。`app_name` を持つ行にだけ効く。
 - `e_app` は学習レコードの `app_name` 列（§3.2）、`ctx_app` は変換要求時の
   前面アプリ（M48 `ForegroundAppDetector`）。比較は **正規化後（小文字化 +
   パス除去した実行ファイル名）** で行う。

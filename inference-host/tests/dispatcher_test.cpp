@@ -1203,9 +1203,12 @@ class AppProfileDispatchTest : public ::testing::Test {
   }
 
   std::vector<ipc::CandidateField> Query(std::optional<ipc::AppIdentity> app,
-                                         const std::string& reading = "にほん") {
+                                         const std::string& reading = "にほん", bool secure = false,
+                                         bool learning_allowed = true) {
     ipc::QueryCandidatesRequest q;
     q.reading = reading;
+    q.secure = secure;
+    q.learning_allowed = learning_allowed;
     q.app = std::move(app);
     ipc::Envelope env;
     env.version = 1;
@@ -1316,6 +1319,23 @@ TEST_F(AppProfileDispatchTest, CandidateTagBoostsReorderCandidatesForTheMatching
   EXPECT_LT(IndexOf(boosted, "日本"), IndexOf(boosted, "二本"));
   EXPECT_EQ(boosted[IndexOf(boosted, "Nihon")].tag,
             static_cast<uint8_t>(azookey::core::CandidateTag::English));
+}
+
+// DEV-2635, app-profile-spec section 3.1: the Host answers a secure or learning-denied request as
+// one that names no app, even when a client sends the name.
+TEST_F(AppProfileDispatchTest, SecureAndLearningDeniedQueriesGetNoProfileNotEvenTheDefaultOne) {
+  ApplySettings(R"({"profilesByApp":{"code.exe":{"candidateTagBoosts":{"English":3.0}},)"
+                R"("default":{"candidateTagBoosts":{"English":2.0}}}})");
+  for (const char* process : {"Code.exe", "notepad.exe"}) {
+    SCOPED_TRACE(process);
+    const ipc::AppIdentity app{process, ""};
+    const auto boosted = Query(app);
+    ASSERT_LT(IndexOf(boosted, "Nihon"), boosted.size());
+    EXPECT_LT(IndexOf(boosted, "Nihon"), IndexOf(boosted, "日本"));
+    ExpectGlobalOrder(Query(app, "にほん", true, true));
+    ExpectGlobalOrder(Query(app, "にほん", false, false));
+    ExpectGlobalOrder(Query(app, "にほん", true, false));
+  }
 }
 
 TEST_F(AppProfileDispatchTest, CodeProfileBoostsDictionaryTechnicalInsteadOfEnglish) {
@@ -4029,9 +4049,10 @@ TEST_F(DispatcherTest, CommitObservationResendIsAcknowledgedWithoutDoubleCountin
   EXPECT_DOUBLE_EQ(store.Score("にほん", "二本", 1700000000ULL), score_after_first);
 }
 
-// DEV-1529: an immediate Backspace penalizes only the rejected surface, on the
-// app row and with the context hash, and teaches the converter nothing.
-TEST_F(DispatcherTest, CommitCorrectionUndoRecordsOnlyTheRejectOnTheAppRow) {
+// DEV-1529: an immediate Backspace penalizes only the rejected surface, with
+// the context hash, and teaches the converter nothing. The row names no app
+// (DEV-2635), so the penalty reaches the word in every app.
+TEST_F(DispatcherTest, CommitCorrectionUndoRecordsOnlyTheReject) {
   EnableEventPrivacy(dispatcher);
   ipc::CommitCorrectionRequest request;
   request.kind = std::string(ipc::kCorrectionKindUndo);
@@ -4053,7 +4074,8 @@ TEST_F(DispatcherTest, CommitCorrectionUndoRecordsOnlyTheRejectOnTheAppRow) {
   EXPECT_EQ(store.size(), 1u);
   const auto* rows = store.Rows("かんじ", "幹事");
   ASSERT_NE(rows, nullptr);
-  const auto row = rows->find("notepad.exe");
+  ASSERT_EQ(rows->size(), 1u);
+  const auto row = rows->find("");
   ASSERT_NE(row, rows->end());
   EXPECT_EQ(row->second.reject_count, 1u);
   EXPECT_EQ(row->second.accept_count, 0u);
@@ -4468,10 +4490,11 @@ TEST_F(DispatcherExposureTest, UsesTheForwardBatchAndKeepsOnlyDisplayedRowsWithF
   const auto now = duration_cast<seconds>(system_clock::now().time_since_epoch()).count();
   ASSERT_TRUE(
       trace_engine.CommitObservation("こうほ", "候補0", static_cast<uint64_t>(now) - 30 * 86400));
-  ASSERT_TRUE(trace_engine.CommitObservation("こうほ", "候補0", static_cast<uint64_t>(now),
-                                             "seed-app", "app.exe"));
-  ASSERT_TRUE(trace_engine.CommitObservation("こうほ", "候補0", static_cast<uint64_t>(now),
-                                             "seed-app-again", "app.exe"));
+  // A row that names an app, which a store may already hold though the engine writes none.
+  for (int i = 0; i < 2; ++i)
+    trace_learning.ObserveEvent(
+        {"こうほ", "候補0", "app.exe", azookey::learning::LearningEventType::Commit, ""},
+        trace_engine.config().learning_alpha, static_cast<uint64_t>(now));
   auto config = trace_engine.config();
   config.exposure_trace_enabled = true;
   config.tiny_reranker.enabled = true;
@@ -6704,11 +6727,14 @@ TEST_F(DispatcherTest, CodeProfileKeepsStrongTypoHypothesesInTheSuggestionFrame)
       ipc::QueryCandidatesRequest request;
       request.reading = event.observed_reading;
       request.secure = false;
+      request.learning_allowed = true;
       request.app = ipc::AppIdentity{app, ""};
-      const auto response = target.Dispatch(MakeReq(++id, ipc::MessageType::QueryCandidates,
-                                                    ipc::BuildQueryCandidatesRequest(request)));
-      ASSERT_TRUE(response);
-      const auto parsed = ipc::ParseQueryCandidatesResponse(response->payload_json);
+      const auto query = [&] {
+        const auto response = target.Dispatch(MakeReq(++id, ipc::MessageType::QueryCandidates,
+                                                      ipc::BuildQueryCandidatesRequest(request)));
+        return response ? ipc::ParseQueryCandidatesResponse(response->payload_json) : std::nullopt;
+      };
+      const auto parsed = query();
       ASSERT_TRUE(parsed);
       ASSERT_FALSE(parsed->candidates.empty());
       EXPECT_TRUE(parsed->corrected_reading.empty());
@@ -6723,6 +6749,18 @@ TEST_F(DispatcherTest, CodeProfileKeepsStrongTypoHypothesesInTheSuggestionFrame)
       ASSERT_NE(word_at, candidates.end());
       EXPECT_EQ(word_at == candidates.begin(), mode == "aggressive" && !code);
       EXPECT_EQ(word_at->description, code ? "もしかして: でんき" : "");
+
+      // DEV-2635: the profile of a learning-denied request is not read, so no app is "code".
+      request.learning_allowed = false;
+      const auto denied = query();
+      ASSERT_TRUE(denied);
+      const auto denied_at =
+          std::find_if(denied->candidates.begin(), denied->candidates.end(), [&](const auto& c) {
+            return c.surface == event.selected_surface && c.reading == event.corrected_reading;
+          });
+      ASSERT_NE(denied_at, denied->candidates.end());
+      EXPECT_EQ(denied_at == denied->candidates.begin(), mode == "aggressive");
+      EXPECT_EQ(denied_at->description, "");
     }
   }
 }
@@ -6899,7 +6937,7 @@ class DispatcherTypoLearningTest : public DispatcherTest {
   const azookey::learning::LearningRecord* Row(const std::string& reading) const {
     const auto* rows = store.Rows(reading, kWord);
     if (!rows) return nullptr;
-    const auto it = rows->find(kApp);
+    const auto it = rows->find("");
     return it == rows->end() ? nullptr : &it->second;
   }
 
@@ -7096,11 +7134,12 @@ TEST_F(DispatcherTypoLearningTest, TheAppOfAQueryOrdersTheCorrectionsAcceptedInI
   other.ruby = "てんぎ";
   ASSERT_TRUE(host_engine.AddUserWord(other));
   ASSERT_NO_FATAL_FAILURE(SetPolicy("rank", true, "normal", true));
-  const auto corrections = [&](const std::string& process, bool secure = false) {
+  const auto corrections = [&](const std::string& process, bool secure = false,
+                               bool learning_allowed = true) {
     ipc::QueryCandidatesRequest request;
     request.reading = kTyped;
     request.secure = secure;
-    request.learning_allowed = true;
+    request.learning_allowed = learning_allowed;
     if (!process.empty()) request.app = ipc::AppIdentity{process, ""};
     const auto response =
         Send(ipc::MessageType::QueryCandidates, ipc::BuildQueryCandidatesRequest(request));
@@ -7114,9 +7153,10 @@ TEST_F(DispatcherTypoLearningTest, TheAppOfAQueryOrdersTheCorrectionsAcceptedInI
         words.push_back(c);
     return words;
   };
-  const auto surfaces = [&](const std::string& process, bool secure = false) {
+  const auto surfaces = [&](const std::string& process, bool secure = false,
+                            bool learning_allowed = true) {
     std::vector<std::string> out;
-    for (const auto& c : corrections(process, secure)) out.push_back(c.surface);
+    for (const auto& c : corrections(process, secure, learning_allowed)) out.push_back(c.surface);
     return out;
   };
   const auto offered = corrections("");
@@ -7133,10 +7173,82 @@ TEST_F(DispatcherTypoLearningTest, TheAppOfAQueryOrdersTheCorrectionsAcceptedInI
   EXPECT_EQ(surfaces("tengi.exe"), (Surfaces{other.word, kWord}));
   EXPECT_EQ(surfaces("third.exe"), plain);
   EXPECT_TRUE(surfaces("denki.exe", true).empty());
+  // DEV-2635: a learning-denied request orders the frame as one without an app.
+  EXPECT_EQ(surfaces("denki.exe", false, false), plain);
+  EXPECT_EQ(surfaces("tengi.exe", false, false), plain);
 
   ASSERT_NO_FATAL_FAILURE(SetPolicy("rank"));
   EXPECT_EQ(surfaces("denki.exe"), plain);
   EXPECT_EQ(surfaces("tengi.exe"), plain);
+}
+
+// DEV-2635, user-learning-enhancement-spec section 4.4: the TIP names the app in every commit and
+// correction. The learning rows never keep it, and the typo store only while recordAppName is on.
+TEST_F(DispatcherTypoLearningTest, TheAppOfACommitStaysOutOfTheLearningRowsAndNeedsRecordAppName) {
+  const auto learning_names_no_app = [&] {
+    const auto text = store.SerializeText();
+    EXPECT_EQ(text.find("sample"), std::string::npos);
+    size_t rows_seen = 0;
+    for (const char* reading : {kTyped, kCorrected}) {
+      for (const char* surface : {kWord, "天気", "転機"}) {
+        const auto* rows = store.Rows(reading, surface);
+        if (!rows) continue;
+        for (const auto& row : *rows) {
+          EXPECT_EQ(row.first, "") << reading << " " << surface;
+          ++rows_seen;
+        }
+      }
+    }
+    return rows_seen;
+  };
+  const auto typo_bytes = [&] {
+    EXPECT_TRUE(host_engine.FlushLearningStore());
+    std::string bytes;
+    EXPECT_EQ(azookey::learning::ReadProtectedText(typo.paths().v2_store,
+                                                   azookey::learning::test::Crypto(), bytes),
+              azookey::learning::ProtectedFileSource::Encrypted);
+    return bytes;
+  };
+  // A commit of a correction, its undo, an ordinary commit, a reconversion and a batch commit.
+  const auto commit_all = [&](const std::string& prefix) {
+    const auto chosen = CorrectionIn(Query());
+    ASSERT_TRUE(chosen);
+    ASSERT_TRUE(Commit(*chosen, prefix + "accept"));
+    ASSERT_TRUE(Correct(prefix + "undo", {}, prefix + "accept"));
+    ipc::CandidateField plain;
+    plain.reading = kTyped;
+    plain.surface = "天気";
+    plain.source = "dictionary";
+    ASSERT_TRUE(Commit(plain, prefix + "plain"));
+    ASSERT_TRUE(Correct(prefix + "reconvert", "転機"));
+    ipc::CommitSegmentsObservationRequest segments;
+    segments.observation_id = prefix + "segments";
+    segments.app = ipc::AppIdentity{app, ""};
+    segments.secure = false;
+    segments.learning_allowed = true;
+    segments.segments.push_back({kTyped, plain, {plain}, false});
+    ASSERT_TRUE(IsOk(Send(ipc::MessageType::CommitSegmentsObservation,
+                          ipc::BuildCommitSegmentsObservationRequest(segments))));
+  };
+  using Apps = std::vector<std::optional<std::string>>;
+
+  ASSERT_NO_FATAL_FAILURE(commit_all("off-"));
+  EXPECT_GE(learning_names_no_app(), 3u);
+  EXPECT_EQ(EventApps("typo_accept"), (Apps{std::nullopt}));
+  EXPECT_EQ(EventApps("typo_reject"), (Apps{std::nullopt}));
+  EXPECT_EQ(typo_bytes().find("sample"), std::string::npos);
+
+  ASSERT_NO_FATAL_FAILURE(SetPolicy("rank", true, "normal", true));
+  ASSERT_NO_FATAL_FAILURE(commit_all("on-"));
+  EXPECT_GE(learning_names_no_app(), 3u);
+  EXPECT_EQ(EventApps("typo_accept"), (Apps{std::nullopt, kApp}));
+  EXPECT_EQ(EventApps("typo_reject"), (Apps{std::nullopt, kApp}));
+
+  ASSERT_NO_FATAL_FAILURE(SetPolicy("rank"));
+  ASSERT_NO_FATAL_FAILURE(commit_all("off-again-"));
+  EXPECT_GE(learning_names_no_app(), 3u);
+  EXPECT_EQ(EventApps("typo_accept"), (Apps{std::nullopt, kApp, std::nullopt}));
+  EXPECT_EQ(EventApps("typo_reject"), (Apps{std::nullopt, kApp, std::nullopt}));
 }
 
 // DEV-2399, section 12.12: turning recordAppName off keeps the apps already
@@ -8893,11 +9005,12 @@ TEST_F(DispatcherTest, LearningDataListForgetExportImportRoundTrip) {
   commit.app = ipc::AppIdentity{"Code.exe", "Chrome_WidgetWin_1"};
   ASSERT_TRUE(dispatcher.Dispatch(MakeReq(700, ipc::MessageType::CommitObservation,
                                           ipc::BuildCommitObservationRequest(commit))));
-  // The commit carries its app into the M54 app row.
+  // The commit names its app, and the row does not (DEV-2635).
   const auto* rows = store.Rows("にほん", "日本");
   ASSERT_NE(rows, nullptr);
-  ASSERT_EQ(rows->count("code.exe"), 1u);
-  EXPECT_EQ(rows->at("code.exe").context_hash, azookey::learning::ContextHash("ここは"));
+  ASSERT_EQ(rows->size(), 1u);
+  ASSERT_EQ(rows->count(""), 1u);
+  EXPECT_EQ(rows->at("").context_hash, azookey::learning::ContextHash("ここは"));
 
   ipc::ListLearningEntriesRequest list;
   list.store = "learning";
@@ -8908,7 +9021,7 @@ TEST_F(DispatcherTest, LearningDataListForgetExportImportRoundTrip) {
   ASSERT_TRUE(listed && listed->ok);
   ASSERT_EQ(listed->total, 1u);
   EXPECT_EQ(listed->entries[0].channel, "kana");
-  EXPECT_EQ(listed->entries[0].tags, std::vector<std::string>{"code.exe"});
+  EXPECT_TRUE(listed->entries[0].tags.empty());
 
   const auto dir = std::filesystem::path(temp_directory.File("azookey_dispatcher_learning_backup"));
   std::filesystem::remove_all(dir);

@@ -109,6 +109,12 @@ std::optional<uint32_t> CountCodepoints(std::string_view utf8) {
   return count;
 }
 
+// The app of every LearningStore row the engine writes: none, whatever the request names and
+// typoCorrection.recordAppName says. No scorer reads the rows of an app apart, while a rejection
+// would miss the row of another app and each app would take rows of the store's limit
+// (user-learning-enhancement-spec section 4.4). The typo store alone keeps the name.
+constexpr const char* kNoLearningApp = "";
+
 // The app name a typo event keeps for the process name of a request, normalized as the learning
 // store does, and the one its app bonus is compared under (typo-correction-learning-spec section
 // 12.9). Empty for a name the typo store refuses (over 260 bytes or with a control character, the
@@ -3576,7 +3582,7 @@ bool InferenceEngine::CommitSegmentsObservation(
           const auto event = corrected.empty() ? learning::LearningEventType::Commit
                                                : learning::LearningEventType::TypoAccept;
           store_->ObserveEvent(
-              {learned_reading, segment.chosen.surface, app_name, event, context_hash}, alpha,
+              {learned_reading, segment.chosen.surface, kNoLearningApp, event, context_hash}, alpha,
               now_epoch_sec);
           core::EtwLogger::LogLearningObserve(learned_reading.size(),
                                               segment.chosen.surface.size());
@@ -3724,7 +3730,7 @@ bool InferenceEngine::CommitObservation(const std::string& reading, const std::s
     if (store_) {
       const auto event = corrected.empty() ? learning::LearningEventType::Commit
                                            : learning::LearningEventType::TypoAccept;
-      store_->ObserveEvent({effective_reading, surface, app_name, event, context_hash},
+      store_->ObserveEvent({effective_reading, surface, kNoLearningApp, event, context_hash},
                            config_.learning_alpha, now_epoch_sec);
       core::EtwLogger::LogLearningObserve(effective_reading.size(), surface.size());
     }
@@ -4064,11 +4070,11 @@ bool InferenceEngine::CommitCorrection(const std::string& reading,
     if (typo_lock.owns_lock()) typo_lock.unlock();
     if (store_) {
       if (selected_surface) {
-        store_->ObserveEvent({reading, *selected_surface, app_name,
+        store_->ObserveEvent({reading, *selected_surface, kNoLearningApp,
                               learning::LearningEventType::CorrectionAccept, context_hash},
                              config_.learning_alpha, now_epoch_sec);
       }
-      store_->ObserveEvent({rejected_reading, rejected_surface, app_name,
+      store_->ObserveEvent({rejected_reading, rejected_surface, kNoLearningApp,
                             learning::LearningEventType::CorrectionReject, context_hash},
                            config_.learning_alpha, now_epoch_sec);
       core::EtwLogger::LogLearningObserve(

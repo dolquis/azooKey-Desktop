@@ -394,8 +394,8 @@ counts のキーは archive の item 名（§5.1）である。
   TIP と同じ `{reading, surface}` の形で再試行すると、M7 ファイルの行を除いて `removed = true` を返す。
   移行前にだけ学習した組（M7 ファイルにだけある組）も、この形で除ける。一覧は v2 側の組だけを出す。
 - 確定観測（`CommitObservation` / `CommitSegmentsObservation`）は任意の `app`
-  （`process_name`、`window_class`）を持つ。Host は `process_name` を正規化して学習の app 行とし、
-  `left_context` から `context_hash` を求める（`user-learning-enhancement-spec.md` §3.2、§8.1）。
+  （`process_name`、`window_class`）を持つ。Host は学習の行の `app_name` を空にし
+  （`user-learning-enhancement-spec.md` §4.4）、`left_context` から `context_hash` を求める（同 §8.1）。
 
 ### 4.6 ResetLearningStore
 

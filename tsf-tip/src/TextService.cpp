@@ -6655,6 +6655,7 @@ void TextService::PostPendingCommitObservation(ITfContext* context,
       request.observation_id = NextCommitObservationId();
       request.secure = pending.secure;
       request.learning_allowed = pending.learning_allowed;
+      request.app = AppToSend(request.secure, request.learning_allowed);
       for (const auto& segment : pending.segments)
         request.segments.push_back(
             {segment.reading, segment.chosen, segment.shown, segment.is_auto_punctuation});
@@ -6810,6 +6811,7 @@ void TextService::PostCommitCorrection(ITfContext* context, std::string_view kin
       request.target_observation_id = std::move(target_observation_id);
     request.secure = false;
     request.learning_allowed = true;
+    request.app = AppToSend(request.secure, request.learning_allowed);
     PostIpcSend(ipc::MessageType::CommitCorrection, ipc::BuildCommitCorrectionRequest(request),
                 true);
   } catch (...) {
@@ -8545,6 +8547,10 @@ bool TextService::PerformHandshake(ipc::NamedPipeClient& client, uint32_t timeou
     ipc_host_raw_keys_.store(std::find(hpayload->capabilities.begin(), hpayload->capabilities.end(),
                                        "raw_keys") != hpayload->capabilities.end(),
                              std::memory_order_relaxed);
+    ipc_host_app_profile_.store(
+        std::find(hpayload->capabilities.begin(), hpayload->capabilities.end(), "app_profile") !=
+            hpayload->capabilities.end(),
+        std::memory_order_relaxed);
     ipc_host_commit_correction_.store(
         std::find(hpayload->capabilities.begin(), hpayload->capabilities.end(),
                   "commit_correction") != hpayload->capabilities.end(),
@@ -8790,6 +8796,7 @@ void TextService::ServeConnection() {
     std::string raw_romaji;
     std::vector<std::string> alt_readings;
     std::string raw_keys;
+    std::optional<AppIdentity> app;
     std::string remaining_reading;
     std::shared_ptr<const core::CustomRomajiTable> batch_table;
     bool english_candidates = false;
@@ -8851,6 +8858,7 @@ void TextService::ServeConnection() {
         raw_romaji = ipc_pending_raw_romaji_;
         alt_readings = ipc_pending_alt_readings_;
         raw_keys = ipc_pending_raw_keys_;
+        app = ipc_pending_app_;
         remaining_reading = ipc_pending_remaining_reading_;
         batch_table = ipc_pending_batch_table_;
         english_candidates = ipc_pending_english_candidates_;
@@ -9075,6 +9083,8 @@ void TextService::ServeConnection() {
         // M55 section 12.13: only to a Host that advertised "raw_keys" in this
         // connection's handshake, and never for a secure field.
         if (!secure && ipc_host_raw_keys_.load(std::memory_order_relaxed)) qreq.raw_keys = raw_keys;
+        // app-profile-spec §3.1: likewise only to a Host that reads it.
+        if (ipc_host_app_profile_.load(std::memory_order_relaxed)) qreq.app = app;
         // Segment-editing-spec §5.1: the first segment's query; a Host that
         // does not know the field reads it as an ordinary one.
         qreq.remaining_reading = remaining_reading;
@@ -10102,6 +10112,15 @@ std::string TextService::CurrentActionTraceId() const {
   return active_key_trace_active_ ? active_key_trace_id_ : NewTraceIdNoThrow();
 }
 
+// The executable name only, never the window class, which an app fills with any
+// text it likes (app-profile-spec §3.1).
+std::optional<ipc::AppIdentity> TextService::AppToSend(bool secure, bool learning_allowed) {
+  if (secure || !learning_allowed) return std::nullopt;
+  auto name = foreground_app_.ProcessName();
+  if (name.empty()) return std::nullopt;
+  return ipc::AppIdentity{std::move(name), {}};
+}
+
 std::string TextService::PostQueryCandidates(ITfContext* context, const std::string& reading,
                                              bool live, const std::string& emoji_trigger,
                                              const std::string& remaining_reading) {
@@ -10133,6 +10152,9 @@ std::string TextService::PostQueryCandidates(ITfContext* context, const std::str
   // secure field. ServeConnection drops them for a Host without "raw_keys".
   auto raw_keys =
       typed_keys && emoji_trigger.empty() && !privacy.secure ? RawKeysFor(reading) : std::string{};
+  // app-profile-spec §3.1: only the candidate window's query names the app.
+  auto app = !live && emoji_trigger.empty() ? AppToSend(privacy.secure, privacy.learning_allowed)
+                                            : std::nullopt;
   RunBeforeCandidateQueryHook();
   std::scoped_lock lock(candidates_mtx_, ipc_mtx_);
   ipc_pending_secure_ = privacy.secure;
@@ -10147,6 +10169,7 @@ std::string TextService::PostQueryCandidates(ITfContext* context, const std::str
   ipc_pending_raw_romaji_ = std::move(raw_romaji);
   ipc_pending_alt_readings_ = std::move(alt_readings);
   ipc_pending_raw_keys_ = std::move(raw_keys);
+  ipc_pending_app_ = std::move(app);
   ipc_pending_remaining_reading_ = remaining_reading;
   ipc_pending_query_token_ = ++ipc_query_token_seq_;
   ipc_pending_exposure_generation_ = exposure_generation_.load(std::memory_order_relaxed);
@@ -10225,6 +10248,7 @@ std::string TextService::PostQueryLiveConversion(ITfContext* context, const std:
   // QueryLiveConversion has no raw_keys, and the QueryCandidates fallback for a
   // Host before M14 has no "raw_keys" either.
   ipc_pending_raw_keys_.clear();
+  ipc_pending_app_.reset();  // QueryLiveConversion has no app.
   ipc_pending_remaining_reading_.clear();
   ipc_pending_query_token_ = ++ipc_query_token_seq_;
   ipc_pending_english_candidates_ = false;
@@ -10365,6 +10389,7 @@ void TextService::PostBatchConversion(const std::string& reading, const std::str
   ipc_pending_raw_romaji_ = raw_romaji;
   ipc_pending_alt_readings_.clear();
   ipc_pending_raw_keys_.clear();  // QueryBatchConversion has no raw_keys.
+  ipc_pending_app_.reset();       // Nor an app.
   ipc_pending_remaining_reading_.clear();
   ipc_pending_query_token_ = ++ipc_query_token_seq_;
   ipc_pending_batch_table_ = batch_romaji_table_;
@@ -14328,6 +14353,7 @@ std::optional<std::string> TextService::PostCommitObservation(
   req.observation_id = NextCommitObservationId();
   req.secure = secure;
   req.learning_allowed = learning_allowed;
+  req.app = AppToSend(secure, learning_allowed);
 
   if (exposure && !req.secure && req.learning_allowed && !req.observation_id.empty() &&
       exposure->origin->generation == exposure_generation_.load(std::memory_order_relaxed) &&

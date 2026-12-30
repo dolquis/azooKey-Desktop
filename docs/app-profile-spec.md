@@ -89,6 +89,25 @@ IPC リクエスト `QueryCandidates` / `QueryPredictions` に任意フィール
 - TIP はこの 2 つを見て、`app` の送出とタグの表示を有効にする。広告しない旧 Host に
   `app` を送っても無視されるだけで、要求は失敗しない。
 
+TIP が `app` を入れるのは、変換窓の `QueryCandidates`（`live = false`。`docs/segment-editing-spec.md` §5.1 の
+先頭文節の要求を含む）だけとする。
+
+- イベント時の判定（`docs/privacy-and-secure-input-spec.md` §5.1.1）が secure のとき、学習を許可しないとき、
+  プロセス名を解決できないときは入れない。
+- 送るのは実行ファイル名だけとし、`window_class` は空にする。ウィンドウクラスはアプリが任意の文字列を付けられるため
+  である。このため、`window_class` をキーにしたプロファイル（§5 の 2 番目の層）は、TIP の設定には効くが、
+  Host のタグ boost と「もしかして」の枠には効かない。
+- 打鍵ごとの要求、絵文字の検索、再変換の照会、`QueryPredictions` には入れない。
+
+Host も、`secure = true` か `learning_allowed = false` の `QueryCandidates` では、`app` があっても無いものとして扱い、
+プロファイル（`default` を含む）も、typo の補正の app の加点（`docs/typo-correction-learning-spec.md` §12.9）も使わない。
+
+`QueryLiveConversion` と `QueryBatchConversion` は `app` の欄を持たないので、ライブ変換の表示と一括変換の結果は
+プロファイルによらない。タグ boost で 1 位が変わる読みでは、ライブ変換が見せていた表記と、Space で開いた窓の 1 位が
+違うことがある。
+
+確定と訂正の要求に入れる `app` は `docs/user-learning-enhancement-spec.md` §4.1 が定める。
+
 ## 4. 設定スキーマ
 
 `settings/mvp-settings.schema.json` の top-level key `profilesByApp` に保存する。

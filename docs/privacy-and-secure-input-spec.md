@@ -311,6 +311,12 @@ app profile の `privacyMode = normal` でも解除できない。
 `learning_allowed` は補正適用の判定に用いない（`docs/typo-correction-learning-spec.md` §12.12.2）。wire 契約は
 `docs/typo-correction-learning-spec.md` §12.13 と payload 定義を参照する。
 
+入力先の実行ファイル名（`app`）は、`QueryCandidates`・確定・訂正の要求にだけ載せる。TIP は secure のとき、学習を許可しない
+とき、プロセス名を解決できないときには載せず、フルパス、ウィンドウクラス、タイトルは常に載せない。Host は `secure` が true か
+`learning_allowed` が false の `QueryCandidates` の `app` を使わず、記録を許可しない確定・訂正からは何も残さない。Host が
+名前をディスクに残すのは、`typoCorrection.recordAppName` が true の間の打ち間違いの記録だけとし
+（`docs/typo-correction-learning-spec.md` §12.12）、ログには出さない。
+
 Host は `SettingsStore::LockPrivacyPolicy()` の `PrivacyGuard` を学習判定から
 メモリ上の学習ストアへの記録まで保持する。同じ専用 mutex を使う `PublishPrivacyPolicy()` と直列化し、
 判定直後の設定変更で学習許可がすり抜けることを防ぐ。`learning.tsv` への書き出しは guard を放してから行う。

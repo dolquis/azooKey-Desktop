@@ -986,6 +986,7 @@ TEST(TsfTipEmojiTest, QueryIsLiteralAndTestKeyDoesNotMutate) {
   EXPECT_EQ(h.service.preedit_kana_, ":smile");
   EXPECT_EQ(h.service.pending_emoji_trigger_for_test(), "smile");
   EXPECT_TRUE(h.service.pending_ipc_reading_for_test().empty());
+  EXPECT_FALSE(h.service.pending_ipc_app_for_test());
   h.List();
   ASSERT_TRUE(h.Press('2'));
   EXPECT_EQ(h.service.preedit_kana_, ":smile2");
@@ -1226,6 +1227,17 @@ TEST(TsfTipBracketTest, AppIdentityIsTheInputProcessEvenWithoutItsForegroundWind
   EXPECT_EQ(app.process_name, "tsf_tip_onkeydown_preedit_tests.exe");
   detector.Invalidate();
   EXPECT_EQ(detector.Get().process_name, app.process_name);
+}
+
+// DEV-2635: the name the TIP sends is the executable's alone, and the process
+// keeps it across a focus change.
+TEST(TsfTipAppIdentityTest, TheProcessNameIsTheExecutableNameWithoutItsDirectory) {
+  azookey::tsf::ForegroundAppDetector detector;
+  EXPECT_EQ(detector.ProcessName(), "tsf_tip_onkeydown_preedit_tests.exe");
+  detector.Invalidate();
+  EXPECT_EQ(detector.ProcessName(), "tsf_tip_onkeydown_preedit_tests.exe");
+  detector.SetForTest({"notepad.exe", "Notepad", false});
+  EXPECT_TRUE(detector.ProcessName().empty());
 }
 
 TEST(TsfTipBracketTest, CommitLockRejectionConsumesKeyAndPreservesPendingPreedit) {
@@ -7743,6 +7755,8 @@ TEST(TsfTipOnKeyDownPreeditTest, CandidateObservationPostsAfterQueuedCommitRetry
   EXPECT_EQ(observation->exposure_id, "retry-exposure");
   ASSERT_TRUE(observation->shown_candidate_indices);
   EXPECT_EQ(*observation->shown_candidate_indices, std::vector<uint32_t>{0});
+  ASSERT_TRUE(observation->app);
+  EXPECT_EQ(observation->app->process_name, "notepad.exe");
 }
 
 TEST(TsfTipOnKeyDownPreeditTest, SelectedCommitObservationFailureDoesNotRetryCommittedText) {
@@ -11449,6 +11463,213 @@ TEST(TsfTipTypoCorrectionTest, RawKeysGoOnlyToAHostThatAdvertisesThemAndNeverFor
   EXPECT_EQ(older_host.find("raw_keys"), std::string::npos) << older_host;
 }
 
+// DEV-2635 (app-profile-spec section 3.1): the candidate window's query names
+// the app, by its executable name alone. No other query does, and neither does
+// one whose context is secure, denies learning or has no known app.
+TEST(TsfTipAppIdentityTest, OnlyAWindowQueryThatMayLearnNamesTheApp) {
+  const auto ask = [](DocumentPreeditHarness& h) {
+    h.service.post_window_query_for_test(&h.context, "かんじ");
+    EXPECT_FALSE(h.service.pending_ipc_live_for_test());
+    return h.service.pending_ipc_app_for_test();
+  };
+  {
+    DocumentPreeditHarness h;
+    ConfigureTypoHarness(h);
+    TypeTypoRomaji(h, "KANJI");
+    ASSERT_TRUE(h.service.pending_ipc_live_for_test());
+    EXPECT_FALSE(h.service.pending_ipc_app_for_test());
+    const auto app = ask(h);
+    ASSERT_TRUE(app);
+    EXPECT_EQ(app->process_name, "notepad.exe");
+    EXPECT_TRUE(app->window_class.empty());
+    // A later per-key query does not keep the name.
+    TypeTypoRomaji(h, "KA");
+    ASSERT_TRUE(h.service.pending_ipc_live_for_test());
+    EXPECT_FALSE(h.service.pending_ipc_app_for_test());
+    // Nor does a live conversion.
+    ASSERT_TRUE(ask(h));
+    h.service.set_live_conversion_for_test(true);
+    TypeTypoRomaji(h, "KA");
+    ASSERT_TRUE(h.service.pending_ipc_query_is_live_conversion_for_test());
+    EXPECT_FALSE(h.service.pending_ipc_app_for_test());
+  }
+  for (const char* privacy :
+       {R"({"privacy":{"mode":"secure"}})", R"({"privacy":{"mode":"private"}})",
+        R"({"privacy":{"mode":"custom","custom":{"learning":false}}})", "{"}) {
+    SCOPED_TRACE(privacy);
+    DocumentPreeditHarness h;
+    ConfigureTypoHarness(h);
+    h.service.set_privacy_settings_for_test(privacy);
+    EXPECT_FALSE(ask(h));
+  }
+  // A private browser window (IS_PRIVATE) and a password field.
+  for (const InputScope scope : {IS_PRIVATE, IS_PASSWORD}) {
+    SCOPED_TRACE(static_cast<int>(scope));
+    PrivateScopeProperty property;
+    property.scope.value = scope;
+    DocumentPreeditHarness h;
+    ConfigureTypoHarness(h);
+    h.context.input_scope_property = &property;
+    EXPECT_FALSE(ask(h));
+  }
+  {
+    // An app without a name is not secure when the detection is off, and still
+    // has nothing to send.
+    DocumentPreeditHarness h;
+    ConfigureTypoHarness(h);
+    h.service.set_foreground_app_for_test({});
+    h.service.set_privacy_settings_for_test(R"({"privacy":{"autoSecureInput":false}})");
+    EXPECT_FALSE(ask(h));
+    EXPECT_FALSE(h.service.pending_ipc_secure_for_test());
+  }
+  {
+    // The app and its profile are read for each query.
+    DocumentPreeditHarness h;
+    ConfigureTypoHarness(h);
+    const auto json =
+        azookey::ipc::json::Parse(R"({"profilesByApp":{"diary.exe":{"privacyMode":"private"}}})");
+    ASSERT_TRUE(json);
+    azookey::core::BracketSettings settings;
+    settings.profiles = std::make_shared<const azookey::core::AppProfileResolver>(
+        azookey::core::AppProfileResolver::FromSettings(*json));
+    h.service.set_bracket_settings_for_test(settings);
+    EXPECT_TRUE(ask(h));
+    h.service.set_foreground_app_for_test({"diary.exe", "Diary", true});
+    EXPECT_FALSE(ask(h));
+    h.service.set_foreground_app_for_test({"KeePass.exe", "KeePass", true});
+    EXPECT_FALSE(ask(h));
+    h.service.set_foreground_app_for_test({"notepad.exe", "Notepad", true});
+    EXPECT_TRUE(ask(h));
+  }
+}
+
+// DEV-2635: right after a focus change the query follows the field that has the
+// focus now, not the one that lost it.
+TEST(TsfTipAppIdentityTest, TheQueryAfterAFocusChangeFollowsTheFocusedField) {
+  PrivateScopeProperty password;
+  password.scope.value = IS_PASSWORD;
+  DocumentSwitch s(/*batch_romaji=*/false);
+  FixDocumentSwitchHarness(s);
+  s.cell.input_scope_property = &password;
+  const auto names_the_app = [&](DocumentContext& context) {
+    s.h.service.post_window_query_for_test(&context, "か");
+    return s.h.service.pending_ipc_app_for_test().has_value();
+  };
+  EXPECT_TRUE(names_the_app(s.h.context));
+  s.Switch(&s.cell_document, &s.grid_document);
+  EXPECT_FALSE(names_the_app(s.cell));
+  s.Switch(&s.grid_document, &s.cell_document);
+  EXPECT_TRUE(names_the_app(s.h.context));
+}
+
+// DEV-2635: QueryCandidates names the app only to a Host whose handshake
+// advertised "app_profile". The wire has no window class and no directory.
+TEST(TsfTipAppIdentityTest, TheAppGoesOnlyToAHostThatAdvertisesAppProfile) {
+  using namespace azookey::ipc;
+  const std::string pipe_name = "\\\\.\\pipe\\azookey-app-identity-" +
+                                std::to_string(GetCurrentProcessId()) + "-" +
+                                std::to_string(GetTickCount64());
+  std::mutex mutex;
+  std::atomic<bool> advertise{true};
+  std::vector<std::string> payloads;
+  NamedPipeServer server;
+  ASSERT_TRUE(server.Start(pipe_name, [&](const Envelope& request) -> std::optional<Envelope> {
+    auto response = request;
+    if (request.type == MessageType::Handshake) {
+      HandshakeResponse handshake;
+      handshake.accepted = true;
+      if (advertise.load()) handshake.capabilities = {"app_profile"};
+      response.payload_json = BuildHandshakeResponse(handshake);
+      return response;
+    }
+    if (request.type == MessageType::QueryCandidates) {
+      const std::lock_guard<std::mutex> lock(mutex);
+      payloads.push_back(request.payload_json);
+      response.payload_json = BuildQueryCandidatesResponse({});
+      return response;
+    }
+    return std::nullopt;
+  }));
+  TextServiceHarness handshake_token_guard;
+  // Each case starts its own TIP, so its handshake reads `advertise` afresh.
+  const auto sent = [&](const char* privacy, bool advertised) {
+    advertise.store(advertised);
+    size_t before = 0;
+    {
+      const std::lock_guard<std::mutex> lock(mutex);
+      before = payloads.size();
+    }
+    DocumentPreeditHarness h;
+    ConfigureTypoHarness(h);
+    h.service.set_privacy_settings_for_test(privacy);
+    h.service.set_ipc_pipe_name_for_test(pipe_name);
+    h.service.post_window_query_for_test(&h.context, "か");
+    h.service.start_ipc_worker_for_test();
+    const bool arrived = WaitUntil(
+        [&] {
+          const std::lock_guard<std::mutex> lock(mutex);
+          return payloads.size() > before;
+        },
+        std::chrono::seconds(10));
+    h.service.stop_ipc_worker_for_test();
+    const std::lock_guard<std::mutex> lock(mutex);
+    EXPECT_TRUE(arrived);
+    return arrived ? payloads[before] : std::string();
+  };
+  const auto named = sent(R"({"privacy":{"mode":"normal"}})", true);
+  const auto secure = sent(R"({"privacy":{"mode":"secure"}})", true);
+  const auto private_mode = sent(R"({"privacy":{"mode":"private"}})", true);
+  const auto older_host = sent(R"({"privacy":{"mode":"normal"}})", false);
+  server.Stop();
+
+  const auto parsed = ParseQueryCandidatesRequest(named);
+  ASSERT_TRUE(parsed);
+  ASSERT_TRUE(parsed->app);
+  EXPECT_EQ(parsed->app->process_name, "notepad.exe");
+  EXPECT_TRUE(parsed->app->window_class.empty());
+  for (const auto& payload : {secure, private_mode, older_host}) {
+    ASSERT_FALSE(payload.empty());
+    EXPECT_EQ(payload.find("notepad"), std::string::npos) << payload;
+  }
+}
+
+// DEV-2635: a commit names the app whether it goes as one observation or as
+// segments, and only when it may be learned.
+TEST(TsfTipAppIdentityTest, ACommitThatMayBeLearnedNamesTheApp) {
+  azookey::ipc::CandidateField chosen;
+  chosen.surface = "仮名";
+  chosen.source = "dictionary";
+  for (const bool segments : {false, true}) {
+    SCOPED_TRACE(segments);
+    // The app of the last observation queued, or nullopt when it names none.
+    const auto app_of = [&](const azookey::core::ForegroundApp& foreground, bool secure) {
+      TextServiceHarness h;
+      h.service.set_foreground_app_for_test(foreground);
+      h.service.set_commit_segments_supported_for_test(true);
+      std::vector<std::pair<std::string, azookey::ipc::CandidateField>> pairs{{"かな", chosen}};
+      if (segments) pairs.emplace_back("かな", chosen);
+      h.service.post_pending_observation_for_test(pairs, secure, true);
+      std::optional<azookey::ipc::AppIdentity> app;
+      if (segments) {
+        const auto sent = h.service.last_queued_segments_observation_for_test();
+        EXPECT_TRUE(sent);
+        if (sent) app = sent->app;
+      } else {
+        const auto sent = h.service.last_queued_commit_observation_for_test();
+        EXPECT_TRUE(sent);
+        if (sent) app = sent->app;
+      }
+      return app;
+    };
+    const auto app = app_of({"notepad.exe", "Notepad", true}, false);
+    ASSERT_TRUE(app);
+    EXPECT_EQ(app->process_name, "notepad.exe");
+    EXPECT_TRUE(app->window_class.empty());
+    EXPECT_FALSE(app_of({"notepad.exe", "Notepad", true}, true));
+    EXPECT_FALSE(app_of({}, false));
+  }
+}
+
 // DEV-2077: the capability is read per handshake, not once per TIP. The same
 // TextService that sent raw_keys to a Host advertising them stops sending them
 // after a settings-refresh handshake with a Host that does not.
@@ -12970,6 +13191,13 @@ TEST(TsfTipCommitCorrectionTest, BackspaceRightAfterCommitSendsUndoOnce) {
   EXPECT_FALSE(corrections[0].observation_id.empty());
   EXPECT_NE(corrections[0].observation_id, commit->observation_id);
   EXPECT_EQ(corrections[0].target_observation_id, commit->observation_id);
+  // DEV-2635: both name the app, without its window class.
+  ASSERT_TRUE(commit->app);
+  EXPECT_EQ(commit->app->process_name, "notepad.exe");
+  EXPECT_TRUE(commit->app->window_class.empty());
+  ASSERT_TRUE(corrections[0].app);
+  EXPECT_EQ(corrections[0].app->process_name, "notepad.exe");
+  EXPECT_TRUE(corrections[0].app->window_class.empty());
 
   // The window was the first key only.
   EXPECT_FALSE(h.TestPress(VK_BACK));
@@ -19023,7 +19251,10 @@ TEST(TsfTipLeftContextTest, PredictionWireCarriesTheKeystrokeLeftContextAndSecur
   const std::lock_guard<std::mutex> lock(mutex);
   EXPECT_EQ(predictions.size(), before_secure) << "a secure context must not ask for predictions";
   ASSERT_GE(predictions.size(), 2u);
-  for (const auto& query : predictions) EXPECT_EQ(query.kana, "か");
+  for (const auto& query : predictions) {
+    EXPECT_EQ(query.kana, "か");
+    EXPECT_FALSE(query.app);  // app-profile-spec section 3.1: the Host would not use it.
+  }
 }
 
 // DEV-1818: the prediction cache is keyed by the left context, and a result
@@ -24839,6 +25070,9 @@ TEST(TsfTipSegmentEditingTest, ResizeAsksForTheFirstSegmentAndKeepsTheWindow) {
   EXPECT_FALSE(h.service.pending_ipc_mixed_english_for_test());
   EXPECT_TRUE(h.service.pending_emoji_trigger_for_test().empty());
   EXPECT_FALSE(h.service.pending_ipc_auto_punctuation_for_test());
+  // The first segment's list is ordered for the app like the whole reading's.
+  ASSERT_TRUE(h.service.pending_ipc_app_for_test());
+  EXPECT_EQ(h.service.pending_ipc_app_for_test()->process_name, "notepad.exe");
 
   AnswerLatestQuery(h, KakiCandidates());
   EXPECT_FALSE(state.awaiting_segment_candidates());

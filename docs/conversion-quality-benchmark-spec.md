@@ -1141,9 +1141,8 @@ baseline 採取・比較時に以下の**決定的入力（互換キー）**を�
     `profilesByApp[app_name]` を重ねる）で求めた `privacyMode` が `private` か `secure` である（理由 `app_privacy_mode`）、
     または `learningEnabled` が `false` である（理由 `app_learning_disabled`）。行はウィンドウクラスを持たないので、
     `window_class` の層は使わない。
-- **含める行**: `app_name` が空の行は含め、記録した時点の判定で学習が許された行として扱う。確定観測と訂正が `app` を
-  運ばないとき（`docs/user-learning-enhancement-spec.md` §4.1）に Host が記録する大域行と、M7 ファイルから移行した行が
-  これに当たる。
+- **含める行**: `app_name` が空の行は含め、記録した時点の判定で学習が許された行として扱う。Host が記録する行
+  （`docs/user-learning-enhancement-spec.md` §4.4）と、M7 ファイルから移行した行がこれに当たる。
 - 上の「除く行」は `app_name` を持つ行だけに効く。後から `secureApps` に加えたアプリや学習を止めたアプリの過去の
   確定でも、大域行に入っていれば除かれない。
 

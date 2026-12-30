@@ -601,6 +601,10 @@ class TextService final : public ITfTextInputProcessorEx,
     std::lock_guard<std::mutex> lock(ipc_mtx_);
     return ipc_pending_raw_keys_;
   }
+  std::optional<ipc::AppIdentity> pending_ipc_app_for_test() {
+    std::lock_guard<std::mutex> lock(ipc_mtx_);
+    return ipc_pending_app_;
+  }
   bool candidate_window_showing_for_test() const { return candidate_ui_.IsShowing(); }
   size_t window_waiting_key_count_for_test() const { return window_waiting_keys_.size(); }
   // What the IPC worker does with an empty answer to the window query.
@@ -1707,6 +1711,9 @@ class TextService final : public ITfTextInputProcessorEx,
   // ipc_mtx_; M55: the pending reading's raw_keys, empty for a secure field.
   // The user's input: never logged.
   std::string ipc_pending_raw_keys_;
+  // ipc_mtx_; what AppToSend gave the pending candidate window query, none for
+  // every other query. Never logged.
+  std::optional<ipc::AppIdentity> ipc_pending_app_;
   // ipc_mtx_; the reading after the first segment of a resize's query
   // (segment-editing-spec §5.1), empty for every other query. Never logged.
   std::string ipc_pending_remaining_reading_;
@@ -1765,6 +1772,9 @@ class TextService final : public ITfTextInputProcessorEx,
   // 12.13). Read where the request is built, after the handshake of the
   // connection it goes out on; without it the TIP sends no raw_keys.
   std::atomic<bool> ipc_host_raw_keys_{false};
+  // Handshake capability "app_profile" (app-profile-spec section 3.1), read like
+  // ipc_host_raw_keys_; without it QueryCandidates names no app.
+  std::atomic<bool> ipc_host_app_profile_{false};
   // Handshake capability "commit_correction" (DEV-1529); CommitCorrection is
   // sent only to a Host that advertises it.
   std::atomic<bool> ipc_host_commit_correction_{false};
@@ -2064,6 +2074,10 @@ class TextService final : public ITfTextInputProcessorEx,
   }
   std::string NextCommitObservationId();
   std::string CurrentActionTraceId() const;
+  // The app a request may name (app-profile-spec section 3.1,
+  // user-learning-enhancement-spec section 4.1): none when it is secure, may not be learned
+  // or the name is unknown. Owner thread only.
+  std::optional<ipc::AppIdentity> AppToSend(bool secure, bool learning_allowed);
   // Both return the left context the query carries (empty when secure). A
   // nonempty `remaining_reading` makes it the first segment's window query
   // (segment-editing-spec §5.1), which carries none of the typed romaji.

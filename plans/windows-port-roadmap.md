@@ -2647,10 +2647,10 @@ Host の分割器（spec §6）が、生ローマ字の上の混合ラティス�
   - 既存 `learning.tsv`（M7 形式）から自動マイグレートできる
   - secure 中に `Observe` が呼ばれない。TIP と Host の判定責務は
     `docs/privacy-and-secure-input-spec.md` §5.1.1 に従う
-  - `app_name` 列がイベントに記録され、`app_profile_weight` の計算経路がある。M48 のプロファイルが
+  - 学習の行が `app_name` 列を持ち（Host は空で書く。spec §4.4）、`app_profile_weight` の計算経路がある。M48 のプロファイルが
     無い構成では `app_profile_weight = 1.0`（中立）を返す。実 boost は M48 との統合で確認する
   - 即 Backspace と再変換が `CommitCorrection`（spec §4.1）で Host に届き、`correction_reject` /
-    `correction_accept` が app 行と `context_hash` 付きで記録される。privacy で拒否された訂正と
+    `correction_accept` が `context_hash` 付きで記録される。privacy で拒否された訂正と
     再送は記録しない
   - `event_type` 列が拡張可能な enum で、`commit` / `correction_accept` / `correction_reject` を
     記録できる。`typo_accept` / `typo_reject` は同じ列の enum 値として予約する。M55 が記録するのは

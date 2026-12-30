@@ -118,7 +118,7 @@ TEST(InteractionDriverTest, ReportsAFailedSentenceAndGoesOn) {
   EXPECT_NE(results[0].failure_detail.find("あしたは"), std::string::npos);
   EXPECT_FALSE(results[1].failed()) << results[1].failure_detail;
 
-  const azookey::ipc::json::Value report(BuildInteractionReport(results, {}, {}));
+  const azookey::ipc::json::Value report(BuildInteractionReport(results, {}, {}, false));
   EXPECT_EQ(report.GetString("policy_version"), "v1");
   const auto* failures = report.GetArray("failures");
   ASSERT_TRUE(failures);
@@ -132,6 +132,17 @@ TEST(InteractionDriverTest, ReportsAFailedSentenceAndGoesOn) {
   EXPECT_EQ(summary->GetInt("committed"), 1);
   EXPECT_EQ(summary->GetInt("unedited"), 0);
   EXPECT_EQ(summary->GetNumber("corrections_median"), results[1].outcome.counts.Total());
+}
+
+// DEV-2889: the report itself says that the key state guard failed, so a comparison that does not
+// see the exit code can reject it.
+TEST(InteractionDriverTest, ReportsWhetherTheKeyStateGuardFailed) {
+  for (const bool failed : {false, true}) {
+    const azookey::ipc::json::Value report(BuildInteractionReport({}, {}, {}, failed));
+    const auto* value = report.Find("key_state_guard_failed");
+    ASSERT_TRUE(value);
+    EXPECT_EQ(value->AsBool(), failed);
+  }
 }
 
 TEST(InteractionDriverTest, FailsASentenceWithoutAnAnswerOrWithAHostError) {
@@ -161,7 +172,7 @@ TEST(InteractionDriverTest, FailsASentenceWithoutAnAnswerOrWithAHostError) {
   EXPECT_EQ(results[1].failure_detail, "test error");
   EXPECT_FALSE(results[2].failed()) << results[2].failure_kind << ": " << results[2].failure_detail;
 
-  const azookey::ipc::json::Value report(BuildInteractionReport(results, {}, {}));
+  const azookey::ipc::json::Value report(BuildInteractionReport(results, {}, {}, false));
   const auto* failures = report.GetArray("failures");
   ASSERT_TRUE(failures);
   ASSERT_EQ(failures->size(), 2u);
@@ -191,7 +202,8 @@ TEST(InteractionDriverTest, KeepsUnreachableSentencesOutOfTheSums) {
   unreachable.late_answers = 1;
   unreachable.model_deadline_answers = 2;
   unreachable.model_error_answers = 3;
-  const azookey::ipc::json::Value report(BuildInteractionReport({committed, unreachable}, {}, {}));
+  const azookey::ipc::json::Value report(
+      BuildInteractionReport({committed, unreachable}, {}, {}, false));
   const auto* summary = report.Find("summary");
   ASSERT_TRUE(summary);
   EXPECT_EQ(summary->GetInt("unreachable"), 1);

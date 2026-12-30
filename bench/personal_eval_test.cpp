@@ -452,6 +452,8 @@ TEST(PersonalEvalTest, ReportsTheFallbackRateOnlyOfMeasuredRequests) {
   const auto query = [](const std::string& reading, const std::string&, const std::string&) {
     CandidateQueryResult result;
     result.model_fell_back = reading == "あめ";
+    result.model_deadline_exceeded = reading != "あめ";
+    result.model_decoded = reading != "あめ";
     return result;
   };
   const auto input = BuildPersonalCases(MetricRows(), 1, NoPrivacySettings(), 0);
@@ -462,6 +464,7 @@ TEST(PersonalEvalTest, ReportsTheFallbackRateOnlyOfMeasuredRequests) {
   auto report = ipc::json::Parse(ReadText(options.output_path));
   ASSERT_TRUE(report && report->IsObject());
   EXPECT_DOUBLE_EQ(report->FindObject("summary")->at("fallback_rate").AsNumber(), 1.0 / 3.0);
+  EXPECT_DOUBLE_EQ(report->FindObject("summary")->at("timeout_rate").AsNumber(), 2.0 / 3.0);
 
   ASSERT_TRUE(RunPersonalEvaluation(options, BuildPersonalCases({}, 0, NoPrivacySettings(), 0),
                                     query, diagnostics, &error))
@@ -469,6 +472,7 @@ TEST(PersonalEvalTest, ReportsTheFallbackRateOnlyOfMeasuredRequests) {
   report = ipc::json::Parse(ReadText(options.output_path));
   ASSERT_TRUE(report && report->IsObject());
   EXPECT_EQ(report->FindObject("summary")->count("fallback_rate"), 0u);
+  EXPECT_EQ(report->FindObject("summary")->count("timeout_rate"), 0u);
 }
 
 TEST(PersonalEvalTest, ReportsZeroCasesAsZeroRatios) {

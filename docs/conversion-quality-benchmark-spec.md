@@ -383,7 +383,7 @@ M54 / M55 の訂正イベントテレメトリで収集・計測する。
 | `latency_p50_ms` | 中央値 |
 | `latency_p95_ms` | 95 パーセンタイル |
 | `latency_p99_ms` | 99 パーセンタイル |
-| `timeout_rate` | timeout 発生率 |
+| `summary.timeout_rate` | モデル（`--model`）を指定した実行の計測要求のうち、モデルの変換が期限で打ち切られた要求の率 |
 | `summary.fallback_rate` | モデル（`--model`）を指定した実行の計測要求のうち、モデルの変換器が代替の候補で答えた要求の率 |
 | `tiny_reranker.fallback_rate` | `--tiny-reranker on` の実行で `tiny_rerank` のログを残した計測要求のうち、並べ替えなかった要求の率 |
 | `memory_peak_mb` | プロセス RSS のピーク |
@@ -400,7 +400,20 @@ M54 / M55 の訂正イベントテレメトリで収集・計測する。
 （`unlogged`。スキップを含む）と warm-up は含めない。`off` の実行（全行が `disabled`）と、分母が 0 の実行は、
 項目を出さない。
 
-2 つの `fallback_rate` は診断値で、`diff_vs_baseline` と §14.3 の回帰ゲートの対象にしない。
+`summary.timeout_rate` の分母は `summary.fallback_rate` と同じである。打ち切られたかはエンジンの判定
+（`InferenceEngine::CandidatesResult::model_deadline_exceeded`）による。打ち切った beam が答えた要求と、
+最初の beam step より前の期限切れで代替が答えた要求の両方を数える（後者は `summary.fallback_rate` にも数える）。
+判定する変換の範囲は `summary.fallback_rate` と同じで、Tiny Reranker と NLL の時間切れは数えない。
+次の実行は項目を出さない。期限を測っていない実行の値を、期限内に変換した実行の 0 と区別するためである。
+`by_category` には出さない。
+
+- モデルを指定しない実行
+- 要求が 0 件の実行
+- モデルが一度も decode していない実行（decode の統計 `CandidatesResult::model_decode_stats` を持つ要求が
+  無い実行。llama.cpp を含まないビルドが当たる。`＿` と `＠` を含む読みはモデルを使わずに返すので、
+  decode に数えない）
+
+2 つの `fallback_rate` と `summary.timeout_rate` は診断値で、`diff_vs_baseline` と §14.3 の回帰ゲートの対象にしない。
 
 ## 7. CLI
 
@@ -584,6 +597,7 @@ per-case には、`typo_hyp_nll` として、`reason`、`latency_ms`、対象に
     "reading_fidelity_rate": 0.99,
     "latency_p95_ms": 45.2,
     "latency_p99_ms": 61.8,
+    "timeout_rate": 0.0,
     "fallback_rate": 0.01,
     "memory_peak_mb": 1820
   },
@@ -1195,8 +1209,8 @@ typo 補正は `off`、カテゴリの絞り込みは `all` とする。top5 系
 `summary` には件数として、ケース数 `n_cases`、純拒否の表層を持つケース数 `n_rejected_cases`、読んだ行数
 `n_rows_read`（評価に使える形で読めた行。`malformed_row` に数えた行は含まない）、理由ごとの除外の件数 `skipped`
 （`malformed_row`、`no_net_commit`、`secure_app`、`app_privacy_mode`、
-`app_learning_disabled`、`over_max_cases`）を載せる。latency と `summary.fallback_rate` は §6.3 と同じに求める
-（ケースが 0 件のとき、`fallback_rate` は 0 にせず出さない）。
+`app_learning_disabled`、`over_max_cases`）を載せる。latency、`summary.timeout_rate`、`summary.fallback_rate` は
+§6.3 と同じに求める（ケースが 0 件のとき、2 つの率は 0 にせず出さない）。
 
 ### 15.7 出力と baseline
 
@@ -1488,8 +1502,9 @@ Host の応答が無い、エラーを返した、試験の上限時間を過ぎ
 軸 2 の表 2 と表 3 の値は、`azookey_interaction_eval` に `--data <操作試験のデータ> --dict-dir <辞書のフォルダ>
 --output <JSON>`（モデルありは `--model <GGUF>` も）を渡して、前と後の build で 1 回ずつ測る。JSON は、群と副群の
 集計、文ごとの記録、失敗した文の `id` と理由、操作の方針の版、互換キー、TIP の問い合わせの期限を持つ。
-互換キーの `version` は最上位に置き、この JSON のスキーマ版とする。終了コードは、失敗した文があれば 1、開始か
-書き込みに失敗すれば 2 とする。モデルの変換が時間の予算で打ち切られたか、エラーに
+互換キーの `version` は最上位に置き、この JSON のスキーマ版とする。終了コードは、失敗した文があるか、打鍵の
+修飾キーの状態を固定する試験用のガードが失敗すれば 1、開始か書き込みに失敗すれば 2 とする。ガードの成否は
+最上位の `key_state_guard_failed` に出す。モデルの変換が時間の予算で打ち切られたか、エラーに
 なっても、Host は正常に応答する。その文は失敗にせず、候補窓の問い合わせの件数を `model_deadline_answers` と
 `model_error_answers` に出す。同じ build で 2 回流したときに操作の数が一致することは、モデルなしの構成だけで保証し、
 モデルありの構成では差のあった文の `id` を比較の記録に書く。
@@ -1497,8 +1512,9 @@ Host の応答が無い、エラーを返した、試験の上限時間を過ぎ
 表 2・表 3 と軸 2 の一覧は `scripts/compare-interaction-results.py <前の JSON> <後の JSON>` が markdown と JSON で出す。
 比べる変更に当たる互換キーは `--changed-key` で渡し、指定できないキーは軸 1 と同じである。JSON のスキーマ版、操作の
 方針の版、互換キー、`build_config`、`settings_overrides`、問い合わせの期限、文の集合のどれかが前後で違う入力と、
-群の集計が文ごとの記録と合わない入力は、比べずに終了コード 2 とする。群の合計と中央値は、前と後のそれぞれで失敗した
-文と到達不能の文を除いた値である。前か後で失敗した文がある群は対にできないので、軸 1 と同じく事故（規則 1）だけを
+群の集計が文ごとの記録と合わない入力は、比べずに終了コード 2 とする。集計の値は型も照合し、`true` と `false` を
+数として扱わない。`key_state_guard_failed` が `false` でない入力も同じに扱い、この項目の無い JSON は比べる。
+群の合計と中央値は、前と後のそれぞれで失敗した文と到達不能の文を除いた値である。前か後で失敗した文がある群は対にできないので、軸 1 と同じく事故（規則 1）だけを
 判定し、規則 2 と 0 件の上限を出さない。前か後で確定した文が 1 つも無い群（全文が到達不能など）は、修正の数を比べず
 「判定不能」と書き、到達不能の数を示す。改善、悪化、事故はその群でも数え、規則 1 と規則 2 を当てはめる。
 

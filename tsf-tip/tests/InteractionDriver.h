@@ -145,9 +145,10 @@ std::vector<std::string> InteractionSubgroups(const std::string& surface,
 double InteractionPercentile(std::vector<double> values, double fraction);
 
 // The whole report: `config` as given, the run's deadlines, one row per
-// sentence, the groups, and the failures.
+// sentence, the groups, the failures, and whether the key state guard reported
+// a failure during the run.
 ipc::json::Object BuildInteractionReport(const std::vector<InteractionResult>& results,
                                          const InteractionDeadlines& deadlines,
-                                         ipc::json::Object config);
+                                         ipc::json::Object config, bool key_state_guard_failed);
 
 }  // namespace azookey::tsf::test

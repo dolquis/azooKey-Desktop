@@ -675,23 +675,30 @@ void ValidateRunOptions(const ConversionQualityOptions& options, bool personal_e
   ValidateTypoLearningOptions(options, personal_eval);
 }
 
-// The measured queries of a run and those the model answered with its fallback's candidates.
-struct FallbackCount {
+// The measured queries of a run: those the model answered with its fallback's candidates, those
+// whose model conversion stopped at its deadline, and those for which the model ran a decode.
+struct ModelCount {
   uint64_t requests{};
   uint64_t fell_back{};
+  uint64_t timed_out{};
+  uint64_t decoded{};
 };
 
-// summary.fallback_rate (spec section 6.3). Without a model every answer is the fallback
-// converter's, and without a request there is no rate, so neither run has the key.
-void AddFallbackRate(const ConversionQualityOptions& options, const FallbackCount& count,
-                     j::Object* summary) {
+// summary.fallback_rate and summary.timeout_rate (spec section 6.3). Without a model every answer
+// is the fallback converter's, and without a request there is no rate, so neither run has the
+// keys. A model that never decoded met no deadline to measure: no timeout_rate rather than 0.
+void AddModelRates(const ConversionQualityOptions& options, const ModelCount& count,
+                   j::Object* summary) {
   if (options.model.empty() || count.requests == 0) return;
   summary->emplace("fallback_rate", j::Value(Ratio(count.fell_back, count.requests)));
+  if (count.decoded > 0) {
+    summary->emplace("timeout_rate", j::Value(Ratio(count.timed_out, count.requests)));
+  }
 }
 
 // Queries the case options.iterations times, keeping the last candidates and the median latency.
 EvaluatedCase EvaluateCase(EvaluationCase item, const ConversionQualityOptions& options,
-                           const CandidateQuery& query, FallbackCount* fallbacks) {
+                           const CandidateQuery& query, ModelCount* models) {
   const std::string& reading = item.typo ? item.observed_reading : item.input;
   std::vector<double> latencies;
   CandidateQueryResult last;
@@ -701,8 +708,10 @@ EvaluatedCase EvaluateCase(EvaluationCase item, const ConversionQualityOptions& 
     auto current = query(reading, item.left_context, item.raw_keys);
     const auto end = std::chrono::steady_clock::now();
     latencies.push_back(std::chrono::duration<double, std::milli>(end - start).count());
-    ++fallbacks->requests;
-    if (current.model_fell_back) ++fallbacks->fell_back;
+    ++models->requests;
+    if (current.model_fell_back) ++models->fell_back;
+    if (current.model_deadline_exceeded) ++models->timed_out;
+    if (current.model_decoded) ++models->decoded;
     if (iteration + 1 == options.iterations) last = std::move(current);
   }
   auto& candidates = last.candidates;
@@ -1158,9 +1167,9 @@ bool RunConversionQualityEvaluation(const ConversionQualityOptions& options,
     Aggregate typo_unlearned;
     size_t typo_store_hits = 0;
     TypoSnapshot built;
-    FallbackCount fallbacks;
+    ModelCount models;
     for (auto& item : cases) {
-      auto result = EvaluateCase(std::move(item), options, query, &fallbacks);
+      auto result = EvaluateCase(std::move(item), options, query, &models);
       const bool typo_clean = result.source.typo && !result.source.typo_type.has_value();
       Add(&summary, result, !typo_clean, options.typo_mode);
       if (!typo_clean) {
@@ -1190,7 +1199,7 @@ bool RunConversionQualityEvaluation(const ConversionQualityOptions& options,
 
     auto summary_json = SerializeMetrics(summary, true);
     summary_json.emplace("memory_peak_mb", j::Value(PeakMemoryMb()));
-    AddFallbackRate(options, fallbacks, &summary_json);
+    AddModelRates(options, models, &summary_json);
     if (options.typo_snapshot) {
       summary_json.emplace("typo_store_hit_cases",
                            j::Value(static_cast<uint64_t>(typo_store_hits)));
@@ -1288,7 +1297,7 @@ bool RunPersonalEvaluation(const ConversionQualityOptions& options,
     size_t rejected_cases = 0;
     size_t rejected_top1 = 0;
     size_t ordinal = 0;
-    FallbackCount fallbacks;
+    ModelCount models;
     for (const auto& item : input.cases) {
       EvaluationCase source;
       source.id = PersonalCaseId(++ordinal);
@@ -1296,7 +1305,7 @@ bool RunPersonalEvaluation(const ConversionQualityOptions& options,
       source.expected = item.expected;
       source.acceptable = item.acceptable;
       source.categories = {item.category};
-      auto result = EvaluateCase(std::move(source), personal_options, query, &fallbacks);
+      auto result = EvaluateCase(std::move(source), personal_options, query, &models);
       const auto shown = [&result](const std::string& surface, size_t limit) {
         const size_t end = (std::min)(limit, result.candidates.size());
         for (size_t index = 0; index < end; ++index) {
@@ -1330,7 +1339,7 @@ bool RunPersonalEvaluation(const ConversionQualityOptions& options,
     // The section 6.2 typo metrics do not apply to the user's commits.
     auto summary_json = SerializeMetrics(summary, false);
     summary_json.emplace("memory_peak_mb", j::Value(PeakMemoryMb()));
-    AddFallbackRate(personal_options, fallbacks, &summary_json);
+    AddModelRates(personal_options, models, &summary_json);
     summary_json.emplace("commit_coverage_top1", j::Value(Ratio(net_commits_top1, net_commits)));
     summary_json.emplace("commit_coverage_top5", j::Value(Ratio(net_commits_top5, net_commits)));
     summary_json.emplace("rejected_top1_rate", j::Value(Ratio(rejected_top1, rejected_cases)));

@@ -122,16 +122,16 @@ def check_summary(summary, members, path, name):
                 path, f"{name}: {key} does not match the sentences")
     corrections = summary.get("corrections")
     require(isinstance(corrections, dict)
-            and all(corrections.get(k) == sum(c["corrections"][k] for c in committed)
+            and all(is_count(corrections.get(k))
+                    and corrections[k] == sum(c["corrections"][k] for c in committed)
                     for k in COUNTS), path, f"{name}: corrections do not match the sentences")
-    require("corrections_median" in summary
-            and summary["corrections_median"] == (statistics.median(totals) if totals else None),
-            path, f"{name}: corrections_median does not match the sentences")
-    for key, value in (("sentence_ms_p50", percentile(sentence_ms, 0.50)),
+    # The type is checked too: False == 0 and True == 1.
+    for key, value in (("corrections_median", statistics.median(totals) if totals else None),
+                       ("sentence_ms_p50", percentile(sentence_ms, 0.50)),
                        ("sentence_ms_p95", percentile(sentence_ms, 0.95)),
                        ("preedit_ms_p95", percentile(preedit, 0.95))):
-        require(key in summary and summary[key] == value,
-                path, f"{name}: {key} does not match the sentences")
+        require(key in summary and (summary[key] is None or is_time(summary[key]))
+                and summary[key] == value, path, f"{name}: {key} does not match the sentences")
 
 
 def load_report(path):
@@ -142,6 +142,9 @@ def load_report(path):
     require(isinstance(report, dict), path, "not an object")
     require(type(report.get("version")) is int and report["version"] == REPORT_VERSION,
             path, f"version is not {REPORT_VERSION}")
+    # A report written before the driver had the key has none.
+    require(report.get("key_state_guard_failed", False) is False,
+            path, "the key state guard failed, or key_state_guard_failed is not a boolean")
     require(is_text(report.get("policy_version")), path, "no policy_version")
     for key in ("config", "deadlines", "summary", "by_category", "by_subgroup"):
         require(isinstance(report.get(key), dict), path, f"no {key}")

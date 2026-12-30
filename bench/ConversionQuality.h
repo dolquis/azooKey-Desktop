@@ -173,6 +173,11 @@ struct CandidateQueryResult {
   std::optional<TypoHypothesisNllDiagnostic> typo_hyp_nll;
   // InferenceEngine::CandidatesResult::model_fell_back, counted into summary.fallback_rate.
   bool model_fell_back{false};
+  // InferenceEngine::CandidatesResult::model_deadline_exceeded, counted into summary.timeout_rate.
+  bool model_deadline_exceeded{false};
+  // InferenceEngine::CandidatesResult::model_decode_stats has a value: the model ran a decode. A
+  // run without one has no summary.timeout_rate.
+  bool model_decoded{false};
 };
 
 // Called with the reading, the left context and the case's raw_keys (empty for a case without

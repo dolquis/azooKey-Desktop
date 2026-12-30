@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <filesystem>
@@ -468,6 +469,141 @@ TEST(ConversionQualityTest, FallbackRatesHaveTheirOwnDenominators) {
   report = ipc::json::Parse(ReadText(options.output_path));
   ASSERT_TRUE(report && report->IsObject());
   EXPECT_EQ(report->FindObject("tiny_reranker")->count("fallback_rate"), 0u);
+#endif
+}
+
+// Spec section 6.3: summary.timeout_rate is the share of the measured requests whose model
+// conversion stopped at its deadline, and a run in which the model never decoded has none.
+TEST(ConversionQualityTest, TimeoutRateCountsTheRequestsCutAtTheDeadline) {
+#if !defined(_WIN32)
+  GTEST_SKIP() << "SHA-256 uses Windows CNG and NFKC uses the Windows Normaliz API";
+#else
+  ScopedDirectory directory("azookey-conversion-quality-timeout");
+  const auto data = directory.path() / "bench" / "data" / "eval.jsonl";
+  WriteBytes(data,
+             "{\"id\":\"a\",\"input\":\"かな\",\"expected\":\"仮名\",\"category\":[\"general\"],"
+             "\"provenance\":\"authored\"}\n"
+             "{\"id\":\"b\",\"input\":\"もじ\",\"expected\":\"文字\",\"category\":[\"general\"],"
+             "\"provenance\":\"authored\"}\n");
+  const auto model = directory.path() / "model.gguf";
+  WriteBytes(model, "synthetic");
+  ConversionQualityOptions options;
+  options.eval_path = data;
+  options.output_path = directory.path() / "result.json";
+  options.iterations = 2;
+  uint64_t calls = 0;
+  // Which of the four requests falls back, is cut at the deadline and ran a decode.
+  std::array<bool, 4> fell_back{};
+  std::array<bool, 4> cut{};
+  std::array<bool, 4> decoded{};
+  const auto query = [&](const std::string&, const std::string&, const std::string&) {
+    CandidateQueryResult result;
+    result.model_fell_back = fell_back[calls % 4];
+    result.model_deadline_exceeded = cut[calls % 4];
+    result.model_decoded = decoded[calls % 4];
+    ++calls;
+    return result;
+  };
+  std::string error;
+  const auto summary_of = [&]() -> ipc::json::Object {
+    calls = 0;
+    EXPECT_TRUE(RunConversionQualityEvaluation(options, query, &error)) << error;
+    const auto report = ipc::json::Parse(ReadText(options.output_path));
+    if (!report || !report->IsObject()) return {};
+    EXPECT_EQ(report->FindObject("by_category")->at("general").AsObject().count("timeout_rate"),
+              0u);
+    return *report->FindObject("summary");
+  };
+
+  // A cut beam (second), a deadline fallback (third) and a degraded answer (fourth).
+  fell_back = {false, false, true, true};
+  cut = {false, true, true, false};
+  decoded = {true, true, true, false};
+  EXPECT_EQ(summary_of().count("timeout_rate"), 0u) << "a run without a model";
+
+  options.model = core::PathToUtf8(model);
+  auto summary = summary_of();
+  ASSERT_EQ(summary.count("timeout_rate"), 1u);
+  EXPECT_DOUBLE_EQ(summary.at("timeout_rate").AsNumber(), 0.5);
+  EXPECT_DOUBLE_EQ(summary.at("fallback_rate").AsNumber(), 0.5);
+
+  // Every answer is a deadline fallback: the deadline was measured.
+  fell_back = {true, true, true, true};
+  cut = {true, true, true, true};
+  decoded = {true, true, true, true};
+  summary = summary_of();
+  ASSERT_EQ(summary.count("timeout_rate"), 1u);
+  EXPECT_DOUBLE_EQ(summary.at("timeout_rate").AsNumber(), 1.0);
+
+  // The model decoded nothing (a build without llama.cpp): no rate, not 0.
+  cut = {};
+  decoded = {};
+  summary = summary_of();
+  EXPECT_EQ(summary.count("timeout_rate"), 0u);
+  EXPECT_DOUBLE_EQ(summary.at("fallback_rate").AsNumber(), 1.0);
+
+  // A symbol passthrough answers without the model and without falling back: still no decode.
+  fell_back = {false, true, true, true};
+  summary = summary_of();
+  EXPECT_EQ(summary.count("timeout_rate"), 0u);
+
+  // A model that answered within every deadline has a rate of 0.
+  fell_back = {};
+  decoded = {true, true, true, true};
+  summary = summary_of();
+  ASSERT_EQ(summary.count("timeout_rate"), 1u);
+  EXPECT_DOUBLE_EQ(summary.at("timeout_rate").AsNumber(), 0.0);
+#endif
+}
+
+// A result kept before summary.timeout_rate is still a baseline, and the rate is not compared
+// with a baseline that has it either.
+TEST(ConversionQualityTest, BaselineWithoutTimeoutRateStillCompares) {
+#if !defined(_WIN32)
+  GTEST_SKIP() << "SHA-256 uses Windows CNG and NFKC uses the Windows Normaliz API";
+#else
+  ScopedDirectory directory("azookey-conversion-quality-timeout-baseline");
+  const auto data = directory.path() / "bench" / "data" / "eval.jsonl";
+  WriteBytes(data,
+             "{\"id\":\"a\",\"input\":\"かな\",\"expected\":\"仮名\",\"category\":[\"general\"],"
+             "\"provenance\":\"authored\"}\n");
+  const auto model = directory.path() / "model.gguf";
+  WriteBytes(model, "synthetic");
+  ConversionQualityOptions options;
+  options.eval_path = data;
+  options.model = core::PathToUtf8(model);
+  options.output_path = directory.path() / "result.json";
+  options.iterations = 1;
+  const auto query = [](const std::string&, const std::string&, const std::string&) {
+    CandidateQueryResult result;
+    result.model_deadline_exceeded = true;
+    result.model_decoded = true;
+    return result;
+  };
+  std::string error;
+  ASSERT_TRUE(RunConversionQualityEvaluation(options, query, &error)) << error;
+  auto report = ipc::json::Parse(ReadText(options.output_path));
+  ASSERT_TRUE(report && report->IsObject());
+  ASSERT_EQ(report->FindObject("summary")->count("timeout_rate"), 1u);
+  const auto newer = directory.path() / "newer.json";
+  WriteBytes(newer, ReadText(options.output_path));
+  auto older = report->AsObject();
+  auto older_summary = *report->FindObject("summary");
+  older_summary.erase("timeout_rate");
+  older.insert_or_assign("summary", ipc::json::Value(std::move(older_summary)));
+  const auto baseline = directory.path() / "baseline.json";
+  WriteBytes(baseline, ipc::json::Stringify(ipc::json::Value(std::move(older))));
+
+  for (const auto& path : {baseline, newer}) {
+    options.baseline_path = path;
+    ASSERT_TRUE(RunConversionQualityEvaluation(options, query, &error)) << error;
+    report = ipc::json::Parse(ReadText(options.output_path));
+    ASSERT_TRUE(report && report->IsObject());
+    const auto* diff = report->FindObject("diff_vs_baseline");
+    ASSERT_TRUE(diff);
+    EXPECT_EQ(diff->count("top1_accuracy"), 1u);
+    EXPECT_EQ(diff->count("timeout_rate"), 0u);
+  }
 #endif
 }
 

@@ -15,8 +15,8 @@ namespace azookey::tsf {
 class ForegroundAppDetector final {
  public:
   core::ForegroundApp Get();
-  // The executable name alone, empty when it is unknown. It cannot change while
-  // the process lives, so this asks Windows once and never about a window.
+  // The executable name alone, empty when it is unknown. Cached until
+  // Invalidate(), and never asks Windows about a window.
   std::string ProcessName();
   void Invalidate() { cached_ = {}; }
 #ifdef AZOOKEY_TSF_TESTING

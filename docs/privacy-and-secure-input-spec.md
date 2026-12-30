@@ -161,6 +161,7 @@ struct ForegroundApp {                // core/include/azookey/core/AppProfileRes
 class ForegroundAppDetector {
 public:
   core::ForegroundApp Get();          // owner thread から同期取得
+  std::string ProcessName();          // 実行ファイル名だけ。解決できなければ空
   void Invalidate();                  // キャッシュをクリア
 };
 ```
@@ -171,11 +172,12 @@ public:
 
 ### 4.3 キャッシュ戦略・スレッド・解決機構・フェイルクローズ
 
-`Get()` / `Invalidate()` は TIP の owner thread から呼ぶ。検出器は
+`Get()` / `ProcessName()` / `Invalidate()` は TIP の owner thread から呼ぶ。検出器は
 `GetModuleFileNameW(nullptr, ...)` で入力を受け取る同一プロセスの実行ファイルを取得し、
 UTF-8 の basename を `Invalidate()` までキャッシュする。各 `Get()` で
 `GetFocus()` と `GetAncestor(..., GA_ROOT)` を使い、同一プロセスのウィンドウだけを
 対象に `GetClassNameW` でクラス名を取得する。クラスを取得できなければ空文字列とする。
+`ProcessName()` はウィンドウを問い合わせず、キャッシュした basename だけを返す。IPC の `app` にはこれを使う。
 500ms TTL や前面ウィンドウの WinEventHook は設けない。
 
 モジュールパス取得失敗・バッファ不足・basename の UTF-8 変換失敗では

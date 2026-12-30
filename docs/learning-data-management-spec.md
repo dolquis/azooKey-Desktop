@@ -180,7 +180,7 @@ Response（host → settings-app）:
   ほかの行と同じく出る。その忘却は英字の抑制を解く。
 - **学習の entry**: 1 つの `(reading, surface)` を 1 entry とし、app 別の行
   （`user-learning-enhancement-spec.md` §3.2）を合算する。`weight` は合計、
-  最終使用は最大、`tags` は app 名、`metadata` は `commit_count` / `accept_count` / `reject_count`。
+  最終使用は最大、`tags` は app 名（Host が書く行では空。同 §4.4）、`metadata` は `commit_count` / `accept_count` / `reject_count`。
   忘却済みの組は出さない。
 - **id**: ストア名、チャネル、読み、表記をそれぞれ長さ付きで連結した文字列の
   SHA-256 の先頭 16 桁（小文字 16 進）。キーから決まるので、Host の再起動後も変わらず、

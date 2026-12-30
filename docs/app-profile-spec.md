@@ -86,8 +86,8 @@ IPC リクエスト `QueryCandidates` / `QueryPredictions` に任意フィール
   - `app_profile`: `QueryCandidates.app` からプロファイルを解決し、§7 のタグ boost を
     掛ける。
   - `candidate_tag`: 応答の `CandidateField.tag` を埋める。
-- TIP はこの 2 つを見て、`app` の送出とタグの表示を有効にする。広告しない旧 Host に
-  `app` を送っても無視されるだけで、要求は失敗しない。
+- TIP は `app_profile` を広告する Host にだけ、照会の `app` を載せる。確定と訂正の `app` は広告の有無によらず載せる。
+  広告しない旧 Host に `app` を送っても無視されるだけで、要求は失敗しない。
 
 TIP が `app` を入れるのは、変換窓の `QueryCandidates`（`live = false`。`docs/segment-editing-spec.md` §5.1 の
 先頭文節の要求を含む）だけとする。

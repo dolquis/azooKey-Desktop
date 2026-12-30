@@ -1,6 +1,6 @@
 ---
 name: azookey-ci-workflows
-description: azooKey Desktop の .github/workflows（Build、Windows coverage、Docs lint、Sanitizers、Benchmark history、Compatibility tests、Release、SBOM、Secret scan）、CMakePresets.json、.pre-commit-config.yaml、dependabot、CODEOWNERS、justfile、scripts/ の Python チェッカーと cloud-setup.sh、main の branch ruleset を変更、レビュー、デバッグするときに使う。「CI が落ちた」「ジョブを足す」「preset を増やす」「チェックを必須にする」のような依頼でも、workflow や preset に触れるなら必ずこのスキルを使う。
+description: azooKey Desktop の .github/workflows（Build、Coverage、Docs lint、Sanitizers、Benchmark history、Compatibility tests、Release、SBOM、Secret scan）、CMakePresets.json、.pre-commit-config.yaml、dependabot、CODEOWNERS、justfile、scripts/ の Python チェッカーと cloud-setup.sh、main の branch ruleset を変更、レビュー、デバッグするときに使う。「CI が落ちた」「ジョブを足す」「preset を増やす」「チェックを必須にする」のような依頼でも、workflow や preset に触れるなら必ずこのスキルを使う。
 ---
 
 # azooKey CI とワークフロー

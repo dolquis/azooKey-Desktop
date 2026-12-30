@@ -24,7 +24,7 @@ Claude Code Remote の `create_session` で立てた子セッションは別の�
 
 | 資源 | 何が起きるか | 回避策 |
 |---|---|---|
-| sccache のサーバとキャッシュ | 既定（`CMakeLists.txt` の `AZOOKEY_USE_COMPILER_CACHE=ON`）では全 worktree が同じキャッシュを使う。別 checkout のヘッダを指す依存が返り、ヘッダ変更が再コンパイルを起こさないことがある。仕組みと確認方法は `docs/debugging.md` の sccache の節 | `-DAZOOKEY_USE_COMPILER_CACHE=OFF` で configure する。使い続けるなら `SCCACHE_DIR` とサーバのポート（`SCCACHE_SERVER_PORT`）を worktree ごとに分ける |
+| sccache のサーバとキャッシュ | 既定（`CMakeLists.txt` の `AZOOKEY_USE_COMPILER_CACHE=ON`）では全 worktree が同じサーバとキャッシュを使う。キャッシュのキーは checkout ごとに分かれている（DEV-1414）。仕組みと確認方法は `docs/debugging.md` の sccache の節 | 不要。`SCCACHE_DIR` は共有したままでよい。キーを分ける前に作った build ディレクトリは、同じ節の手順で依存の記録を確認する |
 | `%TEMP%` 配下の固定名ディレクトリ | 多くのテストが `std::filesystem::temp_directory_path()` の下に固定名のディレクトリを作り、作る前に `remove_all` する（例: `core/tests/runtime_logger_test.cpp` の `TestDirectory`）。並行する CTest が互いのファイルを消す | CTest を起動する前に、`TMP` と `TEMP` を worktree ごとのディレクトリへ向ける |
 | ミューテックス `Local\azooKey-runtime-log-<component>` | `core/src/RuntimeLogger.cpp` が作る。`Local\` はログオンセッション単位なので、worktree をまたいで同じものになる。CTest の `RESOURCE_LOCK azookey-runtime-log` は 1 回の `ctest` の中でしか効かない | `RESOURCE_LOCK azookey-runtime-log` を持つログ系テストは、worktree をまたいで直列に流す |
 | CPU とディスク | 同時ビルドの負荷で、待ち時間に上限を持つテストが偽の失敗になりうる。例は `ipc/tests/named_pipe_transport_test.cpp` の経過時間の上限アサート、inference-host の engine テストのロード期限、bench の smoke の `--max-p95-ms` | `AZOOKEY_CTEST_PARALLEL_JOBS`（`azookey_check` の並列数）や `ctest --parallel` を下げる。時間で落ちたテストは、他の build が止まった状態で単独に再実行してから判断する |

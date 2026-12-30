@@ -109,6 +109,17 @@ Host も、`secure = true` か `learning_allowed = false` の `QueryCandidates` 
 プロファイルによらない。タグ boost で 1 位が変わる読みでは、ライブ変換が見せていた表記と、Space で開いた窓の 1 位が
 違うことがある。
 
+次の 2 つの場面の Space は、打鍵中の応答の候補列が届いていれば、変換窓の `QueryCandidates` を送らずにその候補列で
+窓を開く。その窓には、アプリ別の優先（タグ boost、「もしかして」の枠、typo の補正の app の加点）が効かない。
+
+- TIP の前処理を通る理由が数字リライター（`numberRewriter`）だけのとき（`docs/legacy-parity-spec.md` §1.2
+  「候補窓の取得」の例外）。
+- 記号・絵文字の rewriter がオフで、英単語候補（`inlineEnglishCandidates`）の要求を送った Space の後、読みに戻って入力を
+  続け、ローマ字が読みと合わなくなったとき（数字を足したときなど）。その未確定文字列が空になるまで、TIP の前処理を
+  通り続けるためである。
+
+どちらも、Space が残りのローマ字をかなにしたときは `QueryCandidates` を送るので、優先が効く。
+
 確定と訂正の要求に入れる `app` は `docs/user-learning-enhancement-spec.md` §4.1 が定める。
 
 ## 4. 設定スキーマ

@@ -383,7 +383,7 @@ M54 / M55 の訂正イベントテレメトリで収集・計測する。
 | `latency_p50_ms` | 中央値 |
 | `latency_p95_ms` | 95 パーセンタイル |
 | `latency_p99_ms` | 99 パーセンタイル |
-| `timeout_rate` | timeout 発生率 |
+| `summary.timeout_rate` | モデル（`--model`）を指定した実行の計測要求のうち、モデルの変換が期限で打ち切られた要求の率 |
 | `summary.fallback_rate` | モデル（`--model`）を指定した実行の計測要求のうち、モデルの変換器が代替の候補で答えた要求の率 |
 | `tiny_reranker.fallback_rate` | `--tiny-reranker on` の実行で `tiny_rerank` のログを残した計測要求のうち、並べ替えなかった要求の率 |
 | `memory_peak_mb` | プロセス RSS のピーク |
@@ -400,7 +400,20 @@ M54 / M55 の訂正イベントテレメトリで収集・計測する。
 （`unlogged`。スキップを含む）と warm-up は含めない。`off` の実行（全行が `disabled`）と、分母が 0 の実行は、
 項目を出さない。
 
-2 つの `fallback_rate` は診断値で、`diff_vs_baseline` と §14.3 の回帰ゲートの対象にしない。
+`summary.timeout_rate` の分母は `summary.fallback_rate` と同じである。打ち切られたかはエンジンの判定
+（`InferenceEngine::CandidatesResult::model_deadline_exceeded`）による。打ち切った beam が答えた要求と、
+最初の beam step より前の期限切れで代替が答えた要求の両方を数える（後者は `summary.fallback_rate` にも数える）。
+判定する変換の範囲は `summary.fallback_rate` と同じで、Tiny Reranker と NLL の時間切れは数えない。
+次の実行は項目を出さない。期限を測っていない実行の値を、期限内に変換した実行の 0 と区別するためである。
+`by_category` には出さない。
+
+- モデルを指定しない実行
+- 要求が 0 件の実行
+- モデルが一度も decode していない実行（decode の統計 `CandidatesResult::model_decode_stats` を持つ要求が
+  無い実行。llama.cpp を含まないビルドが当たる。`＿` と `＠` を含む読みはモデルを使わずに返すので、
+  decode に数えない）
+
+2 つの `fallback_rate` と `summary.timeout_rate` は診断値で、`diff_vs_baseline` と §14.3 の回帰ゲートの対象にしない。
 
 ## 7. CLI
 
@@ -584,6 +597,7 @@ per-case には、`typo_hyp_nll` として、`reason`、`latency_ms`、対象に
     "reading_fidelity_rate": 0.99,
     "latency_p95_ms": 45.2,
     "latency_p99_ms": 61.8,
+    "timeout_rate": 0.0,
     "fallback_rate": 0.01,
     "memory_peak_mb": 1820
   },
@@ -1195,8 +1209,8 @@ typo 補正は `off`、カテゴリの絞り込みは `all` とする。top5 系
 `summary` には件数として、ケース数 `n_cases`、純拒否の表層を持つケース数 `n_rejected_cases`、読んだ行数
 `n_rows_read`（評価に使える形で読めた行。`malformed_row` に数えた行は含まない）、理由ごとの除外の件数 `skipped`
 （`malformed_row`、`no_net_commit`、`secure_app`、`app_privacy_mode`、
-`app_learning_disabled`、`over_max_cases`）を載せる。latency と `summary.fallback_rate` は §6.3 と同じに求める
-（ケースが 0 件のとき、`fallback_rate` は 0 にせず出さない）。
+`app_learning_disabled`、`over_max_cases`）を載せる。latency、`summary.timeout_rate`、`summary.fallback_rate` は
+§6.3 と同じに求める（ケースが 0 件のとき、2 つの率は 0 にせず出さない）。
 
 ### 15.7 出力と baseline
 

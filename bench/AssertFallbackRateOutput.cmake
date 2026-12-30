@@ -39,6 +39,11 @@ string(JSON rate GET "${report}" summary fallback_rate)
 if(NOT rate EQUAL 1)
   message(FATAL_ERROR "expected summary.fallback_rate 1, got ${rate}")
 endif()
+# DEV-2887: the mock runtime decodes nothing, so there is no deadline to measure and no rate.
+string(FIND "${report}" "timeout_rate" position)
+if(NOT position EQUAL -1)
+  message(FATAL_ERROR "a run in which the model never decoded has a timeout rate: ${report}")
+endif()
 
 run_bench(report)
 string(FIND "${report}" "fallback_rate" position)

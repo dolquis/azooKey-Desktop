@@ -5634,9 +5634,9 @@ STDMETHODIMP TextService::OnCompositionTerminated(TfEditCookie ecWrite,
     // A put-back input the app ended was not committed by the user (commit-undo-spec §7).
     pending_undo_correction_.reset();
   }
-  std::string terminated_surface =
-      external_termination ? (committing_ ? commit_surface_ : CurrentDisplayedPreeditSurface())
-                           : std::string{};
+  std::string terminated_surface = external_termination
+                                       ? (committing_ ? commit_surface_ : ShownSurfaceWithoutAKey())
+                                       : std::string{};
   std::string previous_surface = std::move(composition_range_surface_);
   ITfRange* terminated_range = nullptr;
   if (!terminated_surface.empty()) {
@@ -7062,12 +7062,26 @@ bool TextService::CarriedOriginBelongsToDocumentMgr(ITfDocumentMgr* document_mgr
   return ContextBelongsToDocumentMgr(carried_origin_context_, document_mgr);
 }
 
+// DEV-2971: a live conversion setting switched since the last draw changes what
+// CurrentDisplayedPreeditSurface draws next, not what the document shows.
+std::string TextService::ShownSurfaceWithoutAKey(bool* omit_reading) const {
+  if (!secure_input_.load(std::memory_order_relaxed)) {
+    // Empty while a candidate is shown, which does not follow the setting.
+    const std::string reading = DrawnReading();
+    if (auto shown = ShownTextToCommit(reading, reading)) {
+      if (omit_reading) *omit_reading = shown->omit_reading;
+      return std::move(shown->surface);
+    }
+  }
+  return CurrentDisplayedPreeditSurface(omit_reading);
+}
+
 // DEV-1743: the converted text a composition shows (the live conversion, the
 // highlighted candidate, the batch segments), or empty when it shows the
 // reading. Input no composition shows yet has nothing else to commit.
 std::string TextService::LifecycleShownSurface(bool* omit_reading) const {
   if (!composition_ || committing_ || !terminated_composition_surface_.empty()) return {};
-  std::string shown = CurrentDisplayedPreeditSurface(omit_reading);
+  std::string shown = ShownSurfaceWithoutAKey(omit_reading);
   if (shown == CurrentPreeditSurface()) return {};
   return shown;
 }

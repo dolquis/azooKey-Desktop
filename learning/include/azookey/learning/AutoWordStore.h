@@ -68,13 +68,34 @@ class AutoWordStore {
   // Missing file -> empty store, returns true. Malformed rows are skipped.
   // `retry` is for a Host start only (TransientReadRetry).
   bool Load(TransientReadRetry* retry = nullptr);
+
+  // The saves of this store run one at a time, each in its turn, and write a copy of the table
+  // taken once the turn has come: what changed before the turn is in the copy, and what changes
+  // during the write waits for the next save. An owner that also holds a lock of its own takes the
+  // turn first, since the saves before it may last (learning-data-management-spec section 11.1).
+  using SaveTurn = std::unique_lock<std::mutex>;
+  [[nodiscard]] SaveTurn TakeSaveTurn() const { return SaveTurn(save_mutex_); }
+
+  // Writes the table whether or not it changed.
   bool Save() const;
+  // Writes it only when dirty().
+  bool SaveUnsaved() const;
+  // Whether a word was added or changed since the last successful save. The words that
+  // PrunePending dropped do not count: the next start drops them again.
+  bool dirty() const;
   void Reset();
-  // Writers remain serialized through persistence. Readers keep seeing the
-  // previous table until the saved replacement is published.
-  bool ResetAndSave();
+  // Both publish their change only once it is saved, and readers see the table without it until
+  // then. A reset also keeps the other writers waiting. A change of state does not: what they
+  // record meanwhile stays. Unchanged and Changed both mean that the file holds the state: a word
+  // that has it already is saved when something is unsaved.
+  bool ResetAndSave() { return ResetAndSave(TakeSaveTurn()); }
+  bool ResetAndSave(const SaveTurn& turn);
   AutoWordSaveOutcome SetStateAndSave(const std::string& surface, const std::string& reading,
-                                      AutoWordState state);
+                                      AutoWordState state) {
+    return SetStateAndSave(surface, reading, state, TakeSaveTurn());
+  }
+  AutoWordSaveOutcome SetStateAndSave(const std::string& surface, const std::string& reading,
+                                      AutoWordState state, const SaveTurn& turn);
 
   // Records one mining observation. A new key is added as Pending; an existing
   // key has its count incremented. A rejected key is ignored entirely, count
@@ -141,19 +162,25 @@ class AutoWordStore {
     void Swap(Table& other) noexcept;
   };
   bool ParseText(std::string_view text, Table& table) const;
+  bool SaveInTurn() const;
   bool SaveSnapshot(const Table& table) const;
   static std::string SerializeTable(const Table& table);
   AutoWord* FindLocked(const std::string& surface, const std::string& reading);
   bool SetStateLocked(const std::string& surface, const std::string& reading, AutoWordState state);
 
-  // Lock order: writer mutex_, then table_mutex_. Readers take only the latter;
-  // encryption, file I/O and snapshot serialization never hold table_mutex_.
+  // Lock order: save_mutex_ (the turn), writer mutex_, then table_mutex_. Readers take only the
+  // last; encryption, file I/O and snapshot serialization never hold it. Only ResetAndSave and
+  // Load hold the writer mutex_ during file I/O.
+  mutable std::mutex save_mutex_;
   mutable std::mutex mutex_;
   mutable std::mutex table_mutex_;
   std::filesystem::path path_;
   const ByteCrypto* crypto_;
   bool save_blocked_by_load_failure_{false};
   Table table_;
+  // Guarded by table_mutex_: counts the changes of table_, and the value the file holds.
+  uint64_t revision_{0};
+  mutable uint64_t saved_revision_{0};
 };
 
 }  // namespace azookey::learning

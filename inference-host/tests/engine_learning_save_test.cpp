@@ -15,12 +15,16 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
+#include <vector>
 
+#include "../../learning/tests/HeldSaveCrypto.h"
 #include "../../learning/tests/TestByteCrypto.h"
 #include "ScopedTempDirectory.h"
 #include "azookey/core/SimpleConverter.h"
 #include "azookey/host/InferenceEngine.h"
+#include "azookey/learning/AutoWordStore.h"
 #include "azookey/learning/DpapiCrypto.h"
 #include "azookey/learning/LearningStore.h"
 #include "azookey/logging/RuntimeLogger.h"
@@ -392,6 +396,249 @@ TEST(EngineLearningSaveTest, ASaveThatThrowsIsOver) {
   ASSERT_EQ(flush.wait_for(kSaveReply), std::future_status::ready);
   EXPECT_TRUE(flush.get());
   EXPECT_TRUE(SavedPair(path, "いち", "一"));
+}
+
+// The stores whose every change is saved at once, one of them behind `crypto` (DEV-2888).
+struct EnglishOrNewWords {
+  explicit EnglishOrNewWords(bool new_words, uint32_t flush_every_n = 1000) : new_words(new_words) {
+    auto config = LearningSaveConfig(flush_every_n);
+    config.auto_word_mining_enabled = true;
+    engine = MakeEngine(kana, config);
+    engine->SetEnglishLearningStore(&english);
+    engine->SetAutoWordStore(&words);
+    engine->SetBackupCrypto(&plain);
+    // The start of the burst; the kana commits below save nothing.
+    EXPECT_TRUE(engine->CommitObservation("き", "木", kNowBase));
+  }
+
+  azookey::host::LearningDataStore store() const {
+    return new_words ? azookey::host::LearningDataStore::AutoWord
+                     : azookey::host::LearningDataStore::Learning;
+  }
+  static constexpr const char* kSurfaces[] = {"新語", "別語", "造語", "外来"};
+  static constexpr const char* kReadings[] = {"しんご", "べつご", "ぞうご", "がいらい"};
+  static constexpr const char* kEnglish[] = {"alpha", "beta", "gamma", "delta"};
+  const char* name(size_t i) const { return new_words ? kSurfaces[i] : kEnglish[i]; }
+
+  bool Commit(size_t i) {
+    return new_words ? engine->CommitObservation(kReadings[i], kSurfaces[i], kNowBase + 1)
+                     : engine->CommitEnglishObservation(kEnglish[i], kEnglish[i], kNowBase + 1);
+  }
+  bool CommitThatSavesNothing() { return engine->CommitObservation("き", "木", kNowBase + 1); }
+  // The id of the entry, once it is recorded.
+  std::string Recorded(size_t i) {
+    const auto deadline = std::chrono::steady_clock::now() + kSaveReply;
+    while (std::chrono::steady_clock::now() < deadline) {
+      const auto page = engine->ListLearningEntries(store(), name(i), 0, 1);
+      if (!page.entries.empty()) return page.entries.front().id;
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return {};
+  }
+  // What the file offers: a word that was forgotten stays in it as rejected.
+  bool Saved(size_t i) const {
+    if (!new_words) {
+      azookey::learning::LearningStore saved(english.legacy_path(), &plain);
+      return saved.LoadReadOnly() && saved.Rows(kEnglish[i], kEnglish[i]) != nullptr;
+    }
+    azookey::learning::AutoWordStore saved(words.path(), &plain);
+    if (!saved.Load()) return false;
+    for (const auto& word : saved.All())
+      if (word.surface == kSurfaces[i])
+        return word.state != azookey::learning::AutoWordState::Rejected;
+    return false;
+  }
+  bool dirty() const { return new_words ? words.dirty() : english.dirty(); }
+
+  const bool new_words;
+  ScopedTempDirectory temp;
+  azookey::learning::test::HeldSaveCrypto crypto;
+  azookey::learning::test::TestByteCrypto plain;
+  azookey::learning::LearningStore kana{temp.File("learning.tsv"), &plain};
+  azookey::learning::LearningStore english{
+      temp.File("english.tsv"),
+      new_words ? static_cast<const azookey::learning::ByteCrypto*>(&plain) : &crypto};
+  azookey::learning::AutoWordStore words{
+      temp.File("words.tsv"),
+      new_words ? static_cast<const azookey::learning::ByteCrypto*>(&crypto) : &plain};
+  std::unique_ptr<azookey::host::InferenceEngine> engine;
+};
+
+using HeldEnd = azookey::learning::test::HeldSaveCrypto::End;
+using azookey::learning::test::ReleaseOnExit;
+
+// Section 11.1 (DEV-2888): an erasure ends the save of the English learning or of the new words
+// that runs, so nothing it erased is written back, and an import keeps what was saved beside it.
+// Neither holds up a commit while it waits.
+TEST(EngineLearningSaveTest, ErasureAndImportDuringAnEnglishOrNewWordSave) {
+  using azookey::host::InferenceEngine;
+  using azookey::host::LearningDataStore;
+  enum class Operation { ForgetPair, ForgetEntry, Reset, Import };
+  for (const bool new_words : {false, true}) {
+    for (const auto operation :
+         {Operation::ForgetPair, Operation::ForgetEntry, Operation::Reset, Operation::Import}) {
+      // Only the learning has pairs, and forgetting one writes both channels.
+      if (new_words && operation == Operation::ForgetPair) continue;
+      for (const auto end : {HeldEnd::Succeeds, HeldEnd::Fails}) {
+        SCOPED_TRACE(::testing::Message()
+                     << "new_words=" << new_words << " operation=" << static_cast<int>(operation)
+                     << " end=" << static_cast<int>(end));
+        const auto archive_dir = std::make_unique<ScopedTempDirectory>();
+        const std::filesystem::path archive = archive_dir->File("backup.zip");
+        {
+          EnglishOrNewWords source(new_words);
+          ASSERT_TRUE(source.Commit(3));
+          ASSERT_EQ(source.engine->ExportLearningData({source.store()}, archive, true, {}).error,
+                    azookey::host::BackupError::None);
+        }
+        EnglishOrNewWords host(new_words);
+        host.crypto.HoldNext(end);
+        std::future<bool> saving;
+        std::future<bool> queued;
+        std::future<bool> change;
+        std::future<bool> other;
+        {
+          const ReleaseOnExit release{host.crypto};
+          saving = std::async(std::launch::async, [&] { return host.Commit(0); });
+          ASSERT_TRUE(host.crypto.WaitUntilHeld());
+          const auto id = host.Recorded(0);
+          ASSERT_FALSE(id.empty());
+          // Waits for its turn with its change recorded.
+          queued = std::async(std::launch::async, [&] { return host.Commit(1); });
+          ASSERT_FALSE(host.Recorded(1).empty());
+          change = std::async(std::launch::async, [&, id] {
+            switch (operation) {
+              case Operation::ForgetPair:
+                return host.engine->ForgetLearningPair("き", "木") ==
+                       InferenceEngine::ForgetOutcome::Forgotten;
+              case Operation::ForgetEntry:
+                return host.engine->ForgetLearningEntry(host.store(), id) ==
+                       InferenceEngine::ForgetOutcome::Forgotten;
+              case Operation::Reset:
+                return host.engine->ResetLearningStore(host.store()) ==
+                       InferenceEngine::ResetOutcome::Reset;
+              case Operation::Import:
+                break;
+            }
+            return host.engine
+                       ->ImportLearningData({host.store()}, archive,
+                                            azookey::learning::ImportConflictPolicy::Merge)
+                       .error == azookey::host::BackupError::None;
+          });
+          EXPECT_EQ(change.wait_for(kSaveStillWaits), std::future_status::timeout);
+          other = std::async(std::launch::async, [&] { return host.CommitThatSavesNothing(); });
+          EXPECT_EQ(other.wait_for(kSaveReply), std::future_status::ready);
+        }
+        EXPECT_TRUE(saving.get());
+        EXPECT_TRUE(queued.get());
+        EXPECT_TRUE(change.get());
+        EXPECT_TRUE(other.get());
+
+        const bool keeps_first =
+            operation == Operation::Import || operation == Operation::ForgetPair;
+        // Nothing is left that a later save would bring back.
+        for (const bool flushed : {false, true}) {
+          SCOPED_TRACE(flushed);
+          if (flushed) {
+            EXPECT_TRUE(host.engine->FlushLearningStore());
+          }
+          EXPECT_FALSE(host.dirty());
+          EXPECT_EQ(host.Saved(0), keeps_first);
+          EXPECT_EQ(host.Saved(1), operation != Operation::Reset);
+          EXPECT_EQ(host.Saved(3), operation == Operation::Import);
+        }
+      }
+    }
+  }
+}
+
+// Saves of one store run one at a time and copy it in their turn, so the last file is the newest,
+// and one save covers every commit that waited.
+TEST(EngineLearningSaveTest, EnglishAndNewWordSavesThatWaitedAreOneSave) {
+  for (const bool new_words : {false, true}) {
+    SCOPED_TRACE(new_words);
+    EnglishOrNewWords host(new_words);
+    host.crypto.HoldNext();
+    std::vector<std::future<bool>> commits;
+    {
+      const ReleaseOnExit release{host.crypto};
+      commits.push_back(std::async(std::launch::async, [&] { return host.Commit(0); }));
+      ASSERT_TRUE(host.crypto.WaitUntilHeld());
+      for (const size_t i : {1, 2}) {
+        commits.push_back(std::async(std::launch::async, [&, i] { return host.Commit(i); }));
+        ASSERT_FALSE(host.Recorded(i).empty());
+        EXPECT_EQ(commits.back().wait_for(std::chrono::milliseconds(20)),
+                  std::future_status::timeout)
+            << "answered before its save";
+      }
+    }
+    for (auto& commit : commits) EXPECT_TRUE(commit.get());
+    EXPECT_EQ(host.crypto.saves(), 2u);
+    EXPECT_FALSE(host.dirty());
+    for (const size_t i : {0, 1, 2}) EXPECT_TRUE(host.Saved(i)) << i;
+  }
+}
+
+// An erasure holds the turn while it waits for the save of the learning store that runs, so a
+// commit that has both to write ends that one before it waits for its turn.
+TEST(EngineLearningSaveTest, ACommitWritesItsLearningBeforeItWaitsForItsTurn) {
+  EnglishOrNewWords host(true, 1);
+  host.crypto.HoldNext();
+  std::future<bool> saving;
+  std::future<bool> queued;
+  {
+    const ReleaseOnExit release{host.crypto};
+    saving = std::async(std::launch::async, [&] { return host.Commit(0); });
+    ASSERT_TRUE(host.crypto.WaitUntilHeld());
+    queued = std::async(std::launch::async, [&] { return host.Commit(1); });
+    const auto written = [&] {
+      azookey::learning::LearningStore saved(host.kana.legacy_path(), &host.plain);
+      return saved.LoadReadOnly() && saved.Rows(host.kReadings[1], host.kSurfaces[1]) != nullptr;
+    };
+    const auto deadline = std::chrono::steady_clock::now() + kSaveReply;
+    while (!written() && std::chrono::steady_clock::now() < deadline)
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    EXPECT_TRUE(written());
+    EXPECT_EQ(queued.wait_for(std::chrono::seconds(0)), std::future_status::timeout);
+  }
+  EXPECT_TRUE(saving.get());
+  EXPECT_TRUE(queued.get());
+  EXPECT_FALSE(host.dirty());
+}
+
+// A save that failed, by an exception too, leaves the change unsaved for the next change, an
+// explicit flush or the shutdown, which gives up after three tries.
+TEST(EngineLearningSaveTest, FailedEnglishAndNewWordSavesAreTriedAgain) {
+  enum class Retry { NextCommit, Flush, Shutdown, FailingShutdown };
+  for (const bool new_words : {false, true}) {
+    for (const auto end : {HeldEnd::Fails, HeldEnd::Throws}) {
+      for (const auto retry :
+           {Retry::NextCommit, Retry::Flush, Retry::Shutdown, Retry::FailingShutdown}) {
+        SCOPED_TRACE(::testing::Message()
+                     << "new_words=" << new_words << " end=" << static_cast<int>(end)
+                     << " retry=" << static_cast<int>(retry));
+        EnglishOrNewWords host(new_words);
+        host.crypto.EndOthers(end);
+        EXPECT_TRUE(host.Commit(0));
+        EXPECT_FALSE(host.engine->FlushLearningStore());
+        EXPECT_TRUE(host.dirty());
+        EXPECT_FALSE(host.Saved(0));
+        const auto saves = host.crypto.saves();
+        const bool fails = retry == Retry::FailingShutdown;
+        if (!fails) host.crypto.EndOthers(HeldEnd::Succeeds);
+        if (retry == Retry::NextCommit) {
+          EXPECT_TRUE(host.Commit(1));
+        } else if (retry == Retry::Flush) {
+          EXPECT_TRUE(host.engine->FlushLearningStore());
+        } else {
+          host.engine.reset();
+        }
+        EXPECT_EQ(host.dirty(), fails);
+        EXPECT_EQ(host.Saved(0), !fails);
+        EXPECT_EQ(host.crypto.saves() - saves, fails ? 3u : 1u);
+      }
+    }
+  }
 }
 
 }  // namespace engine_learning_save_test

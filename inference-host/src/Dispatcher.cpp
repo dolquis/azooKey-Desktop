@@ -1861,8 +1861,8 @@ std::optional<ipc::Envelope> Dispatcher::HandleResolveNewWord(const ipc::Envelop
                                                              : UserDictionaryEditResult::Ok;
   LogPersistentEdit(runtime_logger_, req, "new_word_resolve", report);
   if (outcome == learning::AutoWordSaveOutcome::NotFound) return fail(ipc::kNewWordErrorNotFound);
-  // A repeated click is a success that changed nothing, and it does not
-  // rewrite the file.
+  // A repeated click is a success that changed nothing, and it rewrites the
+  // file only when something is unsaved.
   if (outcome == learning::AutoWordSaveOutcome::Unchanged) {
     res.ok = true;
     return reply();
@@ -2579,7 +2579,7 @@ std::optional<ipc::Envelope> Dispatcher::HandleCommitObservation(const ipc::Enve
     if (IsEnglishObservation(parsed->reading, parsed->chosen.tag)) {
       // M60 section 6.4: never the kana store, auto-word mining or the converter.
       engine_->CommitEnglishObservation(parsed->reading, parsed->chosen.surface, NowSec(),
-                                        parsed->observation_id, this);
+                                        parsed->observation_id, this, &save);
     } else if (engine_->CommitObservation(
                    parsed->reading, parsed->chosen.surface, NowSec(), parsed->observation_id,
                    parsed->app ? parsed->app->process_name : std::string(), parsed->left_context,
@@ -2588,7 +2588,7 @@ std::optional<ipc::Envelope> Dispatcher::HandleCommitObservation(const ipc::Enve
                    !privacy || privacy->typo_learning, &save)) {
       // M63-B (mixed-english-auto-conversion-spec section 11): the English the
       // composition was shown first, turned down.
-      engine_->RecordRejectedEnglish(parsed->shown, parsed->chosen.surface, NowSec());
+      engine_->RecordRejectedEnglish(parsed->shown, parsed->chosen.surface, NowSec(), &save);
     }
     res.ok = true;
   } else {

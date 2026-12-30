@@ -96,9 +96,13 @@ class AutoWordStore {
   explicit AutoWordStore(std::filesystem::path path);
 
   bool Load();
+  // 保存は 1 つずつ、番（SaveTurn）を取って行う。Save は無条件に、SaveUnsaved は dirty のときだけ書く。
+  SaveTurn TakeSaveTurn() const;
   bool Save() const;
+  bool SaveUnsaved() const;
+  bool dirty() const;
   void Reset();
-  // writer を直列化し、保存成功後に変更を公開する。
+  // 保存成功後に変更を公開する。番を先に取った呼び出し側は、番を渡す版を使う。
   bool ResetAndSave();
   AutoWordSaveOutcome SetStateAndSave(const std::string& surface, const std::string& reading,
                                      AutoWordState state);
@@ -144,11 +148,15 @@ class AutoWordStore {
 - 却下語は削除せず `state=rejected` で永続化し、再観測しても pending に戻さない。
 - `TrendingWordFetcher` のワーカースレッドから変更されるため、内部で writer を直列化する。
   表の読み取りには別の mutex を使い、暗号化・保存中も直前に公開された表を参照できる。
+  保存の番は writer の mutex とは別で、保存中も観測を受け付ける。保存中の変更は `dirty()` のまま残り、次の保存で書く
+  （`docs/learning-data-management-spec.md` §11.1）。
 - `ResolveNewWord` と学習データ管理の忘却は `SetStateAndSave`、全削除は `ResetAndSave` を使う。
-  writer の mutex を保持して複写を変更・保存し、成功したときだけ短い表のロック区間で公開する。
+  番を持って複写を変更・保存し、成功したときだけ短い表のロック区間で公開する。`SetStateAndSave` が公開するのは
+  その語の状態だけで、保存中の観測は残る。`ResetAndSave` は writer の mutex も保存の終わりまで持つ。
   保存失敗時は公開済みの表を変更せず、同時操作の更新を上書きしない。
   `AutoWordSaveOutcome` は変更・保存成功を `Changed`、同じ状態を `Unchanged`、
-  キー無しを `NotFound`、保存失敗を `SaveFailed` として返す。同じ状態は保存し直さない。
+  キー無しを `NotFound`、保存失敗を `SaveFailed` として返す。同じ状態は、未保存の変更が無ければ保存し直さない。
+  未保存の変更があれば、その状態がまだファイルに無いことがあるので、保存してから `Unchanged` を返す。
 
 ## 4. マイニング検出（M36-A）
 
@@ -174,7 +182,7 @@ void InferenceEngine::CommitObservation(reading, surface, now) {
     auto_word_store_->Observe(surface, reading, now,
                               config_.auto_word_min_count,
                               config_.auto_word_auto_register);
-    auto_word_store_->Save();
+    // 保存は、Host のロックをすべて放した後に SaveUnsaved で行う。
   }
 }
 ```
@@ -283,9 +291,9 @@ worker は `Start` / `Stop` で所有し、終了時に join してストアよ�
 
 Host は `TrendingFetchDependencies::ingest_and_save` を
 `InferenceEngine::IngestTrendingWords` へ接続する。同メソッドは writer 専用の
-`learning_history_mutex_` を保持して設定世代の確認から取り込み・保存まで行い、忘却・全削除と直列化する。
-保存中は `state_mutex_` を保持しない。
-Fetcher の設定 mutex はキャッシュ・ストアの書込みをまたいで保持しない。取り込みと保存は
+`learning_history_mutex_` を保持して設定世代の確認から取り込みまで行い、忘却・全削除と直列化する。
+保存は engine の mutex を放してから新語の保存の番で行い、保存に成功した後に確定した英単語を英単語辞書へ登録する。
+Fetcher の設定 mutex はキャッシュ・ストアの書込みをまたいで保持しない。取り込みは
 Fetcher の取得 mutex → engine の writer mutex → store の writer mutex の順で取得する。
 `Dispatcher::HandleUpdateConfig` は `ApplyConfig` が戻り state mutex が解放された後に
 Fetcher の設定 callback を呼ぶ。`Stop` / join も engine のロック外で行う。
@@ -448,7 +456,7 @@ parser の受理条件:
 - `ResolveNewWordResponse.ok` は「呼び出し後に対象語が要求した状態にあり、
   その状態がファイルに保存されている」を表す。`changed` はこの呼び出しで
   状態が変わった場合だけ `true` になる。既に同じ状態の語への同じ操作は
-  `ok=true, changed=false` を返し、ファイルを書き直さない。
+  `ok=true, changed=false` を返す。未保存の変更が無ければファイルを書き直さない。
 - `ok=false` のときは `error` に次のいずれかを入れる。
 
 | `error` | 意味 |
@@ -473,10 +481,10 @@ parser の受理条件:
 - `HandleListNewWordCandidates`: `auto_word_store_->ListByState(...)` の結果を
   `last_seen_epoch` の新しい順に並べ、`max_items` 件で切って `NewWordField` に変換。
 - `HandleResolveNewWord`: action に応じた目標状態を `AutoWordStore::SetStateAndSave`
-  へ渡す。`Changed` は `ok=true, changed=true`、`Unchanged` は保存せず
-  `ok=true, changed=false` を返す。`NotFound` は `not_found`、`SaveFailed` は
-  `save_failed` を返す。保存中は writer の mutex で別の接続の承認・却下を待たせ、
-  成功時だけ表を公開する。失敗時の表は操作前のままである。
+  へ渡す。`Changed` は `ok=true, changed=true`、`Unchanged` は
+  `ok=true, changed=false` を返す。確定や import が付けた状態の保存がまだなら、同じ状態でも保存してから答える。`NotFound` は `not_found`、`SaveFailed` は
+  `save_failed` を返す。保存中は保存の番で別の接続の承認・却下を待たせ、
+  成功時だけ状態を公開する。失敗時の状態は操作前のままである。
 
 ### 7-3. 承認 UI と代替経路
 

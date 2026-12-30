@@ -79,6 +79,7 @@ LearningDataPage InferenceEngine::ListLearningEntries(LearningDataStore store,
 
 InferenceEngine::ForgetOutcome InferenceEngine::ForgetLearningEntry(LearningDataStore store,
                                                                     const std::string& id) {
+  auto save_turns = TakeSaveTurnsFor(store);
   auto history_lock = LockHistoryWithoutLearningSave();
   LearningDataStores stores;
   std::optional<LearningDataEntry> entry;
@@ -125,8 +126,8 @@ InferenceEngine::ForgetOutcome InferenceEngine::ForgetLearningEntry(LearningData
     }
     case LearningDataStore::AutoWord: {
       if (!auto_word_store_) return ForgetOutcome::NotFound;
-      const auto outcome = auto_word_store_->SetStateAndSave(entry->surface, entry->reading,
-                                                             learning::AutoWordState::Rejected);
+      const auto outcome = auto_word_store_->SetStateAndSave(
+          entry->surface, entry->reading, learning::AutoWordState::Rejected, save_turns.auto_words);
       if (outcome == learning::AutoWordSaveOutcome::NotFound) return ForgetOutcome::NotFound;
       if (outcome == learning::AutoWordSaveOutcome::SaveFailed) return ForgetOutcome::SaveFailed;
       // DEV-1596: a word the English dictionary gained from its confirmation
@@ -134,6 +135,7 @@ InferenceEngine::ForgetOutcome InferenceEngine::ForgetLearningEntry(LearningData
       // response does not depend on it; the engine logs the result.
       if (outcome != learning::AutoWordSaveOutcome::Unchanged) {
         history_lock.unlock();
+        save_turns.auto_words.unlock();
         RetractRejectedEnglishWord(entry->surface, "forget");
       }
       return ForgetOutcome::Forgotten;
@@ -223,6 +225,7 @@ learning::TypoForgetResult InferenceEngine::DeleteTypoV2(std::unique_lock<std::m
 InferenceEngine::ForgetOutcome InferenceEngine::ForgetLearningPair(const std::string& reading,
                                                                    const std::string& surface,
                                                                    const Dispatcher* connection) {
+  const auto save_turns = TakeSaveTurnsFor(LearningDataStore::Learning);
   const auto history_lock = LockHistoryWithoutLearningSave();
   if (!store_) return ForgetOutcome::NotFound;
   std::string corrected;
@@ -368,6 +371,7 @@ InferenceEngine::TrendingIngestOutcome InferenceEngine::IngestTrendingWords(
     const std::function<bool()>& still_current) {
   std::vector<std::string> newly_confirmed;
   uint64_t english_epoch = 0;
+  learning::AutoWordStore* store = nullptr;
   {
     std::lock_guard history_lock(learning_history_mutex_);
     if (still_current && !still_current()) return TrendingIngestOutcome::Cancelled;
@@ -395,12 +399,14 @@ InferenceEngine::TrendingIngestOutcome InferenceEngine::IngestTrendingWords(
       }
     }
     auto_word_store_->IngestTrending(words, now_epoch, auto_promote);
-    if (!auto_word_store_->Save()) return TrendingIngestOutcome::SaveFailed;
+    store = auto_word_store_;
     for (const auto* word : unconfirmed) {
       if (is_confirmed(*word)) newly_confirmed.push_back(word->surface);
     }
   }
-  // Outside the history lock: each upsert may wait for the English
+  // Outside the history lock, as every save of the new words is.
+  if (!SaveAutoWords(*store)) return TrendingIngestOutcome::SaveFailed;
+  // Outside it as well: each upsert may wait for the English
   // dictionary's writer lock and flush two files, and commits must not queue
   // behind a whole batch of them.
   for (const auto& surface : newly_confirmed) {
@@ -409,7 +415,22 @@ InferenceEngine::TrendingIngestOutcome InferenceEngine::IngestTrendingWords(
   return TrendingIngestOutcome::Saved;
 }
 
+InferenceEngine::SaveTurns InferenceEngine::TakeSaveTurnsFor(LearningDataStore store) {
+  SaveTurns turns;
+  if (store == LearningDataStore::Learning) turns.english = std::unique_lock(english_save_mutex_);
+  if (store == LearningDataStore::AutoWord) {
+    learning::AutoWordStore* auto_words = nullptr;
+    {
+      std::scoped_lock lock(state_mutex_);
+      auto_words = auto_word_store_;
+    }
+    if (auto_words) turns.auto_words = auto_words->TakeSaveTurn();
+  }
+  return turns;
+}
+
 InferenceEngine::ResetOutcome InferenceEngine::ResetLearningStore(LearningDataStore store) {
+  auto save_turns = TakeSaveTurnsFor(store);
   auto history_lock = LockHistoryWithoutLearningSave();
   ClearTypoLearning();
   if (store == LearningDataStore::Learning) {
@@ -439,7 +460,7 @@ InferenceEngine::ResetOutcome InferenceEngine::ResetLearningStore(LearningDataSt
     }
     case LearningDataStore::AutoWord: {
       if (!auto_word_store_) return ResetOutcome::Unavailable;
-      if (!auto_word_store_->ResetAndSave()) return ResetOutcome::SaveFailed;
+      if (!auto_word_store_->ResetAndSave(save_turns.auto_words)) return ResetOutcome::SaveFailed;
       ClearTypoLearning();
       // DEV-1600: the English dictionary's runtime additions derive from the
       // rows just erased. Raised after the save, so an upsert for a word
@@ -450,6 +471,7 @@ InferenceEngine::ResetOutcome InferenceEngine::ResetLearningStore(LearningDataSt
       // the AutoWord store empty and is reported; a retry erases the same
       // words, as the journal survives every failed step.
       history_lock.unlock();
+      save_turns.auto_words.unlock();
       return ResetEnglishRuntimeAdditions() ? ResetOutcome::Reset : ResetOutcome::SaveFailed;
     }
     case LearningDataStore::UserDictionary:
@@ -693,6 +715,7 @@ LearningImportResult InferenceEngine::ImportLearningData(
   LearningImportResult result;
   bool saved = true;
   bool typo_pending = false;
+  bool auto_words_merged = false;
   {
     const auto lock = LockWithoutLearningSave(english_mutex_, typo_store_mutex_);
     auto stores = LearningDataStoresLocked();
@@ -717,16 +740,13 @@ LearningImportResult InferenceEngine::ImportLearningData(
         RefreshPersonaLocked();
       }
 
-      // The merged rows of the learning store are written at the end, without the locks.
+      // The merged rows of the learning, the English learning and the new words are written at
+      // the end, without the locks.
       (void)BeginLearningSaveLocked(learning_save);
-      saved = SaveEnglishStoreLocked(learning::kTransientFileRetryBudget);
       if (typo_merged) {
-        saved = SaveTypoStoreLocked() && saved;
+        saved = SaveTypoStoreLocked();
       }
-      if (detail::LearningStoreSelected(selected, LearningDataStore::AutoWord) &&
-          auto_word_store_) {
-        saved = auto_word_store_->Save() && saved;
-      }
+      auto_words_merged = detail::LearningStoreSelected(selected, LearningDataStore::AutoWord);
     }
     typo_pending = typo_merged && TypoSavePendingLocked();
   }
@@ -748,6 +768,8 @@ LearningImportResult InferenceEngine::ImportLearningData(
   if (user_dict_writer.owns_lock()) user_dict_writer.unlock();
   history_lock.unlock();
   saved = CompleteLearningSave(learning_save, learning::kTransientFileRetryBudget) && saved;
+  saved = SaveEnglishStore(learning::kTransientFileRetryBudget) && saved;
+  if (auto_words_merged) saved = SaveAutoWordStore() && saved;
   // A store that failed to save keeps the merge in memory and retries it at
   // the next flush (the user dictionary keeps its state before the import);
   // the response says "io" so the settings app reports that the import is not

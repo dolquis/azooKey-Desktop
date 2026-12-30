@@ -398,9 +398,11 @@ struct EngineHealthSnapshot {
 
 class InferenceEngine {
  public:
-  // A learning store save that has started: the copy to write, with the unsaved counts it covers.
-  // Destroying it writes the copy, unless that is done, so declare it before the locks that must
-  // not be held for the write.
+  // What a request still has to write once its locks are gone: a learning store save that has
+  // started (the copy to write, with the unsaved counts it covers), and whether it changed the
+  // English learning or the new words, which are copied only when their turn to be saved comes.
+  // Destroying it writes them in that order, so declare it before the locks that must not be held
+  // for the write.
   class PendingLearningSave {
    public:
     PendingLearningSave() = default;
@@ -417,6 +419,14 @@ class InferenceEngine {
     size_t observations_{0};
     std::optional<uint64_t> first_epoch_sec_;
     std::optional<uint64_t> last_epoch_sec_;
+    // Set by the two notes below, whether or not a save of the learning store started.
+    InferenceEngine* noted_by_{nullptr};
+    bool english_{false};
+    learning::AutoWordStore* auto_words_{nullptr};
+    // A word that the request promoted to Confirmed, for the English dictionary once it is saved,
+    // and the registration epoch from before.
+    std::optional<std::string> promoted_;
+    uint64_t english_epoch_{0};
   };
 
   InferenceEngine(std::unique_ptr<core::IConverter> converter, learning::LearningStore* store,
@@ -451,9 +461,10 @@ class InferenceEngine {
   // M60: the English learning channel (UserDataPaths::english_learning_path).
   // nullptr disables English learning; candidates are still offered.
   void SetEnglishLearningStore(learning::LearningStore* store);
-  // Until ReleaseLearningSaves, neither learning store is saved, not even by the destructor
-  // (learning-data-management-spec section 11.1). For a Host that does not know yet whether it
-  // will serve: another one may be saving to the same files. Called before the first request.
+  // Until ReleaseLearningSaves, neither the two learning stores nor the new words are saved, not
+  // even by the destructor (learning-data-management-spec section 11.1). For a Host that does not
+  // know yet whether it will serve: another one may be saving to the same files. Called before the
+  // first request.
   void HoldLearningSaves();
   // Saves the kana store soon if a save came due meanwhile. Later calls do nothing.
   void ReleaseLearningSaves();
@@ -479,11 +490,12 @@ class InferenceEngine {
   // English store is set.
   bool CommitEnglishObservation(const std::string& raw_romaji, const std::string& surface,
                                 uint64_t now_epoch_sec, const std::string& observation_id = {},
-                                const Dispatcher* connection = nullptr);
+                                const Dispatcher* connection = nullptr,
+                                PendingLearningSave* save = nullptr);
   // M63-B (mixed-english-auto-conversion-spec sections 8.1 and 11): whether the
   // English channel holds a negative observation of lower_key. Never waits:
-  // while a commit saves the channel, it answers as the last lookup or record
-  // of the key did.
+  // while the channel is locked, it answers as the last lookup or record of
+  // the key did.
   bool IsEnglishSuppressed(std::string_view lower_key);
   // Section 11, for a commit that is not English: records a negative
   // observation of each candidate of `shown` that has segments, the English
@@ -492,9 +504,10 @@ class InferenceEngine {
   // learning is allowed. Call it without holding any engine mutex. Returns the
   // number of keys recorded.
   size_t RecordRejectedEnglish(const std::vector<ipc::CandidateField>& shown,
-                               const std::string& chosen_surface, uint64_t now_epoch_sec);
-  // Test-only: runs while_held with the English channel lock held, as a
-  // commit's save does. while_held must not take that lock on this thread.
+                               const std::string& chosen_surface, uint64_t now_epoch_sec,
+                               PendingLearningSave* save = nullptr);
+  // Test-only: runs while_held with the English channel lock held.
+  // while_held must not take that lock on this thread.
   void HoldEnglishLockForTests(const std::function<void()>& while_held);
   // DEV-1584 (inline-english-candidate-spec section 4.8): an M36 word that has
   // just become Confirmed enters the English dictionary when inlineEnglishDictionary
@@ -837,8 +850,9 @@ class InferenceEngine {
   // On SaveFailed the in-memory contents are put back as they were.
   enum class ResetOutcome { Reset, Unavailable, SaveFailed };
   ResetOutcome ResetLearningStore(LearningDataStore store);
-  // Serializes the ingest/save transaction with reset and its failure rollback.
-  // A failed save retains valid ingested words in memory for the next retry.
+  // The ingestion is serialized with a reset by the history lock, and its save by the turn of the
+  // new words, so a reset after the ingestion is never undone by that save. A failed save retains
+  // valid ingested words in memory for the next retry.
   bool IngestTrendingWords(const std::vector<learning::AutoWord>& words, uint64_t now_epoch,
                            bool auto_promote);
   // Cancelled when still_current is false under the same lock, before anything changes,
@@ -959,8 +973,24 @@ class InferenceEngine {
   // DEV-1600: the AutoWord reset's erasure of the English dictionary's
   // runtime additions. true when there is nothing to erase.
   bool ResetEnglishRuntimeAdditions();
-  // Saves a dirty English store; logs a failure. Holds english_mutex_.
-  bool SaveEnglishStoreLocked(std::chrono::milliseconds retry_budget);
+  // The turns to save the English learning and the new words that an erasure of `store` holds, so
+  // that a save of what it erases ends before it and none starts until it is done. Taken before
+  // learning_history_mutex_: a save that waits for its turn holds up no commit.
+  struct SaveTurns {
+    std::unique_lock<std::mutex> english;
+    learning::AutoWordStore::SaveTurn auto_words;
+  };
+  SaveTurns TakeSaveTurnsFor(LearningDataStore store);
+  // Saves the English store when it is dirty, in its turn, from a copy taken under
+  // english_mutex_, and logs a failure, which leaves it dirty (learning-data-management-spec
+  // section 11.1). The caller holds no engine mutex, and has no learning store save of its own
+  // that has started and is not written.
+  bool SaveEnglishStore(std::chrono::milliseconds retry_budget);
+  // The same for the new words. Both also return true while HoldLearningSaves holds them: no
+  // request changes the stores before the Host serves.
+  bool SaveAutoWords(learning::AutoWordStore& store);
+  // SaveAutoWords for the store in use, if any.
+  bool SaveAutoWordStore();
   // M63-B section 11: the keys of `shown` a non-English commit of
   // chosen_surface records as negative observations. Looks the dictionary up;
   // call it before taking any engine mutex.
@@ -1072,6 +1102,9 @@ class InferenceEngine {
   // Complete holds no engine mutex.
   bool BeginLearningSaveLocked(PendingLearningSave& save);
   bool CompleteLearningSave(PendingLearningSave& save, std::chrono::milliseconds retry_budget);
+  // Have `save` write the English learning or the new words, which the caller changed.
+  void NoteEnglishChange(PendingLearningSave& save);
+  void NoteAutoWordChange(PendingLearningSave& save, learning::AutoWordStore& store);
   // Whether a commit and the flush worker have to leave a save for later. While the saves are held,
   // Begin itself leaves it, for the callers that do not ask.
   bool LearningSaveBlockedLocked() const;
@@ -1147,6 +1180,11 @@ class InferenceEngine {
   // once, without an order); the conversion path takes it alone.
   mutable std::mutex english_mutex_;
   learning::LearningStore* english_store_{nullptr};
+  // The turn to save the English store. A save holds it from its copy to its result, and an
+  // erasure of the learning until it is done, so an older copy never replaces a newer file and
+  // nothing erased is written back. Taken before learning_history_mutex_, like the turn of the
+  // AutoWordStore and before that one.
+  std::mutex english_save_mutex_;
   // M63-B: the keys IsEnglishSuppressed last found suppressed, for the
   // keystrokes that come while a commit holds english_mutex_. Its own lock,
   // taken after english_mutex_ or alone.

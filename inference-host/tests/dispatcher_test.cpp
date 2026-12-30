@@ -8,6 +8,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -22,6 +23,8 @@
 #include <string>
 #include <system_error>
 #include <thread>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 #ifdef _WIN32
@@ -31,6 +34,7 @@
 #include <Windows.h>
 #endif
 
+#include "../../learning/tests/HeldSaveCrypto.h"
 #include "../../learning/tests/TestByteCrypto.h"
 #include "../../reranker/tests/MockTinyRerankerRuntime.h"
 #include "../../third_party/sqlite/sqlite3.h"
@@ -383,6 +387,264 @@ TEST_F(DispatcherTest, OnlyTheCommitThatStartedALearningSaveWaitsForIt) {
       EXPECT_EQ(local_store.Rows("かな", "仮名")->begin()->second.commit_count, 1u);
     }
   }
+}
+
+// learning-data-management-spec section 11.1 (DEV-2888): the saves of the English learning and of
+// the new words hold no lock of the Host either, whatever started them.
+TEST_F(DispatcherTest, EnglishAndNewWordSavesHoldUpNoOtherConnection) {
+  using namespace std::chrono_literals;
+  using azookey::host::LearningDataStore;
+  using azookey::learning::ImportConflictPolicy;
+  using ipc::MessageType;
+  enum class Save {
+    EnglishCommit,
+    EnglishSegment,
+    RejectedEnglish,
+    EnglishFlush,
+    EnglishImport,
+    NewWordCommit,
+    NewWordImport,
+    Trending,
+    Resolve,
+  };
+  // The Dispatcher records with the real clock, and an old row would be pruned by it.
+  const auto now = static_cast<uint64_t>(std::time(nullptr));
+  constexpr auto kEnglish = static_cast<uint8_t>(azookey::core::CandidateTag::English);
+  const auto settings_path = temp_directory.File("save_settings.json");
+  const auto words_path = temp_directory.File("english_words.tsv");
+  std::ofstream(words_path, std::ios::binary) << "github\t100\n";
+  azookey::host::EngineConfig engine_config;
+  engine_config.learning_flush_every_n = 1000;
+  engine_config.learning_flush_interval_sec = 1000;
+  engine_config.english.dictionary_enabled = true;
+  engine_config.english.dictionary_path = words_path;
+
+  const auto commit_payload = [&](const std::string& id, const std::string& reading,
+                                  const std::string& surface, uint8_t tag = 0,
+                                  std::vector<ipc::CandidateField> shown = {}) {
+    ipc::CommitObservationRequest request;
+    request.observation_id = id;
+    request.reading = reading;
+    request.chosen.surface = surface;
+    request.chosen.tag = tag;
+    request.shown = std::move(shown);
+    request.secure = false;
+    request.learning_allowed = true;
+    return ipc::BuildCommitObservationRequest(request);
+  };
+  ipc::CommitSegmentsObservationRequest segments;
+  segments.observation_id = "saving";
+  segments.segments.resize(1);
+  segments.segments.front().reading = "apple";
+  segments.segments.front().chosen.surface = "apple";
+  segments.segments.front().chosen.tag = kEnglish;
+  segments.secure = false;
+  segments.learning_allowed = true;
+  ipc::CandidateField passed_over;
+  passed_over.surface = "github";
+  passed_over.reading = "github";
+  passed_over.tag = kEnglish;
+  passed_over.segments.resize(1);
+  passed_over.segments.front().end_char = 6;
+  ipc::ResolveNewWordRequest resolve;
+  resolve.surface = "新語";
+  resolve.reading = "しんご";
+  resolve.action = "confirm";
+  ipc::QueryCandidatesRequest query;
+  query.reading = "かな";
+
+  for (const auto save : {Save::EnglishCommit, Save::EnglishSegment, Save::RejectedEnglish,
+                          Save::EnglishFlush, Save::EnglishImport, Save::NewWordCommit,
+                          Save::NewWordImport, Save::Trending, Save::Resolve}) {
+    const auto number = std::to_string(static_cast<int>(save));
+    SCOPED_TRACE("save " + number);
+    const bool english = save <= Save::EnglishImport;
+    std::ofstream(settings_path) << R"({"privacy":{"mode":"normal"}})";
+    azookey::host::SettingsStore settings(settings_path);
+    ASSERT_EQ(settings.Load().status, azookey::host::SettingsLoadStatus::Loaded);
+    azookey::learning::test::HeldSaveCrypto held;
+    const azookey::learning::test::TestByteCrypto plain;
+    azookey::learning::LearningStore kana(temp_directory.File(("kana" + number).c_str()), &plain);
+    azookey::learning::LearningStore english_store(
+        temp_directory.File(("english" + number).c_str()),
+        english ? static_cast<const azookey::learning::ByteCrypto*>(&held) : &plain);
+    azookey::learning::AutoWordStore auto_words(
+        temp_directory.File(("words" + number).c_str()),
+        english ? static_cast<const azookey::learning::ByteCrypto*>(&plain) : &held);
+    if (english) english_store.Observe("apple", "apple", 1.0, now);
+    auto_words.Observe("新語", "しんご", now, 3, false);
+    azookey::host::InferenceEngine local_engine(std::make_unique<azookey::core::SimpleConverter>(),
+                                                &kana, engine_config);
+    local_engine.SetEnglishLearningStore(&english_store);
+    local_engine.SetAutoWordStore(&auto_words);
+    local_engine.SetBackupCrypto(&plain);
+    // The first commit of a burst saves the kana learning; the ones below only record.
+    ASSERT_TRUE(local_engine.CommitObservation("き", "木", now));
+    const std::filesystem::path archive = temp_directory.File(("backup" + number + ".zip").c_str());
+    const auto exported = english ? LearningDataStore::Learning : LearningDataStore::AutoWord;
+    ASSERT_EQ(local_engine.ExportLearningData({exported}, archive, true, {}).error,
+              azookey::host::BackupError::None);
+
+    const auto connect = [&](const std::string& client) {
+      auto target = std::make_unique<azookey::host::Dispatcher>(
+          &local_engine, &scheduler, nullptr, DefaultDispatcherConfig(), &settings, &auto_words);
+      ipc::HandshakeRequest hello;
+      hello.tip_version = "test";
+      hello.client_id = client;
+      hello.capabilities = {"secure_flag"};
+      EXPECT_TRUE(target->Dispatch(
+          MakeReq(9500, MessageType::Handshake, ipc::BuildHandshakeRequest(hello))));
+      return target;
+    };
+    const auto send = [&](const std::string& client, MessageType type, const std::string& payload) {
+      const auto reply = connect(client)->Dispatch(MakeReq(9501, type, payload));
+      if (!reply || type != MessageType::CommitObservation) return reply.has_value();
+      const auto parsed = ipc::ParseCommitObservationResponse(reply->payload_json);
+      return parsed && parsed->ok;
+    };
+    const auto start = [&] {
+      switch (save) {
+        case Save::EnglishCommit:
+          return send("saving", MessageType::CommitObservation,
+                      commit_payload("saving", "apple", "apple", kEnglish));
+        case Save::EnglishSegment:
+          return send("saving", MessageType::CommitSegmentsObservation,
+                      ipc::BuildCommitSegmentsObservationRequest(segments));
+        case Save::RejectedEnglish:
+          return send("saving", MessageType::CommitObservation,
+                      commit_payload("saving", "み", "実", 0, {passed_over}));
+        case Save::EnglishFlush:
+          return local_engine.FlushLearningStore();
+        case Save::EnglishImport:
+        case Save::NewWordImport:
+          return local_engine.ImportLearningData({exported}, archive, ImportConflictPolicy::Merge)
+                     .error == azookey::host::BackupError::None;
+        case Save::NewWordCommit:
+          return send("saving", MessageType::CommitObservation,
+                      commit_payload("saving", "しんご", "新語"));
+        case Save::Trending:
+          return local_engine.IngestTrendingWords({{"流行語", "りゅうこうご"}}, now + 1, true);
+        case Save::Resolve:
+          return send("saving", MessageType::ResolveNewWord,
+                      ipc::BuildResolveNewWordRequest(resolve));
+      }
+      return false;
+    };
+
+    held.HoldNext();
+    std::future<bool> saving;
+    std::vector<std::future<bool>> others;
+    const azookey::learning::test::ReleaseOnExit release{held};
+    saving = std::async(std::launch::async, start);
+    ASSERT_TRUE(held.WaitUntilHeld()) << "nothing was saved";
+    if (save == Save::Resolve) {
+      // A commit that observes a new word saves too, so it may wait, but not with a lock of the
+      // Host. Once its pair is listed, it holds what it is going to hold.
+      others.push_back(std::async(std::launch::async, [&] {
+        return send("observer", MessageType::CommitObservation,
+                    commit_payload("observer", "べつご", "別語"));
+      }));
+      const auto deadline = std::chrono::steady_clock::now() + 10s;
+      while (local_engine.ListLearningEntries(LearningDataStore::Learning, "べつご", 0, 1)
+                 .entries.empty()) {
+        ASSERT_LT(std::chrono::steady_clock::now(), deadline) << "the new word was not observed";
+        std::this_thread::sleep_for(1ms);
+      }
+    }
+    // One after another: a commit that waits keeps the privacy policy from the query after it.
+    std::ofstream(settings_path) << R"({"privacy":{"mode":"custom","custom":{"learning":false}},)"
+                                 << R"("dictionary":{"autoWordsEnabled":true}})";
+    std::vector<std::tuple<const char*, MessageType, std::string>> probes = {
+        {"a commit that saves nothing", MessageType::CommitObservation,
+         commit_payload("probe", "き", "木")},
+        {"QueryCandidates", MessageType::QueryCandidates, ipc::BuildQueryCandidatesRequest(query)},
+        {"Health", MessageType::Health, "{}"},
+        // What was allowed before learning went off is written all the same (section 5.1 of
+        // privacy-and-secure-input-spec).
+        {"turning learning off", MessageType::UpdateConfig, "{}"},
+    };
+    if (save == Save::EnglishCommit) {
+      probes.insert(probes.begin(), {"the same observation again", MessageType::CommitObservation,
+                                     commit_payload("saving", "apple", "apple", kEnglish)});
+    }
+    for (const auto& [name, type, payload] : probes) {
+      others.push_back(std::async(std::launch::async, [&, type = type, payload = payload] {
+        return send("probe", type, payload);
+      }));
+      EXPECT_EQ(others.back().wait_for(10s), std::future_status::ready) << name;
+    }
+    EXPECT_EQ(saving.wait_for(0ms), std::future_status::timeout) << "answered before its save";
+    held.Release();
+    EXPECT_TRUE(saving.get());
+    for (auto& other : others) EXPECT_TRUE(other.get());
+
+    if (english) {
+      EXPECT_FALSE(english_store.dirty());
+      azookey::learning::LearningStore saved(english_store.legacy_path(), &plain);
+      ASSERT_TRUE(saved.LoadReadOnly());
+      EXPECT_EQ(saved.size(), english_store.size());
+      ASSERT_NE(english_store.Rows("apple", "apple"), nullptr);
+      // Once before the save, and once by the commits that chose it, resent or not.
+      const bool chosen = save == Save::EnglishCommit || save == Save::EnglishSegment;
+      if (save != Save::EnglishImport) {
+        EXPECT_EQ(saved.Rows("apple", "apple")->begin()->second.commit_count, chosen ? 2u : 1u);
+      }
+    } else {
+      EXPECT_FALSE(auto_words.dirty());
+      azookey::learning::AutoWordStore saved(auto_words.path(), &plain);
+      ASSERT_TRUE(saved.Load());
+      EXPECT_EQ(saved.SerializeText(), auto_words.SerializeText());
+    }
+  }
+}
+
+// auto-word-registration-spec section 7-1: ok means that the file holds the state, also for a word
+// that a commit promoted and has not saved yet, as it writes the kana learning first (DEV-2888).
+TEST_F(DispatcherTest, ConfirmingAWordThatACommitHasNotSavedYetSavesIt) {
+  using ipc::MessageType;
+  azookey::learning::test::HeldSaveCrypto held;
+  const azookey::learning::test::TestByteCrypto plain;
+  azookey::learning::LearningStore kana(temp_directory.File("promoted_kana.tsv"), &held);
+  azookey::learning::AutoWordStore words(temp_directory.File("promoted_words.tsv"), &plain);
+  azookey::host::EngineConfig config;
+  config.auto_word_auto_register = true;
+  config.auto_word_min_count = 1;
+  azookey::host::InferenceEngine local_engine(std::make_unique<azookey::core::SimpleConverter>(),
+                                              &kana, config);
+  local_engine.SetAutoWordStore(&words);
+  azookey::host::Dispatcher other(&local_engine, &scheduler, nullptr, DefaultDispatcherConfig(),
+                                  nullptr, &words);
+  ipc::HandshakeRequest hello;
+  hello.tip_version = "test";
+  hello.client_id = "settings";
+  ASSERT_TRUE(
+      other.Dispatch(MakeReq(9510, MessageType::Handshake, ipc::BuildHandshakeRequest(hello))));
+
+  held.HoldNext();
+  std::future<bool> commit;
+  const azookey::learning::test::ReleaseOnExit release{held};
+  commit = std::async(std::launch::async, [&] {
+    return local_engine.CommitObservation("しんご", "新語", 1'700'000'000);
+  });
+  ASSERT_TRUE(held.WaitUntilHeld());
+  ASSERT_TRUE(words.dirty());
+
+  ipc::ResolveNewWordRequest resolve;
+  resolve.surface = "新語";
+  resolve.reading = "しんご";
+  resolve.action = "confirm";
+  const auto reply = other.Dispatch(
+      MakeReq(9511, MessageType::ResolveNewWord, ipc::BuildResolveNewWordRequest(resolve)));
+  ASSERT_TRUE(reply);
+  const auto parsed = ipc::ParseResolveNewWordResponse(reply->payload_json);
+  ASSERT_TRUE(parsed);
+  EXPECT_TRUE(parsed->ok);
+  EXPECT_FALSE(parsed->changed);
+  azookey::learning::AutoWordStore saved(words.path(), &plain);
+  ASSERT_TRUE(saved.Load());
+  EXPECT_EQ(saved.ListByState(azookey::learning::AutoWordState::Confirmed).size(), 1u);
+  held.Release();
+  EXPECT_TRUE(commit.get());
 }
 
 // learning-data-management-spec section 11.1: any request that arrives while a save is stalled
@@ -7338,6 +7600,58 @@ TEST_F(DispatcherTypoLearningTest, RecordAppNameKeepsTheAppOfASegmentsCommit) {
                         ipc::BuildCommitSegmentsObservationRequest(commit))));
   using Apps = std::vector<std::optional<std::string>>;
   EXPECT_EQ(EventApps("typo_accept"), (Apps{"segments.exe"}));
+}
+
+// learning-data-management-spec section 11.1 (DEV-2888): the new word of a corrected segment is
+// saved without the locks of the Host too. The word has to leave the dictionary after the query
+// that offered it, since a known word is not mined.
+TEST_F(DispatcherTypoLearningTest, ACorrectedSegmentSavesItsNewWordWithoutTheLocks) {
+  azookey::learning::test::HeldSaveCrypto crypto;
+  azookey::learning::AutoWordStore auto_words(temp_directory.File("segment_words.tsv"), &crypto);
+  host_engine.SetAutoWordStore(&auto_words);
+  // The engine outlives the store of this test, also when an assertion leaves.
+  const auto detach = [](azookey::host::InferenceEngine* used) { used->SetAutoWordStore(nullptr); };
+  const std::unique_ptr<azookey::host::InferenceEngine, decltype(detach)> attached(&host_engine,
+                                                                                   detach);
+  ipc::QueryBatchConversionRequest query;
+  query.reading = kTyped;
+  query.secure = false;
+  const auto response =
+      Send(ipc::MessageType::QueryBatchConversion, ipc::BuildQueryBatchConversionRequest(query));
+  ASSERT_TRUE(response);
+  const auto batch = ipc::ParseQueryBatchConversionResponse(response->payload_json);
+  ASSERT_TRUE(batch);
+  ASSERT_EQ(batch->segments.size(), 1u);
+  const auto chosen = CorrectionIn(batch->segments.front().candidates);
+  ASSERT_TRUE(chosen);
+  ASSERT_TRUE(host_engine.RemoveUserWord(kWord, kCorrected));
+  (void)host_engine.QueryCandidates("き", "",
+                                    1'700'000'000);  // Brings the dictionary index up to date.
+
+  ipc::CommitSegmentsObservationRequest commit;
+  commit.secure = false;
+  commit.learning_allowed = true;
+  commit.observation_id = "segments";
+  commit.segments.push_back({kTyped, *chosen, {}, false});
+  crypto.HoldNext();
+  std::future<bool> saving;
+  std::future<bool> other;
+  {
+    const azookey::learning::test::ReleaseOnExit release{crypto};
+    saving = std::async(std::launch::async, [&] {
+      return IsOk(Send(ipc::MessageType::CommitSegmentsObservation,
+                       ipc::BuildCommitSegmentsObservationRequest(commit)));
+    });
+    ASSERT_TRUE(crypto.WaitUntilHeld());
+    other = std::async(std::launch::async,
+                       [&] { return host_engine.CommitObservation("き", "木", 1'700'000'000); });
+    EXPECT_EQ(other.wait_for(std::chrono::seconds(10)), std::future_status::ready);
+    EXPECT_EQ(saving.wait_for(std::chrono::seconds(0)), std::future_status::timeout);
+  }
+  EXPECT_TRUE(saving.get());
+  EXPECT_TRUE(other.get());
+  EXPECT_FALSE(auto_words.dirty());
+  EXPECT_EQ(auto_words.Size(), 1u);
 }
 
 TEST_F(DispatcherTypoLearningTest, ACorrectionWordShownButNotChosenRecordsNothing) {

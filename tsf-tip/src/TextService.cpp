@@ -3311,6 +3311,8 @@ HRESULT TextService::HandleBracketKey(ITfContext* context, WPARAM key, LPARAM ke
       // commit, and let the next key retry without mixing in another edit.
       if (FAILED(commit) || committing_) return commit == E_OUTOFMEMORY ? commit : S_OK;
     }
+    // A mark that ends here leaves a caret, which the hint must see.
+    if (settings.pairing.wrap_selection) (void)AwaitsProofreadMarkEnd(context);
     const auto hint = BracketEditSession::ReadHint(context, client_id_);
     const auto action =
         core::EvaluateBracketInput(codepoint, alnum, hint, settings.pairing, settings.Table());
@@ -5568,13 +5570,15 @@ STDMETHODIMP TextService::OnPopContext(ITfContext* pic) try {
   ReleaseProofreadRange();
   if (pic && proofread_context_ && SameComIdentity(pic, proofread_context_.Get()))
     EndProofreadSession("context_pop");
+  // No lock comes from a context that is gone, and a mark kept for a retry
+  // would leave every later select without one, and hold every wrap back.
+  for (auto* held : {&proofread_mark_, &proofread_mark_ending_})
+    if (pic && *held && SameComIdentity(pic, (*held)->context())) held->reset();
   if (pic && proofread_selection_) {
     Microsoft::WRL::ComPtr<ITfContext> selected;
     if (FAILED(proofread_selection_->GetContext(&selected)) ||
         SameComIdentity(pic, selected.Get())) {
       proofread_selection_.Reset();
-      // No lock comes from a context that is gone, and a mark kept for a retry
-      // would leave every later select without one.
       proofread_mark_.reset();
       proofread_mark_ending_.reset();
     }
@@ -11139,16 +11143,20 @@ void TextService::EndProofreadMark() {
     proofread_mark_ = mark;  // The next key or focus change tries again.
 }
 
-bool TextService::AwaitsProofreadMarkEnd(ITfContext* context) {
+bool TextService::ProofreadMarkStands(ITfContext* context) const {
   const auto stands = [&](const std::shared_ptr<TipRangeComposition>& mark) {
     return mark && mark->alive() && SameComIdentity(mark->context(), context);
   };
-  if (!proofread_mark_ && stands(proofread_mark_ending_)) {
+  return stands(proofread_mark_) || stands(proofread_mark_ending_);
+}
+
+bool TextService::AwaitsProofreadMarkEnd(ITfContext* context) {
+  if (!proofread_mark_ && ProofreadMarkStands(context)) {
     // Its session may be lost.
     proofread_mark_ = std::exchange(proofread_mark_ending_, nullptr);
     EndProofreadMark();
   }
-  return stands(proofread_mark_) || stands(proofread_mark_ending_);
+  return ProofreadMarkStands(context);
 }
 
 void TextService::DropProofreadLeftRange() {

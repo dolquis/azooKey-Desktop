@@ -542,6 +542,7 @@ HRESULT TipRangeComposition::RequestEnd(
     composition->composition_.Reset();
     return S_OK;
   }
+  composition->end_requested_ = true;
   HRESULT hr = E_OUTOFMEMORY;
   try {
     const auto context = composition->context_;

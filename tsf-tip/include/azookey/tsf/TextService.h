@@ -2583,6 +2583,7 @@ class TextService final : public ITfTextInputProcessorEx,
   // Tries again to end the mark whose ending session `context` holds back.
   // Whether one still stands there.
   bool AwaitsProofreadMarkEnd(ITfContext* context);
+  bool ProofreadMarkStands(ITfContext* context) const;
   // The caret an ended mark left no longer stands for its range.
   void DropProofreadLeftRange();
   // The document or the thread loses the focus, or the context goes away: ends

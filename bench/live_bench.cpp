@@ -1284,6 +1284,8 @@ int main(int argc, char** argv) {
           output.corrected_reading = std::move(result.corrected_reading);
           output.typo_words = std::move(typo_words);
           output.model_fell_back = result.model_fell_back;
+          output.model_deadline_exceeded = result.model_deadline_exceeded;
+          output.model_decoded = result.model_decode_stats.has_value();
           if (hyp_nll_observed) {
             azookey::bench::TypoHypothesisNllDiagnostic diagnostic;
             diagnostic.reason = std::move(hyp_nll_observed->reason);

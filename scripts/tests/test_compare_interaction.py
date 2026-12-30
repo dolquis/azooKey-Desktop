@@ -297,6 +297,34 @@ class CompareInteractionTests(unittest.TestCase):
             with self.subTest(name=name):
                 self.assert_rejected(good, broken(change), message)
 
+    def test_summary_values_of_another_type_are_rejected(self):
+        # False == 0 and True == 1, so an equality check alone would accept each of these.
+        for name, cases, key, value in (
+                ("correction", [sentence("a")], "resizes", False),
+                ("median", [sentence("a")], "corrections_median", False),
+                ("p50", [sentence("a", ms=1.0)], "sentence_ms_p50", True),
+                ("p95", [sentence("a", ms=0.0)], "sentence_ms_p95", False),
+                ("preedit", [sentence("a", preedit=(1.0,))], "preedit_ms_p95", True)):
+            good = report(cases)
+            bad = json.loads(json.dumps(good))
+            values = bad["summary"]["corrections"] if name == "correction" else bad["summary"]
+            values[key] = value
+            with self.subTest(name=name):
+                self.compare(good, good)
+                self.assert_rejected(good, bad, "corrections do not match"
+                                     if name == "correction" else key)
+
+    def test_report_of_a_failed_key_state_guard_is_rejected(self):
+        passed = {**report([sentence("a")]), "key_state_guard_failed": False}
+        older = report([sentence("a")])
+        # A report written before the key has none and still compares.
+        self.compare(older, passed)
+        for value in (True, 0, None):
+            failed = {**older, "key_state_guard_failed": value}
+            with self.subTest(value=value):
+                self.assert_rejected(failed, passed, "before.json: the key state guard failed")
+                self.assert_rejected(passed, failed, "after.json: the key state guard failed")
+
     def test_broken_json_is_rejected_with_exit_code_two(self):
         good = self.write("good.json", report([sentence("a")]))
         text = good.read_text(encoding="utf-8")

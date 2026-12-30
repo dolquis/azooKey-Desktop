@@ -11,6 +11,7 @@ endforeach()
 add_test(NAME azookey_test_log_environment
   COMMAND "${CMAKE_COMMAND}" -E env ${azookey_test_log_settings}
           "${CMAKE_CTEST_COMMAND}" --test-dir "${CMAKE_CURRENT_BINARY_DIR}"
+          -C "$<IF:$<BOOL:$<CONFIG>>,$<CONFIG>,NoConfig>"
           -R "^azookey_test_log_environment_probe$" --no-tests=error --output-on-failure)
 set_tests_properties(azookey_test_log_environment azookey_test_log_environment_probe
   PROPERTIES TIMEOUT 60)

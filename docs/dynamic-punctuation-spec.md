@@ -573,8 +573,9 @@ Host は `auto_punctuation` が `true` で、設定の `liveConversion` と `dyn
 **任意配列 `segments[]`** を持つ（X-1-1 の segments と整合）。Host は挿入が有効な要求（§7.1 の
 3 条件がすべて真）の応答に `segments` を付ける。規則に当たらず句読点が入らなかったときも文節を返すので、
 句読点が入ったかどうかは各 segment の `auto_punctuation` で判断する。挿入が無効な要求の応答と、
-変換結果が空（`surface` が空）の応答は `segments` を付けず、従来どおり（句読点なし・文節情報なし）に
-解釈される。
+変換結果が空（`surface` が空）の応答は、この節の `segments` を付けず、従来どおり（句読点なし・文節情報なし）に
+解釈される。挿入が無効な要求でも、要求と違う読みから変換した応答は、その読みの 1 文節を付ける
+（`docs/legacy-parity-spec.md` §2.2）。
 代替経路の `QueryCandidatesResponse` も、`candidates[]` + `partial` に加えて同じ `segments[]` を持つ。
 
 変換器が文節境界を返さない場合、host は最良候補全体を 1 文節として扱い、
@@ -869,7 +870,7 @@ TIP が `!auto_punctuation` 各文節を既存 `CommitObservation` で順次送�
 - これらを欠く JSON のパースで `false` / `"ja"` の既定になる（後方互換）。
 - `QueryLiveConversionResponse`（と `QueryCandidatesResponse`）の round-trip で `segments[]`
   （`auto_punctuation` マーカ・`surface`・`reading`・UTF-16 オフセット）が保存される。`segments` を欠く
-  JSON は空 `segments` にパースされ、従来応答として解釈できる。挿入が無効な要求への応答は `segments` を
+  JSON は空 `segments` にパースされ、従来応答として解釈できる。挿入が無効な要求への応答は、句読点の `segments` を
   wire に載せない。各 `segments[].surface` の連結が応答の `surface` と一致する。
 - **学習スライスのバイト安全性** (host or 状態機械テスト): 日本語を含む確定で、各文節の学習
   surface が **`seg.surface` 文字列**から取られ、UTF-16 オフセットでの `substr` で壊れないこと

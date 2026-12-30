@@ -737,11 +737,17 @@ azooKey は共有 per-user `inference-host` + Named Pipe + クラッシュ隔離
 | 要求 `secure` | 入力欄が secure か（同 §9.4） | secure とみなす。wire には `false` だけを載せる |
 | 応答 `surface` | 最良 1 件の表層 | 必須 |
 | 応答 `confidence` | 最良候補の信頼度。有限の 0.0..1.0 で、範囲外の応答は不正とする | 必須 |
-| 応答 `segments[]` | 句読点を挿入した要求での `surface` の分節（`docs/dynamic-punctuation-spec.md` §7.2）と M63 の区間（`docs/mixed-english-auto-conversion-spec.md` §9.2） | 空 |
+| 応答 `segments[]` | 句読点を挿入した要求での `surface` の分節（`docs/dynamic-punctuation-spec.md` §7.2）、M63 の区間（`docs/mixed-english-auto-conversion-spec.md` §9.2）、要求と違う読みから変換した応答の 1 文節（下記） | 空 |
 
 M14 の軽量経路では候補の順位スコアをゼロ基準の sigmoid で単調に写像する。
 X-1 の多 pass 推論では上位 2 候補の差を使って信頼度を較正する。
 Host は Handshake 応答で `query_live_conversion` capability を広告する。
+
+応答の表層を変換した読みが要求の `kana` と違うときは、句読点と M63 の `segments` が無くても、表層全体を
+その読みの 1 文節として `segments[]` に載せる（offset は UTF-16 単位で表層全体、`score` は 1.0）。打ち間違いの
+補正で読みを置き換えたとき（`docs/typo-correction-learning-spec.md` §5）と、モデルを使わない変換器が要求の読みで
+始まる長い語を返したときに起きる。TIP はこの読みで学習を観測し、打った読みと表層の組を観測しない（§2.3.1）。
+読みが同じ応答、表層が空の応答、`secure` の要求への応答には載せない。
 旧 Host が広告しない場合、TIP は `QueryCandidates` の先頭候補を preedit に使う。
 
 既存 `QueryCandidates` と分けるのは：
@@ -893,7 +899,7 @@ top-2 候補との差を基準）する。
 
 文節（segment）ごとに異なる属性を割り当てる。`ITfRange` を文節境界で分割し、
 `ITfProperty::SetValue` を文節ごとに呼ぶ。文節境界は `QueryLiveConversionResponse.segments[]` の
-`start_char` / `end_char` / `score`（§2.2。`LiveSegment`）で受け取る。通常の要求の応答は `segments[]` を持たないので、持たない応答は表層全体を 1 文節として属性を決める。
+`start_char` / `end_char` / `score`（§2.2。`LiveSegment`）で受け取る。通常の要求の応答は、要求と違う読みから変換したとき（§2.2）を除いて `segments[]` を持たないので、持たない応答は表層全体を 1 文節として属性を決める。
 通常の要求の `segments[]` に信頼度の `score` を載せる拡張は、この横断項目で行う。要求 ID は Envelope の `request_id` に置く。
 
 ## 3. 予測候補ウィンドウ (M15)

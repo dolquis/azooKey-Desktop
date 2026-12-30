@@ -15699,6 +15699,27 @@ TEST(TsfTipLiveCommitLearningTest, TheReadingAsItsOwnAnswerIsObservedOnlyWithSeg
   }
 }
 
+// Section 2.2: the Host names the reading it converted when that is not the
+// typed one (a typo auto-replace, or a word that starts with the reading).
+TEST(TsfTipLiveCommitLearningTest, AnAnswerFromAnotherReadingIsObservedForThatReading) {
+  for (const bool dynamic : {false, true}) {
+    for (const WPARAM key : {WPARAM{VK_RETURN}, WPARAM{VK_OEM_PERIOD}}) {
+      SCOPED_TRACE(::testing::Message() << "dynamic " << dynamic << " key " << key);
+      DocumentPreeditHarness h;
+      OemCompositionTranslationGuard oem_translation;
+      StartLiveCommit(h, dynamic);
+      TypeTypoRomaji(h, "KONNNI");
+      ASSERT_EQ(h.service.preedit_kana_, "こんに");
+      DeliverLiveAnswer(h, "こんに", "今日は", {LiveSeg("今日は", "こんにちは", false)});
+      ASSERT_EQ(h.context.document->text, L"今日は");
+      CommitLive(h, key);
+      EXPECT_EQ(h.context.document->text, key == VK_RETURN ? L"今日は" : L"今日は。");
+      EXPECT_EQ(ObservationCount(h), 1u);
+      EXPECT_EQ(h.service.learned_pairs_for_test(), (LearnedPairs{{"こんにちは", "今日は"}}));
+    }
+  }
+}
+
 // A candidate answer that corrects the reading (M35) keeps the live surface,
 // which was converted from the reading before the correction.
 TEST(TsfTipLiveCommitLearningTest, ASurfaceOfTheReadingBeforeACorrectionIsNotObserved) {
@@ -23411,6 +23432,58 @@ TEST(TsfTipCommitUndoTest, AutomaticPunctuationIsNeitherPutBackNorNamed) {
   ASSERT_EQ(corrections.size(), 1u);
   EXPECT_EQ(corrections[0].reading, "か");
   EXPECT_EQ(corrections[0].rejected_surface, "蚊");
+}
+
+// DEV-2723: the reading a live answer names in its segment is only what is
+// learned. The text, its reading property and the reading put back stay the
+// typed ones, as for an answer without segments.
+TEST(TsfTipCommitUndoTest, AnotherReadingOfALiveAnswerChangesOnlyTheLearnedPair) {
+  enum class Next { Undo, Forget, Backspace };
+  for (const bool named : {false, true}) {
+    for (const Next next : {Next::Undo, Next::Forget, Next::Backspace}) {
+      SCOPED_TRACE(::testing::Message() << "named " << named << " next " << static_cast<int>(next));
+      DocumentPreeditHarness h;
+      const auto& readings = h.RecordReadings().readings;
+      ConfigureUndoHarness(h);
+      h.service.set_live_conversion_for_test(true);
+      TypeTypoRomaji(h, "KONNNI");
+      ASSERT_EQ(h.service.preedit_kana_, "こんに");
+      std::vector<azookey::ipc::LiveSegment> segments;
+      if (named) segments.push_back(LiveSeg("今日は", "こんにちは", false));
+      DeliverLiveAnswer(h, "こんに", "今日は", std::move(segments));
+      ASSERT_TRUE(h.Press(VK_RETURN));
+      ASSERT_EQ(h.context.document->text, L"前今日は");
+      EXPECT_EQ(readings, (std::vector<ReadingRecorder::Write>{{1, 4, L"ｺﾝﾆ"}}));
+      const std::string learned = named ? "こんにちは" : "こんに";
+      if (next == Next::Forget) {
+        PressCtrlShift(h, VK_BACK);
+        const auto requests = h.service.queued_forget_requests_for_test();
+        ASSERT_EQ(requests.size(), 1u);
+        EXPECT_EQ(requests[0].reading, learned);
+        EXPECT_EQ(requests[0].surface, "今日は");
+        continue;
+      }
+      if (next == Next::Backspace) {
+        EXPECT_FALSE(ProbeTypoKey(h, VK_BACK));
+        const auto corrections = h.service.queued_corrections_for_test();
+        ASSERT_EQ(corrections.size(), 1u);
+        EXPECT_EQ(corrections[0].reading, learned);
+        EXPECT_EQ(corrections[0].rejected_surface, "今日は");
+        continue;
+      }
+      ASSERT_TRUE(PressCtrlBackspace(h));
+      EXPECT_EQ(h.context.document->text, L"前こんに");
+      EXPECT_EQ(h.service.preedit_kana_, "こんに");
+      EXPECT_EQ(h.service.pending_ipc_reading_for_test(), "こんに");
+      ASSERT_TRUE(PressSpaceAndDeliver(
+          h, [&] { h.service.set_cached_candidates_for_test({ModelField("根", "こんに")}); }));
+      ASSERT_TRUE(h.Press(VK_RETURN));
+      ASSERT_EQ(h.context.document->text, L"前根");
+      // The surface now chosen is for the typed reading, so it takes back only a
+      // pair learned for it (section 7 item 1).
+      EXPECT_EQ(QueuedCorrections(h), named ? 0u : 1u);
+    }
+  }
 }
 
 // §7: a commit observed per mixed-English section names no pair to undo.

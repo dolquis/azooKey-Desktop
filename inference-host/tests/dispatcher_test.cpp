@@ -7801,6 +7801,102 @@ TEST_F(DispatcherTest, SecureLiveAndBatchRequestsAreNeverCorrected) {
   std::remove(settings_path.c_str());
 }
 
+// legacy-parity-spec section 2.2 (DEV-2723): an answer converted from another reading than the
+// requested one names it in one segment, so the TIP does not learn the surface for the typed
+// reading. Every other answer keeps its form.
+TEST_F(DispatcherTest, LiveAnswerFromAnotherReadingNamesItInOneSegment) {
+  const auto settings_path = temp_directory.File("azookey_dispatcher_live_reading.json");
+  const auto write_settings = [&](const std::string& text) {
+    std::ofstream out(settings_path, std::ios::binary | std::ios::trunc);
+    out << text;
+  };
+  write_settings("{}");
+  azookey::host::SettingsStore settings_store(settings_path);
+  ASSERT_EQ(settings_store.Load().status, azookey::host::SettingsLoadStatus::Loaded);
+  azookey::host::Dispatcher target(&engine, &scheduler, &user_dict, DefaultDispatcherConfig(),
+                                   &settings_store);
+  azookey::learning::TypoLearningStore typo(
+      temp_directory.File("azookey_dispatcher_live_reading.tsv"),
+      &azookey::learning::test::Crypto());
+  ASSERT_EQ(typo.Load(0).mode, azookey::learning::TypoLearningMode::V2);
+  engine.SetTypoStore(&typo);
+  const auto now_epoch_sec =
+      static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(
+                                std::chrono::system_clock::now().time_since_epoch())
+                                .count());
+  // 𠮷 is two UTF-16 units, so the segment's end is neither bytes nor characters.
+  engine.CommitObservation("こんにちは", "𠮷日は", now_epoch_sec);
+  typo.ObserveReadingPair("こんちには", "こんにちは", now_epoch_sec);
+  typo.ObserveReadingPair("こんちには", "こんにちは", now_epoch_sec);
+
+  uint64_t id = 7300;
+  const auto live = [&](const std::string& kana, bool secure, bool marks) {
+    ipc::QueryLiveConversionRequest request;
+    request.kana = kana;
+    request.secure = secure;
+    request.auto_punctuation = marks;
+    const auto response = target.Dispatch(MakeReq(++id, ipc::MessageType::QueryLiveConversion,
+                                                  ipc::BuildQueryLiveConversionRequest(request)));
+    EXPECT_TRUE(response.has_value());
+    return response ? response->payload_json : std::string();
+  };
+  const auto update = [&](const std::string& settings) {
+    write_settings(settings);
+    ASSERT_TRUE(target.Dispatch(MakeReq(++id, ipc::MessageType::UpdateConfig, "{}")).has_value());
+  };
+  const auto expect_named = [&](const std::string& payload) {
+    const auto parsed = ipc::ParseQueryLiveConversionResponse(payload);
+    ASSERT_TRUE(parsed.has_value());
+    EXPECT_EQ(parsed->surface, "𠮷日は");
+    ASSERT_EQ(parsed->segments.size(), 1u);
+    const auto& segment = parsed->segments[0];
+    EXPECT_EQ(segment.start_char, 0u);
+    EXPECT_EQ(segment.end_char, 4u);
+    EXPECT_EQ(segment.surface, "𠮷日は");
+    EXPECT_EQ(segment.reading, "こんにちは");
+    EXPECT_FALSE(segment.auto_punctuation);
+    EXPECT_EQ(segment.tag, 0u);
+  };
+
+  const std::string typo_settings = R"("typoMinCount":2,"typoCorrection":{"mode":")";
+  for (const char* mode : {"off", "suggest", "aggressive"}) {
+    SCOPED_TRACE(mode);
+    update("{" + typo_settings + mode + R"("}})");
+    ASSERT_EQ(engine.config().typo_correction_mode, mode);
+    // The marks are off in the settings, so a request for them changes nothing.
+    for (const bool marks : {false, true}) {
+      SCOPED_TRACE(marks);
+      if (std::string(mode) == "aggressive")
+        expect_named(live("こんちには", false, marks));
+      else
+        EXPECT_EQ(live("こんちには", false, marks).find("segments"), std::string::npos);
+      // The converter's words that start with the reading (its prefix fallback).
+      expect_named(live("こんに", false, marks));
+      const auto exact = live("こんにちは", false, marks);
+      EXPECT_NE(exact.find("𠮷日は"), std::string::npos);
+      EXPECT_EQ(exact.find("segments"), std::string::npos);
+      EXPECT_EQ(live("あい", false, marks).find("segments"), std::string::npos);
+    }
+    EXPECT_EQ(live("こんちには", true, false).find("segments"), std::string::npos);
+    const auto secure_prefix = live("こんに", true, false);
+    EXPECT_NE(secure_prefix.find("𠮷日は"), std::string::npos);
+    EXPECT_EQ(secure_prefix.find("segments"), std::string::npos);
+  }
+
+  // With the marks on, the punctuated answer keeps its own segments.
+  update("{" + typo_settings + R"(aggressive"},"liveConversion":true,"dynamicPunctuation":true})");
+  const auto punctuated = ipc::ParseQueryLiveConversionResponse(live("こんちには", false, true));
+  ASSERT_TRUE(punctuated.has_value());
+  ASSERT_FALSE(punctuated->segments.empty());
+  EXPECT_EQ(punctuated->segments[0].reading, "こんにちは");
+  EXPECT_EQ(std::count_if(punctuated->segments.begin(), punctuated->segments.end(),
+                          [](const auto& segment) { return !segment.auto_punctuation; }),
+            1);
+  expect_named(live("こんちには", false, false));
+
+  engine.SetTypoStore(nullptr);
+}
+
 TEST_F(DispatcherTest, ListAndResolveNewWordDriveTheApprovalFlow) {
   const auto auto_word_path = temp_directory.File("azookey_dispatcher_auto_words.tsv");
   std::remove(auto_word_path.c_str());

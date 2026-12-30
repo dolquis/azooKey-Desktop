@@ -1687,6 +1687,18 @@ std::optional<ipc::Envelope> Dispatcher::HandleQueryLiveConversion(const ipc::En
         response.segments = std::move(inserted->segments);
       }
     }
+    // legacy-parity-spec section 2.2: without segments the TIP learns the surface for the
+    // requested reading, so a surface converted from another one (that auto-replace, or the
+    // converter's words that start with the reading) names its reading.
+    if (response.segments.empty() && !parsed->secure && !response.surface.empty() &&
+        reading != parsed->kana) {
+      ipc::LiveSegment converted;
+      converted.end_char = Utf16Length(response.surface);
+      converted.score = 1.0;
+      converted.surface = response.surface;
+      converted.reading = reading;
+      response.segments.push_back(std::move(converted));
+    }
     if (std::isfinite(candidate->score)) response.confidence = LiveConfidence(candidate->score);
   }
   trace.Finish(core::EtwResult::Success, candidate ? 1 : 0);

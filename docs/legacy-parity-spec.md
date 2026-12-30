@@ -285,7 +285,8 @@ append-only で加える（§1.5.2）。preedit の更新は romaji のかな化
 
 候補確定は `[HideCandidateWindow, ReplaceMarkedText(surface), CommitMarkedText,
 ObserveCommit(reading, surface)]`、as-is 確定は `[ReplaceMarkedText(reading), CommitMarkedText]` の
-列で表す（as-is 確定は学習観測を出さない）。
+列で表す。as-is 確定は読みのままの確定を指し、学習観測を出さない。ライブ変換の応答を表示しているときの Enter も
+この列で届くが、TIP が表示中の表層に置き換えて確定し、学習観測は §2.3.1 の規則で TIP が決める。
 
 ### 1.4 キーバインドマッピング
 
@@ -736,11 +737,17 @@ azooKey は共有 per-user `inference-host` + Named Pipe + クラッシュ隔離
 | 要求 `secure` | 入力欄が secure か（同 §9.4） | secure とみなす。wire には `false` だけを載せる |
 | 応答 `surface` | 最良 1 件の表層 | 必須 |
 | 応答 `confidence` | 最良候補の信頼度。有限の 0.0..1.0 で、範囲外の応答は不正とする | 必須 |
-| 応答 `segments[]` | 句読点を挿入した要求での `surface` の分節（`docs/dynamic-punctuation-spec.md` §7.2）と M63 の区間（`docs/mixed-english-auto-conversion-spec.md` §9.2） | 空 |
+| 応答 `segments[]` | 句読点を挿入した要求での `surface` の分節（`docs/dynamic-punctuation-spec.md` §7.2）、M63 の区間（`docs/mixed-english-auto-conversion-spec.md` §9.2）、要求と違う読みから変換した応答の 1 文節（下記） | 空 |
 
 M14 の軽量経路では候補の順位スコアをゼロ基準の sigmoid で単調に写像する。
 X-1 の多 pass 推論では上位 2 候補の差を使って信頼度を較正する。
 Host は Handshake 応答で `query_live_conversion` capability を広告する。
+
+応答の表層を変換した読みが要求の `kana` と違うときは、句読点と M63 の `segments` が無くても、表層全体を
+その読みの 1 文節として `segments[]` に載せる（offset は UTF-16 単位で表層全体、`score` は 1.0）。打ち間違いの
+補正で読みを置き換えたとき（`docs/typo-correction-learning-spec.md` §5）と、モデルを使わない変換器が要求の読みで
+始まる長い語を返したときに起きる。TIP はこの読みで学習を観測し、打った読みと表層の組を観測しない（§2.3.1）。
+読みが同じ応答、表層が空の応答、`secure` の要求への応答には載せない。
 旧 Host が広告しない場合、TIP は `QueryCandidates` の先頭候補を preedit に使う。
 
 既存 `QueryCandidates` と分けるのは：
@@ -803,6 +810,23 @@ DisplayAttribute: kInputAttributeGuid (Phase 5 は単一属性)
   表層であるときだけとする。引き継いだ応答から組み立てた表示は Host が返した変換ではないので、
   Backspace で読みが引き継いだ応答の読みに戻った場合も観測しない。表示中にライブ変換を OFF にしても、
   preedit を描き直すまでは表示している文字列を確定する。
+- 現在の読みへの応答の表層を Enter か句読点キー（`docs/tsf-deep-integration-spec.md` §3.5.1）で確定したら、
+  動的句読点と `numberRewriter` の設定によらず学習観測を 1 回送る。Enter と同じく確定するオフのキー
+  （`docs/tsf-deep-integration-spec.md` §4.2）と Unicode 入力の開始（§6）でも送る。カッコ補完のキーが読みを
+  確定するときは送らない。候補窓を開かずに確定した誤変換も学習の対象になる。
+  応答に `segments[]` があれば文節ごとに観測し（`docs/dynamic-punctuation-spec.md` §7.4）、なければ読み全体と
+  表層の 1 組を観測する。secure・private・学習不可の文脈での抑止は `docs/privacy-and-secure-input-spec.md` §5 に
+  従う。`segments[]` を持たない応答のうち、次のものは観測しない。
+  - 表層が読みと同じ応答。Host が変換できずに読みを返した場合を含み、読みのままの確定として扱う。
+  - 句読点の挿入を求めた要求への応答。末尾が自動句読点か区別できない。
+  - 英字を含む読みへの応答。未確定ローマ字や英単語の綴りをかなの学習に混ぜない。
+  - `QueryCandidates` の先頭候補を表示した応答のうち、候補が、句読点キーで確定しても観測しないもの（TIP が
+    作った候補、記号、絵文字、LLM、Host の代替候補、前方一致や補正による別の読みの候補）と、English タグか
+    `segments` を持つもの。先頭候補を表示するのは、Host が `QueryLiveConversion` に対応しないときと、
+    `numberRewriter` が ON のときである。
+  - 表示した後に別の文字列を描いた応答。`numberRewriter` が ON のときに Backspace で読みが戻って同じ表層を
+    表示しても、その読みへの新しい応答が届くまでは観測しない。
+  - 表示した後に読みだけが補正されたもの（`docs/typo-correction-learning-spec.md` §5）。表層は補正前の読みの変換である。
 - 句読点キーで第 1 候補と句読点を確定する経路（`docs/tsf-deep-integration-spec.md` §3.5.1）は、
   候補の表記を確定し、この表示を使わない。
 - 引き継ぎは確定・Esc・secure 入力・フォーカスの移動で破棄し、次の入力へ持ち越さない。
@@ -880,7 +904,7 @@ top-2 候補との差を基準）する。
 
 文節（segment）ごとに異なる属性を割り当てる。`ITfRange` を文節境界で分割し、
 `ITfProperty::SetValue` を文節ごとに呼ぶ。文節境界は `QueryLiveConversionResponse.segments[]` の
-`start_char` / `end_char` / `score`（§2.2。`LiveSegment`）で受け取る。通常の要求の応答は `segments[]` を持たないので、持たない応答は表層全体を 1 文節として属性を決める。
+`start_char` / `end_char` / `score`（§2.2。`LiveSegment`）で受け取る。通常の要求の応答は、要求と違う読みから変換したとき（§2.2）を除いて `segments[]` を持たないので、持たない応答は表層全体を 1 文節として属性を決める。
 通常の要求の `segments[]` に信頼度の `score` を載せる拡張は、この横断項目で行う。要求 ID は Envelope の `request_id` に置く。
 
 ## 3. 予測候補ウィンドウ (M15)

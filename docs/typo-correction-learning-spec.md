@@ -143,7 +143,8 @@ TIP 自身の確定に伴う composition 終了は、成功後の観測を消さ
       `debug_info="typo-correction"` でマークして先頭付近へ注入。
       `corrected_reading` は空。
     - **auto_replace**: 補正読みのみで変換し、reranker も補正読みで適用、
-      `corrected_reading = 補正読み` を返す。
+      `corrected_reading = 補正読み` を返す。`QueryLiveConversion` の応答では、補正読みを
+      `segments[]` の 1 文節で示す（`docs/legacy-parity-spec.md` §2.2）。
     - **off / 非ヒット**: 従来動作。
   - 既存 `QueryCandidates` は `QueryCandidatesEx(...).candidates` のラッパに。
 

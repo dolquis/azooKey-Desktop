@@ -262,9 +262,12 @@ inline constexpr size_t kMaxAltReadings = 7;
 struct QueryLiveConversionResponse {
   std::string surface;
   double confidence{};  // Normalized to [0.0, 1.0].
-  // Set when punctuation insertion was enabled for this request (section
-  // 7.2): the segments of `surface`, with any inserted mark flagged
-  // auto_punctuation (section 7.4). Omitted from the wire when empty.
+  // The segments of `surface`, with any inserted mark flagged auto_punctuation
+  // (section 7.4). Set when punctuation insertion was enabled for this request
+  // (section 7.2), when mixed English conversion made the answer (M63), and when
+  // it was converted from a reading other than the requested one, which the single
+  // segment then names (legacy-parity-spec section 2.2). Omitted from the wire
+  // when empty.
   std::vector<LiveSegment> segments;
 };
 

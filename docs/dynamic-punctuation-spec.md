@@ -573,8 +573,9 @@ Host は `auto_punctuation` が `true` で、設定の `liveConversion` と `dyn
 **任意配列 `segments[]`** を持つ（X-1-1 の segments と整合）。Host は挿入が有効な要求（§7.1 の
 3 条件がすべて真）の応答に `segments` を付ける。規則に当たらず句読点が入らなかったときも文節を返すので、
 句読点が入ったかどうかは各 segment の `auto_punctuation` で判断する。挿入が無効な要求の応答と、
-変換結果が空（`surface` が空）の応答は `segments` を付けず、従来どおり（句読点なし・文節情報なし）に
-解釈される。
+変換結果が空（`surface` が空）の応答は、この節の `segments` を付けず、従来どおり（句読点なし・文節情報なし）に
+解釈される。挿入が無効な要求でも、要求と違う読みから変換した応答は、その読みの 1 文節を付ける
+（`docs/legacy-parity-spec.md` §2.2）。
 代替経路の `QueryCandidatesResponse` も、`candidates[]` + `partial` に加えて同じ `segments[]` を持つ。
 
 変換器が文節境界を返さない場合、host は最良候補全体を 1 文節として扱い、
@@ -858,6 +859,9 @@ privacy 上の意図）、候補ウィンドウの表示中・確定処理中・
 これにより §5.3 の学習不変条件を満たす。host が `commit_segments` capability 非対応のときは
 TIP が `!auto_punctuation` 各文節を既存 `CommitObservation` で順次送る（§6.4.3 フォールバック）。
 単一文節（句読点なし）確定は従来どおり `CommitObservation` を使う。
+`segments` を持たない応答の表層の確定も、読み全体と表層の 1 組を `CommitObservation` で送る。条件は
+`docs/legacy-parity-spec.md` §2.3.1 に従い、句読点の挿入を求めたのに `segments` を持たない応答は、末尾が
+自動句読点か区別できないので観測しない。
 
 ### 7.5 payloads_test 期待値（`ipc/tests/payloads_test.cpp`）
 
@@ -866,7 +870,7 @@ TIP が `!auto_punctuation` 各文節を既存 `CommitObservation` で順次送�
 - これらを欠く JSON のパースで `false` / `"ja"` の既定になる（後方互換）。
 - `QueryLiveConversionResponse`（と `QueryCandidatesResponse`）の round-trip で `segments[]`
   （`auto_punctuation` マーカ・`surface`・`reading`・UTF-16 オフセット）が保存される。`segments` を欠く
-  JSON は空 `segments` にパースされ、従来応答として解釈できる。挿入が無効な要求への応答は `segments` を
+  JSON は空 `segments` にパースされ、従来応答として解釈できる。挿入が無効な要求への応答は、句読点の `segments` を
   wire に載せない。各 `segments[].surface` の連結が応答の `surface` と一致する。
 - **学習スライスのバイト安全性** (host or 状態機械テスト): 日本語を含む確定で、各文節の学習
   surface が **`seg.surface` 文字列**から取られ、UTF-16 オフセットでの `substr` で壊れないこと

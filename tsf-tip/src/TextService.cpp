@@ -3305,8 +3305,13 @@ HRESULT TextService::HandleBracketKey(ITfContext* context, WPARAM key, LPARAM ke
       return S_OK;
     }
     if (has_preedit || candidates_visible) {
+      // DEV-2981: a selection whose window has closed is committed like a shown one.
+      const bool core_selecting = !candidates_visible && ShowsSelectedCoreCandidate() &&
+                                  !input_state_.awaiting_segment_candidates();
       const HRESULT commit =
-          candidates_visible ? CommitSelected(context) : CommitPreeditAsIs(context);
+          core_selecting ? ApplyInputStateResult(context, CommitShownSegmentResult())
+          : candidates_visible || ShowsClosedSelection() ? CommitSelected(context)
+                                                         : CommitPreeditAsIs(context);
       // Match the existing pending-commit path: consume this key, preserve the
       // commit, and let the next key retry without mixing in another edit.
       if (FAILED(commit) || committing_) return commit == E_OUTOFMEMORY ? commit : S_OK;
@@ -4300,6 +4305,7 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM l
       bool candidate_window_visible{false};
       int selected_candidate_idx{0};
       std::vector<TipCandidate> shown_candidates;
+      std::optional<std::string> closed_selection_reading;
       std::vector<TipCandidate> cached_candidates;
       bool candidate_window_show_pending{false};
       std::string batch_raw_romaji;
@@ -4318,6 +4324,7 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM l
       state.candidate_window_visible = candidate_ui_.IsShowing();
       state.selected_candidate_idx = selected_candidate_idx_;
       state.shown_candidates = shown_candidates_;
+      state.closed_selection_reading = closed_selection_reading_;
       state.batch_raw_romaji = batch_raw_romaji_;
       state.batch_query_in_progress = batch_query_in_progress_;
       state.batch_segments = shown_batch_segments_;
@@ -4338,6 +4345,7 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM l
       romaji_ = state.romaji;
       selected_candidate_idx_ = state.selected_candidate_idx;
       shown_candidates_ = state.shown_candidates;
+      closed_selection_reading_ = state.closed_selection_reading;
       batch_raw_romaji_ = state.batch_raw_romaji;
       batch_query_in_progress_ = state.batch_query_in_progress;
       shown_batch_segments_ = state.batch_segments;
@@ -4602,7 +4610,9 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM l
       core_input_active_ = true;
     }
     if (!legacy_path && !core_input_active_ && punctuation_conversion_key) {
-      // The legacy preedit is imported below like a reading typed in core.
+      // The legacy preedit is imported below like a reading typed in core, without
+      // the selection the TIP kept for it.
+      DropClosedSelection();
       input_state_ = input_state_.Reset();
       core_marked_surface_ = CurrentPreeditSurface();
       core_input_active_ = true;
@@ -4753,7 +4763,11 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM l
       }
     }
     const bool drawn_by_core = core_input_active_ && romaji_.HasCustomTable();
-    if (legacy_path) core_input_active_ = false;
+    if (legacy_path) {
+      // A resized segment's candidate is not the whole input the TIP would commit.
+      if (core_input_active_ && input_state_.resizing_segment()) DropClosedSelection();
+      core_input_active_ = false;
+    }
     if (IsActionKey(key_event, UserAction::SelectByDigit)) {
       // The n-th candidate of the current page (legacy-parity-spec §1.4).
       const int idx = candidate_ui_.DigitTarget(key_event->digit);
@@ -5120,7 +5134,8 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM l
                     ipc_pending_reading_ == CurrentPreeditSurface())
                   return S_OK;
                 candidates_.clear();
-                shown_candidates_.clear();
+                // A selection whose window has closed stays shown until the next one opens.
+                if (!ShowsClosedSelection()) shown_candidates_.clear();
                 candidate_window_show_pending_ = false;
               }
               // Starts the wait with the query (DEV-2628).
@@ -5142,6 +5157,7 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM l
               }
               candidate_window_show_pending_ = false;
               shown_candidates_ = candidates_;
+              closed_selection_reading_.reset();
               snapshot = shown_candidates_;
             }
             const auto items = BuildCandidateViews(snapshot);
@@ -5194,7 +5210,7 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM l
       }
 
     } else if (IsActionKey(key_event, UserAction::Commit)) {
-      if (cand_visible) {
+      if (cand_visible || ShowsClosedSelection()) {
         const HRESULT commit_hr = CommitSelected(context);
         if (FAILED(commit_hr)) return commit_hr;
         *eaten = TRUE;
@@ -5537,7 +5553,7 @@ STDMETHODIMP TextService::OnPushContext(ITfContext* pic) try {
   DropCommitUndoTarget("context_push");
   pending_undo_correction_.reset();
   AdviseTextEditSink(pic);
-  ClearCandidateStateForLifecycle();
+  ClearCandidateStateForLifecycle(/*keep_selection=*/true);
   CancelPendingQueriesForLifecycle();
   return S_OK;
 } catch (const std::bad_alloc&) {
@@ -5908,6 +5924,9 @@ STDMETHODIMP TextService::Show(HWND parent, LANGID langid, REFGUID profile) try 
 HRESULT TextService::RequestPreeditUpdate(ITfContext* context, bool* request_accepted) {
   if (request_accepted) *request_accepted = false;
   if (!context) return E_INVALIDARG;
+  // Every change of the reading outside core is drawn from here.
+  if (closed_selection_reading_ && *closed_selection_reading_ != CurrentPreeditSurface())
+    DropClosedSelection();
   // Outside core the answer outlives a change of the reading. Once anything else
   // is drawn it is an earlier answer, even when the reading comes back to it.
   if (!core_input_active_ && live_display_whole_observable_ &&
@@ -6551,13 +6570,33 @@ HRESULT TextService::FinishDeferredCommit(ITfContext* context) {
   return S_OK;
 }
 
-void TextService::ClearCandidateStateForLifecycle() {
+bool TextService::ShowsClosedSelection() const {
+  return closed_selection_reading_ && !core_input_active_;
+}
+
+void TextService::DropClosedSelection() {
+  if (!closed_selection_reading_) return;
+  closed_selection_reading_.reset();
+  selected_candidate_idx_ = 0;
+  shown_candidates_.clear();
+}
+
+void TextService::ClearCandidateStateForLifecycle(bool keep_selection) {
   ClearPrediction();
   prediction_cache_.clear();
   prediction_last_query_key_.clear();
+  // DEV-2981: the composition may go on without its window. A batch window has
+  // segments of its own, which go with it.
+  if (keep_selection && candidate_ui_.IsShowing() && batch_raw_romaji_.empty() &&
+      selected_candidate_idx_ >= 0 &&
+      static_cast<size_t>(selected_candidate_idx_) < shown_candidates_.size())
+    closed_selection_reading_ = CurrentPreeditSurface();
   candidate_ui_.EndUI();
-  selected_candidate_idx_ = 0;
-  shown_candidates_.clear();
+  if (!keep_selection || !closed_selection_reading_) {
+    closed_selection_reading_.reset();
+    selected_candidate_idx_ = 0;
+    shown_candidates_.clear();
+  }
   caret_pt_ = {0, 0};
   caret_pt_valid_ = false;
   caret_rect_valid_ = false;
@@ -6595,6 +6634,7 @@ void TextService::SetCommitContext(ITfContext* context) {
   // Every commit path comes here: the next composition asks for predictions
   // with the context its own query captures, never this one's (DEV-1818).
   prediction_left_context_.clear();
+  DropClosedSelection();
   if (commit_context_ == context) return;
   ClearCommitContext();
   commit_context_ = context;
@@ -7007,6 +7047,7 @@ void TextService::ClearTextStateForLifecycle() {
   live_display_segments_.clear();
   live_display_auto_punctuation_ = false;
   live_carries_.clear();
+  DropClosedSelection();
   core_input_active_ = true;
   ClearBatchState();
   committing_ = false;
@@ -7219,7 +7260,8 @@ void TextService::CleanupForLifecycleLoss(ITfContext* context, bool release_acti
       const auto remaining = input_state_.RemainingReading();
       if (ShowsBatchSegments()) {
         CaptureBatchReadings();
-      } else if (!input_state_.awaiting_segment_candidates() && candidate_ui_.IsShowing() &&
+      } else if (!input_state_.awaiting_segment_candidates() &&
+                 (candidate_ui_.IsShowing() || closed_selection_reading_) &&
                  selected_candidate_idx_ >= 0 &&
                  static_cast<size_t>(selected_candidate_idx_) < shown_candidates_.size() &&
                  shown_candidates_[selected_candidate_idx_].field.surface + remaining ==
@@ -7276,7 +7318,8 @@ void TextService::CleanupForLifecycleLoss(ITfContext* context, bool release_acti
     reconversion_cache_candidates_.clear();
     reconversion_cache_reading_.clear();
   }
-  ClearCandidateStateForLifecycle();
+  // A refused commit below leaves the composition with its selection.
+  ClearCandidateStateForLifecycle(/*keep_selection=*/true);
   CancelPendingQueriesForLifecycle();
 
   ITfContext* cleanup_context = context ? context : active_context_;
@@ -11271,6 +11314,7 @@ HRESULT TextService::ApplyClientAction(ITfContext* context, const core::ClientAc
     // The TIP snapshot retains IPC metadata; InputState owns the logical
     // candidate list and selected index. Both are captured at the same point.
     shown_candidates_ = core_cached_metadata_;
+    closed_selection_reading_.reset();
     if (shown_candidates_.size() != show->candidates.size()) return E_UNEXPECTED;
     for (size_t i = 0; i < shown_candidates_.size(); ++i)
       if (shown_candidates_[i].field.surface != show->candidates[i].surface) return E_UNEXPECTED;
@@ -11646,7 +11690,10 @@ HRESULT TextService::ApplyInputStateResult(ITfContext* context, core::HandleResu
       preedit_kana_ = input_state_.confirmed_kana();
       romaji_ = input_state_.pending_romaji();
       selected_candidate_idx_ = static_cast<int>(input_state_.selected_index());
-      if (input_state_.kind() != core::InputStateKind::Selecting) shown_candidates_.clear();
+      if (input_state_.kind() != core::InputStateKind::Selecting) {
+        shown_candidates_.clear();
+        closed_selection_reading_.reset();
+      }
     }
     // Standalone punctuation never asks the Host: the fixed local candidates the
     // QueryCandidates action stored answer the window query at once.
@@ -11906,7 +11953,7 @@ std::string TextService::CurrentDisplayedPreeditSurface(bool* omit_reading) cons
       surface += DisplayedBatchSegmentSurface(i, nullptr);
     return surface;
   }
-  if (candidate_ui_.IsShowing() && selected_candidate_idx_ >= 0 &&
+  if ((candidate_ui_.IsShowing() || ShowsClosedSelection()) && selected_candidate_idx_ >= 0 &&
       selected_candidate_idx_ < static_cast<int>(shown_candidates_.size())) {
     return shown_candidates_[static_cast<size_t>(selected_candidate_idx_)].field.surface;
   }
@@ -11947,7 +11994,7 @@ std::optional<std::string> TextService::LiveShownSurface(const std::string& read
 }
 
 std::string TextService::DrawnReading() const {
-  if (candidate_ui_.IsShowing()) return {};
+  if (candidate_ui_.IsShowing() || ShowsClosedSelection()) return {};
   // Ahead of preedit_kana_ inside a key's own session, as in
   // CurrentDisplayedPreeditSurface.
   if (core_input_active_ && (input_state_.kind() == core::InputStateKind::Composing ||
@@ -14153,6 +14200,7 @@ bool TextService::ShowCandidateWindowFromCache() {
     candidate_window_show_pending_ = false;
     if (candidates_.empty()) return false;
     shown_candidates_ = candidates_;
+    closed_selection_reading_.reset();
     shown_batch_segments_ = cached_batch_segments_;
     shown_batch_notice_ = cached_batch_notice_;
     batch_segment_selections_.assign(shown_batch_segments_.size(), 0);

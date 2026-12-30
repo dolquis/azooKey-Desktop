@@ -1492,6 +1492,10 @@ class TextService final : public ITfTextInputProcessorEx,
   // Snapshot of candidates taken when the window was opened (used for commit
   // so that a late QueryCandidates response cannot change what is confirmed).
   std::vector<TipCandidate> shown_candidates_;
+  // DEV-2981: the reading whose selection a pushed context or a refused lifecycle
+  // commit left without its window. shown_candidates_ and selected_candidate_idx_ keep
+  // the selection until the reading changes, is committed or opens a window again.
+  std::optional<std::string> closed_selection_reading_;
   std::vector<ipc::BatchConversionSegment> shown_batch_segments_;
   std::wstring shown_batch_notice_;  // UI thread only; fixed text, never Host body.
   std::vector<size_t> batch_segment_selections_;
@@ -2280,6 +2284,9 @@ class TextService final : public ITfTextInputProcessorEx,
                                               bool* omit_reading = nullptr) const;
   // The reading a preedit write draws, as composition_range_reading_ keeps it.
   std::string DrawnReading() const;
+  // The TIP, not core, holds a selection whose window has closed.
+  bool ShowsClosedSelection() const;
+  void DropClosedSelection();
   // The text a key that commits the reading as is writes instead of `reading`
   // (legacy-parity-spec section 2.3.1). `answered`: it is the answer for this
   // very reading, which is what learning may observe. `omit_reading`: its
@@ -2361,7 +2368,7 @@ class TextService final : public ITfTextInputProcessorEx,
     PreserveComposition,
     ReleaseComposition,
   };
-  void ClearCandidateStateForLifecycle();
+  void ClearCandidateStateForLifecycle(bool keep_selection = false);
   void CancelPendingQueriesForLifecycle();
   void SetCommitContext(ITfContext* context);
   void ClearCommitContext();

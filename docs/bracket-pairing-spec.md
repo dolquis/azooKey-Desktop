@@ -173,7 +173,7 @@ TSF への翻訳は §5。実装は既存 `tsf-tip/src/TextService.cpp::ApplyCli
 |---|---|---|---|
 | Idle | Input(開きカッコ)・`hint.selection_collapsed==true` | Idle | `insertBracketPair`（commit OC + カーソル内側）。composition は残らない |
 | Idle | Input(開きカッコ)・`hint.selection_collapsed==false`（範囲選択中） | Idle | `bracketWrapSelection==true`（M61-B）なら選択を囲む（§4.9）。**そうでなければ（M61-A 既定）開きカッコ 1 文字で選択を置換するリテラル挿入**（ペア化・カーソル内側化しない。§4.8） |
-| Composing/Previewing | Input(開きカッコ) | Idle | **現在の composition を先に確定**（候補窓表示中は `CommitSelected`、それ以外は `CommitPreeditAsIs` / ローマ字 flush）→ その後（確定後の選択は collapsed なので）`insertBracketPair` |
+| Composing/Previewing | Input(開きカッコ) | Idle | **現在の composition を先に確定**（候補窓の表示中と、候補の選択中に候補窓だけが閉じた後は選択中の候補、それ以外は `CommitPreeditAsIs` / ローマ字 flush）→ その後（確定後の選択は collapsed なので）`insertBracketPair` |
 | Selecting | Input(開きカッコ) | Idle | `CommitSelected` → `insertBracketPair` |
 | Idle | Input(閉じカッコ) | Idle | `hint.char_after` が同じ閉じカッコなら `skipOverClosing`、無ければリテラル 1 文字挿入（§4.2） |
 | Idle | Backspace | Idle | `hint.selection_collapsed == true` かつ `hint.char_before`/`char_after` が空ペアなら `deleteBracketPair`、無ければ Backspace をアプリへパススルー（TIP は eaten しない。§4.3・§5.3） |

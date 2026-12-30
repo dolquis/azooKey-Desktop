@@ -79,6 +79,9 @@ CTest を起動する target で、古い実行ファイルへ `ctest` だけを
 `ctest --preset windows-debug --no-tests=error` を使います（テストが 1 件も登録されて
 いない場合に失敗します。`--output-on-failure` は preset の既定値です）。
 
+PR を出す変更では、手元は触った target の build と関係するテストまでにし、全 CTest は CI に任せます。
+手元に残す検証は [`docs/build-ci-spec.md`](./docs/build-ci-spec.md) §4.10 を参照してください。
+
 単体テストは GoogleTest を使う。`-DAZOOKEY_FETCH_GOOGLETEST=ON` は GoogleTest が
 ローカルに見つからないときに `FetchContent` でダウンロードする。システムに
 GoogleTest を導入済みなら省略可。フラグなし・未導入の場合はテストのみスキップ

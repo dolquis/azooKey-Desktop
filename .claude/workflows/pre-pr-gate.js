@@ -17,7 +17,7 @@ export const meta = {
 //   boundary: 'tsf | ipc | conversion | learning-privacy | (none)',
 //   agents: ['diff-auditor', 'spec-drift-checker', 'quality-gate-runner', 'windows-build-runner'],
 //   outOfScope: '<paths / decisions>',           // 任意
-//   build: { preset: 'windows-debug', target: 'azookey_check', tests: '-R ...' },  // windows-build-runner を含むとき必須
+//   build: { preset: 'windows-debug', target: 'core_tests', tests: '-R ...' },  // windows-build-runner を含むとき必須
 // }
 
 const ALLOWED = ['diff-auditor', 'spec-drift-checker', 'quality-gate-runner', 'windows-build-runner']

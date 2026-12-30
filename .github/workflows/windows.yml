@@ -516,7 +516,9 @@ jobs:
         if: matrix.part == 'tsf-tip' && steps.configure.outcome == 'success'
         continue-on-error: true
         shell: pwsh
-        run: ./scripts/check-ctest-split.ps1 -BuildDirectory build/${{ matrix.preset }}
+        run: |
+          pwsh -NoProfile -File ./scripts/check-ctest-split.ps1 -BuildDirectory build/${{ matrix.preset }} 2>&1 | Tee-Object -FilePath test-report-${{ matrix.config }}.md -Append
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       # 失敗時のみ投稿する（dev-infra spec §4 の基盤定義は「失敗時 PR コメント +
       # test_report artifact」。成功時はログ artifact で十分で、毎 push の成功
@@ -527,7 +529,8 @@ jobs:
           !github.event.pull_request.head.repo.fork &&
           (steps.configure.outcome != 'success' ||
            steps.build.outcome != 'success' ||
-           steps.run_tests.outcome != 'success')
+           steps.run_tests.outcome != 'success' ||
+           steps.verify_split.outcome == 'failure')
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |

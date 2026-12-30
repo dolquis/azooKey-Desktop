@@ -984,7 +984,8 @@ class InferenceEngine {
   // section 11.1). The caller holds no engine mutex, and has no learning store save of its own
   // that has started and is not written.
   bool SaveEnglishStore(std::chrono::milliseconds retry_budget);
-  // The same for the new words.
+  // The same for the new words. Both also return true while HoldLearningSaves holds them: no
+  // request changes the stores before the Host serves.
   bool SaveAutoWords(learning::AutoWordStore& store);
   // SaveAutoWords for the store in use, if any.
   bool SaveAutoWordStore();

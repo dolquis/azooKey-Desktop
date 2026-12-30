@@ -7560,6 +7560,10 @@ TEST_F(DispatcherTypoLearningTest, ACorrectedSegmentSavesItsNewWordWithoutTheLoc
   azookey::learning::test::HeldSaveCrypto crypto;
   azookey::learning::AutoWordStore auto_words(temp_directory.File("segment_words.tsv"), &crypto);
   host_engine.SetAutoWordStore(&auto_words);
+  // The engine outlives the store of this test, also when an assertion leaves.
+  const auto detach = [](azookey::host::InferenceEngine* used) { used->SetAutoWordStore(nullptr); };
+  const std::unique_ptr<azookey::host::InferenceEngine, decltype(detach)> attached(&host_engine,
+                                                                                   detach);
   ipc::QueryBatchConversionRequest query;
   query.reading = kTyped;
   query.secure = false;
@@ -7599,7 +7603,6 @@ TEST_F(DispatcherTypoLearningTest, ACorrectedSegmentSavesItsNewWordWithoutTheLoc
   EXPECT_TRUE(other.get());
   EXPECT_FALSE(auto_words.dirty());
   EXPECT_EQ(auto_words.Size(), 1u);
-  host_engine.SetAutoWordStore(nullptr);
 }
 
 TEST_F(DispatcherTypoLearningTest, ACorrectionWordShownButNotChosenRecordsNothing) {

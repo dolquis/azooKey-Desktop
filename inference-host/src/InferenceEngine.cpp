@@ -532,20 +532,20 @@ std::vector<std::shared_ptr<EnglishDictionaryStore>> InferenceEngine::EnglishDic
 bool InferenceEngine::SaveEnglishStore(std::chrono::milliseconds retry_budget) {
   std::lock_guard save_turn(english_save_mutex_);
   std::optional<learning::LearningStore> copy;
-  {
-    std::lock_guard<std::mutex> lock(english_mutex_);
-    if (learning_saves_held_ || !english_store_ || !english_store_->dirty()) return true;
-    copy.emplace(*english_store_);
-    english_store_->BeginSaveOfCopy();
-  }
   bool saved = false;
   try {
+    {
+      std::lock_guard<std::mutex> lock(english_mutex_);
+      if (learning_saves_held_ || !english_store_ || !english_store_->dirty()) return true;
+      copy.emplace(*english_store_);
+      english_store_->BeginSaveOfCopy();
+    }
     saved = copy->Save(retry_budget);
   } catch (...) {
     // A failed save like any other: reported below, and tried again.
     saved = false;
   }
-  {
+  if (copy) {
     std::lock_guard<std::mutex> lock(english_mutex_);
     english_store_->EndSaveOfCopy(saved);
   }
@@ -587,7 +587,7 @@ EnglishCandidates InferenceEngine::QueryEnglishCandidates(const std::string& raw
       english.dictionary_enabled ? EnglishDictionaryFor(english.dictionary_path) : nullptr;
   std::vector<std::string> learned;
   {
-    // A commit may be saving (DPAPI + atomic write) under this lock; rather
+    // The channel may be locked for a record or for the copy of a save; rather
     // than stall the candidate window, offer the candidates without the
     // learned surfaces this once.
     std::unique_lock<std::mutex> lock(english_mutex_, std::try_to_lock);
@@ -705,16 +705,16 @@ bool InferenceEngine::CommitEnglishObservation(const std::string& raw_romaji,
   ClearEnglishSuppressedCache();
   // English commits are rare; save after this one rather than joining the kana
   // store's burst scheduling. A failed save stays dirty and is retried by the
-  // next English commit and at shutdown.
+  // next save, an explicit flush and the shutdown.
   NoteEnglishChange(save ? *save : own_save);
   return true;
 }
 
 bool InferenceEngine::IsEnglishSuppressed(std::string_view lower_key) {
   const std::string key(lower_key);
-  // A commit may be saving under english_mutex_ (DPAPI and an atomic write);
-  // this runs on every keystroke, so it does not wait for that and answers as
-  // the last lookup or record of the key did.
+  // english_mutex_ may be held for a record or for the copy of a save; this
+  // runs on every keystroke, so it does not wait for that and answers as the
+  // last lookup or record of the key did.
   std::unique_lock<std::mutex> lock(english_mutex_, std::try_to_lock);
   if (!lock.owns_lock()) {
     std::lock_guard<std::mutex> cache_lock(english_suppressed_cache_mutex_);
@@ -780,7 +780,7 @@ void InferenceEngine::ApplyEnglishNegativesLocked(const std::vector<std::string>
     // The prune may have dropped other keys' negative observations.
     ClearEnglishSuppressedCache();
   }
-  // What IsEnglishSuppressed answers while the save that follows holds the lock.
+  // What IsEnglishSuppressed answers while the channel is locked.
   std::lock_guard<std::mutex> cache_lock(english_suppressed_cache_mutex_);
   for (const auto& key : rejected) {
     const auto* rows = english_store_->Rows(EnglishNegativeObservationReading(key), key);

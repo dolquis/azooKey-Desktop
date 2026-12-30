@@ -386,7 +386,7 @@ counts のキーは archive の item 名（§5.1）である。
   英語の学習と auto_word は、その後に続けて保存する。
   いずれも変換の経路を止める時間を短くするためである。
 - import の後の保存に失敗したときは `error = "io"` を返す。ユーザー辞書は変更前に戻す。
-  学習・typo・auto_word は merge した内容をメモリに残し、次の flush で保存を再試行する。
+  学習・typo・auto_word は merge した内容をメモリに残し、次の保存の契機（§11.1）で再試行する。
   typo の merge（SQLite）自体が失敗したときも `io` を返し、typo より後に merge するストアは変えない。
   先に merge できた typo の item はメモリに残り、次の flush で保存する。
   設定アプリは、取り込みがまだディスクに無いことを利用者に伝える。
@@ -1105,7 +1105,7 @@ writer には内容を書き換える操作だけでなく、対象ファイル�
 | `user_dict.json.enc` | Host（`AddUserWord` / `RemoveUserWord`、`ImportUserDictionaryText`。`docs/user-dictionary-pos-spec.md` §6.8）、`userdict` CLI（`--offline` の add / remove、`import`） | Host、`userdict` CLI（`list` / `export`）、`lookup` CLI | `AcquireExclusiveFileLockForPath` + atomic replace |
 | `settings.json` | 設定アプリ（保存、保存前の parse 失敗時の quarantine rename）、Host（parse 失敗時の quarantine rename、SafeMode 突入時の `safeMode` 記録。`docs/host-availability-spec.md` §8.5.3）、TIP（入力インジケーターのメニューによる `liveConversion` / `predictionEnabled` の 2 キーだけ。`docs/tsf-deep-integration-spec.md` §4.5） | Host（`SettingsStore::Load` / `Reload`） | `AcquireExclusiveFileLockForPath` + atomic replace（保存側）／同一ロック区間内の read → parse → rename（設定アプリと Host。下記） |
 | `learning.v2.tsv.enc`（v2 移行前は `learning.tsv.enc` を読むだけ） | Host のみ | Host、`lookup` CLI、`azookey_bench --personal-eval`（`LoadReadOnly` でロックを取らずに読み、書き換えない。`docs/conversion-quality-benchmark-spec.md` §15.2） | Host 内で直列化（debounce flush、`docs/user-learning-enhancement-spec.md` §3.1.1）し、保存時に `AcquireExclusiveFileLockForPath` + atomic replace |
-| `english_learning.v2.tsv.enc`（v2 移行前は `english_learning.tsv.enc` を読むだけ） | Host のみ（M60 の英単語確定。`docs/inline-english-candidate-spec.md` §5） | Host | Host 内で直列化し、確定のたびに `AcquireExclusiveFileLockForPath` + atomic replace。失敗時は終了時に再試行する |
+| `english_learning.v2.tsv.enc`（v2 移行前は `english_learning.tsv.enc` を読むだけ） | Host のみ（M60 の英単語確定。`docs/inline-english-candidate-spec.md` §5） | Host | Host 内で直列化し、確定のたびに `AcquireExclusiveFileLockForPath` + atomic replace。失敗時は次の保存、明示 flush、終了時に再試行する（§11.1） |
 | `reranker_trace.jsonl.enc` | Host のみ | Host | 保存先ごとに読み込み、更新、削除を直列化し、保存は atomic replace（[ニューラルリランカー仕様](neural-reranker-spec.md) §6.1） |
 | `data\host_run_state.txt` | pipe モードの Host のみ（起動時の実行中の印、正常終了時の消去。`docs/host-availability-spec.md` §8.5.3） | 同じ Host（次の起動時） | `AcquireExclusiveFileLockForPath` + atomic replace。印を書いた Host が生きている間は重複起動側が触れず、終了時は自分の印だけを消す |
 | `typo_learning.v2.db.enc`（v2 移行前は `typo_corrections.tsv.enc`。移行後の `typo_corrections.v1.tsv.bak.enc` を含む） | Host のみ（`docs/typo-correction-learning-spec.md` §12.8） | Host | Host 内で直列化し、保存時に `AcquireExclusiveFileLockForPath` + atomic replace（v2 は `RewriteProtectedText`、ほかは `WriteProtectedText`。論理パスは `docs/typo-correction-learning-spec.md` §12.8「パス」） |

@@ -204,7 +204,8 @@ enum class InputStateKind {
 > 750ms の deadline で、新しいタイマーは作らない。候補が 0 件で窓が開かずに待ちが終わったときは、
 > `Composing`（`Previewing`）のまま再生する（Enter は読みの確定になる）。Esc はその場で入力を取り消し、
 > IME を Off にするキーと英数モードへの切替はその場で表示中の文字列を確定する（`docs/tsf-deep-integration-spec.md`
-> §4.2・§4.3）。フォーカス喪失、composition の終了、Deactivate も保留中のキーを捨てる。TIP の前処理を通る Space の経路
+> §4.2・§4.3）。フォーカス喪失、composition の終了、Deactivate も保留中のキーを捨てる。ただし、表示前の入力を次の
+> document へ持ち越す切替では、保留中のキーも移して再生する（同 §4.3）。TIP の前処理を通る Space の経路
 > （英単語候補、記号・絵文字の rewriter）も同じ規則に従う。一括変換の応答待ちは
 > `docs/romaji-batch-conversion-spec.md` §3 に従い、この保留を当てる場合は同 spec に書く。
 > `docs/dynamic-punctuation-spec.md` §7.3 の Enter の保留中に来た文字キーも同じ保留に積み、確定の後に

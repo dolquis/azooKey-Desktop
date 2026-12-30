@@ -2106,6 +2106,7 @@ STDMETHODIMP TextService::Deactivate() try {
 
   CleanupForLifecycleLoss(active_context_, /*release_active_context=*/false,
                           LifecycleCleanupFailurePolicy::ReleaseComposition);
+  replaying_window_keys_.clear();
   // An application that gave no lock until now keeps the composition: it is
   // not the TIP's to end any more, and its text is as it was.
   proofread_mark_.reset();
@@ -4010,30 +4011,52 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM l
     // The Enter an off key sends commits what is shown (spec §4.2) and is no
     // typed key: it neither waits nor replays, and the waiting keys are
     // dropped. Esc and the off keys drop them before anything replays them.
+    // Keys carried to a document that had no context until now (DEV-2886) have
+    // no active context; ResolveCarriedInput above let them stay for this one.
     const bool waiting_for_window = AwaitingCandidateWindow();
+    const bool waits = SameComIdentity(context, active_context_)
+                           ? waiting_for_window || !window_waiting_keys_.empty()
+                           : !active_context_ && !window_waiting_keys_.empty();
     const WindowWaitKey wait_key =
-        !commit_before_close_ && SameComIdentity(context, active_context_) &&
-                (waiting_for_window || !window_waiting_keys_.empty())
+        !commit_before_close_ && waits
             ? ClassifyWindowWaitKey(wParam, lParam, modifiers, open_close)
             : WindowWaitKey::Pass;
     if (commit_before_close_ || wait_key == WindowWaitKey::Drop) window_waiting_keys_.clear();
-    // A Host lost after the query was sent leaves no answer and no deadline
-    // (the query waits for the reconnect): the local candidates open the
-    // window instead, as any key did before the keys were held.
-    if (wait_key != WindowWaitKey::Drop && !commit_before_close_ && core_input_active_ &&
-        waiting_for_window && IpcHostUnavailable() && active_context_) {
-      // A resized first segment takes the local candidates of its reading
-      // (segment-editing-spec §5.2).
-      if (const HRESULT open_hr = AwaitingSegmentCandidates()
-                                      ? OpenLocalSegmentCandidates(active_context_)
-                                      : OpenLocalCandidateWindow(active_context_);
-          open_hr == E_OUTOFMEMORY)
-        return open_hr;
-    }
-    if (!window_waiting_keys_.empty() && !final_punctuation_hold_ && !AwaitingCandidateWindow()) {
-      if (const HRESULT replay_hr = ReplayWindowWaitingKeys(active_context_);
-          replay_hr == E_OUTOFMEMORY)
-        return replay_hr;
+    {
+      // The sessions below may move the focus and the input with it. This key
+      // was typed after the waiting keys and before those an outer replay has
+      // left, so it moves between them (DEV-2886).
+      const ReplayingKeys this_key{replaying_window_keys_};
+      const uint64_t epoch = lifecycle_epoch_;
+      const uint64_t moves = replaying_window_key_moves_;
+      if (wait_key == WindowWaitKey::Hold) {
+        RetryWaitingKey key{ComIdentity(context), wParam, lParam, {}, /*tracked=*/true};
+        if (TipGetKeyboardState(key.key_state.data()))
+          replaying_window_keys_.insert(replaying_window_keys_.begin(), key);
+      }
+      HRESULT hr = S_OK;
+      // A Host lost after the query was sent leaves no answer and no deadline
+      // (the query waits for the reconnect): the local candidates open the
+      // window instead, as any key did before the keys were held.
+      if (wait_key != WindowWaitKey::Drop && !commit_before_close_ && core_input_active_ &&
+          waiting_for_window && IpcHostUnavailable() && active_context_) {
+        // A resized first segment takes the local candidates of its reading
+        // (segment-editing-spec §5.2).
+        hr = AwaitingSegmentCandidates() ? OpenLocalSegmentCandidates(active_context_)
+                                         : OpenLocalCandidateWindow(active_context_);
+      }
+      // Keys carried here run after the input they follow is asked to show, as at
+      // a switch: a held Space waits for its window in this context.
+      if (!active_context_ && epoch == lifecycle_epoch_ && !window_waiting_keys_.empty())
+        hr = RequestPreeditUpdate(context);
+      if (hr != E_OUTOFMEMORY && epoch == lifecycle_epoch_ && !window_waiting_keys_.empty() &&
+          !final_punctuation_hold_ && !AwaitingCandidateWindow())
+        hr = ReplayWindowWaitingKeys(active_context_);
+      if (wait_key == WindowWaitKey::Hold && moves != replaying_window_key_moves_) {
+        *eaten = TRUE;
+        return S_OK;
+      }
+      if (hr == E_OUTOFMEMORY) return hr;
     }
     if (wait_key == WindowWaitKey::Hold && AwaitingCandidateWindow()) {
       HoldWindowWaitingKey(context, wParam, lParam);
@@ -5409,7 +5432,9 @@ STDMETHODIMP TextService::OnSetFocus(ITfDocumentMgr* pdimFocus, ITfDocumentMgr* 
     if (!hold)
       CleanupForLifecycleLoss(active_context_, /*release_active_context=*/true,
                               LifecycleCleanupFailurePolicy::PreserveComposition, carry_input);
+    const uint64_t epoch = lifecycle_epoch_;
     if (drop_input) {
+      window_waiting_keys_.clear();
       ClearTextStateForLifecycle();
       carry_input = false;
       carry = "origin_secure";
@@ -5480,6 +5505,11 @@ STDMETHODIMP TextService::OnSetFocus(ITfDocumentMgr* pdimFocus, ITfDocumentMgr* 
       // Without a context yet, the first key reads the field (§13.4).
       EnterInputScopeField(top.Get(), "focus");
       if (state_log_ && top) LogState(top.Get());
+      // DEV-2886 (spec §4.3): the keys that waited for the window run after the
+      // input they follow. Without a context the next key runs them. A focus
+      // change inside a session above has already dealt with them.
+      if (carry_input && top && !window_waiting_keys_.empty() && epoch == lifecycle_epoch_)
+        (void)ReplayWindowWaitingKeys(top.Get());
     }
   }
   return S_OK;
@@ -6338,11 +6368,16 @@ void TextService::HoldWindowWaitingKey(ITfContext* context, WPARAM key, LPARAM k
 // DEV-1813: the keys held while the window waited run in order, as typed,
 // each with the key state of its press, now that the window is open (or the
 // wait ended without one). A key that waits again (a replayed Space after a
-// replayed Backspace) is held again by OnKeyDown itself.
+// replayed Backspace) is held again by OnKeyDown itself. A key's edit session
+// may move the focus: the cleanup then takes the keys left out of
+// replaying_window_keys_, which ends every replay under way (DEV-2886).
 HRESULT TextService::ReplayWindowWaitingKeys(ITfContext* context) {
-  auto keys = std::move(window_waiting_keys_);
+  const Microsoft::WRL::ComPtr<ITfContext> kept_context(context);
+  // A replay inside a replayed key runs before the keys the outer one has left.
+  const ReplayingKeys replaying{replaying_window_keys_};
+  replaying.keys.insert(replaying.keys.begin(), window_waiting_keys_.begin(),
+                        window_waiting_keys_.end());
   window_waiting_keys_.clear();
-  if (!context) return S_OK;
   std::array<BYTE, 256> current_state{};
   if (!TipGetKeyboardState(current_state.data())) {
     try {
@@ -6352,8 +6387,10 @@ HRESULT TextService::ReplayWindowWaitingKeys(ITfContext* context) {
     }
     return S_OK;
   }
-  for (auto& waiting : keys) {
-    if (waiting.context != ComIdentity(context)) continue;
+  while (replaying.keys.size() > replaying.outer) {
+    RetryWaitingKey waiting = replaying.keys.front();
+    replaying.keys.erase(replaying.keys.begin());
+    if (waiting.context && waiting.context != ComIdentity(context)) continue;
     BOOL replay_eaten = FALSE;
     HRESULT hr = S_OK;
     (void)TipSetKeyboardState(waiting.key_state.data());
@@ -6381,8 +6418,11 @@ HRESULT TextService::ReplayWindowWaitingKeys(ITfContext* context) {
 }
 
 void TextService::ReplayWindowWaitingKeysIfReady() {
-  // The keys held with Enter run when its commit resolves, not on a notification.
-  if (window_waiting_keys_.empty() || final_punctuation_hold_ || AwaitingCandidateWindow()) return;
+  // The keys held with Enter run when its commit resolves, not on a notification,
+  // and carried keys (DEV-2886) once their document has a context.
+  if (window_waiting_keys_.empty() || !active_context_ || final_punctuation_hold_ ||
+      AwaitingCandidateWindow())
+    return;
   (void)ReplayWindowWaitingKeys(active_context_);
 }
 
@@ -7174,9 +7214,20 @@ void TextService::CleanupForLifecycleLoss(ITfContext* context, bool release_acti
   }
   // A commit this loss finishes ends without a key, so the keys waiting for
   // its retry are dropped (DEV-1750), and so are the keys the candidate window
-  // waited with (DEV-1813). A refused full-width space is dropped (spec §3.7).
+  // waited with (DEV-1813), unless the input moves on: they go with it, those a
+  // replay has yet to run too (DEV-2886). A refused full-width space is dropped
+  // (spec §3.7).
   retry_waiting_keys_.clear();
-  window_waiting_keys_.clear();
+  if (keep_unshown_input) {
+    if (!replaying_window_keys_.empty()) ++replaying_window_key_moves_;
+    window_waiting_keys_.insert(window_waiting_keys_.end(), replaying_window_keys_.begin(),
+                                replaying_window_keys_.end());
+    for (auto& waiting : window_waiting_keys_) waiting.context = nullptr;
+  } else {
+    window_waiting_keys_.clear();
+  }
+  // A cleanup that keeps the context is a replayed key's own; the rest go on.
+  if (keep_unshown_input || release_active_context) replaying_window_keys_.clear();
   full_width_space_context_.Reset();
   // A commit finished here, now or by a later edit session, is forced by the
   // focus or lifecycle loss and must not reopen the undo window.
@@ -7443,8 +7494,9 @@ bool TextService::CarriesUnshownInput() {
 // Ends a carry that never showed. Input taken back from the document it was
 // shown in (DEV-1928) is committed there, as it was before the switch, when
 // that document still takes input; otherwise, and for input never shown, it is
-// dropped.
+// dropped. The keys that moved with it (DEV-2886) are dropped either way.
 void TextService::DropCarriedInput() {
+  window_waiting_keys_.clear();
   if (carried_input_document_) {
     carried_input_document_->Release();
     carried_input_document_ = nullptr;

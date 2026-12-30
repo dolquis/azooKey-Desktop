@@ -1345,6 +1345,8 @@ class TextService final : public ITfTextInputProcessorEx,
   // Keys consumed while a refused commit waits for its retry, with the key
   // state of their press, replayed once a key retries it (DEV-1750).
   struct RetryWaitingKey {
+    // Null for a key moving with carried input (DEV-2886): it runs in whichever
+    // context of the document focused next takes that input.
     const void* context;
     WPARAM key;
     LPARAM key_data;
@@ -1359,6 +1361,21 @@ class TextService final : public ITfTextInputProcessorEx,
   // replayed into it once the wait ends (DEV-1813). They count toward the same
   // 16 as retry_waiting_keys_.
   std::vector<RetryWaitingKey> window_waiting_keys_;
+  // The keys ReplayWindowWaitingKeys has yet to run, in order, and the key whose
+  // OnKeyDown replays them. A focus change inside a replayed key's edit session
+  // moves or drops them (DEV-2886). The count tells of a move.
+  std::vector<RetryWaitingKey> replaying_window_keys_;
+  uint64_t replaying_window_key_moves_{0};
+  // Puts keys before those already in replaying_window_keys_ and, at the end of
+  // its scope, takes back what is left of them.
+  struct ReplayingKeys {
+    std::vector<RetryWaitingKey>& keys;
+    const size_t outer = keys.size();
+    ~ReplayingKeys() {
+      if (keys.size() > outer)
+        keys.erase(keys.begin(), keys.end() - static_cast<std::ptrdiff_t>(outer));
+    }
+  };
   // One log record per wait for a key it could not keep.
   bool retry_waiting_drop_logged_{false};
   // The context of a full-width space whose edit session lock was not

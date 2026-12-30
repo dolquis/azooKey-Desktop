@@ -8518,6 +8518,7 @@ class ChromiumCompartment final : public ITfCompartment {
   STDMETHODIMP SetValue(TfClientId, const VARIANT*) override { return E_NOTIMPL; }
   STDMETHODIMP GetValue(VARIANT* out) override {
     if (!out) return E_POINTER;
+    if (on_read) on_read();
     VariantInit(out);
     if (value) {
       out->vt = VT_I4;
@@ -8526,6 +8527,7 @@ class ChromiumCompartment final : public ITfCompartment {
     return S_OK;
   }
   LONG value{0};
+  std::function<void()> on_read;
 };
 
 class ChromiumCompartmentMgr final : public ITfCompartmentMgr {
@@ -9352,6 +9354,397 @@ TEST(TsfTipDocumentSwitchTest, CarriedOnInputWaitingForTheWindowGoesOnTyping) {
   EXPECT_EQ(s.h.context.document->text, L"");
   EXPECT_EQ(s.cell.document->text, L"");
   EXPECT_EQ(s.dialog.document->text, L"\x3042\x3044\x3046");
+}
+
+// DEV-2886: the keys held for that window follow the carried input and run in
+// the next document, in the order typed.
+namespace {
+// あ and Space typed with no document showing them, then `keys` held for the
+// window's answer.
+void HoldKeysWithUnshownInput(DocumentSwitch& s, std::initializer_list<WPARAM> keys,
+                              bool legacy = false) {
+  FixDocumentSwitchHarness(s);
+  s.h.service.set_number_rewriter_enabled_for_test(legacy);
+  s.h.context.skip_write_callback = true;
+  ASSERT_TRUE(s.h.Press('A'));
+  ASSERT_TRUE(s.h.Press(VK_SPACE));
+  for (const WPARAM key : keys) ASSERT_TRUE(s.h.Press(key)) << key;
+  s.h.context.skip_write_callback = false;
+  ASSERT_EQ(s.h.service.window_waiting_key_count_for_test(), keys.size());
+  ASSERT_EQ(s.h.service.composition_, nullptr);
+}
+
+// あ shown in the grid moves to `transit`, which never shows it; there Space
+// asks for the window and `keys` wait for it. The first key's window stays
+// open, so the next switch carries the input on.
+void HoldKeysInTransit(DocumentSwitch& s, FakeDocumentMgr* transit, DocumentContext& context,
+                       std::initializer_list<WPARAM> keys, bool through_no_focus = false) {
+  FixDocumentSwitchHarness(s);
+  ASSERT_TRUE(s.h.Press('A'));
+  s.h.service.age_first_key_carry_window_for_test(-std::chrono::hours(1));
+  context.skip_write_callback = true;
+  if (through_no_focus) s.Switch(nullptr, &s.grid_document);
+  s.Switch(transit, through_no_focus ? nullptr : &s.grid_document);
+  s.Type(context, {VK_SPACE});
+  s.Type(context, keys);
+  context.skip_write_callback = false;
+  ASSERT_EQ(s.h.service.window_waiting_key_count_for_test(), keys.size());
+  ASSERT_EQ(s.h.service.composition_, nullptr);
+  ASSERT_EQ(s.h.context.document->text, L"");
+}
+
+// Runs `action` as the context's `nth` write session from now starts.
+void BeforeNthWrite(DocumentContext& context, int nth, std::function<void()> action) {
+  if (nth == 1) {
+    context.before_write = std::move(action);
+    return;
+  }
+  context.before_write = [&context, nth, action = std::move(action)] {
+    BeforeNthWrite(context, nth - 1, action);
+  };
+}
+}  // namespace
+
+TEST(TsfTipDocumentSwitchTest, KeysWaitingForTheWindowFollowTheInput) {
+  for (const bool live : {false, true}) {
+    for (const bool legacy : {false, true}) {
+      SCOPED_TRACE(testing::Message() << "live " << live << " legacy " << legacy);
+      DocumentSwitch s(/*batch_romaji=*/false);
+      s.h.service.set_live_conversion_for_test(live);
+      HoldKeysWithUnshownInput(s, {'I', 'U'}, legacy);
+
+      s.Switch(&s.cell_document, &s.grid_document);
+
+      EXPECT_EQ(s.h.service.window_waiting_key_count_for_test(), 0u);
+      EXPECT_EQ(s.h.context.document->text, L"");
+      EXPECT_EQ(s.cell.document->text, L"あいう");
+      s.Type(s.cell, {'E', VK_RETURN});
+      EXPECT_EQ(s.cell.document->text, L"あいうえ");
+      EXPECT_EQ(s.h.service.composition_, nullptr);
+    }
+  }
+}
+
+// The window is not asked for again by the switch, so a held Enter commits the
+// reading and the key after it starts the next input.
+TEST(TsfTipDocumentSwitchTest, WaitingEnterCommitsInTheFocusedDocument) {
+  DocumentSwitch s(/*batch_romaji=*/false);
+  HoldKeysWithUnshownInput(s, {'I', VK_RETURN, 'K'});
+
+  s.Switch(&s.cell_document, &s.grid_document);
+
+  EXPECT_EQ(s.h.context.document->text, L"");
+  EXPECT_EQ(s.cell.document->text, L"あいk");
+  EXPECT_EQ(s.h.service.preedit_kana_, "");
+  EXPECT_NE(s.h.service.composition_, nullptr);
+}
+
+// A held Space asks for the window anew, and the keys after it wait for that one.
+TEST(TsfTipDocumentSwitchTest, WaitingSpaceAsksForTheWindowInTheFocusedDocument) {
+  DocumentSwitch s(/*batch_romaji=*/false);
+  HoldKeysWithUnshownInput(s, {VK_SPACE, VK_RETURN, 'I'});
+
+  s.Switch(&s.cell_document, &s.grid_document);
+  EXPECT_TRUE(s.h.service.input_state_for_test().awaiting_candidates());
+  EXPECT_EQ(s.h.service.window_waiting_key_count_for_test(), 2u);
+  EXPECT_EQ(s.cell.document->text, L"あ");
+
+  std::vector<azookey::ipc::CandidateField> candidates(1);
+  candidates[0] = {"亜", "あ", 1.0, "dictionary"};
+  s.h.service.set_cached_candidates_for_test(std::move(candidates));
+  s.h.service.process_candidates_ready_for_test();
+  EXPECT_EQ(s.h.service.window_waiting_key_count_for_test(), 0u);
+  EXPECT_EQ(s.h.context.document->text, L"");
+  EXPECT_EQ(s.cell.document->text, L"亜い");
+}
+
+// Nothing held runs in a document that takes no input, nor comes back later.
+TEST(TsfTipDocumentSwitchTest, WaitingKeysAreDroppedWhereTheInputIs) {
+  enum class Drop { Closed, Alphanumeric, Password, KeyboardDisabled };
+  for (const bool legacy : {false, true}) {
+    for (const Drop drop :
+         {Drop::Closed, Drop::Alphanumeric, Drop::Password, Drop::KeyboardDisabled}) {
+      SCOPED_TRACE(testing::Message() << "legacy " << legacy << " drop " << static_cast<int>(drop));
+      PrivateScopeProperty password;
+      password.scope.value = IS_PASSWORD;
+      ChromiumCompartmentMgr compartments;
+      compartments.keyboard_disabled.value = 1;
+      compartments.empty_context.value = 1;
+      DocumentSwitch s(/*batch_romaji=*/false);
+      HoldKeysWithUnshownInput(s, {'I', VK_RETURN, 'U'}, legacy);
+      if (drop == Drop::Closed) s.h.service.set_keyboard_open_for_test(false);
+      if (drop == Drop::Alphanumeric) s.h.service.set_alnum_mode_for_test(true);
+      if (drop == Drop::Password) s.cell.input_scope_property = &password;
+      if (drop == Drop::KeyboardDisabled) s.cell.compartment_mgr = &compartments;
+
+      s.Switch(&s.cell_document, &s.grid_document);
+
+      EXPECT_EQ(s.h.service.window_waiting_key_count_for_test(), 0u);
+      EXPECT_EQ(s.h.context.document->text, L"");
+      EXPECT_EQ(s.cell.document->text, L"");
+      s.h.service.set_keyboard_open_for_test(true);
+      s.h.service.set_alnum_mode_for_test(false);
+      compartments.keyboard_disabled.value = 0;
+      compartments.empty_context.value = 0;
+      s.Type(s.cell, {'E'});
+      EXPECT_EQ(s.cell.document->text, L"え");
+      EXPECT_EQ(s.h.context.document->text, L"");
+    }
+  }
+}
+
+// A document without a context yet decides with its next key, as for the
+// carried input. A late candidates notification does not lose the keys.
+TEST(TsfTipDocumentSwitchTest, WaitingKeysRunBeforeTheFirstKeyOfALateContext) {
+  enum class Next { Character, Escape, Off, Password, OtherDocument };
+  for (const Next next :
+       {Next::Character, Next::Escape, Next::Off, Next::Password, Next::OtherDocument}) {
+    SCOPED_TRACE(static_cast<int>(next));
+    PrivateScopeProperty password;
+    password.scope.value = IS_PASSWORD;
+    OpenCloseCompartment compartment;  // Outlives the service, which releases it.
+    DocumentSwitch s(/*batch_romaji=*/false);
+    s.h.service.set_keyboard_open_compartment_for_test(&compartment, 7);
+    HoldKeysWithUnshownInput(s, {'I', VK_RETURN});
+    s.cell_document.context_ = nullptr;
+    s.Switch(&s.cell_document, &s.grid_document);
+    s.h.service.process_candidates_ready_for_test();
+    ASSERT_EQ(s.h.service.window_waiting_key_count_for_test(), 2u);
+    s.cell_document.context_ = &s.cell;
+    if (next == Next::Password) s.cell.input_scope_property = &password;
+
+    DocumentContext& typed = next == Next::OtherDocument ? s.dialog : s.cell;
+    // Esc drops the held keys and cancels the input, as during the wait.
+    // An off key drops them and commits the input shown there.
+    s.Type(typed, {next == Next::Escape ? WPARAM{VK_ESCAPE}
+                   : next == Next::Off  ? WPARAM{VK_IME_OFF}
+                                        : WPARAM{'U'}});
+
+    EXPECT_EQ(s.h.service.window_waiting_key_count_for_test(), 0u);
+    EXPECT_EQ(s.h.context.document->text, L"");
+    EXPECT_EQ(typed.document->text, next == Next::Character ? L"あいう"
+                                    : next == Next::Escape  ? L""
+                                    : next == Next::Off     ? L"あ"
+                                                            : L"う");
+    if (next == Next::OtherDocument) EXPECT_EQ(s.cell.document->text, L"");
+  }
+}
+
+// The input shows before the held keys run, so a held Space waits for its window
+// there too: the keys after it are held, and run once the answer comes or, with
+// the Host lost, at the next key.
+TEST(TsfTipDocumentSwitchTest, WaitingSpaceAsksForTheWindowInALateContext) {
+  for (const bool legacy : {false, true}) {
+    for (const bool more_keys : {false, true}) {
+      for (const bool host_lost : {false, true}) {
+        SCOPED_TRACE(testing::Message() << "legacy " << legacy << " more keys " << more_keys
+                                        << " host lost " << host_lost);
+        DocumentSwitch s(/*batch_romaji=*/false);
+        if (more_keys)
+          HoldKeysWithUnshownInput(s, {VK_SPACE, VK_RETURN, 'I'}, legacy);
+        else
+          HoldKeysWithUnshownInput(s, {VK_SPACE}, legacy);
+        s.cell_document.context_ = nullptr;
+        s.Switch(&s.cell_document, &s.grid_document);
+        s.cell_document.context_ = &s.cell;
+
+        s.Type(s.cell, {'U'});
+        EXPECT_EQ(s.h.service.window_waiting_key_count_for_test(), more_keys ? 3u : 1u);
+        EXPECT_EQ(s.cell.document->text, L"あ");
+
+        if (host_lost) {
+          s.h.service.set_ipc_host_unavailable_for_test(true);
+          s.Type(s.cell, {'E'});
+        } else {
+          std::vector<azookey::ipc::CandidateField> candidates(1);
+          candidates[0] = {"亜", "あ", 1.0, "dictionary"};
+          s.h.service.set_cached_candidates_for_test(std::move(candidates));
+          s.h.service.process_candidates_ready_for_test();
+        }
+        EXPECT_EQ(s.h.service.window_waiting_key_count_for_test(), 0u);
+        EXPECT_EQ(s.h.context.document->text, L"");
+        EXPECT_EQ(s.cell.document->text, std::wstring(host_lost ? L"あ" : L"亜") +
+                                             (more_keys ? L"い" : L"") + L"う" +
+                                             (host_lost ? L"え" : L""));
+      }
+    }
+  }
+}
+
+// DEV-2353, DEV-2733: the first key passes through a document that never shows
+// it, with or without a moment without focus before; the keys held there go on
+// with it to the last one.
+TEST(TsfTipDocumentSwitchTest, WaitingKeysMoveOnWithTheFirstKey) {
+  for (const bool through_no_focus : {false, true}) {
+    SCOPED_TRACE(through_no_focus);
+    DocumentSwitch s(/*batch_romaji=*/false);
+    HoldKeysInTransit(s, &s.dialog_document, s.dialog, {'I', 'U'}, through_no_focus);
+
+    s.Switch(&s.cell_document, &s.dialog_document);
+
+    EXPECT_EQ(s.h.service.window_waiting_key_count_for_test(), 0u);
+    EXPECT_EQ(s.h.context.document->text, L"");
+    EXPECT_EQ(s.dialog.document->text, L"");
+    EXPECT_EQ(s.cell.document->text, L"あいう");
+  }
+}
+
+// A switch that carries no input drops the held keys: input committed to the
+// old document (shown there, or no document comes next), dropped at a second
+// switch, typed in a field that is itself secure, or returned to the grid.
+TEST(TsfTipDocumentSwitchTest, WaitingKeysAreDroppedWhenTheInputStays) {
+  enum class Case { Shown, NoFocus, SecondSwitch, SecureOrigin, Returned };
+  for (const Case kind :
+       {Case::Shown, Case::NoFocus, Case::SecondSwitch, Case::SecureOrigin, Case::Returned}) {
+    SCOPED_TRACE(static_cast<int>(kind));
+    PrivateScopeProperty password;
+    password.scope.value = IS_PASSWORD;
+    DocumentSwitch s(/*batch_romaji=*/false);
+    std::wstring grid;
+    if (kind == Case::Shown) {
+      FixDocumentSwitchHarness(s);
+      for (const WPARAM key : {WPARAM{'A'}, WPARAM{VK_SPACE}, WPARAM{'I'}})
+        ASSERT_TRUE(s.h.Press(key));
+      ASSERT_EQ(s.h.service.window_waiting_key_count_for_test(), 1u);
+      s.Switch(&s.cell_document, &s.grid_document);
+      grid = L"あ";
+    } else if (kind == Case::NoFocus) {
+      HoldKeysWithUnshownInput(s, {'I'});
+      s.Switch(nullptr, &s.grid_document);
+      s.Switch(&s.cell_document, nullptr);
+      grid = L"あ";
+    } else if (kind == Case::SecondSwitch) {
+      FakeDocumentMgr& transit = s.dialog_document;
+      transit.context_ = nullptr;
+      HoldKeysWithUnshownInput(s, {'I'});
+      s.Switch(&transit, &s.grid_document);
+      ASSERT_EQ(s.h.service.window_waiting_key_count_for_test(), 1u);
+      s.Switch(&s.cell_document, &transit);
+    } else if (kind == Case::SecureOrigin) {
+      HoldKeysWithUnshownInput(s, {'I'});
+      s.h.context.input_scope_property = &password;
+      s.Switch(&s.cell_document, &s.grid_document);
+    } else {
+      HoldKeysInTransit(s, &s.dialog_document, s.dialog, {'I'});
+      s.cell.input_scope_property = &password;
+      s.Switch(&s.cell_document, &s.dialog_document);
+      grid = L"あ";
+    }
+
+    EXPECT_EQ(s.h.service.window_waiting_key_count_for_test(), 0u);
+    EXPECT_EQ(s.h.context.document->text, grid);
+    EXPECT_EQ(s.cell.document->text, L"");
+    s.Type(s.cell, {'U'});
+    EXPECT_EQ(s.cell.document->text, L"う");
+    EXPECT_EQ(s.h.context.document->text, grid);
+  }
+}
+
+// Focus moves again while the document it moved to is given the input (write 1)
+// or runs the first held key (write 2). Input still unshown takes the keys not
+// run yet along; input that is committed there leaves them behind.
+TEST(TsfTipDocumentSwitchTest, FocusMovingDuringTheReplayTakesTheKeysAlong) {
+  for (const int write : {1, 2}) {
+    SCOPED_TRACE(write);
+    DocumentSwitch s(/*batch_romaji=*/false);
+    HoldKeysInTransit(s, &s.dialog_document, s.dialog, {'I', 'U'});
+    FakeDocumentMgr panel_document;
+    DocumentContext panel;
+    panel_document.context_ = &panel;
+    panel.document_mgr_ = &panel_document;
+    panel.skip_write_callback = true;
+    BeforeNthWrite(panel, write, [&] { s.Switch(&s.cell_document, &panel_document); });
+
+    s.Switch(&panel_document, &s.dialog_document);
+
+    EXPECT_FALSE(panel.before_write) << "the focus must have moved during the replay";
+    EXPECT_EQ(s.h.service.window_waiting_key_count_for_test(), 0u);
+    EXPECT_EQ(s.h.context.document->text, L"");
+    EXPECT_EQ(s.dialog.document->text, L"");
+    EXPECT_EQ(panel.document->text, L"");
+    EXPECT_EQ(s.cell.document->text, L"あいう");
+    s.h.service.Deactivate();
+  }
+}
+
+// The same while the document focused next has no context: the outer switch
+// must not run the keys that now wait for that document's first key.
+TEST(TsfTipDocumentSwitchTest, KeysMovedToALateContextDoNotRunInTheDocumentLeft) {
+  DocumentSwitch s(/*batch_romaji=*/false);
+  HoldKeysInTransit(s, &s.dialog_document, s.dialog, {'I', 'U'});
+  FakeDocumentMgr panel_document;
+  DocumentContext panel;
+  panel_document.context_ = &panel;
+  panel.document_mgr_ = &panel_document;
+  s.cell_document.context_ = nullptr;
+  panel.skip_write_callback = true;
+  BeforeNthWrite(panel, 1, [&] { s.Switch(&s.cell_document, &panel_document); });
+
+  s.Switch(&panel_document, &s.dialog_document);
+  EXPECT_EQ(s.h.service.window_waiting_key_count_for_test(), 2u);
+
+  s.cell_document.context_ = &s.cell;
+  s.Type(s.cell, {'E'});
+  EXPECT_EQ(panel.document->text, L"");
+  EXPECT_EQ(s.cell.document->text, L"あいうえ");
+  s.h.service.Deactivate();
+}
+
+TEST(TsfTipDocumentSwitchTest, KeysNotReplayedYetAreDroppedWhenTheInputEnds) {
+  for (const bool deactivate : {false, true}) {
+    SCOPED_TRACE(deactivate);
+    DocumentSwitch s(/*batch_romaji=*/false);
+    HoldKeysWithUnshownInput(s, {'I', 'U', 'E'});
+    BeforeNthWrite(s.cell, 2, [&] {
+      if (deactivate)
+        EXPECT_EQ(s.h.service.Deactivate(), S_OK);
+      else
+        s.Switch(&s.dialog_document, &s.cell_document);
+    });
+
+    s.Switch(&s.cell_document, &s.grid_document);
+
+    EXPECT_FALSE(s.cell.before_write) << "the input must have ended during the replay";
+    EXPECT_EQ(s.h.service.window_waiting_key_count_for_test(), 0u);
+    EXPECT_EQ(s.h.context.document->text, L"");
+    EXPECT_EQ(s.cell.document->text, L"あい");
+    EXPECT_EQ(s.dialog.document->text, L"");
+    EXPECT_EQ(s.h.service.preedit_kana_, "");
+  }
+}
+
+// The key that runs the held keys was typed after them: when one of them moves
+// the focus and the input with it, that key follows too.
+TEST(TsfTipDocumentSwitchTest, KeyThatRunsTheWaitingKeysFollowsTheInput) {
+  // Write 1 shows the input there, write 2 is the held key's.
+  for (const auto& [write, late_context] :
+       {std::pair{1, false}, std::pair{1, true}, std::pair{2, false}, std::pair{2, true}}) {
+    SCOPED_TRACE(testing::Message() << "write " << write << " late " << late_context);
+    DocumentSwitch s(/*batch_romaji=*/false);
+    HoldKeysInTransit(s, &s.dialog_document, s.dialog, {'I'});
+    FakeDocumentMgr panel_document;
+    DocumentContext panel;
+    panel.document_mgr_ = &panel_document;
+    s.Switch(&panel_document, &s.dialog_document);
+    ASSERT_EQ(s.h.service.window_waiting_key_count_for_test(), 1u);
+    panel_document.context_ = &panel;
+    if (late_context) s.cell_document.context_ = nullptr;
+    panel.skip_write_callback = true;
+    BeforeNthWrite(panel, write, [&] { s.Switch(&s.cell_document, &panel_document); });
+
+    s.Type(panel, {'U'});
+
+    if (late_context) {
+      EXPECT_EQ(s.h.service.window_waiting_key_count_for_test(), write == 1 ? 2u : 1u);
+      s.cell_document.context_ = &s.cell;
+      s.Type(s.cell, {'E'});
+    }
+    EXPECT_EQ(s.h.service.window_waiting_key_count_for_test(), 0u);
+    EXPECT_EQ(s.h.context.document->text, L"");
+    EXPECT_EQ(panel.document->text, L"");
+    EXPECT_EQ(s.cell.document->text, late_context ? L"あいうえ" : L"あいう");
+    s.h.service.Deactivate();
+  }
 }
 
 // An answer applied before the preedit showed is no longer the plain reading,
@@ -17598,6 +17991,93 @@ TEST(TsfTipWindowWaitTest, HostLostDuringTheWaitOpensTheLocalWindowOnTheNextKey)
   EXPECT_EQ(h.context.document->text.front(), L'か');
   EXPECT_EQ(h.context.document->text.back(), L'k');
   EXPECT_NE(h.service.input_state_for_test().kind(), azookey::core::InputStateKind::Idle);
+}
+
+// The Host is lost with keys held: the key typed next ends the wait. Focus moves
+// with the input as the local window opens (write 1), or as the replay inside a
+// replayed key starts い after committing あ (write 3), and every key not run yet
+// follows in the order typed.
+TEST(TsfTipDocumentSwitchTest, KeysFollowTheInputInOrderAfterTheHostIsLost) {
+  for (const auto& [write, late_context] :
+       {std::pair{1, false}, std::pair{1, true}, std::pair{3, false}, std::pair{3, true}}) {
+    SCOPED_TRACE(testing::Message() << "write " << write << " late " << late_context);
+    ChromiumCompartmentMgr compartments;  // Read as each key starts.
+    DocumentSwitch s(/*batch_romaji=*/false);
+    HoldKeysInTransit(s, &s.dialog_document, s.dialog, {VK_SPACE, 'I', 'U', 'E'});
+    FakeDocumentMgr panel_document;
+    DocumentContext panel;
+    panel_document.context_ = &panel;
+    panel.document_mgr_ = &panel_document;
+    panel.compartment_mgr = &compartments;
+    panel.skip_write_callback = true;
+    if (late_context) s.cell_document.context_ = nullptr;
+    bool lost = false;
+    const int nth = write;
+    compartments.keyboard_disabled.on_read = [&] {
+      if (lost || s.h.service.window_waiting_key_count_for_test() != 1) return;
+      lost = true;
+      s.h.service.set_ipc_host_unavailable_for_test(true);
+      panel.skip_write_callback = nth == 1;
+      BeforeNthWrite(panel, nth, [&] {
+        panel.skip_write_callback = true;
+        s.Switch(&s.cell_document, &panel_document);
+      });
+    };
+
+    s.Switch(&panel_document, &s.dialog_document);
+
+    EXPECT_TRUE(lost) << "the Host must be lost with a key held again";
+    EXPECT_FALSE(panel.before_write) << "the focus must have moved during the replay";
+    if (late_context) {
+      EXPECT_EQ(s.h.service.window_waiting_key_count_for_test(), nth == 1 ? 3u : 2u);
+      s.cell_document.context_ = &s.cell;
+      s.Type(s.cell, {'O'});
+    }
+    EXPECT_EQ(s.h.service.window_waiting_key_count_for_test(), 0u);
+    EXPECT_EQ(s.h.context.document->text, L"");
+    EXPECT_EQ(panel.document->text, nth == 1 ? L"" : L"あ");
+    EXPECT_EQ(s.cell.document->text,
+              std::wstring(nth == 1 ? L"あ" : L"") + L"いうえ" + (late_context ? L"お" : L""));
+    panel.compartment_mgr = nullptr;
+    s.h.service.Deactivate();
+  }
+}
+
+// The same loss while the keys are replayed: a replayed Space asks for the
+// window again, and the key held for it runs before the keys typed after it.
+TEST(TsfTipWindowWaitTest, HostLostDuringTheReplayKeepsTheKeysInOrder) {
+  ChromiumCompartmentMgr compartments;  // Read as each key starts.
+  DocumentPreeditHarness h;
+  StartWindowWait(h);
+  for (const WPARAM key : {WPARAM{VK_SPACE}, WPARAM{'I'}, WPARAM{'U'}, WPARAM{'E'}})
+    PressWhileWaiting(h, key);
+  h.context.compartment_mgr = &compartments;
+  bool lost = false;
+  compartments.keyboard_disabled.on_read = [&] {
+    if (lost || h.service.window_waiting_key_count_for_test() != 1) return;
+    lost = true;
+    h.service.set_ipc_host_unavailable_for_test(true);
+  };
+  h.service.answer_window_query_empty_for_test();
+  h.service.process_candidates_ready_for_test();
+  EXPECT_TRUE(lost) << "the Host must be lost with a key held again";
+  EXPECT_EQ(h.service.window_waiting_key_count_for_test(), 0u);
+  EXPECT_EQ(h.context.document->text, L"かいうえ");
+  h.context.compartment_mgr = nullptr;
+}
+
+// The app ends the composition as a replayed key updates it. The next key
+// finishes that text in the same context, and the keys after it still run.
+TEST(TsfTipWindowWaitTest, CompositionEndedDuringTheReplayLosesNoLaterKey) {
+  DocumentPreeditHarness h;
+  StartWindowWait(h);
+  for (const WPARAM key : {WPARAM{'I'}, WPARAM{'U'}, WPARAM{'E'}}) PressWhileWaiting(h, key);
+  h.context.before_write = [&] { EXPECT_EQ(h.ExternallyTerminate(), S_OK); };
+  h.service.answer_window_query_empty_for_test();
+  h.service.process_candidates_ready_for_test();
+  EXPECT_FALSE(h.context.before_write) << "the composition must have ended during the replay";
+  EXPECT_EQ(h.service.window_waiting_key_count_for_test(), 0u);
+  EXPECT_EQ(h.service.preedit_kana_, "うえ");
 }
 
 TEST(TsfTipWindowWaitTest, EscapeCancelsTheInputAndDropsTheWaitingKeys) {

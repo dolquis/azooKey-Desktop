@@ -538,6 +538,7 @@ if(AZOOKEY_BUILD_TESTS)
   add_subdirectory(learning/tests)
   add_subdirectory(reranker/tests)
   add_subdirectory(inference-host/tests)
+  add_subdirectory(cmake/test-log-environment)
 endif()
 
 if(AZOOKEY_BUILD_TESTS)
@@ -554,3 +555,17 @@ if(AZOOKEY_BUILD_TESTS)
     add_dependencies(azookey_check ${AZOOKEY_CHECK_DEPENDS} azookey_inference_host)
   endif()
 endif()
+
+# Tests must not write into the real user logs, so ctest drops the log variables
+# it inherited. This walks every directory, so tests added later are covered too,
+# and so is a ctest started in a subdirectory of the build tree. Keep it after
+# the last add_subdirectory().
+function(azookey_clear_test_log_environment directory)
+  set_property(DIRECTORY "${directory}" APPEND PROPERTY TEST_INCLUDE_FILES
+    "${PROJECT_SOURCE_DIR}/cmake/test-log-environment/ClearTestLogEnvironment.cmake")
+  get_property(children DIRECTORY "${directory}" PROPERTY SUBDIRECTORIES)
+  foreach(child IN LISTS children)
+    azookey_clear_test_log_environment("${child}")
+  endforeach()
+endfunction()
+azookey_clear_test_log_environment("${PROJECT_SOURCE_DIR}")

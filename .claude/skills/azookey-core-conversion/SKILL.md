@@ -21,7 +21,7 @@ TIP と Host はここを呼ぶだけで、変換の判断を自前で持たな�
 4. 最小差分で実装し、対象の test ファイルへケースを足す。core は決定的なので、
    入力と期待出力を表で書ける変更は必ずテストにする。
 5. `core_tests` を実行し、辞書レイヤに触れたら `dictionary_tests`、Host の候補生成に触れたら
-   `host_engine_tests` へ広げる。最終確認は `azookey_check`。
+   `host_engine_tests` へ広げる。全 CTest は PR の CI で確かめる（`docs/build-ci-spec.md` §4.10）。
 6. リライターのデータ、辞書、ユーザー可視挙動が変わる場合は対応する spec を同じ変更で更新する。
 
 ## 必須ガードレール

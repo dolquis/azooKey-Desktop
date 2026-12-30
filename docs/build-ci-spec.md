@@ -18,7 +18,8 @@ canonical_for: ["ビルド再現性と依存管理"]
 ## 正典範囲
 
 CMake preset と共通オプション、`.clang-format`、`.gitignore`、開発環境 doctor、ビルド時間の内訳（§2）、依存管理方針（§3）、
-CI のジョブ構成と品質ゲート、bench smoke、Sanitizer、sccache、CTest の並列実行、ブランチ保護と必須チェック（§4）、
+CI のジョブ構成と品質ゲート、bench smoke、Sanitizer、sccache、CTest の並列実行、ブランチ保護と必須チェック、
+手元の検証と CI の分担（§4）、
 WIL の段階導入（§9）、成果測定 KPI（§10）、不採用とした提案（§11）は本書が正典である。
 
 ## 節とマイルストーンの対応
@@ -893,8 +894,8 @@ required approvals を 0 とするのは、単独オーナーが自分の PR を
 1 以上にすると全 PR が merge 不能になる。したがって本 ruleset が強制するのは「PR を経由すること」
 までであり、人間の承認そのものは強制しない。
 
-`Require branches to be up to date` を無効とするのは、Windows ビルドが 45 分を要し、
-`main` へ merge するたびに全 PR の再実行が発生するためである。
+`Require branches to be up to date` を無効とするのは、有効にすると `main` へ merge するたびに、
+開いている全 PR で `main` の取り込みと CI の再実行が必要になるためである。
 
 `Require linear history` を無効とするのは、`AGENTS.md` が通常のマージ方法をノーマルマージと
 定めているためである。
@@ -941,6 +942,40 @@ GPG / SSH 署名の設定が必要になるためである。GitHub の web merg
 `skill-impact` は required にしない。
 `.github/workflows/compat.yml` の `Notepad / VS Code / Edge` はラベル付与時のみ実行する
 対話ジョブであり、required にしても判定に寄与しない。
+
+### 4.10 手元の検証と CI の分担
+
+PR の CI が流す構成の全 CTest は CI が受け持ち、手元では変更に関係する範囲だけを確かめる。
+手元の全 CTest は、同じマシンの他の build や worktree と CPU・ディスクを取り合って長くかかる。
+CI は構成ごとに別の runner で並列に流すので、全件の結果は PR を出したほうが早く得られる。
+
+push の前に手元で行うのは次の 3 つとする。
+
+- 触った target の build。ヘッダを変えたときは、それを使う target も build する。
+- 変更した振る舞いに対応する CTest。`ctest --preset <preset> -R <正規表現> --no-tests=error` で絞る。
+  `--no-tests=error` は、絞り込みを誤って 0 件のまま成功することを防ぐ。
+- 書式と文書の検査（変更行の clang-format、docs-lint、`scripts/` の check 系）。
+
+続けて Draft PR を出し、全 CTest と、手元で build していない構成・OS は CI の結果で確かめる。
+Draft かどうかで CI の job は変わらない。落ちた試験は手元で対象を絞って再現し、直す。
+PR を merge してよいのは、その head で `CI gate` が成功してからとする。
+
+次のものは CI の結果で代えられないため、必要な変更では手元（または実機・VM）で行う。
+
+- PR の CI が流さない構成と試験。Sanitizer（§4.6）、MSVC `/analyze`（§4.6.3）、昇格と環境変数が要る TIP 登録の
+  smoke、特別な環境変数や負荷の下での実行が当たる。
+- llama.cpp を有効にした構成の試験。PR の CI がこの構成で流すのは `zenzai-real-model` ラベルの試験だけである。
+  モデルの読み込みや変換など llama.cpp を使う処理を変えたら、`windows-llama-debug` preset で関係する試験を流す。
+- 変換品質の比較。`quality-benchmarks.yml` は PR では動かない。
+- 実機と VM での確認。CI の成功は Human Gate の代わりにならない（`AGENTS.md`「最優先の安全規則」）。
+- 速度の比較や予算の判定に使う計測。共有 runner では測るたびに値が変わる。
+- MSI の作成と、作った MSI の確認。PR の CI は MSI を作らない。
+- 直しを外すと試験が落ちることの確認。流すのは関係する試験だけでよい。
+
+並行処理、起動と終了、多くの target が使うヘッダの変更のように、影響する試験を絞れないときは、
+手元の全件（`azookey_check`）を流すかどうかを任意とする。流さない場合も、CI の全件の成功を merge の条件とする点は変わらない。
+
+Skill や runbook が `azookey_check` を挙げている箇所でも、流す範囲は本節で決める。
 
 ### M38 受け入れ条件
 

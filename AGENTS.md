@@ -46,6 +46,7 @@
 - リポジトリ内ファイルを変更したら、利用可能な場合は、最終報告、stage、commit、push、PR 作成または更新の前に `pre-pr-self-review` を使う。
 - 同一の差分・base・検証条件に対するレビューとテスト結果は再利用し、編集や条件変更があれば影響範囲を再確認する。レビューの深さは変更のリスクに合わせ、判断基準と利用不能時の代替は `docs/handoff/agent-orchestration.md`「分割レベル」と「parent-only fallback」に従う。
 - Skill の利用可否にかかわらず、レビュー範囲は通常 `origin/main` との merge-base から作業ツリーまでとし、未追跡ファイルも確認する。既存 PR やユーザーが別 base を指定した場合はそれに従う。
+- 手元の build / test は、触った target の build、関係する CTest、書式と文書の検査までとし、全 CTest は Draft PR の CI で確かめる。CI で代えられない検証と、影響する試験を絞れないときの扱いは `docs/build-ci-spec.md` §4.10 に従う。
 - push または PR 更新前に全差分を内容まで確認し、debug 用コード、生成物、secret の混入と必要な build / test / lint の結果を点検する。
 - 変更起因または変更範囲内の問題は修正して検証を再実行する。無関係な既存問題は勝手に直さず、必要なら Linear へ記録する。
 - 実行できなかった検証、失敗、既存失敗は、理由と影響範囲を最終報告と PR 本文に記載する。

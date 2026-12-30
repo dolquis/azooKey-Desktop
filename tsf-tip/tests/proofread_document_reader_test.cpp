@@ -273,6 +273,7 @@ class TestContext final : public ITfContext {
                                   HRESULT* result) override {
     if (!result) return E_POINTER;
     flags_seen.push_back(flags);
+    if (auto during = std::exchange(during_session, {})) during();
     *result = permit ? edit->DoEditSession(1) : TF_E_LOCKED;
     return S_OK;
   }
@@ -334,6 +335,8 @@ class TestContext final : public ITfContext {
   bool provides_input_scope{true};
   HRESULT input_scope_value_result{S_OK};
   std::vector<DWORD> flags_seen;
+  // Runs once, inside the next edit session.
+  std::function<void()> during_session;
 
  private:
   std::shared_ptr<Document> document_;
@@ -926,6 +929,37 @@ TEST_F(ProofreadHotkeyTest, PressAfterAMissedKeyUpIsANewOne) {
     EXPECT_TRUE(Hold(&context));
     EXPECT_EQ(g_launches, ++launches);
     event();
+    EXPECT_TRUE(Press(&context));
+    EXPECT_EQ(g_launches, ++launches);
+  }
+}
+
+// The same while the key reads the document for its session (DEV-2919).
+TEST_F(ProofreadHotkeyTest, PressEndedDuringItsOwnReadIsNotHeld) {
+  auto& context = NewContext(MakeDocument(L"本文"));
+  context.selection = 0;
+  Microsoft::WRL::ComPtr<ITfDocumentMgr> other;
+  other.Attach(new TestDocumentMgr);
+  const std::function<void()> ends[] = {
+      [&] { EXPECT_EQ(service_.OnKillThreadFocus(), S_OK); },
+      [&] { EXPECT_EQ(service_.OnSetFocus(FALSE), S_OK); },
+      [&] { EXPECT_EQ(service_.OnSetFocus(other.Get(), nullptr), S_OK); },
+      [&] { EXPECT_EQ(service_.Deactivate(), S_OK); },
+      [&] {
+        BOOL eaten = TRUE;
+        EXPECT_EQ(service_.OnKeyUp(&context, VK_SPACE, 0, &eaten), S_OK);
+      }};
+  int launches = 0;
+  for (const auto& end : ends) {
+    SCOPED_TRACE(launches);
+    bool ran = false;
+    context.during_session = [&] {
+      ran = true;
+      end();
+    };
+    EXPECT_TRUE(Hold(&context));
+    EXPECT_TRUE(ran);
+    EXPECT_EQ(g_launches, ++launches);
     EXPECT_TRUE(Press(&context));
     EXPECT_EQ(g_launches, ++launches);
   }

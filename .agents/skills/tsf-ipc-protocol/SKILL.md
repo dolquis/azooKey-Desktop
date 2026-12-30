@@ -50,7 +50,7 @@ description: ipc/ 配下の Envelope、MessageType、Payload codec、Named Pipe 
 4. retry、Cancel、stale response破棄を壊していないか確認する。最新要求を再送するときに
    古い`request_id`の結果をUIへ反映しない。
 5. `ipc_tests`、`ipc_payloads_tests`、必要に応じて`ipc_named_pipe_transport_tests`と
-   `ipc_tip_client_tests`を実行する。最終確認は`azookey_check`へ含める。
+   `ipc_tip_client_tests`を実行する。全CTestはPRのCIで確かめる（`docs/build-ci-spec.md` §4.10）。
 6. 変更した契約に対応するspecと本スキルのreferenceを同期する。
 
 ## 禁止事項

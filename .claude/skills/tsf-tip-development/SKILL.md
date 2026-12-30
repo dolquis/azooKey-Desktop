@@ -72,7 +72,7 @@ allowed-tools: Read, Edit, Grep, Glob, WebFetch
    - key/preedit: `tsf_tip_onkeydown_preedit_tests`
    - M16 のプロンプト窓（モデルと Win32 の窓）: `tsf_tip_prompt_dialog_tests`
    - 登録round-trip: `tsf_tip_com_smoke_tests`（昇格可能時。未昇格ではskipを確認）
-6. 最終確認では`cmake --build --preset windows-debug --target azookey_check`を優先する。
+6. 全CTestはPRのCIで確かめる。手元に残す検証は`docs/build-ci-spec.md` §4.10に従う。
 7. 見落としやすい点は対応するspecで確認する。
    - アプリ側の編集の検知（`OnEndEdit`）: `docs/tsf-deep-integration-spec.md`。TIP自身のEditSession後の通知と区別する。
    - ライブ変換の応答待ちの表示と持ち越し: `docs/legacy-parity-spec.md` §2.3.1。

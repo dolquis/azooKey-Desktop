@@ -5,12 +5,14 @@
 
 #include <array>
 #include <functional>
+#include <memory>
 #include <new>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
 
+#include "azookey/tsf/ReconversionFunction.h"
 #include "azookey/tsf/TextService.h"
 #include "azookey/tsf/TipRuntimeLog.h"
 
@@ -274,6 +276,30 @@ std::optional<std::wstring> ReadCompositionText(TfEditCookie cookie, ITfRange* r
   if (FAILED(reader->IsEmpty(cookie, &empty)) || !empty) return std::nullopt;
   return std::wstring(buffer.data(), count);
 }
+
+// What replaces the selected text: the text between the pair or, when it cannot
+// be read to its end, the opening bracket alone (bracket-pairing-spec §4.9).
+std::wstring WrappedText(TfEditCookie cookie, ITfRange* range,
+                         const core::BracketPairingAction& action) {
+  const std::wstring literal(1, static_cast<WCHAR>(action.open));
+  ComPtr<ITfRange> reader;
+  if (FAILED(range->Clone(&reader)) || !reader) return literal;
+  std::wstring text = literal;
+  std::array<WCHAR, 4096> buffer{};
+  for (;;) {
+    BOOL empty = FALSE;
+    if (FAILED(reader->IsEmpty(cookie, &empty))) return literal;
+    if (empty) break;
+    ULONG count = 0;
+    if (FAILED(reader->GetText(cookie, TF_TF_MOVESTART, buffer.data(),
+                               static_cast<ULONG>(buffer.size()), &count)))
+      return literal;
+    if (!count || count > buffer.size() || text.size() + count > 65537) return literal;
+    text.append(buffer.data(), count);
+  }
+  text.push_back(static_cast<WCHAR>(action.close));
+  return text;
+}
 }  // namespace
 
 core::EditContextHint BracketEditSession::ReadHint(ITfContext* context, TfClientId client_id) {
@@ -289,7 +315,11 @@ HRESULT BracketEditSession::Apply(TextService& service, ITfContext* context, TfC
                                   core::BracketPairingAction action,
                                   const core::BracketSettings& settings, bool& applied) {
   applied = false;
-  return RunSync(context, client_id, TF_ES_READWRITE, [&](TfEditCookie cookie) {
+  // Stands over the range the TIP selected itself, for the second session to
+  // wrap it in (proofread-view-spec §2.6).
+  std::shared_ptr<TipRangeComposition> tip_composition;
+  std::wstring wrapped;
+  HRESULT result = RunSync(context, client_id, TF_ES_READWRITE, [&](TfEditCookie cookie) {
     // Revalidate under the write lock: OnTestKeyDown and even the preceding
     // read session do not authorize deleting text that has since changed.
     const auto fresh = ReadAtCookie(context, cookie);
@@ -315,35 +345,27 @@ HRESULT BracketEditSession::Apply(TextService& service, ITfContext* context, TfC
     HRESULT hr = Selection(context, cookie, range);
     if (FAILED(hr)) return hr;
     if (action.type == ActionType::kWrapSelection) {
-      const auto literal = [&]() {
-        const WCHAR character = static_cast<WCHAR>(action.open);
-        const HRESULT write = range->SetText(cookie, 0, &character, 1);
-        if (FAILED(write)) return write;
-        applied = true;
-        return PlaceCaretAfterWrite(context, cookie, range.Get(), {&character, 1}, 1);
-      };
-      ComPtr<ITfRange> reader;
-      hr = range->Clone(&reader);
-      if (FAILED(hr) || !reader) return literal();
-      std::wstring text(1, static_cast<WCHAR>(action.open));
-      std::array<WCHAR, 4096> buffer{};
-      for (;;) {
-        BOOL empty = FALSE;
-        hr = reader->IsEmpty(cookie, &empty);
-        if (FAILED(hr)) return literal();
-        if (empty) break;
-        ULONG count = 0;
-        hr = reader->GetText(cookie, TF_TF_MOVESTART, buffer.data(),
-                             static_cast<ULONG>(buffer.size()), &count);
-        if (FAILED(hr)) return literal();
-        if (!count || count > buffer.size() || text.size() + count > 65537) return literal();
-        text.append(buffer.data(), count);
+      wrapped = WrappedText(cookie, range.Get(), action);
+      if (IsTipSelection(range.Get(), service.proofread_selection_.Get(), cookie)) {
+        // A second composition must not start over a mark still to end.
+        if (service.proofread_mark_ || service.ProofreadMarkStands(context)) return S_FALSE;
+        auto original = wrapped.size() > 2 ? wrapped.substr(1, wrapped.size() - 2) : std::wstring{};
+        auto composition =
+            std::make_shared<TipRangeComposition>(TipRangeComposition::Leave::CaretAtEnd);
+        hr = composition->Start(context, range.Get(), cookie);
+        if (FAILED(hr)) return hr;
+        // Held as the mark, so a key, a focus change, the next select or the end
+        // of the TIP between the sessions ends it with the text as it is.
+        tip_composition = std::move(composition);
+        service.proofread_mark_ = tip_composition;
+        service.proofread_mark_epoch_ = service.proofread_release_epoch_;
+        service.proofread_mark_text_ = std::move(original);
+        return S_OK;
       }
-      text.push_back(static_cast<WCHAR>(action.close));
-      hr = range->SetText(cookie, 0, text.data(), static_cast<LONG>(text.size()));
+      hr = range->SetText(cookie, 0, wrapped.data(), static_cast<LONG>(wrapped.size()));
       if (FAILED(hr)) return hr;
       applied = true;
-      return PlaceCaretAfterWrite(context, cookie, range.Get(), text, text.size());
+      return PlaceCaretAfterWrite(context, cookie, range.Get(), wrapped, wrapped.size());
     }
     LONG shifted = 0;
     if (action.type == ActionType::kSkipClosing) {
@@ -393,6 +415,20 @@ HRESULT BracketEditSession::Apply(TextService& service, ITfContext* context, TfC
     // Between the pair, which for a single literal is past the one character.
     return PlaceCaretAfterWrite(context, cookie, range.Get(), written, 1);
   });
+  if (!tip_composition || service.proofread_mark_ != tip_composition) return result;
+  result = RunSync(context, client_id, TF_ES_READWRITE, [&](TfEditCookie cookie) {
+    return tip_composition->Finish(cookie, [&](ITfRange* range) {
+      if (WrappedText(cookie, range, action) != wrapped) return TF_E_NOCONVERSION;
+      const HRESULT hr =
+          range->SetText(cookie, 0, wrapped.data(), static_cast<LONG>(wrapped.size()));
+      applied = SUCCEEDED(hr);
+      return hr;
+    });
+  });
+  // Lets go of it. Where the second session never ran, the text stays, and so
+  // must no composition.
+  if (service.proofread_mark_ == tip_composition) service.EndProofreadMark();
+  return result;
 }
 
 HRESULT BracketEditSession::Finish(TextService& service, ITfContext* context, TfClientId client_id,

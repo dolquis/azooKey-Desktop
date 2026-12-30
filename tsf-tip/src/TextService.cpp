@@ -3311,6 +3311,8 @@ HRESULT TextService::HandleBracketKey(ITfContext* context, WPARAM key, LPARAM ke
       // commit, and let the next key retry without mixing in another edit.
       if (FAILED(commit) || committing_) return commit == E_OUTOFMEMORY ? commit : S_OK;
     }
+    // A mark that ends here leaves a caret, which the hint must see.
+    if (settings.pairing.wrap_selection) (void)AwaitsProofreadMarkEnd(context);
     const auto hint = BracketEditSession::ReadHint(context, client_id_);
     const auto action =
         core::EvaluateBracketInput(codepoint, alnum, hint, settings.pairing, settings.Table());
@@ -11139,16 +11141,20 @@ void TextService::EndProofreadMark() {
     proofread_mark_ = mark;  // The next key or focus change tries again.
 }
 
-bool TextService::AwaitsProofreadMarkEnd(ITfContext* context) {
+bool TextService::ProofreadMarkStands(ITfContext* context) const {
   const auto stands = [&](const std::shared_ptr<TipRangeComposition>& mark) {
     return mark && mark->alive() && SameComIdentity(mark->context(), context);
   };
-  if (!proofread_mark_ && stands(proofread_mark_ending_)) {
+  return stands(proofread_mark_) || stands(proofread_mark_ending_);
+}
+
+bool TextService::AwaitsProofreadMarkEnd(ITfContext* context) {
+  if (!proofread_mark_ && ProofreadMarkStands(context)) {
     // Its session may be lost.
     proofread_mark_ = std::exchange(proofread_mark_ending_, nullptr);
     EndProofreadMark();
   }
-  return stands(proofread_mark_) || stands(proofread_mark_ending_);
+  return ProofreadMarkStands(context);
 }
 
 void TextService::DropProofreadLeftRange() {

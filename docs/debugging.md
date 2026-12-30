@@ -356,7 +356,7 @@ TIP は環境変数を TIP の生成時に読むので、設定より前から�
   候補 UI は開いたまま、強調を Enter が確定する候補へ戻す。
 
 校正ビューの `select` で TIP が選択した範囲の置換（`proofread-view-spec.md` §2.6）では、下の
-`stage=proofread_mark` の下線が無ければ、その前に `stage=replace_composition` が出る。同じ範囲での無変換の字種の切り替えと、プロンプト窓の適用でも出る。
+`stage=proofread_mark` の下線が無ければ、その前に `stage=replace_composition` が出る。同じ範囲での無変換の字種の切り替え、括弧による選択の囲み、プロンプト窓の適用でも出る。
 `started` の後に `ended` が続けば、composition を始めて終えている（置き換えたかどうかは、候補では
 `select_key` / `select_click` の `result`、適用では `event=magic_conversion` の `stage` で分かり、無変換には
 結果の記録が無い）。`not_started` は composition を

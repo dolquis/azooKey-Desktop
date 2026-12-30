@@ -47,7 +47,7 @@ cache 変数、`binaryDir`、継承関係など各 preset の値は `CMakePreset
 | `windows-release` | 手元・CI の Release。VM 検証パッケージと Release workflow |
 | `windows-vulkan-release` | ggml-vulkan を有効にした Release ビルド（`docs/zenzai-gpu-route.md`）。CI は Host のコンパイル・リンク検証に使う |
 | `windows-release-arm64` | x64 ホストから Windows on Arm へのクロスビルド（`docs/copilot-pc-backend-spec.md` §8.1） |
-| `windows-no-tests` | `AZOOKEY_BUILD_TESTS=OFF` の非テスト target が壊れていないことの検証（§4.3） |
+| `windows-no-tests` | `AZOOKEY_BUILD_TESTS=OFF` の非テスト target が壊れていないことの検証と、CI の設定アプリの x64 ビルド（§4.3） |
 | `linux-debug` | Linux の portable subset の手元・CI ビルドとテスト |
 | `linux-coverage` | Linux の portable subset のカバレッジ計測（§4.3） |
 | `windows-asan` | Windows ASan 手動・定期実行（§4.6） |

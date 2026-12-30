@@ -1262,7 +1262,7 @@ jobs:
   # ビルド成功でも落ちることの 2 点による（spec §8.1）。
   #
   # 対象外: ctest（x64 ホストで ARM64 バイナリは実行できない。ネイティブ実行は
-  # spec §8.4）。設定アプリは MSBuild の ARM64 構成で生成する（spec §8.3）。
+  # spec §8.4）。設定アプリは windows-settings-app ジョブがビルドする。
   windows-arm64-crossbuild:
     name: Windows ARM64 cross-build
     needs: changes

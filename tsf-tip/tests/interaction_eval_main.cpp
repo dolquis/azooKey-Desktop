@@ -5,7 +5,8 @@
 //     --dict-dir <dir> [--model <gguf>] --output <json>
 //
 // Exit codes: 0 every sentence was measured, 1 some failed (the report names
-// them), 2 the run could not start or the report could not be written.
+// them) or the key state guard failed (the report says so), 2 the run could not
+// start or the report could not be written.
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -122,14 +123,15 @@ int wmain(int argc, wchar_t** argv) {
                 << results.back().failure_detail << std::endl;
     }
 
+    const bool guard_failed = ::testing::UnitTest::GetInstance()->Failed();
     std::ofstream output(arguments.at(L"--output"), std::ios::binary);
-    output << json::Stringify(
-                  json::Value(BuildInteractionReport(results, options.deadlines, config)))
+    output << json::Stringify(json::Value(
+                  BuildInteractionReport(results, options.deadlines, config, guard_failed)))
            << '\n';
     output.close();
     if (!output) throw std::runtime_error("cannot write the report");
     std::cout << "sentences " << results.size() << " failed " << failed << std::endl;
-    if (::testing::UnitTest::GetInstance()->Failed()) {
+    if (guard_failed) {
       std::cerr << "the key state guard reported a failure" << std::endl;
       return 1;
     }

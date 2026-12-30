@@ -869,7 +869,8 @@ json::Object CaseJson(const InteractionResult& result) {
 }  // namespace
 
 json::Object BuildInteractionReport(const std::vector<InteractionResult>& results,
-                                    const InteractionDeadlines& deadlines, json::Object config) {
+                                    const InteractionDeadlines& deadlines, json::Object config,
+                                    bool key_state_guard_failed) {
   json::Array cases;
   json::Array failures;
   std::vector<const InteractionResult*> all;
@@ -906,6 +907,7 @@ json::Object BuildInteractionReport(const std::vector<InteractionResult>& result
       {"by_subgroup", groups(by_subgroup)},
       {"cases", std::move(cases)},
       {"failures", std::move(failures)},
+      {"key_state_guard_failed", key_state_guard_failed},
   };
 }
 

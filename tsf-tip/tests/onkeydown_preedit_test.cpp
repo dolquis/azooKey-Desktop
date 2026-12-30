@@ -27880,8 +27880,7 @@ TEST(TsfTipProofreadKeyTest, KeyHeldOverARefusedCommitOpensNothingAfterItsReleas
 }
 
 namespace {
-// What ends a press without a key (§2.1), delivered inside the edit session
-// that writes the text `when` holds for.
+// What ends a press without a key (§2.1), delivered inside an edit session.
 const std::pair<const char*, void (*)(azookey::tsf::TextService&)> kPressEnds[] = {
     {"thread focus",
      [](azookey::tsf::TextService& service) { EXPECT_EQ(service.OnKillThreadFocus(), S_OK); }},

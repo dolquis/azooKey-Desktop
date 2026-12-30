@@ -27072,6 +27072,63 @@ TEST(TsfTipSegmentEditingTest, EscapeOffKeysAlphanumericModeAndFocusLossEndTheWa
   }
 }
 
+// DEV-2971: the candidate window can close while core still selects: a pushed context
+// closes it, and so does a loss of focus whose commit the app refuses. What is selected
+// is still committed then, not the live conversion shown before the window.
+TEST(TsfTipLiveCommitLearningTest, SelectionWhoseWindowClosedIsCommitted) {
+  enum class Closed { Pushed, Refused, RefusedUndrawn, RefusedResizing };
+  enum class End { Focus, ExternalOff, Terminated };
+  for (const Closed closed :
+       {Closed::Pushed, Closed::Refused, Closed::RefusedUndrawn, Closed::RefusedResizing}) {
+    for (const End end : {End::Focus, End::ExternalOff, End::Terminated}) {
+      SCOPED_TRACE(::testing::Message()
+                   << "closed " << static_cast<int>(closed) << " end " << static_cast<int>(end));
+      OpenCloseCompartment compartment;  // Outlives the service, which releases it.
+      DocumentPreeditHarness h;
+      NoopContext other_context;
+      h.service.set_keyboard_open_compartment_for_test(&compartment, 7);
+      StartLiveCommit(h, false);
+      TypeTypoRomaji(h, "KAKI");
+      DeliverLiveAnswer(h, "かき", "書き");
+      ASSERT_EQ(h.context.document->text, L"書き");
+      const bool pushed = closed == Closed::Pushed;
+      h.context.defer_write_callback = closed == Closed::RefusedUndrawn;
+      OpenCandidateWindow(h,
+                          {ModelField(pushed ? "書き" : "かき", "かき"), ModelField("柿", "かき")});
+      if (pushed) ASSERT_TRUE(h.Press(VK_DOWN));
+      h.context.defer_write_callback = false;
+      if (closed == Closed::RefusedResizing) PressShifted(h, VK_LEFT);
+      ASSERT_EQ(h.service.input_state_for_test().kind(), azookey::core::InputStateKind::Selecting);
+      ASSERT_EQ(h.context.document->text, pushed                             ? L"柿"
+                                          : closed == Closed::RefusedUndrawn ? L"書き"
+                                                                             : L"かき");
+      if (pushed) {
+        ASSERT_EQ(h.service.OnPushContext(&other_context), S_OK);
+      } else {
+        h.context.reject_write = true;
+        ASSERT_EQ(h.service.OnSetFocus(FALSE), S_OK);
+        h.context.reject_write = false;
+      }
+      ASSERT_NE(h.service.composition_, nullptr);
+      ASSERT_FALSE(h.service.candidate_window_showing_for_test());
+
+      if (end == End::ExternalOff) {
+        compartment.open = false;
+        ASSERT_EQ(h.service.OnChange(GUID_COMPARTMENT_KEYBOARD_OPENCLOSE), S_OK);
+      } else {
+        if (end == End::Terminated) ASSERT_EQ(h.ExternallyTerminate(), S_OK);
+        ASSERT_EQ(h.service.OnSetFocus(FALSE), S_OK);
+      }
+
+      EXPECT_EQ(h.context.document->text, pushed ? L"柿" : L"かき");
+      EXPECT_EQ(h.service.composition_, nullptr);
+      EXPECT_EQ(ObservationCount(h), 0u);
+      (void)h.context.RunDeferredWrites();
+      EXPECT_EQ(h.context.document->text, pushed ? L"柿" : L"かき");
+    }
+  }
+}
+
 // §4, §8: with the first segment's candidate shown, an off key commits what is
 // shown and observes the first segment; the switch to alphanumeric mode and a
 // focus loss commit it unobserved.

@@ -7066,8 +7066,11 @@ bool TextService::CarriedOriginBelongsToDocumentMgr(ITfDocumentMgr* document_mgr
 // DEV-2971: a live conversion setting switched since the last draw changes what
 // CurrentDisplayedPreeditSurface draws next, not what the document shows.
 std::string TextService::ShownSurfaceWithoutAKey(bool* omit_reading) const {
-  if (!secure_input_.load(std::memory_order_relaxed)) {
-    // Empty while a candidate is shown, which does not follow the setting.
+  // Core also selects a candidate whose window has closed; neither follows the setting.
+  const auto kind = input_state_.kind();
+  if (!secure_input_.load(std::memory_order_relaxed) &&
+      (!core_input_active_ || kind == core::InputStateKind::Composing ||
+       kind == core::InputStateKind::Previewing)) {
     const std::string reading = DrawnReading();
     if (auto shown = ShownTextToCommit(reading, reading)) {
       if (omit_reading) *omit_reading = shown->omit_reading;

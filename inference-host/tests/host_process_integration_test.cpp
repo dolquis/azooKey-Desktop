@@ -259,8 +259,9 @@ class HostProcessTest : public ::testing::Test {
     return parsed && parsed->ok;
   }
 
+  // The Host may load the typo store before it takes the connection and answers it.
   bool ConnectLearningClient(azookey::ipc::NamedPipeClient* client) const {
-    if (!client->Connect(pipe_name_, 1000)) return false;
+    if (!client->Connect(pipe_name_, kProcessTimeoutMs)) return false;
     azookey::ipc::HandshakeRequest handshake;
     handshake.tip_version = "host-process-test";
     handshake.client_id = "host-process-test";
@@ -273,7 +274,7 @@ class HostProcessTest : public ::testing::Test {
     request.type = azookey::ipc::MessageType::Handshake;
     request.payload_json = azookey::ipc::BuildHandshakeRequest(handshake);
     if (!client->Send(request)) return false;
-    const auto response = client->ReceiveWithTimeout(2000);
+    const auto response = client->ReceiveWithTimeout(kProcessTimeoutMs);
     if (!response) return false;
     const auto parsed = azookey::ipc::ParseHandshakeResponse(response->payload_json);
     return parsed && parsed->accepted;
@@ -939,6 +940,21 @@ TEST_F(HostStartLogTest, ALearningFileWhoseStatusCannotBeReadIsAnError) {
 
   ExpectOutcome("learning_load", "error", "warn");
   ExpectOutcome("english_learning_load", "error", "warn");
+}
+
+// The typo load that waits for the pipe is recorded too, once (DEV-2958).
+TEST_F(HostStartLogTest, TheTypoMigrationIsRecorded) {
+  std::ofstream(directory_.root / "data" / "typo_corrections.tsv", std::ios::binary)
+      << "# azookey-typo-correction-tsv escaped=1\nこんちには\tこんにちは\t3 1700000000\n";
+
+  ASSERT_TRUE(StartHost()) << "Host failed to listen (exit=" << host_.ExitCode() << ")";
+  azookey::ipc::NamedPipeClient client;
+  ASSERT_TRUE(ConnectLearningClient(&client));
+
+  ExpectOutcome("typo_store_load", "ok", "info");
+  const auto lines = EventLines("typo_store_load");
+  ASSERT_FALSE(lines.empty());
+  EXPECT_NE(lines[0].find("\"migrated_pairs\":1"), std::string::npos) << lines[0];
 }
 
 class HostAutoWordPruneTest : public HostStartLogTest {

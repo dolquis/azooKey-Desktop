@@ -1608,9 +1608,12 @@ int main(int argc, char** argv) {
     const auto finish_typo_load = [&]() -> const azookey::learning::TypoLearningLoadResult& {
       std::call_once(typo_load_finished, [&] {
         if (typo_load) return;
-        typo_load = load_typo_store();
-        log_typo_load(*typo_load);
+        // Set once the store is in use, so an exception never leaves it unused for good: before
+        // that the next caller loads again.
+        auto loaded = load_typo_store();
         engine.SetTypoStore(&typo_store);
+        typo_load = std::move(loaded);
+        log_typo_load(*typo_load);
       });
       return *typo_load;
     };

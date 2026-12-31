@@ -801,6 +801,13 @@ TEST_F(TypoLearningStoreTest, ALoadWithoutWritingUsesAStoreThatIsReady) {
       {"v2", [] {}},
       {"v2 and an unreadable backup", [&] { WriteUnreadable(paths_.v1_backup); }},
       {"v2 and an unreadable v1", [&] { WriteUnreadable(v1_); }},
+      // The plaintext that the M34 migration of the v1 store kept.
+      {"v2 and a lone M34 backup",
+       [&] {
+         auto m34_backup = v1_;
+         m34_backup += ".bak";
+         WriteBytes(m34_backup, std::string(kHeader));
+       }},
       {"unreadable v2", [&] { WriteUnreadable(paths_.v2_store); }},
       {"newer v2",
        [&] {

@@ -10,6 +10,7 @@
 #include <fstream>
 #include <functional>
 #include <iterator>
+#include <map>
 #include <optional>
 #include <random>
 #include <string>
@@ -267,6 +268,19 @@ class TypoLearningStoreTest : public ::testing::Test {
 
   std::unique_ptr<TypoLearningStore> MakeStore(TypoLearningLimits limits = {}) {
     return std::make_unique<TypoLearningStore>(v1_, &crypto_, limits);
+  }
+
+  // The name and the bytes of every file of the store.
+  std::map<std::string, std::string> Files() const {
+    std::map<std::string, std::string> files;
+    for (const auto& entry : std::filesystem::directory_iterator(dir_)) {
+      files.emplace(entry.path().filename().string(), ReadBytes(entry.path()));
+    }
+    return files;
+  }
+
+  void ClearFiles() const {
+    for (const auto& [name, bytes] : Files()) std::filesystem::remove(dir_ / name);
   }
 
   // A v2 store migrated from one v1 pair, saved with its mark.
@@ -728,6 +742,92 @@ TEST_F(TypoLearningStoreTest, UnreadableBackupLeavesTheV1StoreAndFailsReadingPai
   EXPECT_FALSE(Exists(EncryptedPathFor(paths_.v1_backup)));
   EXPECT_FALSE(Exists(EncryptedPathFor(v1_)));
   EXPECT_TRUE(store->ReadingPairs().empty());
+}
+
+// DEV-2958: a Host that does not serve yet leaves every file as it is. The files that Load would
+// write or move give no result, and Load still decides over them.
+TEST_F(TypoLearningStoreTest, ALoadWithoutWritingLeavesWhatHasToBeWritten) {
+  const auto v1_text = std::string(kHeader) + "こんちには\tこんにちは\t3 1700000000\n";
+  const auto corrupt_v2 = [&] { WriteEncrypted(paths_.v2_store, "not a database"); };
+  const std::vector<std::pair<const char*, std::function<void()>>> cases = {
+      {"no files", [] {}},
+      {"encrypted v1", [&] { WriteEncrypted(v1_, v1_text); }},
+      {"plaintext v1", [&] { WriteBytes(v1_, v1_text); }},
+      {"v1 backup", [&] { WriteEncrypted(paths_.v1_backup, v1_text); }},
+      {"corrupt v2", corrupt_v2},
+      {"corrupt v2 and v1",
+       [&] {
+         corrupt_v2();
+         WriteEncrypted(v1_, v1_text);
+       }},
+      {"unmarked v2",
+       [&] {
+         MakeMigratedV2();
+         WriteEncrypted(paths_.v2_store, ExecOnDatabase(DecryptedText(paths_.v2_store),
+                                                        "DELETE FROM typo_settings"));
+       }},
+      {"v2 and v1",
+       [&] {
+         MakeMigratedV2();
+         WriteEncrypted(v1_, v1_text);
+       }},
+      {"v2 and plaintext v1",
+       [&] {
+         MakeMigratedV2();
+         WriteBytes(v1_, v1_text);
+       }},
+  };
+  for (const auto& [name, prepare] : cases) {
+    SCOPED_TRACE(name);
+    ClearFiles();
+    prepare();
+    const auto files = Files();
+
+    auto store = MakeStore();
+    EXPECT_FALSE(store->LoadWithoutWriting().has_value());
+    EXPECT_EQ(store->mode(), TypoLearningMode::Blocked);
+    EXPECT_FALSE(store->ObserveReadingPair("きょうわ", "きょうは", kNow));
+    EXPECT_FALSE(store->Save(kNow));
+    EXPECT_EQ(Files(), files);
+
+    EXPECT_EQ(store->Load(kNow).mode, TypoLearningMode::V2);
+    EXPECT_TRUE(store->Save(kNow));
+  }
+}
+
+// Whatever Load takes as it is, a load without writing takes in the same way.
+TEST_F(TypoLearningStoreTest, ALoadWithoutWritingUsesAStoreThatIsReady) {
+  const std::vector<std::pair<const char*, std::function<void()>>> cases = {
+      {"v2", [] {}},
+      {"v2 and an unreadable backup", [&] { WriteUnreadable(paths_.v1_backup); }},
+      {"v2 and an unreadable v1", [&] { WriteUnreadable(v1_); }},
+      {"unreadable v2", [&] { WriteUnreadable(paths_.v2_store); }},
+      {"newer v2",
+       [&] {
+         WriteEncrypted(paths_.v2_store, WithUserVersion(DecryptedText(paths_.v2_store), 2));
+       }},
+  };
+  for (const auto& [name, prepare] : cases) {
+    SCOPED_TRACE(name);
+    ClearFiles();
+    MakeMigratedV2();
+    prepare();
+    const auto files = Files();
+
+    auto store = MakeStore();
+    const auto result = store->LoadWithoutWriting();
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ(Files(), files);
+
+    auto loaded = MakeStore();
+    const auto expected = loaded->Load(kNow);
+    EXPECT_EQ(result->mode, expected.mode);
+    EXPECT_EQ(result->issue, expected.issue);
+    EXPECT_EQ(result->v1_store_pending, expected.v1_store_pending);
+    EXPECT_EQ(result->v1_side_unreadable, expected.v1_side_unreadable);
+    EXPECT_EQ(store->mode(), expected.mode);
+    EXPECT_EQ(store->ReadingPairs().size(), loaded->ReadingPairs().size());
+  }
 }
 
 TEST_F(TypoLearningStoreTest, ReadingPairsFollowTheV1Rules) {

@@ -3279,8 +3279,9 @@ HRESULT TextService::HandleBracketKey(ITfContext* context, WPARAM key, LPARAM ke
           core::BracketPairingActionType::kPassThrough;
   const bool has_preedit = !preedit_kana_.empty() || romaji_.HasPending();
   const bool candidates_visible = candidate_ui_.IsShowing();
-  // Batch accumulation owns raw romaji, including the raw bracket spelling.
-  if (enabled && raw && BatchRomajiEnabled() && has_preedit &&
+  // Batch accumulation owns raw romaji, including the raw bracket spelling. A selection
+  // whose window has closed is committed below instead.
+  if (enabled && raw && BatchRomajiEnabled() && has_preedit && !ShowsClosedSelection() &&
       core::EvaluateBracketInput(*raw, false, {}, settings.pairing, settings.Table()).type !=
           core::BracketPairingActionType::kPassThrough) {
     handled = true;
@@ -4625,8 +4626,10 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM l
         IsStandalonePunctuation(CurrentPreeditSurface()) ||
         (!has_preedit && !custom_input && IsExplicitPunctuation(composition_symbol));
     // Spec §3.5.1: a punctuation mark that may convert the reading is decided by core
-    // even while the number rewriter keeps the other keys on the legacy path.
-    const bool punctuation_conversion_key = has_preedit && !cand_visible && !custom_input &&
+    // even while the number rewriter keeps the other keys on the legacy path. Over the
+    // TIP's own selection it follows the candidate, with its window shown or closed.
+    const bool punctuation_conversion_key = has_preedit && !cand_visible &&
+                                            !ShowsClosedSelection() && !custom_input &&
                                             IsExplicitPunctuation(composition_symbol) &&
                                             local_settings_.PunctuationConversionSnapshot();
     // Ordinary M3-M10 input is decided by core. Batch, emoji, number rewriting
@@ -4649,9 +4652,7 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM l
       core_input_active_ = true;
     }
     if (!legacy_path && !core_input_active_ && punctuation_conversion_key) {
-      // The legacy preedit is imported below like a reading typed in core, without
-      // the selection the TIP kept for it.
-      DropClosedSelection();
+      // The legacy preedit is imported below like a reading typed in core.
       input_state_ = input_state_.Reset();
       core_marked_surface_ = CurrentPreeditSurface();
       core_input_active_ = true;
@@ -4807,6 +4808,8 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM l
       if (core_input_active_ && input_state_.resizing_segment()) DropClosedSelection();
       core_input_active_ = false;
     }
+    // A selection whose window has closed is committed by a character like a shown one.
+    const bool selection_shown = cand_visible || ShowsClosedSelection();
     if (IsActionKey(key_event, UserAction::SelectByDigit)) {
       // The n-th candidate of the current page (legacy-parity-spec §1.4).
       const int idx = candidate_ui_.DigitTarget(key_event->digit);
@@ -4828,6 +4831,12 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM l
 
     } else if (decimal_digit && !custom_input && !BatchRomajiEnabled() &&
                number_rewriter_.load(std::memory_order_relaxed)) {
+      // A digit over the shown window joins the reading (legacy-parity-spec §1.2).
+      if (selection_shown && !cand_visible) {
+        const HRESULT commit_hr = commit_selection();
+        if (commit_hr != S_OK) return FAILED(commit_hr) ? commit_hr : S_OK;
+        resume_after_commit();
+      }
       const auto rollback_state = capture_preedit_rollback_state();
       if (cand_visible) {
         candidate_ui_.EndUI();
@@ -4852,7 +4861,7 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM l
       // Input-style-spec §4.4: the kana joins the reading, a voicing mark
       // combining with its last kana (§4.3). The window commits first, as for
       // any other character.
-      if (cand_visible) return commit_selection_then_retype();
+      if (selection_shown) return commit_selection_then_retype();
       const auto rollback_state = capture_preedit_rollback_state();
       {
         std::lock_guard<std::mutex> lk(candidates_mtx_);
@@ -4870,7 +4879,7 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM l
       *eaten = TRUE;
 
     } else if (is_input && wParam >= 'A' && wParam <= 'Z') {
-      if (cand_visible) return commit_selection_then_retype();
+      if (selection_shown) return commit_selection_then_retype();
       const auto rollback_state = capture_preedit_rollback_state();
       // Always clear stale candidates when the reading changes, not only when
       // the window is visible — otherwise a Space press before the fresh
@@ -4902,7 +4911,7 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM l
       // composition が無いときも「ー」で始め、テンキーは写像が composition 中だけ Input にする
       // （spec §3.5、DEV-1811）。候補窓の表示中は選択中の候補を確定し、長音符で次の
       // composition を始める（core の Selecting と同じ、DEV-1735）。
-      if (cand_visible) {
+      if (selection_shown) {
         const HRESULT commit_hr = commit_selection();
         if (commit_hr != S_OK) return FAILED(commit_hr) ? commit_hr : S_OK;
         resume_after_commit();
@@ -4932,7 +4941,7 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM l
     } else if (is_input && custom_input && !composition_symbol &&
                !(wParam >= 'A' && wParam <= 'Z') && wParam != VK_OEM_MINUS &&
                wParam != VK_SUBTRACT) {
-      if (cand_visible) return commit_selection_then_retype();
+      if (selection_shown) return commit_selection_then_retype();
       const auto rollback_state = capture_preedit_rollback_state();
       {
         std::lock_guard<std::mutex> lk(candidates_mtx_);
@@ -4961,7 +4970,7 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM l
       const OemCompositionSymbol typed =
           composition_symbol ? *composition_symbol
                              : OemCompositionSymbol{*decimal_digit, std::string(1, *decimal_digit)};
-      if (cand_visible) {
+      if (selection_shown) {
         const HRESULT commit_hr = commit_selection();
         if (commit_hr != S_OK) return FAILED(commit_hr) ? commit_hr : S_OK;
         resume_after_commit();
@@ -5076,7 +5085,7 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM l
             cached_batch_notice_.clear();
             candidates_ = BuildTipCandidates(reading, cached_batch_segments_.front().candidates,
                                              false, false);
-            shown_candidates_.clear();
+            if (!ShowsClosedSelection()) shown_candidates_.clear();
             candidate_window_show_pending_ = true;
           }
           ShowCandidateWindowFromCache();
@@ -5104,7 +5113,7 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM l
             cached_batch_notice_.clear();
             candidates_ = BuildTipCandidates(reading, cached_batch_segments_.front().candidates,
                                              false, false);
-            shown_candidates_.clear();
+            if (!ShowsClosedSelection()) shown_candidates_.clear();
             candidate_window_show_pending_ = true;
           }
           ShowCandidateWindowFromCache();
@@ -5113,7 +5122,8 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM l
           {
             std::lock_guard<std::mutex> lk(candidates_mtx_);
             candidates_.clear();
-            shown_candidates_.clear();
+            // A selection whose window has closed stays shown until the next one opens.
+            if (!ShowsClosedSelection()) shown_candidates_.clear();
             candidate_window_show_pending_ = true;
           }
           batch_query_in_progress_ = true;
@@ -5173,7 +5183,6 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM l
                     ipc_pending_reading_ == CurrentPreeditSurface())
                   return S_OK;
                 candidates_.clear();
-                // A selection whose window has closed stays shown until the next one opens.
                 if (!ShowsClosedSelection()) shown_candidates_.clear();
                 candidate_window_show_pending_ = false;
               }
@@ -5182,6 +5191,7 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM l
               return S_OK;
             }
             std::vector<TipCandidate> snapshot;
+            auto closed_selection = KeptClosedSelection();
             {
               std::lock_guard<std::mutex> lk(candidates_mtx_);
               if (candidates_.empty() && host_unavailable) {
@@ -5204,9 +5214,20 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM l
               selected_candidate_idx_ = 0;
               const RECT anchor = CompositionAnchorRect();
               const HRESULT begin_hr = candidate_ui_.BeginUI(thread_mgr_, anchor, items, 0);
-              if (FAILED(begin_hr)) return begin_hr;
-              const HRESULT update_hr = request_preedit_update_or_restore_on_oom(rollback_state);
-              if (FAILED(update_hr)) return update_hr;
+              if (FAILED(begin_hr)) {
+                RestoreClosedSelection(std::move(closed_selection));
+                return begin_hr;
+              }
+              const HRESULT update_hr = RequestPreeditUpdate(context);
+              if (update_hr == E_OUTOFMEMORY) {
+                restore_preedit_state(rollback_state);
+                return update_hr;
+              }
+              if (FAILED(update_hr) && closed_selection) {
+                // The document keeps showing it, as in ShowCandidateWindowFromCache.
+                candidate_ui_.EndUI();
+                RestoreClosedSelection(std::move(closed_selection));
+              }
             }
           }
         }
@@ -5249,11 +5270,13 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM l
       }
 
     } else if (IsActionKey(key_event, UserAction::Commit)) {
-      if (cand_visible || ShowsClosedSelection()) {
+      const bool batch_waits =
+          BatchRomajiEnabled() && batch_query_in_progress_ && !BatchHostUnavailable();
+      if (cand_visible || (ShowsClosedSelection() && !batch_waits)) {
         const HRESULT commit_hr = CommitSelected(context);
         if (FAILED(commit_hr)) return commit_hr;
         *eaten = TRUE;
-      } else if (BatchRomajiEnabled() && batch_query_in_progress_ && !BatchHostUnavailable()) {
+      } else if (batch_waits) {
         *eaten = TRUE;
       } else if (!preedit_kana_.empty() || romaji_.HasPending()) {
         // With the Host gone a waiting batch never answers, so Enter commits
@@ -5594,6 +5617,8 @@ STDMETHODIMP TextService::OnPushContext(ITfContext* pic) try {
   AdviseTextEditSink(pic);
   ClearCandidateStateForLifecycle(/*keep_selection=*/true);
   CancelPendingQueriesForLifecycle();
+  // The input goes on without the answer: Enter and Space no longer wait for it.
+  batch_query_in_progress_ = false;
   return S_OK;
 } catch (const std::bad_alloc&) {
   LogComBoundaryException("TextService::OnPushContext", E_OUTOFMEMORY);
@@ -5810,7 +5835,8 @@ STDMETHODIMP TextService::OnMouseEvent(ULONG uEdge, ULONG uQuadrant, DWORD dwBtn
   if (!pfEaten) return E_INVALIDARG;
   *pfEaten = FALSE;
   if (!(dwBtnStatus & MK_LBUTTON)) return S_OK;
-  if (!ShowsBatchSegments() || attributed_segments_.size() != shown_batch_segments_.size())
+  if (!candidate_ui_.IsShowing() || !ShowsBatchSegments() ||
+      attributed_segments_.size() != shown_batch_segments_.size())
     return S_OK;
   size_t index = 0;
   if (!SegmentIndexAtMouseEdge(attributed_segments_, uEdge, uQuadrant, &index)) return S_OK;
@@ -6620,14 +6646,33 @@ void TextService::DropClosedSelection() {
   shown_candidates_.clear();
 }
 
+std::optional<TextService::ClosedSelection> TextService::KeptClosedSelection() const {
+  if (!ShowsClosedSelection()) return std::nullopt;
+  return ClosedSelection{*closed_selection_reading_, selected_candidate_idx_,
+                         shown_candidates_,          shown_batch_segments_,
+                         batch_segment_selections_,  batch_segment_cursor_};
+}
+
+void TextService::RestoreClosedSelection(std::optional<ClosedSelection> kept) {
+  // The input may have ended while the app refused the draw.
+  if (!kept || kept->reading != CurrentPreeditSurface()) return;
+  closed_selection_reading_ = std::move(kept->reading);
+  selected_candidate_idx_ = kept->selected;
+  shown_candidates_ = std::move(kept->shown);
+  shown_batch_segments_ = std::move(kept->batch_segments);
+  batch_segment_selections_ = std::move(kept->segment_selections);
+  batch_segment_cursor_ = kept->segment_cursor;
+  // A correction in the refused window's answer is of its list.
+  std::lock_guard<std::mutex> lock(candidates_mtx_);
+  corrected_reading_result_.reset();
+}
+
 void TextService::ClearCandidateStateForLifecycle(bool keep_selection) {
   ClearPrediction();
   prediction_cache_.clear();
   prediction_last_query_key_.clear();
-  // DEV-2981: the composition may go on without its window. A batch window has
-  // segments of its own, which go with it.
-  if (keep_selection && candidate_ui_.IsShowing() && batch_raw_romaji_.empty() &&
-      selected_candidate_idx_ >= 0 &&
+  // DEV-2981: the composition may go on without its window.
+  if (keep_selection && candidate_ui_.IsShowing() && selected_candidate_idx_ >= 0 &&
       static_cast<size_t>(selected_candidate_idx_) < shown_candidates_.size())
     closed_selection_reading_ = CurrentPreeditSurface();
   candidate_ui_.EndUI();
@@ -11975,8 +12020,8 @@ bool TextService::ShowsBatchSegments() const {
   if (core_input_active_ && (input_state_.kind() != core::InputStateKind::Idle || committing_ ||
                              !core_marked_surface_.empty() || core_action_in_progress_))
     return false;
-  return emoji_mode_ == EmojiMode::Inactive && candidate_ui_.IsShowing() &&
-         !shown_batch_segments_.empty();
+  return emoji_mode_ == EmojiMode::Inactive &&
+         (candidate_ui_.IsShowing() || ShowsClosedSelection()) && !shown_batch_segments_.empty();
 }
 
 const std::string& TextService::DisplayedBatchSegmentSurface(size_t index, bool* converted) const {
@@ -14276,6 +14321,8 @@ bool TextService::ShowCandidateWindowFromCache() {
 
   std::vector<TipCandidate> snapshot;
   const std::string reading = CurrentPreeditSurface();
+  // DEV-2982: the document keeps showing it when the window does not open.
+  auto closed_selection = KeptClosedSelection();
   {
     std::scoped_lock lk(candidates_mtx_, ipc_mtx_);
     if (!candidate_window_show_pending_) return false;
@@ -14304,12 +14351,16 @@ bool TextService::ShowCandidateWindowFromCache() {
   const RECT anchor = CompositionAnchorRect();
   const HRESULT begin_hr =
       candidate_ui_.BeginUI(thread_mgr_, anchor, items, 0, shown_batch_notice_);
-  if (FAILED(begin_hr)) return false;
+  if (FAILED(begin_hr)) {
+    RestoreClosedSelection(std::move(closed_selection));
+    return false;
+  }
   if (emoji_mode_ == EmojiMode::Collecting) emoji_mode_ = EmojiMode::Listing;
 
   const HRESULT update_hr = active_context_ ? RequestPreeditUpdate(active_context_) : E_UNEXPECTED;
   if (FAILED(update_hr)) {
     candidate_ui_.EndUI();
+    RestoreClosedSelection(std::move(closed_selection));
     RuntimeLog(azookey::logging::RuntimeLogLevel::Warn, "candidate_initial_preedit_update_failed");
     return false;
   }
@@ -14600,6 +14651,7 @@ std::string TextService::BatchReadingForConversion() const {
 
 void TextService::RefreshBatchPreeditSurface() {
   preedit_kana_ = BatchPreviewSurface();
+  DropClosedSelection();
   shown_batch_segments_.clear();
   shown_batch_notice_.clear();
   batch_segment_selections_.clear();

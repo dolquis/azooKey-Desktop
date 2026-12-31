@@ -2298,6 +2298,17 @@ class TextService final : public ITfTextInputProcessorEx,
   // The TIP, not core, holds a selection whose window has closed.
   bool ShowsClosedSelection() const;
   void DropClosedSelection();
+  // That selection, with the batch segments it is of, for a next window that may not open.
+  struct ClosedSelection {
+    std::string reading;
+    int selected{0};
+    std::vector<TipCandidate> shown;
+    std::vector<ipc::BatchConversionSegment> batch_segments;
+    std::vector<size_t> segment_selections;
+    size_t segment_cursor{0};
+  };
+  std::optional<ClosedSelection> KeptClosedSelection() const;
+  void RestoreClosedSelection(std::optional<ClosedSelection> kept);
   // The text a key that commits the reading as is writes instead of `reading`
   // (legacy-parity-spec section 2.3.1). `answered`: it is the answer for this
   // very reading, which is what learning may observe. `omit_reading`: its

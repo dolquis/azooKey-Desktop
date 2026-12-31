@@ -27192,21 +27192,7 @@ void CloseWindowAlone(DocumentPreeditHarness& h, WindowLost lost) {
 
 enum class InputEnd { Focus, ExternalOff, OffKey, Terminated, Enter, Bracket };
 
-void ExpectClosedWindowSelectionCommitted(SpacePath path, WindowLost lost, InputEnd end) {
-  SCOPED_TRACE(::testing::Message() << "path " << static_cast<int>(path) << " lost "
-                                    << static_cast<int>(lost) << " end " << static_cast<int>(end));
-  OpenCloseCompartment compartment;  // Outlives the service, which releases it.
-  DocumentPreeditHarness h;
-  OemCompositionTranslationGuard oem_translation(&TranslateUsLayoutForTest);
-  BracketTranslationGuard bracket_translation;
-  h.service.set_keyboard_open_compartment_for_test(&compartment, 7);
-  azookey::core::BracketSettings settings;
-  settings.pairing.enabled = true;
-  h.service.set_bracket_settings_for_test(settings);
-  StartLiveCommit(h, false);
-  SetSpacePath(h, path);
-  ASSERT_NO_FATAL_FAILURE(CloseWindowAlone(h, lost));
-
+void EndInput(DocumentPreeditHarness& h, OpenCloseCompartment& compartment, InputEnd end) {
   switch (end) {
     case InputEnd::ExternalOff:
       compartment.open = false;
@@ -27228,6 +27214,23 @@ void ExpectClosedWindowSelectionCommitted(SpacePath path, WindowLost lost, Input
       ASSERT_TRUE(h.Press(VK_OEM_4));
       break;
   }
+}
+
+void ExpectClosedWindowSelectionCommitted(SpacePath path, WindowLost lost, InputEnd end) {
+  SCOPED_TRACE(::testing::Message() << "path " << static_cast<int>(path) << " lost "
+                                    << static_cast<int>(lost) << " end " << static_cast<int>(end));
+  OpenCloseCompartment compartment;  // Outlives the service, which releases it.
+  DocumentPreeditHarness h;
+  OemCompositionTranslationGuard oem_translation(&TranslateUsLayoutForTest);
+  BracketTranslationGuard bracket_translation;
+  h.service.set_keyboard_open_compartment_for_test(&compartment, 7);
+  azookey::core::BracketSettings settings;
+  settings.pairing.enabled = true;
+  h.service.set_bracket_settings_for_test(settings);
+  StartLiveCommit(h, false);
+  SetSpacePath(h, path);
+  ASSERT_NO_FATAL_FAILURE(CloseWindowAlone(h, lost));
+  ASSERT_NO_FATAL_FAILURE(EndInput(h, compartment, end));
 
   const bool pushed = lost == WindowLost::Pushed;
   const std::wstring committed =
@@ -27270,8 +27273,9 @@ TEST(TsfTipLiveCommitLearningTest, ClosedWindowSelectionInCoreIsCommittedByAKey)
       ExpectClosedWindowSelectionCommitted(SpacePath::Core, lost, end);
 }
 
-// The kept selection goes with the next change of the input. A key that only asks for
-// the window again keeps it until the new window opens.
+// The kept selection goes with the next change of the input: a character commits it and
+// starts the next input. A key that only asks for the window again keeps it until the new
+// window opens.
 TEST(TsfTipLiveCommitLearningTest, ClosedWindowSelectionGoesWithTheNextChange) {
   enum class Next { Backspace, Retype, Letter, Digit, Escape, SpaceWaiting, SpaceAnswered };
   for (const SpacePath path : {SpacePath::Number, SpacePath::Symbol}) {
@@ -27300,8 +27304,8 @@ TEST(TsfTipLiveCommitLearningTest, ClosedWindowSelectionGoesWithTheNextChange) {
       // The answer shown before the window is drawn again for the reading it is of.
       const std::wstring expected = next == Next::Backspace       ? L"か"
                                     : next == Next::Retype        ? L"書き"
-                                    : next == Next::Letter        ? L"かきあ"
-                                    : next == Next::Digit         ? L"かき1"
+                                    : next == Next::Letter        ? L"柿あ"
+                                    : next == Next::Digit         ? L"柿1"
                                     : next == Next::Escape        ? L"かき"
                                     : next == Next::SpaceAnswered ? L"垣"
                                                                   : L"柿";
@@ -27309,7 +27313,7 @@ TEST(TsfTipLiveCommitLearningTest, ClosedWindowSelectionGoesWithTheNextChange) {
       ASSERT_EQ(h.service.OnSetFocus(FALSE), S_OK);
       EXPECT_EQ(h.context.document->text, expected);
       EXPECT_EQ(h.service.composition_, nullptr);
-      EXPECT_EQ(ObservationCount(h), 0u);
+      EXPECT_EQ(ObservationCount(h), next == Next::Letter || next == Next::Digit ? 1u : 0u);
     }
   }
 }
@@ -27403,40 +27407,110 @@ TEST(TsfTipLiveCommitLearningTest, ClosedWindowSelectionLeavesTheNextWindowsList
   }
 }
 
-// A punctuation mark moves the input to core, which takes the reading: the kept selection
-// ends there, for the text committed next and for the answer the mark commits.
-TEST(TsfTipLiveCommitLearningTest, ClosedWindowSelectionEndsWhenAMarkMovesTheInputToCore) {
-  for (const bool answered : {false, true}) {
-    SCOPED_TRACE(answered);
+// DEV-2982: a character typed on after the window has closed commits the selection, as in
+// core, and starts the next input behind it. A mark that converts does so on the TIP's own
+// path too, as over its shown window; core commits the mark with the candidate.
+TEST(TsfTipLiveCommitLearningTest, ClosedWindowSelectionIsCommittedByTheNextCharacter) {
+  struct Key {
+    const char* name;
+    WPARAM key;
+    const wchar_t* typed;
+    bool mark;
+  };
+  const Key keys[] = {{"letter", 'A', L"あ", false},
+                      {"digit", '1', L"1", false},
+                      {"zero", '0', L"0", false},
+                      {"long vowel", VK_OEM_MINUS, L"ー", false},
+                      {"mark", VK_OEM_PERIOD, L"。", true}};
+  for (const SpacePath path : {SpacePath::Core, SpacePath::Number, SpacePath::Symbol,
+                               SpacePath::Emoji, SpacePath::English}) {
+    for (const Key& key : keys) {
+      for (const bool converts : {true, false}) {
+        for (const WindowLost lost :
+             {WindowLost::Pushed, WindowLost::Refused, WindowLost::Undrawn}) {
+          SCOPED_TRACE(::testing::Message()
+                       << "path " << static_cast<int>(path) << " key " << key.name << " converts "
+                       << converts << " lost " << static_cast<int>(lost));
+          DocumentPreeditHarness h;
+          OemCompositionTranslationGuard oem_translation(&TranslateUsLayoutForTest);
+          StartLiveCommit(h, false);
+          StartPunctuationConversion(h, converts);
+          SetSpacePath(h, path);
+          ASSERT_NO_FATAL_FAILURE(CloseWindowAlone(h, lost));
+          const bool pushed = lost == WindowLost::Pushed;
+          const std::wstring expected = std::wstring(pushed ? L"柿" : L"かき") + key.typed;
+
+          ASSERT_TRUE(h.Press(key.key));
+          EXPECT_EQ(h.context.document->text, expected);
+          const bool ended = path == SpacePath::Core && key.mark && converts;
+          EXPECT_EQ(h.service.composition_ == nullptr, ended);
+          EXPECT_EQ(ObservationCount(h), 1u);
+          const auto observed = h.service.last_queued_commit_observation_for_test();
+          ASSERT_TRUE(observed.has_value());
+          EXPECT_EQ(observed->reading, "かき");
+          EXPECT_EQ(observed->chosen.surface, pushed ? "柿" : "かき");
+
+          // Nothing of the selection is left for the input that the key started.
+          ASSERT_EQ(h.service.OnSetFocus(FALSE), S_OK);
+          EXPECT_EQ(h.context.document->text, expected);
+          EXPECT_EQ(h.service.composition_, nullptr);
+          EXPECT_EQ(ObservationCount(h), 1u);
+        }
+      }
+    }
+  }
+}
+
+TEST(TsfTipLiveCommitLearningTest, ClosedWindowSelectionIsCommittedByAKeyOfTheRomajiTable) {
+  for (const SpacePath path : {SpacePath::Core, SpacePath::Number}) {
+    for (const WPARAM key : {WPARAM{VK_OEM_1}, WPARAM{'1'}}) {
+      SCOPED_TRACE(::testing::Message() << "path " << static_cast<int>(path) << " key " << key);
+      DocumentPreeditHarness h;
+      OemCompositionTranslationGuard oem_translation(&TranslateUsLayoutForTest);
+      StartLiveCommit(h, false);
+      SetSpacePath(h, path);
+      h.service.set_romaji_table_for_test(
+          azookey::core::CustomRomajiLoader::Parse("ka\tか\nki\tき\n;\tっ\n1\tぬ\n").table);
+      ASSERT_NO_FATAL_FAILURE(CloseWindowAlone(h, WindowLost::Pushed));
+      ASSERT_TRUE(h.Press(key));
+      EXPECT_EQ(h.context.document->text, key == '1' ? L"柿ぬ" : L"柿っ");
+      EXPECT_EQ(ObservationCount(h), 1u);
+    }
+  }
+}
+
+// A commit the app refuses waits for the next key, and the character with it.
+TEST(TsfTipLiveCommitLearningTest, ClosedWindowSelectionRefusedByTheAppKeepsTheCharacter) {
+  for (const WPARAM key : {WPARAM{'A'}, WPARAM{'1'}, WPARAM{VK_OEM_MINUS}}) {
+    SCOPED_TRACE(key);
     DocumentPreeditHarness h;
     OemCompositionTranslationGuard oem_translation(&TranslateUsLayoutForTest);
-    NoopContext other_context;
     StartLiveCommit(h, false);
     SetSpacePath(h, SpacePath::Number);
-    TypeTypoRomaji(h, "KA");
-    DeliverLiveAnswer(h, "か", "蚊");
-    TypeTypoRomaji(h, "KI");
-    if (answered) DeliverLiveAnswer(h, "かき", "書き", {LiveSeg("書き", "かき", false)});
-    ASSERT_EQ(h.context.document->text, answered ? L"書き" : L"かき");
-    OpenCandidateWindow(h, {ModelField("書き", "かき"), ModelField("柿", "かき")});
-    ASSERT_TRUE(h.Press(VK_DOWN));
-    ASSERT_EQ(h.service.OnPushContext(&other_context), S_OK);
+    ASSERT_NO_FATAL_FAILURE(CloseWindowAlone(h, WindowLost::Pushed));
+    h.context.reject_write = true;
+    ASSERT_TRUE(h.Press(key));
+    h.context.reject_write = false;
     ASSERT_EQ(h.context.document->text, L"柿");
-    ASSERT_TRUE(h.Press(VK_OEM_PERIOD));
-    if (!answered) {
-      ASSERT_TRUE(h.service.final_punctuation_hold_pending_for_test());
-      h.service.fire_punctuation_timer_for_test(DelayedActionTimer::kFinal);
-      ASSERT_EQ(h.context.document->text, L"蚊き。");
-      ASSERT_NO_FATAL_FAILURE(CommitLive(h, VK_RETURN));
-    }
-    EXPECT_EQ(h.context.document->text, answered ? L"書き。" : L"蚊き。");
-    EXPECT_EQ(h.service.composition_, nullptr);
-    EXPECT_EQ(ObservationCount(h), answered ? 1u : 0u);
-    if (!answered) continue;
-    const auto observed = h.service.last_queued_commit_observation_for_test();
-    ASSERT_TRUE(observed.has_value());
-    EXPECT_EQ(observed->reading, "かき");
-    EXPECT_EQ(observed->chosen.surface, "書き");
+    EXPECT_EQ(ObservationCount(h), 0u);
+    ASSERT_TRUE(h.Press('I'));
+    EXPECT_EQ(h.context.document->text, key == 'A' ? L"柿あい" : key == '1' ? L"柿1い" : L"柿ーい");
+    EXPECT_EQ(ObservationCount(h), 1u);
+  }
+}
+
+// The selection of a window that closed in core is the TIP's once a setting moves the next
+// key out of core.
+TEST(TsfTipLiveCommitLearningTest, ClosedWindowSelectionLeavingCoreIsCommittedByTheNextCharacter) {
+  for (const WPARAM key : {WPARAM{'A'}, WPARAM{'1'}}) {
+    SCOPED_TRACE(key);
+    DocumentPreeditHarness h;
+    StartLiveCommit(h, false);
+    ASSERT_NO_FATAL_FAILURE(CloseWindowAlone(h, WindowLost::Pushed));
+    SetSpacePath(h, SpacePath::Number);
+    ASSERT_TRUE(h.Press(key));
+    EXPECT_EQ(h.context.document->text, key == 'A' ? L"柿あ" : L"柿1");
+    EXPECT_EQ(ObservationCount(h), 1u);
   }
 }
 
@@ -27509,23 +27583,142 @@ TEST(TsfTipLiveCommitLearningTest, ClosedWindowSelectionOfACorrectedReadingIsCom
   }
 }
 
-// The kept selection is over once the next window opens, though the app refuses to draw it.
-TEST(TsfTipLiveCommitLearningTest, ClosedWindowSelectionEndsWithARefusedNextWindow) {
+// A next window that does not open, or that the app refuses to draw, leaves the selection
+// that the document still shows. `AtOnce` opens it from the answer the TIP already holds.
+TEST(TsfTipLiveCommitLearningTest, ClosedWindowSelectionOutlivesARefusedNextWindow) {
+  enum class Refused { Draw, DrawAllocation, DrawAtOnce, Window, WindowAtOnce };
+  enum class Then { Focus, Enter, Letter, Backspace, NextWindow };
+  for (const Refused refused : {Refused::Draw, Refused::DrawAllocation, Refused::DrawAtOnce,
+                                Refused::Window, Refused::WindowAtOnce}) {
+    for (const Then then :
+         {Then::Focus, Then::Enter, Then::Letter, Then::Backspace, Then::NextWindow}) {
+      SCOPED_TRACE(::testing::Message() << "refused " << static_cast<int>(refused) << " then "
+                                        << static_cast<int>(then));
+      DocumentPreeditHarness h;
+      StartLiveCommit(h, false);
+      SetSpacePath(h, SpacePath::Number);
+      ASSERT_NO_FATAL_FAILURE(CloseWindowAlone(h, WindowLost::Pushed));
+      const bool at_once = refused == Refused::DrawAtOnce || refused == Refused::WindowAtOnce;
+      if (!at_once) ASSERT_TRUE(h.Press(VK_SPACE));
+      h.service.set_cached_candidates_for_test(
+          {ModelField("垣", "かき"), ModelField("柿", "かき")});
+      if (refused == Refused::Draw || refused == Refused::DrawAtOnce)
+        h.context.request_result = E_FAIL;
+      if (refused == Refused::Window || refused == Refused::WindowAtOnce)
+        h.service.set_ui_less_mode_for_test(true);
+      if (refused == Refused::DrawAllocation)
+        azookey::tsf::testing::FailNextComBoundaryAllocationForTest();
+      if (at_once) {
+        BOOL eaten = FALSE;
+        h.keyboard_state.Reapply();
+        EXPECT_EQ(FAILED(h.service.OnKeyDown(&h.context, VK_SPACE, 0, &eaten)),
+                  refused == Refused::WindowAtOnce);
+      } else {
+        h.service.show_candidate_window_from_cache_for_test();
+      }
+      h.context.request_result = S_OK;
+      h.service.set_ui_less_mode_for_test(false);
+      ASSERT_FALSE(h.service.candidate_window_showing_for_test());
+      ASSERT_EQ(h.context.document->text, L"柿");
+
+      if (then == Then::NextWindow) {
+        OpenCandidateWindow(h, {ModelField("垣", "かき"), ModelField("柿", "かき")});
+        EXPECT_EQ(h.context.document->text, L"垣");
+      } else if (then != Then::Focus) {
+        ASSERT_TRUE(h.Press(then == Then::Enter    ? VK_RETURN
+                            : then == Then::Letter ? 'A'
+                                                   : VK_BACK));
+      }
+      ASSERT_EQ(h.service.OnSetFocus(FALSE), S_OK);
+      EXPECT_EQ(h.context.document->text, then == Then::Letter       ? L"柿あ"
+                                          : then == Then::Backspace  ? L"か"
+                                          : then == Then::NextWindow ? L"垣"
+                                                                     : L"柿");
+      const bool by_key = then == Then::Enter || then == Then::Letter;
+      EXPECT_EQ(ObservationCount(h), by_key ? 1u : 0u);
+      if (!by_key) continue;
+      const auto observed = h.service.last_queued_commit_observation_for_test();
+      ASSERT_TRUE(observed.has_value());
+      EXPECT_EQ(observed->reading, "かき");
+      EXPECT_EQ(observed->chosen.surface, "柿");
+    }
+  }
+}
+
+// An input that ends while the app refuses that draw takes the selection with it, whether
+// the app ends it or a focus loss commits it, at once or with the next key.
+TEST(TsfTipLiveCommitLearningTest, ClosedWindowSelectionGoesWithAnInputThatEndsInTheRefusedDraw) {
+  enum class End { Terminated, Committed, Refused };
+  for (const End end : {End::Terminated, End::Committed, End::Refused}) {
+    SCOPED_TRACE(static_cast<int>(end));
+    DocumentPreeditHarness h;
+    StartLiveCommit(h, false);
+    SetSpacePath(h, SpacePath::Number);
+    ASSERT_NO_FATAL_FAILURE(CloseWindowAlone(h, WindowLost::Pushed));
+    ASSERT_TRUE(h.Press(VK_SPACE));
+    h.service.set_cached_candidates_for_test({ModelField("垣", "かき")});
+    h.context.before_write = [&] {
+      h.context.reject_write = end == End::Refused;
+      EXPECT_EQ(end == End::Terminated ? h.ExternallyTerminate() : h.service.OnSetFocus(FALSE),
+                S_OK);
+      h.context.reject_write = false;
+      h.context.request_result = E_FAIL;
+    };
+    h.service.show_candidate_window_from_cache_for_test();
+    h.context.request_result = S_OK;
+    ASSERT_FALSE(h.service.candidate_window_showing_for_test());
+    ASSERT_TRUE(h.Press('A'));
+    EXPECT_EQ(h.context.document->text, L"垣あ");
+    ASSERT_TRUE(h.Press(VK_RETURN));
+    EXPECT_EQ(h.context.document->text, L"垣あ");
+    EXPECT_EQ(ObservationCount(h), 0u);
+  }
+}
+
+// The keys that waited for that window go on from the selection.
+TEST(TsfTipLiveCommitLearningTest, KeysThatWaitedForARefusedWindowFollowTheClosedSelection) {
   DocumentPreeditHarness h;
   StartLiveCommit(h, false);
   SetSpacePath(h, SpacePath::Number);
   ASSERT_NO_FATAL_FAILURE(CloseWindowAlone(h, WindowLost::Pushed));
   ASSERT_TRUE(h.Press(VK_SPACE));
-  h.service.set_cached_candidates_for_test({ModelField("垣", "かき"), ModelField("柿", "かき")});
+  ASSERT_TRUE(h.Press('A'));
+  ASSERT_EQ(h.context.document->text, L"柿");
+  h.service.set_cached_candidates_for_test({ModelField("垣", "かき")});
+  h.context.request_result = E_FAIL;
+  h.service.process_candidates_ready_for_test();
+  h.context.request_result = S_OK;
+  ASSERT_TRUE(h.Press('I'));
+  EXPECT_EQ(h.context.document->text, L"柿あい");
+  EXPECT_EQ(ObservationCount(h), 1u);
+}
+
+// The correction that came with the refused window is of its list, not of the selection.
+TEST(TsfTipLiveCommitLearningTest, ACorrectionOfARefusedWindowLeavesTheClosedSelection) {
+  DocumentPreeditHarness h;
+  NoopContext other_context;
+  ConfigureTypoHarness(h, /*legacy=*/true);
+  TypeTypoRomaji(h, "KANI");
+  OpenCandidateWindow(h, {ModelField("蟹", "かに"), ModelField("可児", "かに")});
+  ASSERT_TRUE(h.Press(VK_DOWN));
+  ASSERT_EQ(h.service.OnPushContext(&other_context), S_OK);
+  ASSERT_TRUE(h.Press(VK_SPACE));
+  h.service.set_corrected_candidates_for_test("かに", "かみ", CorrectedTypoCandidates());
   h.context.request_result = E_FAIL;
   h.service.show_candidate_window_from_cache_for_test();
   h.context.request_result = S_OK;
   ASSERT_FALSE(h.service.candidate_window_showing_for_test());
-  ASSERT_EQ(h.service.OnSetFocus(FALSE), S_OK);
-  EXPECT_EQ(h.context.document->text, L"書き");
+  ASSERT_EQ(h.context.document->text, L"可児");
+  ASSERT_TRUE(h.Press(VK_RETURN));
+  EXPECT_EQ(h.context.document->text, L"可児");
+  const auto observed = h.service.last_queued_commit_observation_for_test();
+  ASSERT_TRUE(observed.has_value());
+  EXPECT_EQ(observed->reading, "かに");
+  EXPECT_EQ(observed->chosen.surface, "可児");
 }
 
-// The same for a window that Space opens at once, from the answer the TIP already holds.
+// A window that Space opens at once, from the answer the TIP already holds, ends the kept
+// selection and has a list of its own.
 TEST(TsfTipLiveCommitLearningTest, ClosedWindowSelectionLeavesTheListOfAWindowOpenedAtOnce) {
   DocumentPreeditHarness h;
   NoopContext other_context;
@@ -27566,22 +27759,280 @@ TEST(TsfTipLiveCommitLearningTest, RefusedFocusLossCommitIsFinishedUnobserved) {
   }
 }
 
-// A batch window has segments of its own: closed alone, it does not leave the first
-// segment's candidate as the whole input.
-TEST(TsfTipLiveCommitLearningTest, ClosedBatchWindowKeepsTheWholeReading) {
+// DEV-2982: a batch window closed alone leaves what each segment shows, over 科煮 when a
+// context is pushed and over かに when the app refuses the commit of a focus loss. `Single`
+// is a batch of one segment, over 可児, and `Unanswered` has a segment without candidates.
+namespace {
+enum class ClosedBatch { Segments, Refused, Single, Unanswered };
+
+std::wstring ShownBatch(ClosedBatch batch) {
+  return batch == ClosedBatch::Segments  ? L"科煮"
+         : batch == ClosedBatch::Single  ? L"可児"
+         : batch == ClosedBatch::Refused ? L"かに"
+                                         : L"科に";
+}
+
+void CloseBatchWindowAlone(DocumentPreeditHarness& h, ClosedBatch batch) {
+  NoopContext other_context;
+  ConfigureTypoHarness(h);
+  h.service.set_batch_romaji_options_for_test(true);
+  h.service.set_commit_segments_supported_for_test(true);
+  TypeTypoRomaji(h, "KANI");
+  ASSERT_TRUE(h.Press(VK_SPACE));
+  if (batch == ClosedBatch::Single) {
+    h.service.set_cached_batch_segments_for_test(
+        {{"かに", {ModelField("蟹", "かに"), ModelField("可児", "かに")}}});
+  } else if (batch == ClosedBatch::Refused) {
+    h.service.set_cached_batch_segments_for_test(
+        {{"か", {ModelField("か", "か")}}, {"に", {ModelField("に", "に")}}});
+  } else {
+    std::vector<azookey::ipc::CandidateField> second;
+    if (batch == ClosedBatch::Segments) second = {ModelField("二", "に"), ModelField("煮", "に")};
+    h.service.set_cached_batch_segments_for_test(
+        {{"か", {ModelField("蚊", "か"), ModelField("科", "か")}}, {"に", std::move(second)}});
+  }
+  h.service.show_candidate_window_from_cache_for_test();
+  ASSERT_TRUE(h.service.candidate_window_showing_for_test());
+  if (batch != ClosedBatch::Refused) ASSERT_TRUE(h.Press(VK_DOWN));
+  if (batch == ClosedBatch::Segments) {
+    ASSERT_TRUE(h.Press(VK_RIGHT));
+    ASSERT_TRUE(h.Press(VK_DOWN));
+  }
+  ASSERT_EQ(h.context.document->text, ShownBatch(batch));
+  if (batch == ClosedBatch::Refused) {
+    h.context.reject_write = true;
+    ASSERT_EQ(h.service.OnSetFocus(FALSE), S_OK);
+    h.context.reject_write = false;
+  } else {
+    ASSERT_EQ(h.service.OnPushContext(&other_context), S_OK);
+  }
+  ASSERT_NE(h.service.composition_, nullptr);
+  ASSERT_FALSE(h.service.candidate_window_showing_for_test());
+}
+
+// One observation of what was committed: each segment with candidates, or the reading.
+void ExpectBatchObserved(DocumentPreeditHarness& h, ClosedBatch batch) {
+  EXPECT_EQ(ObservationCount(h), 1u);
+  if (batch == ClosedBatch::Single) {
+    const auto observed = h.service.last_queued_commit_observation_for_test();
+    ASSERT_TRUE(observed.has_value());
+    EXPECT_EQ(observed->reading, "かに");
+    EXPECT_EQ(observed->chosen.surface, "可児");
+    return;
+  }
+  const auto observed = h.service.last_queued_segments_observation_for_test();
+  ASSERT_TRUE(observed.has_value());
+  ASSERT_EQ(observed->segments.size(), batch == ClosedBatch::Unanswered ? 1u : 2u);
+  EXPECT_EQ(observed->segments[0].reading, "か");
+  EXPECT_EQ(observed->segments[0].chosen.surface, batch == ClosedBatch::Refused ? "か" : "科");
+  if (batch == ClosedBatch::Unanswered) return;
+  EXPECT_EQ(observed->segments[1].reading, "に");
+  EXPECT_EQ(observed->segments[1].chosen.surface, batch == ClosedBatch::Segments ? "煮" : "に");
+}
+}  // namespace
+
+TEST(TsfTipLiveCommitLearningTest, ClosedBatchWindowSelectionIsCommitted) {
+  for (const ClosedBatch batch : {ClosedBatch::Segments, ClosedBatch::Refused, ClosedBatch::Single,
+                                  ClosedBatch::Unanswered}) {
+    for (const InputEnd end : kInputEnds) {
+      SCOPED_TRACE(::testing::Message()
+                   << "batch " << static_cast<int>(batch) << " end " << static_cast<int>(end));
+      OpenCloseCompartment compartment;  // Outlives the service, which releases it.
+      DocumentPreeditHarness h;
+      OemCompositionTranslationGuard oem_translation(&TranslateUsLayoutForTest);
+      BracketTranslationGuard bracket_translation;
+      h.service.set_keyboard_open_compartment_for_test(&compartment, 7);
+      azookey::core::BracketSettings settings;
+      settings.pairing.enabled = true;
+      h.service.set_bracket_settings_for_test(settings);
+      ASSERT_NO_FATAL_FAILURE(CloseBatchWindowAlone(h, batch));
+      ASSERT_NO_FATAL_FAILURE(EndInput(h, compartment, end));
+      EXPECT_EQ(h.context.document->text,
+                ShownBatch(batch) + (end == InputEnd::Bracket ? L"「」" : L""));
+      EXPECT_EQ(h.service.composition_, nullptr);
+      if (end == InputEnd::OffKey || end == InputEnd::Enter || end == InputEnd::Bracket)
+        ExpectBatchObserved(h, batch);
+      else
+        EXPECT_EQ(ObservationCount(h), 0u);
+    }
+  }
+}
+
+// What the next key does to it. While Space waits for the next answer, Enter is ignored
+// (romaji-batch-conversion-spec section 3) and the segments stay as they are.
+TEST(TsfTipLiveCommitLearningTest, ClosedBatchWindowSelectionAndTheNextKey) {
+  struct Case {
+    const char* name;
+    std::vector<WPARAM> keys;
+    const wchar_t* shown;
+    bool commits;
+  };
+  const Case cases[] = {{"letter", {'A'}, L"科煮あ", true},
+                        {"digit", {'1'}, L"科煮1", true},
+                        {"long vowel", {VK_OEM_MINUS}, L"科煮ー", true},
+                        {"mark", {VK_OEM_PERIOD}, L"科煮。", true},
+                        {"backspace", {VK_BACK}, L"かん", false},
+                        {"backspace and retype", {VK_BACK, 'I'}, L"かに", false},
+                        {"escape", {VK_ESCAPE}, L"", false},
+                        {"space", {VK_SPACE}, L"科煮", false},
+                        {"space space", {VK_SPACE, VK_SPACE}, L"科煮", false},
+                        {"space enter", {VK_SPACE, VK_RETURN}, L"科煮", false},
+                        {"space escape", {VK_SPACE, VK_ESCAPE}, L"科煮", false},
+                        {"space escape enter", {VK_SPACE, VK_ESCAPE, VK_RETURN}, L"科煮", true},
+                        {"space letter", {VK_SPACE, 'A'}, L"科煮あ", true},
+                        {"space backspace", {VK_SPACE, VK_BACK}, L"かん", false}};
+  for (const Case& next : cases) {
+    SCOPED_TRACE(next.name);
+    DocumentPreeditHarness h;
+    OemCompositionTranslationGuard oem_translation(&TranslateUsLayoutForTest);
+    ASSERT_NO_FATAL_FAILURE(CloseBatchWindowAlone(h, ClosedBatch::Segments));
+    h.service.set_punctuation_conversion_for_test(true);
+    for (const WPARAM key : next.keys) ASSERT_TRUE(h.Press(key));
+    EXPECT_EQ(h.context.document->text, next.shown);
+    if (next.commits)
+      ExpectBatchObserved(h, ClosedBatch::Segments);
+    else
+      EXPECT_EQ(ObservationCount(h), 0u);
+    ASSERT_EQ(h.service.OnSetFocus(FALSE), S_OK);
+    EXPECT_EQ(h.context.document->text, next.shown);
+    EXPECT_EQ(h.service.composition_, nullptr);
+    EXPECT_EQ(ObservationCount(h), next.commits ? 1u : 0u);
+  }
+}
+
+// A wait that a pushed context or the lost Host has cut short holds back neither Enter nor
+// Space, over a closed selection or over the reading.
+TEST(TsfTipLiveCommitLearningTest, ClosedBatchWindowSelectionAfterItsWaitIsCutShort) {
+  enum class Cut { Pushed, HostLost };
+  for (const Cut cut : {Cut::Pushed, Cut::HostLost}) {
+    SCOPED_TRACE(static_cast<int>(cut));
+    DocumentPreeditHarness h;
+    NoopContext other_context;
+    ASSERT_NO_FATAL_FAILURE(CloseBatchWindowAlone(h, ClosedBatch::Segments));
+    ASSERT_TRUE(h.Press(VK_SPACE));
+    if (cut == Cut::Pushed)
+      ASSERT_EQ(h.service.OnPushContext(&other_context), S_OK);
+    else
+      h.service.set_ipc_host_unavailable_for_test(true);
+    ASSERT_EQ(h.context.document->text, L"科煮");
+    ASSERT_TRUE(h.Press(VK_RETURN));
+    EXPECT_EQ(h.context.document->text, L"科煮");
+    EXPECT_EQ(h.service.composition_, nullptr);
+    ExpectBatchObserved(h, ClosedBatch::Segments);
+  }
+  for (const WPARAM key : {WPARAM{VK_RETURN}, WPARAM{VK_SPACE}}) {
+    SCOPED_TRACE(key);
+    DocumentPreeditHarness h;
+    NoopContext other_context;
+    ConfigureTypoHarness(h);
+    h.service.set_batch_romaji_options_for_test(true);
+    TypeTypoRomaji(h, "KANI");
+    ASSERT_TRUE(h.Press(VK_SPACE));
+    ASSERT_EQ(h.service.OnPushContext(&other_context), S_OK);
+    ASSERT_FALSE(h.service.candidate_window_show_pending_for_test());
+    ASSERT_TRUE(h.Press(key));
+    EXPECT_EQ(h.context.document->text, L"かに");
+    EXPECT_EQ(h.service.composition_ == nullptr, key == VK_RETURN);
+    EXPECT_EQ(h.service.candidate_window_show_pending_for_test(), key == VK_SPACE);
+  }
+}
+
+TEST(TsfTipLiveCommitLearningTest, ClosedBatchWindowSelectionAndTheNextWindow) {
+  for (const bool refused : {true, false}) {
+    SCOPED_TRACE(refused);
+    DocumentPreeditHarness h;
+    ASSERT_NO_FATAL_FAILURE(CloseBatchWindowAlone(h, ClosedBatch::Segments));
+    ASSERT_TRUE(h.Press(VK_SPACE));
+    h.service.set_cached_batch_segments_for_test({{"かに", {ModelField("蟹", "かに")}}});
+    if (refused) h.context.request_result = E_FAIL;
+    h.service.show_candidate_window_from_cache_for_test();
+    h.context.request_result = S_OK;
+    ASSERT_EQ(h.service.candidate_window_showing_for_test(), !refused);
+    EXPECT_EQ(h.context.document->text, refused ? L"科煮" : L"蟹");
+    ASSERT_TRUE(h.Press(VK_RETURN));
+    EXPECT_EQ(h.context.document->text, refused ? L"科煮" : L"蟹");
+    if (refused) ExpectBatchObserved(h, ClosedBatch::Segments);
+  }
+}
+
+TEST(TsfTipLiveCommitLearningTest, ClosedBatchWindowSelectionOfOneSegmentWaitsForTheNextWindow) {
+  DocumentPreeditHarness h;
+  ASSERT_NO_FATAL_FAILURE(CloseBatchWindowAlone(h, ClosedBatch::Single));
+  ASSERT_TRUE(h.Press(VK_SPACE));
+  ASSERT_TRUE(h.Press('A'));
+  EXPECT_EQ(h.context.document->text, L"可児あ");
+  ExpectBatchObserved(h, ClosedBatch::Single);
+}
+
+// Without a Host the next window opens at once, with local candidates.
+TEST(TsfTipLiveCommitLearningTest, ClosedBatchWindowSelectionOutlivesARefusedLocalWindow) {
+  for (const ClosedBatch batch : {ClosedBatch::Segments, ClosedBatch::Single}) {
+    SCOPED_TRACE(static_cast<int>(batch));
+    DocumentPreeditHarness h;
+    ASSERT_NO_FATAL_FAILURE(CloseBatchWindowAlone(h, batch));
+    h.service.set_ipc_host_unavailable_for_test(true);
+    h.context.request_result = E_FAIL;
+    ASSERT_TRUE(h.Press(VK_SPACE));
+    h.context.request_result = S_OK;
+    ASSERT_FALSE(h.service.candidate_window_showing_for_test());
+    ASSERT_TRUE(h.Press(VK_RETURN));
+    EXPECT_EQ(h.context.document->text, ShownBatch(batch));
+    ExpectBatchObserved(h, batch);
+  }
+}
+
+// So does the window of a punctuation mark on its own.
+TEST(TsfTipLiveCommitLearningTest, ClosedBatchWindowSelectionOutlivesARefusedMarkWindow) {
+  DocumentPreeditHarness h;
+  NoopContext other_context;
+  OemCompositionTranslationGuard oem_translation(&TranslateUsLayoutForTest);
+  ConfigureTypoHarness(h);
+  h.service.set_batch_romaji_options_for_test(true);
+  ASSERT_TRUE(h.Press(VK_OEM_PERIOD));
+  ASSERT_TRUE(h.Press(VK_SPACE));
+  ASSERT_TRUE(h.Press(VK_DOWN));
+  ASSERT_EQ(h.service.OnPushContext(&other_context), S_OK);
+  ASSERT_EQ(h.context.document->text, L".");
+  h.context.request_result = E_FAIL;
+  ASSERT_TRUE(h.Press(VK_SPACE));
+  h.context.request_result = S_OK;
+  ASSERT_FALSE(h.service.candidate_window_showing_for_test());
+  ASSERT_TRUE(h.Press(VK_RETURN));
+  EXPECT_EQ(h.context.document->text, L".");
+}
+
+// A click on a segment moves the focus of a shown window only.
+TEST(TsfTipLiveCommitLearningTest, ClosedBatchWindowIsNotOpenedByAClick) {
+  DocumentPreeditHarness h;
+  ASSERT_NO_FATAL_FAILURE(CloseBatchWindowAlone(h, ClosedBatch::Segments));
+  BOOL eaten = TRUE;
+  EXPECT_EQ(h.service.OnMouseEvent(0, 2, MK_LBUTTON, &eaten), S_OK);
+  EXPECT_FALSE(eaten);
+  EXPECT_FALSE(h.service.candidate_window_showing_for_test());
+  EXPECT_EQ(h.service.batch_segment_cursor_for_test(), 1u);
+}
+
+// A custom table can spell the same text without the last key: the segments go with the
+// key all the same, and the first one's candidate is not the whole input.
+TEST(TsfTipLiveCommitLearningTest, ClosedBatchWindowSelectionGoesWithARemovedKey) {
   DocumentPreeditHarness h;
   NoopContext other_context;
   ConfigureTypoHarness(h);
   h.service.set_batch_romaji_options_for_test(true);
-  TypeTypoRomaji(h, "KANI");
+  h.service.set_romaji_table_for_test(
+      azookey::core::CustomRomajiLoader::Parse("ka\tか\nza\tz\n").table);
+  TypeTypoRomaji(h, "KAZA");
+  ASSERT_EQ(h.context.document->text, L"かz");
   ASSERT_TRUE(h.Press(VK_SPACE));
   h.service.set_cached_batch_segments_for_test(
-      {{"か", {ModelField("蚊", "か")}}, {"に", {ModelField("二", "に")}}});
+      {{"か", {ModelField("蚊", "か")}}, {"z", {ModelField("Z", "z")}}});
   h.service.show_candidate_window_from_cache_for_test();
-  ASSERT_EQ(h.context.document->text, L"蚊二");
   ASSERT_EQ(h.service.OnPushContext(&other_context), S_OK);
-  ASSERT_EQ(h.service.OnSetFocus(FALSE), S_OK);
-  EXPECT_EQ(h.context.document->text, L"かに");
+  ASSERT_EQ(h.context.document->text, L"蚊Z");
+  ASSERT_TRUE(h.Press(VK_BACK));
+  EXPECT_EQ(h.context.document->text, L"かz");
+  ASSERT_TRUE(h.Press(VK_RETURN));
+  EXPECT_EQ(h.context.document->text, L"かz");
 }
 
 // A key undone for want of memory leaves the selection as it was.
@@ -28464,6 +28915,20 @@ TEST(TsfTipKanaInputTest, TableKeysTypeTheirKanaByThePhysicalKey) {
     ASSERT_TRUE(TypeKanaKey(h, {0xC1, 0x73}));
     EXPECT_EQ(h.service.preedit_kana_, "かにをろーろ");
     EXPECT_EQ(h.context.document->text, L"かにをろーろ");
+  }
+}
+
+// DEV-2982: a kana commits the selection whose window has closed, on both paths.
+TEST(TsfTipKanaInputTest, AKanaCommitsTheSelectionWhoseWindowClosed) {
+  for (const bool legacy : {false, true}) {
+    SCOPED_TRACE(legacy);
+    DocumentPreeditHarness h;
+    NoopContext other_context;
+    ASSERT_NO_FATAL_FAILURE(OpenKanaWindow(h, legacy));
+    ASSERT_EQ(h.service.OnPushContext(&other_context), S_OK);
+    ASSERT_TRUE(TypeKanaKey(h, kKanaNi));
+    EXPECT_EQ(h.context.document->text, L"蚊に");
+    EXPECT_EQ(ObservationCount(h), 1u);
   }
 }
 

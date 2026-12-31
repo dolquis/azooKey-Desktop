@@ -3505,6 +3505,48 @@ TEST(ProofreadReconversionTest, UnwrappedBracketReplacesThePlacedRangeWhereverTh
   }
 }
 
+// A refused read of the selection costs the placed range no text: the write
+// finds the range itself, and a bracket set to wrap still wraps it.
+TEST(ProofreadReconversionTest, RefusedHintStillWrapsThePlacedRange) {
+  for (const bool candidates : {false, true}) {
+    SCOPED_TRACE(candidates ? "candidates" : "range alone");
+    ProofreadReconversion test;
+    WrapsSelection bracket(test);
+    test.context.page_caret = 0;
+    if (candidates) {
+      test.OpenCandidates();
+    } else {
+      ASSERT_EQ(test.Select(false), SelectResult::Ok);
+    }
+    EXPECT_TRUE(test.TestKey(VK_OEM_4));
+    test.context.refused_requests = 1;
+    EXPECT_TRUE(test.Key(VK_OEM_4));
+    EXPECT_EQ(test.context.refused_requests, 0);
+    EXPECT_EQ(*test.text, L"今日は「明日」の天気");
+    EXPECT_EQ(test.context.composition, nullptr);
+  }
+  for (const auto& [key, wrap, written] : kReplacingBrackets) {
+    SCOPED_TRACE(::testing::Message() << key << (wrap ? " wrap" : ""));
+    ProofreadReconversion test;
+    WrapsSelection bracket(test, wrap);
+    test.context.page_caret = 0;
+    ASSERT_EQ(test.Select(false), SelectResult::Ok);
+    test.context.refused_requests = 1;
+    EXPECT_TRUE(test.Key(key));
+    EXPECT_EQ(*test.text, std::wstring(L"今日は") + written + L"の天気");
+  }
+  // The user's own selection keeps the literal of bracket-pairing-spec §4.8.
+  ProofreadReconversion test(L"明日は明日の天気");
+  WrapsSelection bracket(test);
+  ASSERT_EQ(test.Select(false), SelectResult::Ok);
+  TestRange chosen(&test.context, test.text, 0, 2);
+  test.context.selection = &chosen;
+  test.context.refused_requests = 1;
+  EXPECT_TRUE(test.Key(VK_OEM_4));
+  EXPECT_EQ(*test.text, L"「は明日の天気");
+  EXPECT_EQ(test.context.compositions_started, 0);
+}
+
 // What the user selected is replaced in one session without a composition.
 TEST(ProofreadReconversionTest, UnwrappedBracketOnOtherSelectionsUsesNoComposition) {
   for (const auto& [key, wrap, written] : kReplacingBrackets) {

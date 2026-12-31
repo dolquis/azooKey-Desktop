@@ -364,7 +364,7 @@ HRESULT BracketEditSession::Apply(TextService& service, ITfContext* context, TfC
     ComPtr<ITfRange> range;
     HRESULT hr = Selection(context, cookie, range);
     if (FAILED(hr)) return hr;
-    const bool wrap = action.type == ActionType::kWrapSelection;
+    bool wrap = action.type == ActionType::kWrapSelection;
     // A mark kept for this key takes the wrap in its own composition, which
     // stood before this lock, or nothing at all (proofread-view-spec §2.6).
     if (const auto kept = service.proofread_wrap_mark_) {
@@ -385,6 +385,13 @@ HRESULT BracketEditSession::Apply(TextService& service, ITfContext* context, TfC
         IsTipSelection(range.Get(), service.proofread_selection_.Get(), cookie)) {
       // A second composition must not start over a mark still to end.
       if (service.proofread_mark_ || service.ProofreadMarkStands(context)) return S_FALSE;
+      // Without the hint the action is a literal, which would drop the text a
+      // bracket set to wrap was typed for (bracket-pairing-spec §4.8).
+      if (!wrap && fresh.selection_collapsed == false) {
+        action = core::EvaluateBracketInput(action.open, false, fresh, settings.pairing,
+                                            settings.Table());
+        wrap = action.type == ActionType::kWrapSelection;
+      }
       original = SelectedText(cookie, range.Get());
       replacement = ReplacementFor(action, original);
       auto marked = original.value_or(std::wstring{});

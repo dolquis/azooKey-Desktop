@@ -3689,7 +3689,8 @@ STDMETHODIMP TextService::OnTestKeyDown(ITfContext* context, WPARAM wParam, LPAR
     // the key map, the emoji entry, bracket pairing and the symbol table. Over
     // the candidate window the key starts the next input (spec §2).
     const auto kana_key =
-        LookupKanaKey(wParam, lParam, modifiers, KanaInputStyleForKey(candidate_ui_.IsShowing()));
+        LookupKanaKey(wParam, lParam, modifiers,
+                      KanaInputStyleForKey(candidate_ui_.IsShowing() || ShowsClosedSelection()));
     const auto kana = kana_key ? std::optional(kana_key->kana) : std::nullopt;
     if (!HasSystemModifier(modifiers) && !UnicodeInputActive()) {
       bool emoji_handled = false;
@@ -4312,7 +4313,8 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM l
     // and the symbol table. Over the candidate window the key starts the next
     // input (spec §2).
     const auto kana_key =
-        LookupKanaKey(wParam, lParam, modifiers, KanaInputStyleForKey(candidate_ui_.IsShowing()));
+        LookupKanaKey(wParam, lParam, modifiers,
+                      KanaInputStyleForKey(candidate_ui_.IsShowing() || ShowsClosedSelection()));
     const auto kana = kana_key ? std::optional(kana_key->kana) : std::nullopt;
     if (!HasSystemModifier(modifiers) && !UnicodeInputActive()) {
       bool emoji_handled = false;
@@ -4520,8 +4522,8 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM l
     // Input-style-spec §2: a character typed over the window starts the next
     // input, which takes the current setting.
     const TipInputStyle next_input_style = local_settings_.InputStyleSnapshot();
-    const bool next_input_restyles =
-        cand_visible && is_input && next_input_style != composition_input_style_;
+    const bool next_input_restyles = (cand_visible || ShowsClosedSelection()) && is_input &&
+                                     next_input_style != composition_input_style_;
     // A key the style gives its meaning (a kana key, a letter, a key of the
     // romaji table, the main `-` the table reads) commits the window and is
     // typed again without input. The other keys carry on over the window as
@@ -5205,11 +5207,12 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM l
                                                  DynamicCandidates(reading));
               }
               candidate_window_show_pending_ = false;
-              shown_candidates_ = candidates_;
-              closed_selection_reading_.reset();
-              snapshot = shown_candidates_;
+              snapshot = candidates_;
             }
+            // The closed selection goes only once all that can throw is built.
             const auto items = BuildCandidateViews(snapshot);
+            shown_candidates_ = std::move(snapshot);
+            closed_selection_reading_.reset();
             if (!items.empty()) {
               selected_candidate_idx_ = 0;
               const RECT anchor = CompositionAnchorRect();
@@ -5617,8 +5620,6 @@ STDMETHODIMP TextService::OnPushContext(ITfContext* pic) try {
   AdviseTextEditSink(pic);
   ClearCandidateStateForLifecycle(/*keep_selection=*/true);
   CancelPendingQueriesForLifecycle();
-  // The input goes on without the answer: Enter and Space no longer wait for it.
-  batch_query_in_progress_ = false;
   return S_OK;
 } catch (const std::bad_alloc&) {
   LogComBoundaryException("TextService::OnPushContext", E_OUTOFMEMORY);
@@ -6648,15 +6649,17 @@ void TextService::DropClosedSelection() {
 
 std::optional<TextService::ClosedSelection> TextService::KeptClosedSelection() const {
   if (!ShowsClosedSelection()) return std::nullopt;
-  return ClosedSelection{*closed_selection_reading_, selected_candidate_idx_,
-                         shown_candidates_,          shown_batch_segments_,
-                         batch_segment_selections_,  batch_segment_cursor_};
+  return ClosedSelection{*closed_selection_reading_, closed_selection_learning_allowed_,
+                         selected_candidate_idx_,    shown_candidates_,
+                         shown_batch_segments_,      batch_segment_selections_,
+                         batch_segment_cursor_};
 }
 
 void TextService::RestoreClosedSelection(std::optional<ClosedSelection> kept) {
   // The input may have ended while the app refused the draw.
   if (!kept || kept->reading != CurrentPreeditSurface()) return;
   closed_selection_reading_ = std::move(kept->reading);
+  closed_selection_learning_allowed_ = kept->learning_allowed;
   selected_candidate_idx_ = kept->selected;
   shown_candidates_ = std::move(kept->shown);
   shown_batch_segments_ = std::move(kept->batch_segments);
@@ -6673,8 +6676,10 @@ void TextService::ClearCandidateStateForLifecycle(bool keep_selection) {
   prediction_last_query_key_.clear();
   // DEV-2981: the composition may go on without its window.
   if (keep_selection && candidate_ui_.IsShowing() && selected_candidate_idx_ >= 0 &&
-      static_cast<size_t>(selected_candidate_idx_) < shown_candidates_.size())
+      static_cast<size_t>(selected_candidate_idx_) < shown_candidates_.size()) {
     closed_selection_reading_ = CurrentPreeditSurface();
+    closed_selection_learning_allowed_ = batch_learning_allowed_;
+  }
   candidate_ui_.EndUI();
   if (!keep_selection || !closed_selection_reading_) {
     closed_selection_reading_.reset();
@@ -6697,6 +6702,8 @@ void TextService::CancelPendingQueriesForLifecycle() {
   AbortFinalPunctuationHold();
   punctuation_timer_.CancelAll();
   prediction_left_context_.clear();
+  // Input that goes on has no answer to wait for: Enter and Space act again.
+  batch_query_in_progress_ = false;
   std::lock_guard<std::mutex> lk(ipc_mtx_);
   const bool can_send_cancel = ipc_thread_.joinable() && !ipc_stop_.load();
   bool need_notify = false;
@@ -7683,6 +7690,8 @@ void TextService::ReleaseCarriedOrigin() {
 
 HRESULT TextService::CommitSelected(ITfContext* context) {
   if (!context) return S_OK;
+  // A request that waits for its window is withdrawn below; what is learned is the selection.
+  if (ShowsClosedSelection()) batch_learning_allowed_ = closed_selection_learning_allowed_;
   // Re-evaluate at commit time: focus, scope or settings may have changed
   // since the query or batch conversion that produced the selected candidate.
   // Every observation below must carry this commit's privacy decision.
@@ -14320,6 +14329,8 @@ bool TextService::ShowCandidateWindowFromCache() {
   }
 
   std::vector<TipCandidate> snapshot;
+  std::vector<ipc::BatchConversionSegment> batch_segments;
+  std::wstring batch_notice;
   const std::string reading = CurrentPreeditSurface();
   // DEV-2982: the document keeps showing it when the window does not open.
   auto closed_selection = KeptClosedSelection();
@@ -14334,18 +14345,22 @@ bool TextService::ShowCandidateWindowFromCache() {
       return false;
     candidate_window_show_pending_ = false;
     if (candidates_.empty()) return false;
-    shown_candidates_ = candidates_;
-    closed_selection_reading_.reset();
-    shown_batch_segments_ = cached_batch_segments_;
-    shown_batch_notice_ = cached_batch_notice_;
-    batch_segment_selections_.assign(shown_batch_segments_.size(), 0);
-    batch_segment_cursor_ = 0;
-    snapshot = shown_candidates_;
+    snapshot = candidates_;
+    batch_segments = cached_batch_segments_;
+    batch_notice = cached_batch_notice_;
   }
 
   const auto items = BuildCandidateViews(snapshot);
   if (items.empty()) return false;
+  std::vector<size_t> segment_selections(batch_segments.size(), 0);
 
+  // The closed selection goes only once all that can throw is built.
+  shown_candidates_ = std::move(snapshot);
+  closed_selection_reading_.reset();
+  shown_batch_segments_ = std::move(batch_segments);
+  shown_batch_notice_ = std::move(batch_notice);
+  batch_segment_selections_ = std::move(segment_selections);
+  batch_segment_cursor_ = 0;
   batch_query_in_progress_ = false;
   selected_candidate_idx_ = 0;
   const RECT anchor = CompositionAnchorRect();

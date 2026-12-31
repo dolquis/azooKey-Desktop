@@ -27772,10 +27772,16 @@ std::wstring ShownBatch(ClosedBatch batch) {
                                          : L"科に";
 }
 
-void CloseBatchWindowAlone(DocumentPreeditHarness& h, ClosedBatch batch) {
+// AI cleanup is not allowed for a field whose scope is unknown, so nothing the batch
+// shows then is learned.
+void SetBatchLearned(DocumentPreeditHarness& h, bool learned) {
+  h.service.set_batch_romaji_options_for_test(true, false, false, /*ai_cleanup=*/!learned);
+}
+
+void CloseBatchWindowAlone(DocumentPreeditHarness& h, ClosedBatch batch, bool learned = true) {
   NoopContext other_context;
   ConfigureTypoHarness(h);
-  h.service.set_batch_romaji_options_for_test(true);
+  SetBatchLearned(h, learned);
   h.service.set_commit_segments_supported_for_test(true);
   TypeTypoRomaji(h, "KANI");
   ASSERT_TRUE(h.Press(VK_SPACE));
@@ -27903,37 +27909,106 @@ TEST(TsfTipLiveCommitLearningTest, ClosedBatchWindowSelectionAndTheNextKey) {
 // A wait that a pushed context or the lost Host has cut short holds back neither Enter nor
 // Space, over a closed selection or over the reading.
 TEST(TsfTipLiveCommitLearningTest, ClosedBatchWindowSelectionAfterItsWaitIsCutShort) {
-  enum class Cut { Pushed, HostLost };
-  for (const Cut cut : {Cut::Pushed, Cut::HostLost}) {
-    SCOPED_TRACE(static_cast<int>(cut));
-    DocumentPreeditHarness h;
+  enum class Cut { Pushed, HostLost, FocusRefused, AlnumRefused };
+  const auto cut_short = [](DocumentPreeditHarness& h, Cut cut) {
     NoopContext other_context;
-    ASSERT_NO_FATAL_FAILURE(CloseBatchWindowAlone(h, ClosedBatch::Segments));
-    ASSERT_TRUE(h.Press(VK_SPACE));
+    h.context.reject_write = cut == Cut::FocusRefused || cut == Cut::AlnumRefused;
     if (cut == Cut::Pushed)
       ASSERT_EQ(h.service.OnPushContext(&other_context), S_OK);
-    else
+    else if (cut == Cut::HostLost)
       h.service.set_ipc_host_unavailable_for_test(true);
-    ASSERT_EQ(h.context.document->text, L"科煮");
-    ASSERT_TRUE(h.Press(VK_RETURN));
-    EXPECT_EQ(h.context.document->text, L"科煮");
-    EXPECT_EQ(h.service.composition_, nullptr);
-    ExpectBatchObserved(h, ClosedBatch::Segments);
+    else if (cut == Cut::FocusRefused)
+      ASSERT_EQ(h.service.OnSetFocus(FALSE), S_OK);
+    else
+      ASSERT_TRUE(h.Press(VK_OEM_ATTN));
+    h.context.reject_write = false;
+    ASSERT_NE(h.service.composition_, nullptr);
+    ASSERT_FALSE(h.service.alnum_mode_for_test());
+  };
+  for (const ClosedBatch batch : {ClosedBatch::Segments, ClosedBatch::Refused}) {
+    for (const Cut cut : {Cut::Pushed, Cut::HostLost, Cut::FocusRefused, Cut::AlnumRefused}) {
+      SCOPED_TRACE(::testing::Message()
+                   << "batch " << static_cast<int>(batch) << " cut " << static_cast<int>(cut));
+      DocumentPreeditHarness h;
+      ASSERT_NO_FATAL_FAILURE(CloseBatchWindowAlone(h, batch));
+      ASSERT_TRUE(h.Press(VK_SPACE));
+      ASSERT_NO_FATAL_FAILURE(cut_short(h, cut));
+      ASSERT_EQ(h.context.document->text, ShownBatch(batch));
+      ASSERT_TRUE(h.Press(VK_RETURN));
+      EXPECT_EQ(h.context.document->text, ShownBatch(batch));
+      EXPECT_EQ(h.service.composition_, nullptr);
+      // Shown otherwise than the reading, the refused commit is what Enter retries.
+      if (batch == ClosedBatch::Segments && (cut == Cut::FocusRefused || cut == Cut::AlnumRefused))
+        EXPECT_EQ(ObservationCount(h), 0u);
+      else
+        ExpectBatchObserved(h, batch);
+    }
   }
-  for (const WPARAM key : {WPARAM{VK_RETURN}, WPARAM{VK_SPACE}}) {
-    SCOPED_TRACE(key);
-    DocumentPreeditHarness h;
-    NoopContext other_context;
-    ConfigureTypoHarness(h);
-    h.service.set_batch_romaji_options_for_test(true);
-    TypeTypoRomaji(h, "KANI");
-    ASSERT_TRUE(h.Press(VK_SPACE));
-    ASSERT_EQ(h.service.OnPushContext(&other_context), S_OK);
-    ASSERT_FALSE(h.service.candidate_window_show_pending_for_test());
-    ASSERT_TRUE(h.Press(key));
-    EXPECT_EQ(h.context.document->text, L"かに");
-    EXPECT_EQ(h.service.composition_ == nullptr, key == VK_RETURN);
-    EXPECT_EQ(h.service.candidate_window_show_pending_for_test(), key == VK_SPACE);
+  for (const Cut cut : {Cut::Pushed, Cut::FocusRefused, Cut::AlnumRefused}) {
+    for (const WPARAM key : {WPARAM{VK_RETURN}, WPARAM{VK_SPACE}}) {
+      SCOPED_TRACE(::testing::Message() << "cut " << static_cast<int>(cut) << " key " << key);
+      DocumentPreeditHarness h;
+      ConfigureTypoHarness(h);
+      h.service.set_batch_romaji_options_for_test(true);
+      TypeTypoRomaji(h, "KANI");
+      ASSERT_TRUE(h.Press(VK_SPACE));
+      ASSERT_NO_FATAL_FAILURE(cut_short(h, cut));
+      ASSERT_FALSE(h.service.candidate_window_show_pending_for_test());
+      ASSERT_TRUE(h.Press(key));
+      EXPECT_EQ(h.context.document->text, L"かに");
+      EXPECT_EQ(h.service.composition_ == nullptr, key == VK_RETURN);
+      EXPECT_EQ(h.service.candidate_window_show_pending_for_test(), key == VK_SPACE);
+    }
+  }
+}
+
+// The next request asks about learning anew. Until its window shows, a key commits the
+// selection, which is learned as the request it came with allows.
+TEST(TsfTipLiveCommitLearningTest, ClosedBatchWindowSelectionKeepsItsOwnLearning) {
+  enum class Then { Letter, EscapeEnter, HostLost, RefusedWindow, PushedInRefusedWindow, Shown };
+  for (const ClosedBatch batch : {ClosedBatch::Segments, ClosedBatch::Single}) {
+    for (const bool learned : {false, true}) {
+      for (const Then then : {Then::Letter, Then::EscapeEnter, Then::HostLost, Then::RefusedWindow,
+                              Then::PushedInRefusedWindow, Then::Shown}) {
+        SCOPED_TRACE(::testing::Message() << "batch " << static_cast<int>(batch) << " learned "
+                                          << learned << " then " << static_cast<int>(then));
+        DocumentPreeditHarness h;
+        NoopContext other_context;
+        ASSERT_NO_FATAL_FAILURE(CloseBatchWindowAlone(h, batch, learned));
+        SetBatchLearned(h, !learned);
+        ASSERT_TRUE(h.Press(VK_SPACE));
+        ASSERT_TRUE(h.service.batch_query_in_progress_for_test());
+        if (then == Then::EscapeEnter) {
+          ASSERT_TRUE(h.Press(VK_ESCAPE));
+        } else if (then == Then::HostLost) {
+          h.service.set_ipc_host_unavailable_for_test(true);
+        } else if (then != Then::Letter) {
+          h.service.set_cached_batch_segments_for_test({{"かに", {ModelField("蟹", "かに")}}});
+          if (then == Then::RefusedWindow) h.context.request_result = E_FAIL;
+          if (then == Then::PushedInRefusedWindow) {
+            h.context.before_write = [&] {
+              EXPECT_EQ(h.service.OnPushContext(&other_context), S_OK);
+              h.context.request_result = E_FAIL;
+            };
+          }
+          h.service.show_candidate_window_from_cache_for_test();
+          h.context.request_result = S_OK;
+          ASSERT_EQ(h.service.candidate_window_showing_for_test(), then == Then::Shown);
+        }
+        ASSERT_TRUE(h.Press(then == Then::Letter ? 'A' : VK_RETURN));
+        if (then == Then::Shown) {
+          EXPECT_EQ(h.context.document->text, L"蟹");
+          EXPECT_EQ(ObservationCount(h), learned ? 0u : 1u);
+          continue;
+        }
+        EXPECT_EQ(h.context.document->text,
+                  ShownBatch(batch) + (then == Then::Letter ? L"あ" : L""));
+        if (learned)
+          ExpectBatchObserved(h, batch);
+        else
+          EXPECT_EQ(ObservationCount(h), 0u);
+      }
+    }
   }
 }
 
@@ -29559,6 +29634,60 @@ TEST(TsfTipKanaInputTest, DigitAndNumpadKeysOverTheWindowCarryOnAfterAStyleChang
       ASSERT_TRUE(TypeKanaKey(h, {'A', 0x1E}));
       EXPECT_EQ(h.service.preedit_kana_, "ーか");
     }
+  }
+}
+
+// Outside core a selection whose window has closed on its own takes keys as the window
+// does, also in the table of that time.
+TEST(TsfTipKanaInputTest, AStyleChangeAppliesToTheKeyTypedOverAClosedSelection) {
+  OemCompositionTranslationGuard oem_translation;
+  AsciiDecimalDigitTranslationGuard digits;
+  constexpr JisKey kNumpadMinus{VK_SUBTRACT, 0x4A};
+  constexpr JisKey kK{'K', 0x25};
+  constexpr JisKey kA{'A', 0x1E};
+  struct Case {
+    const char* name;
+    TipInputStyle before;
+    TipInputStyle after;
+    bool custom_table;
+    std::vector<JisKey> keys;
+    const wchar_t* typed;
+  };
+  constexpr auto kKana = TipInputStyle::KanaJis;
+  constexpr auto kRomaji = TipInputStyle::Default;
+  const Case cases[] = {{"digit", kKana, kRomaji, false, {kKanaWa, kK, kA}, L"0か"},
+                        {"digit, table", kKana, kRomaji, true, {kKanaWa, kK, kA}, L"0が"},
+                        {"numpad", kKana, kRomaji, false, {kNumpadMinus, kK, kA}, L"ーか"},
+                        {"numpad, table", kKana, kRomaji, true, {kNumpadMinus, kK, kA}, L"ーが"},
+                        {"mark", kKana, kRomaji, false, {kKanaNe, kK, kA}, L"、か"},
+                        {"letter", kKana, kRomaji, false, {kK, kA}, L"か"},
+                        {"kana on a digit key", kRomaji, kKana, false, {kKanaU, kKanaKa}, L"うか"},
+                        {"numpad to kana", kRomaji, kKana, false, {kNumpadMinus, kKanaKa}, L"ーか"},
+                        {"kana on a letter key", kRomaji, kKana, false, {kKanaKa}, L"か"},
+                        // Romaji leaves this key to the app: the probe has to read it as kana.
+                        {"kana on another key", kRomaji, kKana, false, {kKanaRo}, L"ろ"}};
+  for (const Case& item : cases) {
+    SCOPED_TRACE(item.name);
+    DocumentPreeditHarness h;
+    NoopContext other_context;
+    StartKana(h, /*legacy=*/true, item.before);
+    if (item.before == kKana)
+      ASSERT_TRUE(TypeKanaKey(h, kKanaKa));
+    else
+      TypeTypoRomaji(h, "KA");
+    ASSERT_TRUE(h.Press(VK_SPACE));
+    AnswerWindow(h);
+    ASSERT_EQ(h.service.OnPushContext(&other_context), S_OK);
+    ASSERT_FALSE(h.service.candidate_window_showing_for_test());
+    ASSERT_EQ(h.context.document->text, L"蚊");
+    h.service.set_input_style_for_test(item.after);
+    if (item.custom_table)
+      h.service.set_romaji_table_for_test(
+          azookey::core::CustomRomajiLoader::Parse("ka\tが\n-\tー\n").table);
+    for (const JisKey key : item.keys) ASSERT_TRUE(TypeKanaKey(h, key));
+    EXPECT_EQ(h.context.document->text, std::wstring(L"蚊") + item.typed);
+    EXPECT_EQ(CompositionText(h), item.typed);
+    EXPECT_EQ(ObservationCount(h), 1u);
   }
 }
 

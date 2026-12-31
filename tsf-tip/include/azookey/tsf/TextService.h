@@ -1501,6 +1501,9 @@ class TextService final : public ITfTextInputProcessorEx,
   // commit left without its window. shown_candidates_ and selected_candidate_idx_ keep
   // the selection until the reading changes, is committed or opens a window again.
   std::optional<std::string> closed_selection_reading_;
+  // Whether that selection may be learned. batch_learning_allowed_ is of the latest
+  // request, which may be for the next window.
+  bool closed_selection_learning_allowed_{true};
   std::vector<ipc::BatchConversionSegment> shown_batch_segments_;
   std::wstring shown_batch_notice_;  // UI thread only; fixed text, never Host body.
   std::vector<size_t> batch_segment_selections_;
@@ -2301,6 +2304,7 @@ class TextService final : public ITfTextInputProcessorEx,
   // That selection, with the batch segments it is of, for a next window that may not open.
   struct ClosedSelection {
     std::string reading;
+    bool learning_allowed{true};
     int selected{0};
     std::vector<TipCandidate> shown;
     std::vector<ipc::BatchConversionSegment> batch_segments;

@@ -30272,8 +30272,9 @@ const std::pair<const char*, void (*)(azookey::tsf::TextService&)> kPressEnds[] 
 
 struct EndPressDuringWrite {
   EndPressDuringWrite(DocumentPreeditHarness& harness,
-                      void (*end_press)(azookey::tsf::TextService&), std::string text = {})
-      : h(harness), end(end_press), committed(std::move(text)) {
+                      std::function<void(azookey::tsf::TextService&)> end_press,
+                      std::string text = {})
+      : h(harness), end(std::move(end_press)), committed(std::move(text)) {
     Arm();
   }
   void Arm() {
@@ -30287,10 +30288,45 @@ struct EndPressDuringWrite {
     };
   }
   DocumentPreeditHarness& h;
-  void (*end)(azookey::tsf::TextService&);
+  std::function<void(azookey::tsf::TextService&)> end;
   std::string committed;  // Any write when empty.
   bool ran{false};
 };
+
+// Another key typed while the application runs its messages inside an edit
+// session. Ctrl and Shift are still down, so it is a chord the TIP leaves.
+void TypeAnotherKey(DocumentPreeditHarness& h, bool probe) {
+  BOOL eaten = TRUE;
+  EXPECT_EQ(RecordedKeyDown(h.service, &h.context, VK_F9, 0, &eaten, probe, h.created), S_OK);
+  EXPECT_FALSE(eaten);
+}
+
+// The first key held for a document switch, or a Unicode input: both end with
+// the key, one before its answer and one after it.
+void WithInputTheKeyEnds(const std::function<void(DocumentPreeditHarness&)>& body) {
+  {
+    SCOPED_TRACE("unicode input");
+    DocumentPreeditHarness h;
+    ASSERT_NO_FATAL_FAILURE(TypeUnicodeInput(h));
+    body(h);
+  }
+  SCOPED_TRACE("held first key");
+  DocumentSwitch s(/*batch_romaji=*/false);
+  FixDocumentSwitchHarness(s);
+  ASSERT_NO_FATAL_FAILURE(HoldShownFirstKey(s));
+  body(s.h);
+}
+
+// The probe alone, with the time of its key's message.
+bool ProbeChordAt(DocumentPreeditHarness& h, uint32_t message_ms) {
+  h.service.set_key_message_time_for_test(message_ms);
+  h.keyboard_state.SetDown(VK_CONTROL, true);
+  h.keyboard_state.SetDown(VK_SHIFT, true);
+  const bool probed = ProbeTypoKey(h, VK_SPACE) != FALSE;
+  h.keyboard_state.SetDown(VK_CONTROL, false);
+  h.keyboard_state.SetDown(VK_SHIFT, false);
+  return probed;
+}
 
 // The key up went elsewhere, yet the next press opens the view.
 void ExpectNextPressOpens(DocumentPreeditHarness& h, bool probe) {
@@ -30375,31 +30411,247 @@ TEST(TsfTipProofreadKeyTest, PressEndedWhileItsOwnKeyRunsStaysEnded) {
   }
 }
 
+// The same in the probe of a host that delivers no key the probe left, nor its
+// key up (DEV-2957). The thread focus comes back without ending anything.
+TEST(TsfTipProofreadKeyTest, PressEndedInItsProbeStaysEnded) {
+  ProofreadLaunchRefusal no_launch;
+  for (const auto& [name, end] : kPressEnds) {
+    SCOPED_TRACE(name);
+    WithInputTheKeyEnds([end = end](DocumentPreeditHarness& h) {
+      EndPressDuringWrite ends(h, end);
+      EXPECT_FALSE(ProbeChordAt(h, 1000));
+      ASSERT_TRUE(ends.ran);
+      EXPECT_EQ(h.service.OnSetThreadFocus(), S_OK);
+      h.service.set_key_message_time_for_test(2000);
+      ExpectNextPressOpens(h, /*probe=*/true);
+    });
+  }
+}
+
+// The key itself, where the host does deliver it, is still of that press, which
+// was made during input. So is a second probe of the same key message, though
+// the application ran another message meanwhile.
+TEST(TsfTipProofreadKeyTest, PressEndedInItsProbeOpensNothingForItsOwnKey) {
+  ProofreadLaunchRefusal no_launch;
+  for (const auto& [name, end] : kPressEnds) {
+    for (const std::vector<uint32_t>& more_probes :
+         {std::vector<uint32_t>{}, {1000}, {1500}, {1500, 1500}}) {
+      SCOPED_TRACE(testing::Message() << name << " more probes " << more_probes.size());
+      WithInputTheKeyEnds([end = end, &more_probes](DocumentPreeditHarness& h) {
+        EndPressDuringWrite ends(h, [&h, end](azookey::tsf::TextService& service) {
+          h.service.set_key_message_time_for_test(1500);
+          end(service);
+        });
+        EXPECT_FALSE(ProbeChordAt(h, 1000));
+        ASSERT_TRUE(ends.ran);
+        for (const uint32_t at : more_probes) EXPECT_FALSE(ProbeChordAt(h, at));
+        EXPECT_FALSE(SendCtrlShift(h, VK_SPACE, /*probe=*/false).eaten);
+        EXPECT_FALSE(h.service.proofread_capture_for_test());
+        h.service.set_key_message_time_for_test(2000);
+        ExpectNextPressOpens(h, /*probe=*/true);
+      });
+    }
+  }
+}
+
+// A whole press handled inside the probe of another one opens the view and
+// leaves its answer out of the outer key, which stays the application's.
+TEST(TsfTipProofreadKeyTest, PressInsideAnotherProbeKeepsItsAnswerToItself) {
+  ProofreadLaunchRefusal no_launch;
+  DocumentPreeditHarness h;
+  ASSERT_NO_FATAL_FAILURE(TypeUnicodeInput(h));
+  EndPressDuringWrite inner(h, [&h](azookey::tsf::TextService& service) {
+    BOOL eaten = TRUE;
+    EXPECT_EQ(service.OnKeyUp(&h.context, VK_SPACE, 0, &eaten), S_OK);
+    // The application ended the input, so the view may open.
+    EXPECT_EQ(h.ExternallyTerminate(), S_OK);
+    EXPECT_EQ(service.OnSetFocus(FALSE), S_OK);
+    h.service.set_key_message_time_for_test(1500);
+    EXPECT_EQ(RecordedKeyDown(service, &h.context, VK_SPACE, 0, &eaten, false, h.created), S_OK);
+    EXPECT_TRUE(eaten);
+  });
+  EXPECT_FALSE(ProbeChordAt(h, 1000));
+  ASSERT_TRUE(inner.ran);
+  EXPECT_FALSE(SendCtrlShift(h, VK_SPACE, /*probe=*/false).eaten);
+}
+
+// What ends the press again after the probe ends that answer too, even where
+// every key comes with the time of one older message.
+TEST(TsfTipProofreadKeyTest, PressEndedAfterItsProbeAnswersNothingMore) {
+  ProofreadLaunchRefusal no_launch;
+  for (const auto& [name, end] : kPressEnds) {
+    SCOPED_TRACE(name);
+    WithInputTheKeyEnds([end = end](DocumentPreeditHarness& h) {
+      EndPressDuringWrite ends(h, end);
+      EXPECT_FALSE(ProbeChordAt(h, 1000));
+      ASSERT_TRUE(ends.ran);
+      end(h.service);
+      ExpectNextPressOpens(h, /*probe=*/true);
+    });
+  }
+}
+
+// The probe that leaves the key before it asks who takes it, as in a disabled
+// context, answers for the key the same way.
+TEST(TsfTipProofreadKeyTest, PressEndedInAProbeThatLeftItEarlyOpensNothingForItsOwnKey) {
+  ProofreadLaunchRefusal no_launch;
+  for (const auto& [name, end] : kPressEnds) {
+    SCOPED_TRACE(name);
+    ChromiumCompartmentMgr compartments;
+    DocumentSwitch s(/*batch_romaji=*/false);
+    FixDocumentSwitchHarness(s);
+    ASSERT_NO_FATAL_FAILURE(HoldShownFirstKey(s));
+    EndPressDuringWrite ends(s.h, [&, end = end](azookey::tsf::TextService& service) {
+      end(service);
+      compartments.keyboard_disabled.value = 1;
+      s.h.context.compartment_mgr = &compartments;
+    });
+    EXPECT_FALSE(ProbeChordAt(s.h, 1000));
+    ASSERT_TRUE(ends.ran);
+    compartments.keyboard_disabled.value = 0;
+    EXPECT_FALSE(SendCtrlShift(s.h, VK_SPACE, /*probe=*/false).eaten);
+    s.h.service.set_key_message_time_for_test(2000);
+    ExpectNextPressOpens(s.h, /*probe=*/true);
+    s.h.context.compartment_mgr = nullptr;
+  }
+}
+
+// Another key typed inside an edit session of the key ends the press, in the
+// probe as in the key itself. A replayed key does not (the tests above).
+TEST(TsfTipProofreadKeyTest, AnotherKeyTypedInsideThePressEndsIt) {
+  ProofreadLaunchRefusal no_launch;
+  for (const bool probe : {true, false}) {
+    for (const bool other_probed : {true, false}) {
+      SCOPED_TRACE(testing::Message() << "probe " << probe << " other probed " << other_probed);
+      WithInputTheKeyEnds([=](DocumentPreeditHarness& h) {
+        EndPressDuringWrite ends(
+            h, [&h, other_probed](azookey::tsf::TextService&) { TypeAnotherKey(h, other_probed); });
+        if (probe)
+          EXPECT_FALSE(ProbeChordAt(h, 1000));
+        else
+          EXPECT_FALSE(SendCtrlShift(h, VK_SPACE, /*probe=*/false).eaten);
+        ASSERT_TRUE(ends.ran);
+        h.service.set_key_message_time_for_test(2000);
+        ExpectNextPressOpens(h, probe);
+      });
+    }
+  }
+}
+
+// A press the probe claimed opens the view once, though it ended in the commit
+// of the held Enter, and the next press opens it again.
+TEST(TsfTipProofreadKeyTest, PressEndedInItsProbeOpensTheViewOnce) {
+  static int launches;
+  azookey::tsf::testing::SetProofreadLaunchExecutorForTest([](std::function<void()>) -> HRESULT {
+    ++launches;
+    return E_OUTOFMEMORY;
+  });
+  for (const auto& [name, end] : kPressEnds) {
+    if (std::string_view(name) == "deactivation") continue;
+    SCOPED_TRACE(name);
+    launches = 0;
+    DocumentPreeditHarness h;
+    (void)HoldEnterAfterShowingKa(h);
+    EndPressDuringWrite ends(h, end);
+    EXPECT_TRUE(ProbeChordAt(h, 1000));
+    ASSERT_TRUE(ends.ran);
+    EXPECT_EQ(h.context.document->text, L"蚊");
+    EXPECT_TRUE(SendCtrlShift(h, VK_SPACE, /*probe=*/false).eaten);
+    EXPECT_EQ(launches, 1);
+    h.service.set_key_message_time_for_test(2000);
+    EXPECT_TRUE(SendCtrlShift(h, VK_SPACE).eaten);
+    EXPECT_EQ(launches, 2);
+    // Held from here on.
+    for (const uint32_t at : {2500u, 2533u}) {
+      h.service.set_key_message_time_for_test(at);
+      EXPECT_TRUE(SendCtrlShift(h, VK_SPACE).eaten);
+    }
+    EXPECT_EQ(launches, 2);
+  }
+  azookey::tsf::testing::SetProofreadLaunchExecutorForTest(nullptr);
+}
+
+// The Enter the TIP sends itself for a click that turns the IME off is no key.
+TEST(TsfTipProofreadKeyTest, ClickThatClosesTheImeInsideThePressDoesNotEndIt) {
+  ProofreadLaunchRefusal no_launch;
+  OpenCloseCompartment compartment;  // Outlives the service, which releases it.
+  DocumentPreeditHarness h;
+  h.service.set_keyboard_open_compartment_for_test(&compartment, 7);
+  ASSERT_NO_FATAL_FAILURE(TypeUnicodeInput(h));
+  EndPressDuringWrite click(h, [](azookey::tsf::TextService& service) {
+    service.click_input_mode_langbar_for_test(TF_LBI_CLK_LEFT);
+  });
+  EXPECT_FALSE(SendCtrlShift(h, VK_SPACE, /*probe=*/false).eaten);
+  ASSERT_TRUE(click.ran);
+  h.service.set_keyboard_open_for_test(true);
+  ASSERT_FALSE(h.service.committing_);
+  ExpectHeldChordIsLeftUntilReleased(h, /*probe=*/false);
+}
+
+// Nor does a replayed key that the TIP types a second time: over the window it
+// opened, or once the commit it retried goes through (DEV-2957).
+TEST(TsfTipProofreadKeyTest, ReplayedKeyTypedAgainDoesNotEndThePress) {
+  ProofreadLaunchRefusal no_launch;
+  for (const bool refused : {false, true}) {
+    for (const bool legacy : {false, true}) {
+      SCOPED_TRACE(testing::Message() << "refused " << refused << " legacy " << legacy);
+      DocumentPreeditHarness h;
+      StartWindowWait(h, legacy);
+      if (refused) PressWhileWaiting(h, VK_RETURN);
+      PressWhileWaiting(h, 'A');
+      PressWhileWaiting(h, VK_RETURN);
+      EXPECT_FALSE(SendCtrlShift(h, VK_SPACE).eaten);
+      bool was_refused = false;
+      if (refused) {
+        EndPressDuringWrite refusal(
+            h,
+            [&](azookey::tsf::TextService&) {
+              was_refused = true;
+              h.context.document->fail_write = true;
+              h.context.before_write = [&] { h.context.document->fail_write = false; };
+            },
+            "蚊");
+        AnswerWindow(h);
+      } else {
+        AnswerWindow(h);
+      }
+      EXPECT_EQ(was_refused, refused);
+      ASSERT_EQ(h.context.document->text, L"蚊あ");
+      ASSERT_FALSE(h.service.committing_);
+      ExpectHeldChordIsLeftUntilReleased(h, /*probe=*/true);
+    }
+  }
+}
+
 // Its own commit is refused and goes through on the retry in the same key: the
 // press that ended in the first is still no new one for the second.
 TEST(TsfTipProofreadKeyTest, PressEndedInItsRefusedCommitOpensNothingOnTheRetry) {
   ProofreadLaunchRefusal no_launch;
-  int retries = 0;
-  for (const auto& [name, end] : kPressEnds) {
-    SCOPED_TRACE(name);
-    DocumentPreeditHarness h;
-    ASSERT_NO_FATAL_FAILURE(TypeUnicodeInput(h));
-    h.context.before_write = [&, end = end] {
-      end(h.service);
-      if (h.service.composition_) EXPECT_EQ(h.ExternallyTerminate(L""), S_OK);
-      h.context.document->fail_write = true;
-      h.context.before_write = [&] {
-        ++retries;
-        h.context.document->fail_write = false;
+  for (const bool probe : {false, true}) {
+    int retries = 0;
+    for (const auto& [name, end] : kPressEnds) {
+      SCOPED_TRACE(testing::Message() << name << " probe " << probe);
+      DocumentPreeditHarness h;
+      ASSERT_NO_FATAL_FAILURE(TypeUnicodeInput(h));
+      h.service.set_key_message_time_for_test(1000);
+      h.context.before_write = [&, end = end] {
+        end(h.service);
+        if (h.service.composition_) EXPECT_EQ(h.ExternallyTerminate(L""), S_OK);
+        h.context.document->fail_write = true;
+        h.context.before_write = [&] {
+          ++retries;
+          h.context.document->fail_write = false;
+        };
       };
-    };
-    SendCtrlShift(h, VK_SPACE, /*probe=*/false);
-    h.context.document->fail_write = false;
-    EXPECT_FALSE(h.service.committing_);
-    ExpectNextPressOpens(h, /*probe=*/false);
+      SendCtrlShift(h, VK_SPACE, probe);
+      h.context.document->fail_write = false;
+      EXPECT_FALSE(h.service.committing_);
+      h.service.set_key_message_time_for_test(2000);
+      ExpectNextPressOpens(h, probe);
+    }
+    // Leaving the window or the TIP drops the commit instead.
+    EXPECT_EQ(retries, 3);
   }
-  // Leaving the window or the TIP drops the commit instead.
-  EXPECT_EQ(retries, 3);
 }
 
 // A waiting key that runs out of memory does not end the press either.

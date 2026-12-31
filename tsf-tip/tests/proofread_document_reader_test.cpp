@@ -944,10 +944,20 @@ TEST_F(ProofreadHotkeyTest, PressEndedDuringItsOwnReadIsNotHeld) {
       [&] { EXPECT_EQ(service_.OnKillThreadFocus(), S_OK); },
       [&] { EXPECT_EQ(service_.OnSetFocus(FALSE), S_OK); },
       [&] { EXPECT_EQ(service_.OnSetFocus(other.Get(), nullptr), S_OK); },
-      [&] { EXPECT_EQ(service_.Deactivate(), S_OK); },
       [&] {
         BOOL eaten = TRUE;
         EXPECT_EQ(service_.OnKeyUp(&context, VK_SPACE, 0, &eaten), S_OK);
+      },
+      // Another key, typed while the application runs its messages (DEV-2957).
+      [&] {
+        BOOL eaten = TRUE;
+        EXPECT_EQ(service_.OnTestKeyDown(&context, VK_F9, 0, &eaten), S_OK);
+        EXPECT_FALSE(eaten);
+      },
+      [&] {
+        BOOL eaten = TRUE;
+        EXPECT_EQ(service_.OnKeyDown(&context, VK_F9, 0, &eaten), S_OK);
+        EXPECT_FALSE(eaten);
       }};
   int launches = 0;
   for (const auto& end : ends) {
@@ -963,6 +973,25 @@ TEST_F(ProofreadHotkeyTest, PressEndedDuringItsOwnReadIsNotHeld) {
     EXPECT_TRUE(Press(&context));
     EXPECT_EQ(g_launches, ++launches);
   }
+}
+
+// A TIP deactivated while its key reads the document serves no session and
+// starts no settings app (DEV-2957). The press ended with it.
+TEST_F(ProofreadHotkeyTest, DeactivatedDuringTheReadOpensNothing) {
+  auto& context = NewContext(MakeDocument(L"本文"));
+  context.selection = 0;
+  bool ran = false;
+  context.during_session = [&] {
+    ran = true;
+    EXPECT_EQ(service_.Deactivate(), S_OK);
+  };
+  EXPECT_TRUE(Hold(&context));
+  EXPECT_TRUE(ran);
+  EXPECT_FALSE(service_.proofread_session_active_for_test());
+  EXPECT_EQ(g_launches, 0);
+  EXPECT_TRUE(Press(&context));
+  EXPECT_TRUE(service_.proofread_session_active_for_test());
+  EXPECT_EQ(g_launches, 1);
 }
 
 // Turning the IME off gives the held key to the application. Turning it on

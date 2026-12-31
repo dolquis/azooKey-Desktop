@@ -5,6 +5,7 @@
 #endif
 #define WIN32_LEAN_AND_MEAN
 #include <Windows.h>
+#include <winioctl.h>
 
 #include <algorithm>
 #include <atomic>
@@ -18,6 +19,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -1428,6 +1430,128 @@ TEST_F(HostTypoStoreTest, AHostThatServesMigratesWithoutAClient) {
     Sleep(25);
   }
   EXPECT_TRUE(std::filesystem::exists(Stored(V2Path())));
+}
+
+// Holds a file, and lets go of it once a reader that was refused tries again. A batch oplock tells
+// of each attempt to open the data: the system keeps the attempt waiting for the holder's answer.
+class HeldUntilRetried {
+ public:
+  explicit HeldUntilRetried(const std::filesystem::path& path)
+      : file_(CreateFileW(path.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING,
+                          FILE_FLAG_OVERLAPPED, nullptr),
+              &CloseHandle) {}
+  ~HeldUntilRetried() { Release(); }
+  HeldUntilRetried(const HeldUntilRetried&) = delete;
+  HeldUntilRetried& operator=(const HeldUntilRetried&) = delete;
+
+  bool Watch() {
+    return file_.get() != INVALID_HANDLE_VALUE &&
+           watched_.Start(file_.get(), FSCTL_REQUEST_BATCH_OPLOCK);
+  }
+
+  // A refused attempt comes back at once as it meets the next watch. A reader that tries again
+  // waits 10 ms in between, which tells the two apart; a shorter gap only means to watch on.
+  bool ReleaseOnRetry() {
+    constexpr std::chrono::milliseconds kRetryGap(5);
+    using Clock = std::chrono::steady_clock;
+    const auto deadline = Clock::now() + std::chrono::milliseconds(kProcessTimeoutMs);
+    std::optional<Clock::time_point> watched_since;
+    while (Clock::now() < deadline && watched_.Finished(kProcessTimeoutMs)) {
+      if (watched_since && Clock::now() - *watched_since >= kRetryGap) {
+        Release();
+        return true;
+      }
+      // The answer that keeps the file open, so the attempt meets the share mode.
+      Request answer;
+      if (!answer.Start(file_.get(), FSCTL_OPLOCK_BREAK_ACK_NO_2) ||
+          !answer.Finished(kProcessTimeoutMs)) {
+        return false;
+      }
+      // Not granted while an attempt is on its way.
+      while (!Watch()) {
+        if (Clock::now() >= deadline) return false;
+        std::this_thread::yield();
+      }
+      watched_since = Clock::now();
+    }
+    return false;
+  }
+
+ private:
+  // One overlapped control request. The system writes to it until it ends.
+  class Request {
+   public:
+    Request() : event_(CreateEventW(nullptr, TRUE, FALSE, nullptr), &CloseHandle) {}
+    ~Request() { Cancel(); }
+    Request(const Request&) = delete;
+    Request& operator=(const Request&) = delete;
+
+    bool Start(HANDLE file, DWORD code) {
+      Cancel();
+      overlapped_ = {};
+      overlapped_.hEvent = event_.get();
+      pending_ = DeviceIoControl(file, code, nullptr, 0, nullptr, 0, nullptr, &overlapped_) ||
+                 GetLastError() == ERROR_IO_PENDING;
+      if (pending_) file_ = file;
+      return pending_;
+    }
+    bool Finished(DWORD timeout_ms) {
+      if (!pending_ || WaitForSingleObject(event_.get(), timeout_ms) != WAIT_OBJECT_0) return false;
+      pending_ = false;
+      DWORD bytes = 0;
+      return GetOverlappedResult(file_, &overlapped_, &bytes, FALSE);
+    }
+    void Cancel() {
+      if (!pending_) return;
+      pending_ = false;
+      CancelIoEx(file_, &overlapped_);
+      DWORD bytes = 0;
+      GetOverlappedResult(file_, &overlapped_, &bytes, TRUE);
+    }
+
+   private:
+    std::unique_ptr<void, decltype(&CloseHandle)> event_;
+    HANDLE file_ = nullptr;
+    OVERLAPPED overlapped_{};
+    bool pending_ = false;
+  };
+
+  void Release() {
+    watched_.Cancel();
+    if (file_.get() != INVALID_HANDLE_VALUE) file_.reset();
+  }
+
+  std::unique_ptr<void, decltype(&CloseHandle)> file_;
+  Request watched_;
+};
+
+// A corrupt v2 store is made again from the v1 backup even when that is held for a moment after
+// the other stores used up the time a start waits. An empty store made instead would hide the
+// backup from then on.
+TEST_F(HostTypoStoreTest, ARebuildWaitsForTheBackupAfterTheOtherStoresWaited) {
+  ASSERT_TRUE(WriteV1());
+  ASSERT_EQ(LearnedAtTheNextStart(), kV1);  // Migrates it here, which leaves the backup.
+  ASSERT_TRUE(WriteCorruptV2());
+  const auto english = directory_.root / "data" / "english_learning.v2.tsv.enc";
+  std::ofstream(english, std::ios::binary) << "held";
+  const std::unique_ptr<void, decltype(&CloseHandle)> english_holder(
+      CreateFileW(english.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
+                  nullptr),
+      &CloseHandle);
+  ASSERT_NE(english_holder.get(), INVALID_HANDLE_VALUE);
+  HeldUntilRetried backup(Stored(directory_.root / "data" / "typo_corrections.v1.tsv.bak"));
+  ASSERT_TRUE(backup.Watch());
+
+  ASSERT_TRUE(
+      host_.Start(host_executable_, CommonArgs(), CREATE_NO_WINDOW, directory_.root / "host.log"));
+  ASSERT_TRUE(backup.ReleaseOnRetry()) << "the Host gave the backup up";
+  azookey::ipc::NamedPipeClient client;
+  ASSERT_TRUE(ConnectLearningClient(&client));
+  const auto diagnostics = Diagnostics(&client);
+  ASSERT_TRUE(diagnostics.has_value());
+  EXPECT_TRUE(diagnostics->typo_store_rebuilt);
+  ASSERT_TRUE(host_.Terminate());
+  EXPECT_EQ(LearnedAtTheNextStart(), kV1);
 }
 
 // A stdio Host takes no pipe, so it migrates as it starts.

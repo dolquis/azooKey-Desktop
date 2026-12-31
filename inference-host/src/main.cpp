@@ -935,7 +935,8 @@ int main(int argc, char** argv) {
   }
 
   // Shared by the loads of the five stores, so held files delay the start once
-  // (learning-data-management-spec section 11.1).
+  // (learning-data-management-spec section 11.1). Only the typo load that waits
+  // for the pipe has its own.
   azookey::learning::TransientReadRetry load_retry;
   azookey::learning::LearningStore store(user_paths->learning_path);
   const bool learning_loaded = store.Load(&load_retry);
@@ -953,12 +954,12 @@ int main(int argc, char** argv) {
   // may be running until this one has the pipe, and may save the v2 file
   // meanwhile, so a pipe Host does neither before that (DEV-2958).
   azookey::learning::TypoLearningStore typo_store(user_paths->typo_store_path);
-  const auto load_typo_store = [&typo_store, &load_retry] {
+  const auto load_typo_store = [&typo_store](azookey::learning::TransientReadRetry& retry) {
     return typo_store.Load(
         static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(
                                   std::chrono::system_clock::now().time_since_epoch())
                                   .count()),
-        &load_retry);
+        &retry);
   };
   // The log carries the outcome and counts only, never a reading.
   const auto log_typo_load = [&runtime_log](
@@ -1023,8 +1024,8 @@ int main(int argc, char** argv) {
     }
   };
   // Empty until the load that waits for the pipe.
-  auto typo_load =
-      pipe_mode ? typo_store.LoadWithoutWriting(&load_retry) : std::optional(load_typo_store());
+  auto typo_load = pipe_mode ? typo_store.LoadWithoutWriting(&load_retry)
+                             : std::optional(load_typo_store(load_retry));
   if (typo_load) log_typo_load(*typo_load);
 
   azookey::learning::AutoWordStore auto_word_store(user_paths->auto_word_store_path);
@@ -1610,7 +1611,10 @@ int main(int argc, char** argv) {
         if (typo_load) return;
         // Set once the store is in use, so an exception never leaves it unused for good: before
         // that the next caller loads again.
-        auto loaded = load_typo_store();
+        // The stores read since may have used up load_retry. A backup held for a moment would then
+        // be left out of a store made again from corruption for good.
+        azookey::learning::TransientReadRetry retry;
+        auto loaded = load_typo_store(retry);
         engine.SetTypoStore(&typo_store);
         typo_load = std::move(loaded);
         log_typo_load(*typo_load);

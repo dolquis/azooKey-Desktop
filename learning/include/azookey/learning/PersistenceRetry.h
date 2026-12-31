@@ -13,7 +13,8 @@ inline constexpr std::chrono::milliseconds kTransientFileRetryBudget{500};
 
 // The time a Host start may spend waiting out transient Windows conflicts
 // while it reads its stores. One instance is shared by every store the start
-// loads, so files that stay held delay the start once, not once per store.
+// loads, so files that stay held delay the start once, not once per store. The
+// typo load that a pipe Host puts off until it listens has its own.
 // Only a start passes one: a load that runs under a lock tries each read once.
 // Tests replace now and sleep.
 struct TransientReadRetry {

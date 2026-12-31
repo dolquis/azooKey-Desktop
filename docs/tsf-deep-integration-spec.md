@@ -751,7 +751,8 @@ batch 変換では raw 入力に `'` を保持し、表示と変換の読みは�
   - `Selecting` 以外で、読みの末尾が数字（`3.14`、`1,000`）。
   - 一括変換（`docs/romaji-batch-conversion-spec.md`）の蓄積中、絵文字検索中、括弧入力中。
 - 数字リライターが ON でも、`Selecting` 以外の句読点キーは core の状態機械が扱う。
-  数字リライターの候補窓（legacy 経路）の表示中は対象外とする。
+  候補窓（legacy 経路）の表示中と、TIP が持つ候補の選択中に窓だけが閉じた後は対象外とし、選択中の候補を確定して
+  から、句読点で次の入力を始める。
 - 学習観測は、句読点を除いた読みと候補だけを送る（`docs/privacy-and-secure-input-spec.md` §5 の抑止に従う）。
   ライブ変換の文節観測では、外した末尾の自動句読点を含めない。文節の情報（`segments[]`）が無い表層は、
   読み全体と表層の 1 組を `docs/legacy-parity-spec.md` §2.3.1 の条件で送る。
@@ -945,7 +946,7 @@ On → Off で何を確定するかは、Off にした操作で決まる。
 - フォーカス喪失、Deactivate、TIP の外からの Off（§4.2）、英数モードへの切替（英数キー、入力インジケーターの
   メニューの半角英数）の確定は同じ経路を通り、composition が表示中の文字列を確定する。ライブ変換の表示
   （応答待ちに引き継いだ表示を含む。`docs/legacy-parity-spec.md` §2.3.1）、
-  選択中の候補（一括変換以外では候補窓だけが閉じた後を含む）、一括変換の各文節が表示中ならそれを、そうでなければ読み（未確定ローマ字を含む）を確定する。
+  選択中の候補、一括変換の各文節が表示中なら（どちらも候補窓だけが閉じた後を含む）それを、そうでなければ読み（未確定ローマ字を含む）を確定する。
   アプリの描画が、打鍵、ライブ変換の応答、設定の切替に追いついていないときは、
   `docs/legacy-parity-spec.md` §2.3.1 の順で決める。
   ただし、AI 変換のプロンプト窓の指示欄に残る入力は、確定待ちの文字とその観測も含めて、Deactivate では確定せずに
@@ -1301,7 +1302,7 @@ M23 の 3 属性（§5.1）と M3 の属性は次のように対応する。`bAt
 - `kInputAttributeGuid` は M23 実装後も残し、**文節情報が使えないときの fallback
   属性**として composition 全体に適用する。`EnumDisplayAttributeInfo` は M3 の 1
   エントリ + M23 の 3 エントリ = 4 エントリを返す。
-- fallback を使う条件は、一括変換の文節を候補ウィンドウで表示しておらず、core の候補選択中
+- fallback を使う条件は、一括変換の文節を候補ウィンドウで表示しておらず（窓だけが閉じた後の選択は表示中とみなす）、core の候補選択中
   （§5.5）でもないこと（入力中の読み、ライブ変換の preedit、絵文字入力、候補選択中以外の
   core 経由の preedit を含む）、または文節の区間の和が composition の長さと一致しないこと。
   ライブ変換の preedit は文節情報を持たないため、常に fallback 属性で表示する。
@@ -1535,6 +1536,7 @@ STDMETHODIMP TextService::OnMouseEvent(ULONG uEdge, ULONG uQuadrant,
                                        DWORD dwBtnStatus, BOOL* pfEaten) {
     *pfEaten = FALSE;
     if (!(dwBtnStatus & MK_LBUTTON)) return S_OK;
+    if (!candidate_ui_.IsShowing()) return S_OK;  // 窓だけが閉じた後は注目を移さない
     size_t index = 0;
     // 直前の EditSession が文節属性を当てた文節の並び（attributed_segments_）で判定する
     if (!SegmentIndexAtMouseEdge(attributed_segments_, uEdge, uQuadrant, &index))

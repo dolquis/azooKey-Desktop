@@ -30334,6 +30334,28 @@ void ExpectNextPressOpens(DocumentPreeditHarness& h, bool probe) {
   EXPECT_TRUE(SendCtrlShift(h, VK_SPACE, probe).eaten);
   EXPECT_TRUE(h.service.proofread_capture_for_test());
 }
+
+// The key came after the end in its probe. It is still down, and WPF's repeats
+// look like a new press, unless what ended it (of kPressEnds) was its key up.
+void ExpectNextPressAfterItsKeyOpens(DocumentPreeditHarness& h, std::string_view end) {
+  if (end.ends_with("key up"))
+    ExpectNextPressOpens(h, /*probe=*/true);
+  else
+    ExpectHeldChordIsLeftUntilReleased(h, /*probe=*/true);
+}
+
+// Counts the launches, which all fail.
+struct ProofreadLaunchCount {
+  ProofreadLaunchCount() {
+    launches = 0;
+    azookey::tsf::testing::SetProofreadLaunchExecutorForTest([](std::function<void()>) -> HRESULT {
+      ++launches;
+      return E_OUTOFMEMORY;
+    });
+  }
+  ~ProofreadLaunchCount() { azookey::tsf::testing::SetProofreadLaunchExecutorForTest(nullptr); }
+  static inline int launches{0};
+};
 }  // namespace
 
 // A focus change that arrives while a waiting key runs ends the press, though
@@ -30437,7 +30459,7 @@ TEST(TsfTipProofreadKeyTest, PressEndedInItsProbeOpensNothingForItsOwnKey) {
     for (const std::vector<uint32_t>& more_probes :
          {std::vector<uint32_t>{}, {1000}, {1500}, {1500, 1500}}) {
       SCOPED_TRACE(testing::Message() << name << " more probes " << more_probes.size());
-      WithInputTheKeyEnds([end = end, &more_probes](DocumentPreeditHarness& h) {
+      WithInputTheKeyEnds([name = name, end = end, &more_probes](DocumentPreeditHarness& h) {
         EndPressDuringWrite ends(h, [&h, end](azookey::tsf::TextService& service) {
           h.service.set_key_message_time_for_test(1500);
           end(service);
@@ -30448,7 +30470,7 @@ TEST(TsfTipProofreadKeyTest, PressEndedInItsProbeOpensNothingForItsOwnKey) {
         EXPECT_FALSE(SendCtrlShift(h, VK_SPACE, /*probe=*/false).eaten);
         EXPECT_FALSE(h.service.proofread_capture_for_test());
         h.service.set_key_message_time_for_test(2000);
-        ExpectNextPressOpens(h, /*probe=*/true);
+        ExpectNextPressAfterItsKeyOpens(h, name);
       });
     }
   }
@@ -30511,7 +30533,7 @@ TEST(TsfTipProofreadKeyTest, PressEndedInAProbeThatLeftItEarlyOpensNothingForIts
     compartments.keyboard_disabled.value = 0;
     EXPECT_FALSE(SendCtrlShift(s.h, VK_SPACE, /*probe=*/false).eaten);
     s.h.service.set_key_message_time_for_test(2000);
-    ExpectNextPressOpens(s.h, /*probe=*/true);
+    ExpectNextPressAfterItsKeyOpens(s.h, name);
     s.h.context.compartment_mgr = nullptr;
   }
 }
@@ -30538,37 +30560,75 @@ TEST(TsfTipProofreadKeyTest, AnotherKeyTypedInsideThePressEndsIt) {
   }
 }
 
-// A press the probe claimed opens the view once, though it ended in the commit
-// of the held Enter, and the next press opens it again.
-TEST(TsfTipProofreadKeyTest, PressEndedInItsProbeOpensTheViewOnce) {
-  static int launches;
-  azookey::tsf::testing::SetProofreadLaunchExecutorForTest([](std::function<void()>) -> HRESULT {
-    ++launches;
-    return E_OUTOFMEMORY;
-  });
-  for (const auto& [name, end] : kPressEnds) {
-    if (std::string_view(name) == "deactivation") continue;
-    SCOPED_TRACE(name);
-    launches = 0;
-    DocumentPreeditHarness h;
-    (void)HoldEnterAfterShowingKa(h);
-    EndPressDuringWrite ends(h, end);
-    EXPECT_TRUE(ProbeChordAt(h, 1000));
-    ASSERT_TRUE(ends.ran);
-    EXPECT_EQ(h.context.document->text, L"蚊");
-    EXPECT_TRUE(SendCtrlShift(h, VK_SPACE, /*probe=*/false).eaten);
-    EXPECT_EQ(launches, 1);
-    h.service.set_key_message_time_for_test(2000);
-    EXPECT_TRUE(SendCtrlShift(h, VK_SPACE).eaten);
-    EXPECT_EQ(launches, 2);
-    // Held from here on.
-    for (const uint32_t at : {2500u, 2533u}) {
-      h.service.set_key_message_time_for_test(at);
+// A press the probe claimed ended there, in the commit of the held Enter, by
+// something else than its key up. The key opens the view, and WPF's repeats of
+// it do not, until the key up, a focus change or another key.
+TEST(TsfTipProofreadKeyTest, PressEndedInItsProbeOpensTheViewOnceWhileHeld) {
+  ProofreadLaunchCount count;
+  using End = std::function<void(DocumentPreeditHarness&)>;
+  const End thread_focus = [](DocumentPreeditHarness& h) {
+    EXPECT_EQ(h.service.OnKillThreadFocus(), S_OK);
+  };
+  const End window_focus = [](DocumentPreeditHarness& h) {
+    EXPECT_EQ(h.service.OnSetFocus(FALSE), S_OK);
+  };
+  const End other_key = [](DocumentPreeditHarness& h) { TypeAnotherKey(h, /*probe=*/true); };
+  const End key_up = [](DocumentPreeditHarness& h) {
+    BOOL eaten = TRUE;
+    EXPECT_EQ(h.service.OnKeyUp(&h.context, VK_SPACE, 0, &eaten), S_OK);
+  };
+  int in_probe = 0;
+  for (const End& end : {thread_focus, window_focus, other_key}) {
+    int after = 0;
+    ++in_probe;
+    for (const End& end_again : {key_up, thread_focus, window_focus, other_key}) {
+      SCOPED_TRACE(testing::Message() << "end " << in_probe << " then " << ++after);
+      count.launches = 0;
+      DocumentPreeditHarness h;
+      (void)HoldEnterAfterShowingKa(h);
+      EndPressDuringWrite ends(h, [&](azookey::tsf::TextService&) { end(h); });
+      EXPECT_TRUE(ProbeChordAt(h, 1000));
+      ASSERT_TRUE(ends.ran);
+      EXPECT_EQ(h.context.document->text, L"蚊");
+      EXPECT_TRUE(SendCtrlShift(h, VK_SPACE, /*probe=*/false).eaten);
+      EXPECT_EQ(count.launches, 1);
+      for (const uint32_t at : {2000u, 2033u}) {
+        h.service.set_key_message_time_for_test(at);
+        EXPECT_TRUE(SendCtrlShift(h, VK_SPACE).eaten);
+      }
+      EXPECT_EQ(count.launches, 1);
+      end_again(h);
+      h.service.set_key_message_time_for_test(3000);
       EXPECT_TRUE(SendCtrlShift(h, VK_SPACE).eaten);
+      EXPECT_EQ(count.launches, 2);
     }
-    EXPECT_EQ(launches, 2);
   }
-  azookey::tsf::testing::SetProofreadLaunchExecutorForTest(nullptr);
+}
+
+// Its key up inside the probe leaves nothing held: the next press opens the
+// view again, and its own repeats do not.
+TEST(TsfTipProofreadKeyTest, PressReleasedInItsProbeOpensTheViewAgainOnTheNextPress) {
+  ProofreadLaunchCount count;
+  for (const auto& [name, end] : kPressEnds) {
+    if (!std::string_view(name).ends_with("key up")) continue;
+    for (const bool probed_again : {false, true}) {
+      SCOPED_TRACE(testing::Message() << name << " probed again " << probed_again);
+      count.launches = 0;
+      DocumentPreeditHarness h;
+      (void)HoldEnterAfterShowingKa(h);
+      EndPressDuringWrite ends(h, end);
+      EXPECT_TRUE(ProbeChordAt(h, 1000));
+      ASSERT_TRUE(ends.ran);
+      if (probed_again) EXPECT_TRUE(ProbeChordAt(h, 1000));
+      EXPECT_TRUE(SendCtrlShift(h, VK_SPACE, /*probe=*/false).eaten);
+      EXPECT_EQ(count.launches, 1);
+      for (const uint32_t at : {2000u, 2500u, 2533u}) {
+        h.service.set_key_message_time_for_test(at);
+        EXPECT_TRUE(SendCtrlShift(h, VK_SPACE).eaten);
+        EXPECT_EQ(count.launches, 2);
+      }
+    }
+  }
 }
 
 // The Enter the TIP sends itself for a click that turns the IME off is no key.
@@ -30647,7 +30707,10 @@ TEST(TsfTipProofreadKeyTest, PressEndedInItsRefusedCommitOpensNothingOnTheRetry)
       h.context.document->fail_write = false;
       EXPECT_FALSE(h.service.committing_);
       h.service.set_key_message_time_for_test(2000);
-      ExpectNextPressOpens(h, probe);
+      if (probe)
+        ExpectNextPressAfterItsKeyOpens(h, name);
+      else
+        ExpectNextPressOpens(h, /*probe=*/false);
     }
     // Leaving the window or the TIP drops the commit instead.
     EXPECT_EQ(retries, 3);

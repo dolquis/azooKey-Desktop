@@ -909,12 +909,15 @@ class TextService final : public ITfTextInputProcessorEx,
     PrefetchSelectedReconversion();
   }
   // The Host's answer for the open range, as the IPC worker posts it, then shown.
-  void deliver_reconversion_result_for_test(std::vector<std::wstring> candidates,
-                                            std::string reading = {}) {
+  // `late`: the generation and surface an answer that comes only now was asked with.
+  void deliver_reconversion_result_for_test(
+      std::vector<std::wstring> candidates, std::string reading = {},
+      std::optional<std::pair<uint64_t, std::wstring>> late = {}) {
     {
       std::lock_guard<std::mutex> lock(candidates_mtx_);
-      reconversion_result_ = ReconversionResult{reconversion_generation_, reconversion_surface_,
-                                                std::move(candidates), std::move(reading)};
+      reconversion_result_ = ReconversionResult{
+          late ? late->first : reconversion_generation_.load(),
+          late ? late->second : reconversion_surface_, std::move(candidates), std::move(reading)};
     }
     ShowReconversionResult();
   }
@@ -1213,6 +1216,8 @@ class TextService final : public ITfTextInputProcessorEx,
   HRESULT HandleBracketKey(ITfContext* context, WPARAM key, LPARAM key_data, BOOL* eaten,
                            bool test_only, bool& handled,
                            std::optional<std::string_view> kana = std::nullopt);
+  // Whether the settings, the field and the application let brackets pair here.
+  bool PairsBracketsHere(const core::BracketSettings& settings);
 
 #ifdef _DEBUG
   DebugThreadAffinity ui_thread_affinity_;
@@ -1633,6 +1638,12 @@ class TextService final : public ITfTextInputProcessorEx,
   // (proofread-view-spec §2.5), and one whose ending session is still queued.
   std::shared_ptr<TipRangeComposition> proofread_mark_;
   std::shared_ptr<TipRangeComposition> proofread_mark_ending_;
+  // The mark a running OnKeyDown keeps for the bracket to wrap its range in.
+  std::shared_ptr<TipRangeComposition> proofread_wrap_mark_;
+  // Whether it ended before the key got to it. The key then does nothing.
+  bool LostProofreadWrapMark() const {
+    return proofread_wrap_mark_ && proofread_wrap_mark_ != proofread_mark_;
+  }
   std::wstring proofread_mark_text_;
   // The range an ended mark left with the caret at its end. While the caret is
   // there and the text the marked one, the caret stands for the range, as the
@@ -2619,8 +2630,18 @@ class TextService final : public ITfTextInputProcessorEx,
   // the mark, and its range is not taken up again.
   void ReleaseProofreadRange();
   // Ends the mark while its candidates are awaited, for a key that goes on to
-  // the application or the input.
-  void EndAwaitedProofreadMarkBeforeKey(WPARAM key);
+  // the application or the input. Returns the mark where the key keeps it.
+  std::shared_ptr<TipRangeComposition> EndAwaitedProofreadMarkBeforeKey(ITfContext* context,
+                                                                        WPARAM key,
+                                                                        LPARAM key_data);
+  // Drops the candidates, open or awaited, that the key does not use, and ends
+  // their mark. An opening bracket that wraps the marked range keeps the mark,
+  // which is returned.
+  std::shared_ptr<TipRangeComposition> ClearReconversionBeforeKey(ITfContext* context, WPARAM key,
+                                                                  LPARAM key_data);
+  // Whether the key is an opening bracket that wraps the selection, and the
+  // selection was not seen to have left the marked range.
+  bool WrapsProofreadMark(ITfContext* context, WPARAM key, LPARAM key_data);
   // Whether the Host cannot answer the reconversion now being awaited.
   bool ReconversionHostUnavailable();
   friend class ProofreadSelectSession;

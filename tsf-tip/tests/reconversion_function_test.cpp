@@ -3153,27 +3153,30 @@ TEST(ProofreadReconversionTest, NonConvertRestoresNoStateALifecycleChangeDropped
   }
 }
 
-// Bracket pairing that wraps the selection, on a layout whose VK_OEM_4 is [.
+// Bracket pairing that wraps the selection, or with `wrap` false replaces it, on
+// a layout whose VK_OEM_4 is [ and VK_OEM_6 is ].
 class WrapsSelection {
  public:
-  explicit WrapsSelection(ProofreadReconversion& test) : test_(test) {
+  explicit WrapsSelection(ProofreadReconversion& test, bool wrap = true) : test_(test) {
     azookey::core::BracketSettings settings;
     settings.pairing.enabled = true;
-    settings.pairing.wrap_selection = true;
+    settings.pairing.wrap_selection = wrap;
     test_.service.set_bracket_settings_for_test(settings);
     azookey::tsf::testing::SetTranslateBracketCharacterForTest(
         [](WPARAM key, LPARAM) -> std::optional<WCHAR> {
-          return key == VK_OEM_4 ? std::optional<WCHAR>(L'[') : std::nullopt;
+          return key == VK_OEM_4   ? std::optional<WCHAR>(L'[')
+                 : key == VK_OEM_6 ? std::optional<WCHAR>(L']')
+                                   : std::nullopt;
         });
   }
   ~WrapsSelection() { azookey::tsf::testing::ClearTranslateBracketCharacterForTest(); }
   // Whether both key callbacks kept the key from the application.
-  bool Press(TestContext* target = nullptr) {
+  bool Press(TestContext* target = nullptr, WPARAM key = VK_OEM_4) {
     if (!target) target = &test_.context;
     BOOL tested = FALSE;
     BOOL eaten = FALSE;
-    EXPECT_EQ(test_.service.OnTestKeyDown(target, VK_OEM_4, 0, &tested), S_OK);
-    EXPECT_EQ(test_.service.OnKeyDown(target, VK_OEM_4, 0, &eaten), S_OK);
+    EXPECT_EQ(test_.service.OnTestKeyDown(target, key, 0, &tested), S_OK);
+    EXPECT_EQ(test_.service.OnKeyDown(target, key, 0, &eaten), S_OK);
     return tested && eaten;
   }
 
@@ -3418,7 +3421,10 @@ TEST(ProofreadReconversionTest, BracketDoesNotComposeOverAMarkStillToEnd) {
   WrapsSelection bracket(test);
   ASSERT_EQ(test.Select(), SelectResult::Ok);
   ASSERT_NE(test.context.composition, nullptr);
-  test.context.refused_requests = 2;  // The probe's try to end it, and the key's.
+  // Two tries to end it for Esc, then the bracket's probe's and the key's.
+  test.context.refused_requests = 4;
+  EXPECT_FALSE(test.TestKey(VK_ESCAPE));
+  EXPECT_EQ(test.context.refused_requests, 2);
   EXPECT_TRUE(bracket.Press());
   EXPECT_EQ(test.context.refused_requests, 0);
   EXPECT_EQ(*test.text, L"今日は明日の天気");
@@ -3457,6 +3463,737 @@ TEST(ProofreadReconversionTest, ClosedDocumentsMarkHoldsNoWrapBack) {
   EXPECT_EQ(*text, L"今日は「明日」の天気");
   EXPECT_EQ(other->composition, nullptr);
   EXPECT_EQ(*test.text, L"今日は明日の天気");
+}
+
+// The brackets that replace a selection instead of wrapping it.
+struct ReplacingBracket {
+  WPARAM key;
+  bool wrap;
+  wchar_t written;
+};
+constexpr ReplacingBracket kReplacingBrackets[] = {
+    {VK_OEM_4, false, L'「'}, {VK_OEM_6, false, L'」'}, {VK_OEM_6, true, L'」'}};
+
+// DEV-2969: a bracket that does not wrap replaces the range the select placed,
+// and does not go in at the page's caret.
+TEST(ProofreadReconversionTest, UnwrappedBracketReplacesThePlacedRangeWhereverThePagesCaretIs) {
+  for (const auto& [key, wrap, written] : kReplacingBrackets) {
+    for (const auto page_caret : {std::optional<size_t>{}, std::optional<size_t>{0},
+                                  std::optional<size_t>{4}, std::optional<size_t>{8}}) {
+      for (const bool candidates : {false, true}) {
+        SCOPED_TRACE(::testing::Message()
+                     << key << (wrap ? " wrap" : "") << " caret "
+                     << (page_caret ? int(*page_caret) : -1) << (candidates ? " candidates" : ""));
+        ProofreadReconversion test;
+        WrapsSelection bracket(test, wrap);
+        test.context.page_caret = page_caret;
+        if (candidates) {
+          test.OpenCandidates();
+        } else {
+          ASSERT_EQ(test.Select(false), SelectResult::Ok);
+        }
+        EXPECT_TRUE(bracket.Press(nullptr, key));
+        EXPECT_EQ(*test.text, std::wstring(L"今日は") + written + L"の天気");
+        EXPECT_EQ(test.context.composition, nullptr);
+        EXPECT_FALSE(test.service.has_reconversion_ui_for_test());
+        EXPECT_TRUE(test.service.active_context_is_for_test(&test.context));
+        const auto* selected = static_cast<TestRange*>(test.context.selection);
+        EXPECT_EQ(selected->start(), 4u);
+        EXPECT_EQ(selected->end(), 4u);
+      }
+    }
+  }
+}
+
+// A refused read of the selection costs the placed range no text: the write
+// finds the range itself, and a bracket set to wrap still wraps it.
+TEST(ProofreadReconversionTest, RefusedHintStillWrapsThePlacedRange) {
+  for (const bool candidates : {false, true}) {
+    SCOPED_TRACE(candidates ? "candidates" : "range alone");
+    ProofreadReconversion test;
+    WrapsSelection bracket(test);
+    test.context.page_caret = 0;
+    if (candidates) {
+      test.OpenCandidates();
+    } else {
+      ASSERT_EQ(test.Select(false), SelectResult::Ok);
+    }
+    EXPECT_TRUE(test.TestKey(VK_OEM_4));
+    test.context.refused_requests = 1;
+    EXPECT_TRUE(test.Key(VK_OEM_4));
+    EXPECT_EQ(test.context.refused_requests, 0);
+    EXPECT_EQ(*test.text, L"今日は「明日」の天気");
+    EXPECT_EQ(test.context.composition, nullptr);
+  }
+  for (const auto& [key, wrap, written] : kReplacingBrackets) {
+    SCOPED_TRACE(::testing::Message() << key << (wrap ? " wrap" : ""));
+    ProofreadReconversion test;
+    WrapsSelection bracket(test, wrap);
+    test.context.page_caret = 0;
+    ASSERT_EQ(test.Select(false), SelectResult::Ok);
+    test.context.refused_requests = 1;
+    EXPECT_TRUE(test.Key(key));
+    EXPECT_EQ(*test.text, std::wstring(L"今日は") + written + L"の天気");
+  }
+  // The user's own selection keeps the literal of bracket-pairing-spec §4.8.
+  ProofreadReconversion test(L"明日は明日の天気");
+  WrapsSelection bracket(test);
+  ASSERT_EQ(test.Select(false), SelectResult::Ok);
+  TestRange chosen(&test.context, test.text, 0, 2);
+  test.context.selection = &chosen;
+  test.context.refused_requests = 1;
+  EXPECT_TRUE(test.Key(VK_OEM_4));
+  EXPECT_EQ(*test.text, L"「は明日の天気");
+  EXPECT_EQ(test.context.compositions_started, 0);
+}
+
+// What the user selected is replaced in one session without a composition.
+TEST(ProofreadReconversionTest, UnwrappedBracketOnOtherSelectionsUsesNoComposition) {
+  for (const auto& [key, wrap, written] : kReplacingBrackets) {
+    SCOPED_TRACE(::testing::Message() << key << (wrap ? " wrap" : ""));
+    ProofreadReconversion test(L"明日は明日の天気");
+    WrapsSelection bracket(test, wrap);
+    ASSERT_EQ(test.Select(false), SelectResult::Ok);
+    TestRange chosen(&test.context, test.text, 0, 2);
+    test.context.selection = &chosen;
+    EXPECT_TRUE(bracket.Press(nullptr, key));
+    EXPECT_EQ(*test.text, written + std::wstring(L"は明日の天気"));
+    EXPECT_EQ(test.context.compositions_started, 0);
+  }
+}
+
+// A mark ends before such a bracket, which is then typed at the caret it left.
+TEST(ProofreadReconversionTest, UnwrappedBracketGoesInBehindTheMarkedRange) {
+  for (const auto& [key, wrap, written] : kReplacingBrackets) {
+    for (const bool candidates : {false, true}) {
+      SCOPED_TRACE(::testing::Message()
+                   << key << (wrap ? " wrap" : "") << (candidates ? " candidates" : ""));
+      ProofreadReconversion test;
+      test.RunInChromium();
+      WrapsSelection bracket(test, wrap);
+      if (candidates) {
+        test.OpenCandidates();
+      } else {
+        ASSERT_EQ(test.Select(), SelectResult::Ok);
+      }
+      ASSERT_NE(test.context.composition, nullptr);
+      EXPECT_TRUE(bracket.Press(nullptr, key));
+      EXPECT_EQ(*test.text, key == VK_OEM_4 ? L"今日は明日「」の天気" : L"今日は明日」の天気");
+      EXPECT_EQ(test.context.composition, nullptr);
+      EXPECT_EQ(test.context.compositions_started, 1);
+    }
+  }
+}
+
+// What may come in while an application grants one of a key's sessions.
+enum class Meanwhile {
+  Focus,
+  ThreadFocus,
+  Pop,
+  Deactivate,
+  OtherKey,
+  Alphanumeric,
+  Off,
+  Select,
+  Terminated,
+  Changed
+};
+constexpr Meanwhile kMeanwhile[] = {
+    Meanwhile::Focus,      Meanwhile::ThreadFocus,  Meanwhile::Pop, Meanwhile::Deactivate,
+    Meanwhile::OtherKey,   Meanwhile::Alphanumeric, Meanwhile::Off, Meanwhile::Select,
+    Meanwhile::Terminated, Meanwhile::Changed};
+
+void Happen(ProofreadReconversion& test, Meanwhile what) {
+  switch (what) {
+    case Meanwhile::Focus:
+      EXPECT_EQ(test.service.OnSetFocus(FALSE), S_OK);
+      break;
+    case Meanwhile::ThreadFocus:
+      EXPECT_EQ(test.service.OnKillThreadFocus(), S_OK);
+      break;
+    case Meanwhile::Pop:
+      EXPECT_EQ(test.service.OnPopContext(&test.context), S_OK);
+      break;
+    case Meanwhile::Deactivate:
+      EXPECT_EQ(test.service.Deactivate(), S_OK);
+      break;
+    case Meanwhile::OtherKey:
+      EXPECT_FALSE(test.TestKey(VK_LEFT));
+      break;
+    case Meanwhile::Alphanumeric:
+      EXPECT_TRUE(test.Key(VK_OEM_ATTN));
+      break;
+    case Meanwhile::Off:
+      // No thread manager here takes the off state, but the key ends the mark.
+      (void)test.Key(VK_IME_OFF);
+      break;
+    case Meanwhile::Select:
+      EXPECT_EQ(test.Select({0, 2, false, {}}), SelectResult::Ok);
+      break;
+    case Meanwhile::Terminated:
+      (void)test.context.composition_sink->OnCompositionTerminated(1, test.context.composition);
+      test.context.composition = nullptr;
+      break;
+    case Meanwhile::Changed:
+      (*test.text)[3] = L'昨';
+      break;
+  }
+}
+
+// As with a wrap, what comes in between the two sessions gives the replacement
+// up: the text is as it was and no composition is left.
+TEST(ProofreadReconversionTest, ReplacementByABracketIsGivenUpForWhatComesBetween) {
+  for (const auto& [key, wrap, written] : kReplacingBrackets) {
+    for (const auto what : kMeanwhile) {
+      SCOPED_TRACE(::testing::Message()
+                   << key << (wrap ? " wrap" : "") << " between " << static_cast<int>(what));
+      ProofreadReconversion test;
+      WrapsSelection bracket(test, wrap);
+      test.context.page_caret = 0;
+      ASSERT_EQ(test.Select(false), SelectResult::Ok);
+      // The key's read session comes first, then the one that composes.
+      test.context.after_lock = [&] {
+        test.context.after_lock = [&] {
+          ASSERT_NE(test.context.composition, nullptr);
+          Happen(test, what);
+        };
+      };
+      EXPECT_TRUE(test.Key(key));
+      EXPECT_FALSE(test.context.after_lock);
+      EXPECT_EQ(*test.text, what == Meanwhile::Changed ? L"今日は昨日の天気" : L"今日は明日の天気");
+      EXPECT_EQ(test.context.composition, nullptr);
+      EXPECT_EQ(test.context.compositions_started, 1);
+    }
+  }
+}
+
+// Nor does an application that refuses, queues or loses the sessions leave
+// anything behind once it grants a lock again.
+TEST(ProofreadReconversionTest, UnfinishedReplacementByABracketLeavesNoComposition) {
+  enum class Case { NotComposed, NoSecondLock, EndRefusedToo, EndRunsLater, EndDropped };
+  for (const auto& [key, wrap, written] : kReplacingBrackets) {
+    for (const auto reason : {Case::NotComposed, Case::NoSecondLock, Case::EndRefusedToo,
+                              Case::EndRunsLater, Case::EndDropped}) {
+      SCOPED_TRACE(::testing::Message()
+                   << key << (wrap ? " wrap" : "") << " case " << static_cast<int>(reason));
+      ProofreadReconversion test;
+      WrapsSelection bracket(test, wrap);
+      test.context.page_caret = 0;
+      ASSERT_EQ(test.Select(false), SelectResult::Ok);
+      test.context.refuse_composition = reason == Case::NotComposed;
+      test.context.after_lock = [&] {
+        if (reason == Case::NotComposed) return;
+        test.context.after_lock = [&] {
+          if (reason == Case::NoSecondLock || reason == Case::EndRefusedToo)
+            test.context.refused_requests = reason == Case::EndRefusedToo ? 2 : 1;
+          else
+            test.context.refuse_sync = true;
+        };
+      };
+      EXPECT_TRUE(test.Key(key));
+      EXPECT_EQ(*test.text, L"今日は明日の天気");
+      EXPECT_FALSE(test.service.has_active_context_for_test());
+      const bool held = reason == Case::EndRefusedToo || reason == Case::EndRunsLater ||
+                        reason == Case::EndDropped;
+      EXPECT_EQ(test.context.composition != nullptr, held);
+      test.context.refuse_sync = false;
+      test.context.refuse_composition = false;
+      if (reason == Case::EndRunsLater || reason == Case::EndDropped)
+        test.context.RunDeferred(reason == Case::EndRunsLater);
+      // The next one replaces the range where it is still selected, and goes in
+      // at the caret the ended composition left otherwise.
+      EXPECT_TRUE(bracket.Press(nullptr, key));
+      const std::wstring typed = key == VK_OEM_4 ? L"「」" : L"」";
+      EXPECT_EQ(*test.text, reason == Case::NotComposed
+                                ? std::wstring(L"今日は") + written + L"の天気"
+                                : L"今日は明日" + typed + L"の天気");
+      EXPECT_EQ(test.context.composition, nullptr);
+    }
+  }
+}
+
+// While a mark is still to end, such a bracket does not write over its range:
+// it tries the end again, and does nothing where that is refused.
+TEST(ProofreadReconversionTest, UnwrappedBracketKeepsARangeWhoseMarkIsStillToEnd) {
+  for (const auto& [key, wrap, written] : kReplacingBrackets) {
+    for (const bool queued : {false, true}) {
+      SCOPED_TRACE(::testing::Message()
+                   << key << (wrap ? " wrap" : "") << (queued ? " queued" : " refused"));
+      ProofreadReconversion test;
+      test.RunInChromium();
+      WrapsSelection bracket(test, wrap);
+      ASSERT_EQ(test.Select(), SelectResult::Ok);
+      test.context.refuse_sync = queued;
+      test.context.refused_requests = queued ? 0 : 4;  // Two tries for Esc, one of each callback.
+      EXPECT_FALSE(test.TestKey(VK_ESCAPE));
+      ASSERT_NE(test.context.composition, nullptr);
+      test.context.refuse_sync = false;
+      if (!queued) {
+        EXPECT_TRUE(bracket.Press(nullptr, key));
+        EXPECT_EQ(test.context.refused_requests, 0);
+        EXPECT_EQ(*test.text, L"今日は明日の天気");
+        EXPECT_NE(test.context.composition, nullptr);
+      }
+      EXPECT_TRUE(bracket.Press(nullptr, key));
+      const std::wstring expected =
+          key == VK_OEM_4 ? L"今日は明日「」の天気" : L"今日は明日」の天気";
+      EXPECT_EQ(*test.text, expected);
+      EXPECT_EQ(test.context.composition, nullptr);
+      test.context.RunDeferred();
+      EXPECT_EQ(*test.text, expected);
+      EXPECT_EQ(test.context.compositions_started, 1);
+    }
+  }
+}
+
+// What a bracket wrote leaves nothing of the range to the keys after it.
+struct WrittenRange {
+  const char* name;
+  bool marked;
+  WPARAM key;
+  std::wstring text;
+};
+void ExpectNothingTakesUpTheRange(const WrittenRange& written) {
+  enum class Then { NonConvert, Convert, Prompt };
+  for (const auto then : {Then::NonConvert, Then::Convert, Then::Prompt}) {
+    SCOPED_TRACE(::testing::Message() << written.name << " then " << static_cast<int>(then));
+    const azookey::tsf::ScopedFocusClassificationForTest focus(
+        azookey::tsf::InputScopeClass::Normal);
+    ProofreadReconversion test(L"今日はあしたの天気");
+    if (written.marked) test.RunInChromium();
+    test.context.page_caret = 0;
+    test.AllowPrompt();
+    {
+      WrapsSelection bracket(test);
+      ASSERT_EQ(test.Select({3, 3, written.marked, {}}), SelectResult::Ok);
+      ASSERT_EQ(test.context.composition != nullptr, written.marked);
+      EXPECT_TRUE(bracket.Press(nullptr, written.key));
+    }
+    ASSERT_EQ(*test.text, written.text);
+    EXPECT_FALSE(test.service.has_character_form_state_for_test());
+    KeyboardStateGuard keyboard_state;
+    if (then == Then::NonConvert) {
+      (void)test.PressNonConvert();
+    } else if (then == Then::Convert) {
+      (void)test.Key(VK_CONVERT);
+      // The word behind the caret, as anywhere.
+      EXPECT_EQ(test.service.pending_reconversion_surface_for_test(), "の天気");
+    } else {
+      ASSERT_TRUE(test.service.create_candidate_window_for_test());
+      test.DoubleTapAlnum();
+      EXPECT_EQ(test.service.magic_conversion_selection_for_test(), L"");
+    }
+    EXPECT_EQ(*test.text, written.text);
+    EXPECT_EQ(test.context.composition, nullptr);
+  }
+}
+TEST(ProofreadReconversionTest, BracketOverAnUnmarkedRangeLeavesNoneToTakeUp) {
+  ExpectNothingTakesUpTheRange({"wrap", false, VK_OEM_4, L"今日は「あした」の天気"});
+  ExpectNothingTakesUpTheRange({"replace", false, VK_OEM_6, L"今日は」の天気"});
+}
+
+// DEV-2970: over a mark an opening bracket wraps the range in the composition
+// that stands, whether its candidates are open, awaited or still to be asked for.
+TEST(ProofreadReconversionTest, BracketWrapsTheMarkedRangeInItsComposition) {
+  enum class Candidates { Unasked, Awaited, Queued, Open };
+  for (const size_t page_caret : {size_t{0}, size_t{4}, size_t{8}}) {
+    for (const auto candidates :
+         {Candidates::Unasked, Candidates::Awaited, Candidates::Queued, Candidates::Open}) {
+      for (const bool probed : {true, false}) {
+        SCOPED_TRACE(::testing::Message()
+                     << "caret " << page_caret << " candidates " << static_cast<int>(candidates)
+                     << (probed ? "" : " unprobed"));
+        ProofreadReconversion test;
+        test.RunInChromium(page_caret);
+        WrapsSelection bracket(test);
+        if (candidates == Candidates::Open) {
+          test.OpenCandidates();
+          EXPECT_TRUE(test.Key(VK_DOWN));  // A highlighted candidate is not chosen.
+        } else {
+          ASSERT_EQ(test.Select(), SelectResult::Ok);
+          if (candidates != Candidates::Unasked) {
+            test.service.run_pending_proofread_reconversion_for_test();
+            ASSERT_EQ(test.service.pending_reconversion_surface_for_test(), "明日");
+          }
+          if (candidates == Candidates::Queued) {
+            // The answer is here, but the session that opens it still waits.
+            test.context.refuse_sync = true;
+            test.service.deliver_reconversion_result_for_test({L"あした", L"明晩"});
+            test.context.refuse_sync = false;
+            ASSERT_EQ(test.context.deferred.size(), 1u);
+          }
+        }
+        const uint64_t asked = test.service.reconversion_generation_for_test();
+        ASSERT_NE(test.context.composition, nullptr);
+        EXPECT_TRUE(probed ? bracket.Press() : test.Key(VK_OEM_4) != FALSE);
+        EXPECT_EQ(*test.text, L"今日は「明日」の天気");
+        EXPECT_EQ(test.context.composition, nullptr);
+        EXPECT_EQ(test.context.compositions_started, 1);
+        EXPECT_EQ(test.context.page_caret, 7u);
+        const auto* selected = static_cast<TestRange*>(test.context.selection);
+        EXPECT_EQ(selected->start(), 7u);
+        EXPECT_EQ(selected->end(), 7u);
+        EXPECT_TRUE(test.service.active_context_is_for_test(&test.context));
+        // Neither what was queued nor a late answer opens anything now.
+        EXPECT_FALSE(test.service.has_reconversion_ui_for_test());
+        EXPECT_FALSE(test.service.has_pending_proofread_reconversion_for_test());
+        test.service.set_reconversion_cache_for_test(&test.context, L"明日", {L"あした", L"明晩"});
+        test.service.run_pending_proofread_reconversion_for_test();
+        test.service.deliver_reconversion_result_for_test({L"あした", L"明晩"}, {},
+                                                          std::pair{asked, L"明日"});
+        test.context.RunDeferred();
+        EXPECT_FALSE(test.service.has_reconversion_ui_for_test());
+        EXPECT_EQ(*test.text, L"今日は「明日」の天気");
+      }
+    }
+  }
+}
+
+// What comes in while the key's sessions read the selection leaves the marked
+// text as it is, and no composition over it.
+TEST(ProofreadReconversionTest, MarkedWrapIsGivenUpForWhatComesBetween) {
+  // The read that keeps the mark, then the hint's, with the candidates open or not.
+  for (const auto& [at_lock, candidates] :
+       {std::pair{1, false}, std::pair{2, false}, std::pair{1, true}, std::pair{2, true}}) {
+    for (const auto what : kMeanwhile) {
+      SCOPED_TRACE(::testing::Message() << "lock " << at_lock << (candidates ? " candidates " : " ")
+                                        << static_cast<int>(what));
+      ProofreadReconversion test;
+      test.RunInChromium();
+      WrapsSelection bracket(test);
+      if (candidates) {
+        test.OpenCandidates();
+      } else {
+        ASSERT_EQ(test.Select(), SelectResult::Ok);
+      }
+      ASSERT_NE(test.context.composition, nullptr);
+      int locks = 0;
+      std::function<void()> interrupt = [&] {
+        if (++locks < at_lock)
+          test.context.after_lock = interrupt;
+        else
+          Happen(test, what);
+      };
+      test.context.after_lock = interrupt;
+      EXPECT_TRUE(test.Key(VK_OEM_4));
+      EXPECT_FALSE(test.context.after_lock);
+      const std::wstring expected =
+          what == Meanwhile::Changed ? L"今日は昨日の天気" : L"今日は明日の天気";
+      EXPECT_EQ(*test.text, expected);
+      EXPECT_EQ(test.context.composition, nullptr);
+      EXPECT_FALSE(test.service.has_reconversion_ui_for_test());
+      const auto* selected = static_cast<TestRange*>(test.context.selection);
+      if (what == Meanwhile::Select) {
+        EXPECT_EQ(selected->start(), 0u);
+        EXPECT_EQ(selected->end(), 2u);
+      }
+    }
+  }
+}
+
+// Nor is it wrapped where the application refuses to end the mark just then.
+TEST(ProofreadReconversionTest, MarkedWrapIsGivenUpAlsoWhereItsEndIsRefusedBetween) {
+  for (const int at_lock : {1, 2}) {
+    for (const auto what : {Meanwhile::Focus, Meanwhile::ThreadFocus, Meanwhile::OtherKey}) {
+      SCOPED_TRACE(::testing::Message() << "lock " << at_lock << " " << static_cast<int>(what));
+      ProofreadReconversion test;
+      test.RunInChromium();
+      WrapsSelection bracket(test);
+      ASSERT_EQ(test.Select(), SelectResult::Ok);
+      int locks = 0;
+      std::function<void()> interrupt = [&] {
+        if (++locks < at_lock) {
+          test.context.after_lock = interrupt;
+          return;
+        }
+        test.context.refused_requests = 100;
+        Happen(test, what);
+        EXPECT_LT(test.context.refused_requests, 100);
+        EXPECT_NE(test.context.composition, nullptr);
+        test.context.refused_requests = 0;
+      };
+      test.context.after_lock = interrupt;
+      EXPECT_TRUE(test.Key(VK_OEM_4));
+      EXPECT_EQ(*test.text, L"今日は明日の天気");
+      EXPECT_EQ(test.context.composition, nullptr);
+    }
+  }
+}
+
+// However many sessions the application refuses, the marked text is wrapped or
+// as it was, and the next key at the latest ends the composition.
+TEST(ProofreadReconversionTest, RefusedSessionsWrapTheMarkedRangeOrLeaveIt) {
+  // Refused in turn: the probe's read, the key's, the hint's, the write, the end.
+  for (const int refused : {1, 2, 3, 4, 5}) {
+    SCOPED_TRACE(refused);
+    ProofreadReconversion test;
+    test.RunInChromium();
+    WrapsSelection bracket(test);
+    test.OpenCandidates();
+    test.context.refused_requests = refused;
+    EXPECT_TRUE(bracket.Press());
+    EXPECT_EQ(test.context.refused_requests, 0);
+    const std::wstring expected = refused < 3 ? L"今日は「明日」の天気" : L"今日は明日の天気";
+    EXPECT_EQ(*test.text, expected);
+    EXPECT_EQ(test.context.composition != nullptr, refused == 5);
+    EXPECT_FALSE(test.service.has_reconversion_ui_for_test());
+    EXPECT_FALSE(test.TestKey(VK_ESCAPE));
+    EXPECT_EQ(*test.text, expected);
+    EXPECT_EQ(test.context.composition, nullptr);
+  }
+}
+
+// An application that grants no lock inside the key queues the end, and may
+// lose it. The next bracket is typed at the caret that end leaves.
+TEST(ProofreadReconversionTest, QueuedEndOfAGivenUpMarkedWrapKeepsTheText) {
+  for (const bool run : {true, false}) {
+    SCOPED_TRACE(run ? "run" : "lost");
+    ProofreadReconversion test;
+    test.RunInChromium();
+    WrapsSelection bracket(test);
+    test.OpenCandidates();
+    test.context.refuse_sync = true;
+    EXPECT_TRUE(bracket.Press());
+    EXPECT_EQ(*test.text, L"今日は明日の天気");
+    EXPECT_NE(test.context.composition, nullptr);
+    test.context.refuse_sync = false;
+    test.context.RunDeferred(run);
+    EXPECT_EQ(*test.text, L"今日は明日の天気");
+    EXPECT_EQ(test.context.composition == nullptr, run);
+    EXPECT_TRUE(bracket.Press());
+    EXPECT_EQ(*test.text, L"今日は明日「」の天気");
+    EXPECT_EQ(test.context.composition, nullptr);
+    EXPECT_EQ(test.context.compositions_started, 1);
+  }
+}
+
+// Once the selection left the marked range, the mark ends first and the bracket
+// is for what is selected now.
+TEST(ProofreadReconversionTest, BracketAfterTheSelectionLeftTheMarkIsForTheNewOne) {
+  for (const bool caret : {false, true}) {
+    for (const bool candidates : {false, true}) {
+      SCOPED_TRACE(::testing::Message()
+                   << (caret ? "caret" : "range") << (candidates ? " candidates" : ""));
+      ProofreadReconversion test;
+      test.RunInChromium();
+      WrapsSelection bracket(test);
+      if (candidates) {
+        test.OpenCandidates();
+      } else {
+        ASSERT_EQ(test.Select(), SelectResult::Ok);
+      }
+      // The user's selection is the page's too, so text goes in where it is.
+      test.context.page_caret.reset();
+      TestRange chosen(&test.context, test.text, caret ? 2 : 0, 2);
+      test.context.selection = &chosen;
+      BOOL eaten = FALSE;
+      EXPECT_EQ(test.service.OnTestKeyDown(&test.context, VK_OEM_4, 0, &eaten), S_OK);
+      EXPECT_TRUE(eaten);
+      EXPECT_EQ(test.context.composition, nullptr);
+      EXPECT_EQ(test.context.selection, &chosen);
+      EXPECT_TRUE(test.Key(VK_OEM_4));
+      EXPECT_EQ(*test.text, caret ? L"今日「」は明日の天気" : L"「今日」は明日の天気");
+      EXPECT_EQ(test.context.compositions_started, 1);
+    }
+  }
+}
+
+// A choice still queued in the mark is dropped by the bracket, as by any key.
+TEST(ProofreadReconversionTest, BracketDropsAChoiceQueuedInTheMark) {
+  ProofreadReconversion test;
+  test.RunInChromium();
+  WrapsSelection bracket(test);
+  test.OpenCandidates();
+  test.context.refuse_sync = true;
+  EXPECT_TRUE(test.Key(VK_RETURN));
+  ASSERT_EQ(test.context.deferred.size(), 1u);
+  test.context.refuse_sync = false;
+  EXPECT_TRUE(bracket.Press());
+  EXPECT_EQ(*test.text, L"今日は明日「」の天気");
+  test.context.RunDeferred();
+  EXPECT_EQ(*test.text, L"今日は明日「」の天気");
+  EXPECT_EQ(test.context.composition, nullptr);
+}
+
+// The probe alone keeps the mark, for the key it claimed. One the application
+// never delivers leaves it to the next key.
+TEST(ProofreadReconversionTest, ProbedBracketKeepsTheMarkOnlyForItsKey) {
+  ProofreadReconversion test;
+  test.RunInChromium();
+  WrapsSelection bracket(test);
+  test.OpenCandidates();
+  EXPECT_TRUE(test.TestKey(VK_OEM_4));
+  EXPECT_NE(test.context.composition, nullptr);
+  EXPECT_FALSE(test.service.has_reconversion_ui_for_test());
+  EXPECT_FALSE(test.TestKey(VK_LEFT));
+  EXPECT_EQ(test.context.composition, nullptr);
+  EXPECT_EQ(*test.text, L"今日は明日の天気");
+}
+
+// The probe before the select's candidates are asked for drops them as well.
+TEST(ProofreadReconversionTest, ProbedBracketOpensNoCandidatesInTheKeptMark) {
+  ProofreadReconversion test;
+  test.RunInChromium();
+  WrapsSelection bracket(test);
+  test.service.set_reconversion_cache_for_test(&test.context, L"明日", {L"あした"});
+  ASSERT_EQ(test.Select(), SelectResult::Ok);
+  ASSERT_TRUE(test.service.has_pending_proofread_reconversion_for_test());
+  EXPECT_TRUE(test.TestKey(VK_OEM_4));
+  EXPECT_NE(test.context.composition, nullptr);
+  test.service.run_pending_proofread_reconversion_for_test();
+  EXPECT_FALSE(test.service.has_reconversion_ui_for_test());
+  EXPECT_TRUE(test.Key(VK_OEM_4));
+  EXPECT_EQ(*test.text, L"今日は「明日」の天気");
+  EXPECT_EQ(test.context.composition, nullptr);
+}
+
+// A selection that left unseen, its read refused, is found by the write.
+TEST(ProofreadReconversionTest, MarkedWrapLeavesASelectionThatLeftUnseen) {
+  ProofreadReconversion test;
+  test.RunInChromium();
+  WrapsSelection bracket(test);
+  test.OpenCandidates();
+  EXPECT_TRUE(test.TestKey(VK_OEM_4));
+  test.context.page_caret.reset();
+  TestRange chosen(&test.context, test.text, 0, 2);
+  test.context.selection = &chosen;
+  test.context.refused_requests = 1;
+  EXPECT_TRUE(test.Key(VK_OEM_4));
+  EXPECT_EQ(test.context.refused_requests, 0);
+  EXPECT_EQ(*test.text, L"今日は明日の天気");
+  EXPECT_EQ(test.context.composition, nullptr);
+  EXPECT_EQ(test.context.selection, &chosen);
+}
+
+// A full-width space whose lock was not granted is inserted before the key, and
+// must not replace the range of a mark kept for it.
+TEST(ProofreadReconversionTest, SpaceStillToInsertEndsTheMarkBeforeTheBracket) {
+  for (const bool probed : {true, false}) {
+    SCOPED_TRACE(probed ? "probed" : "unprobed");
+    ProofreadReconversion test;
+    test.RunInChromium();
+    test.context.page_caret.reset();
+    WrapsSelection bracket(test);
+    test.service.set_full_width_space_for_test(true);
+    test.context.refuse_sync = true;
+    (void)test.Key(VK_SPACE);
+    test.context.refuse_sync = false;
+    ASSERT_TRUE(test.service.full_width_space_waits_for_retry_for_test());
+    ASSERT_EQ(test.Select(), SelectResult::Ok);
+    ASSERT_NE(test.context.composition, nullptr);
+    EXPECT_TRUE(probed ? bracket.Press() : test.Key(VK_OEM_4) != FALSE);
+    EXPECT_EQ(*test.text, L"今日は明日　「」の天気");
+    EXPECT_EQ(test.context.composition, nullptr);
+  }
+}
+
+// Where brackets do not pair, the key is input and must not find the mark.
+TEST(ProofreadReconversionTest, KeyThatPairsNoBracketsEndsTheMark) {
+  for (const bool in_app : {false, true}) {
+    SCOPED_TRACE(in_app ? "not in this application" : "nowhere");
+    ProofreadReconversion test;
+    test.RunInChromium();
+    WrapsSelection bracket(test);
+    test.OpenCandidates();
+    if (in_app) {
+      test.service.set_foreground_app_for_test({});
+    } else {
+      azookey::core::BracketSettings settings;
+      settings.pairing.enabled = false;
+      settings.pairing.wrap_selection = true;
+      test.service.set_bracket_settings_for_test(settings);
+    }
+    (void)test.TestKey(VK_OEM_4);
+    EXPECT_EQ(test.context.composition, nullptr);
+    EXPECT_EQ(*test.text, L"今日は明日の天気");
+  }
+}
+
+// Nor must the emoji search, which takes its colon before the brackets do.
+TEST(ProofreadReconversionTest, ColonThatStartsTheEmojiSearchEndsTheMark) {
+  ProofreadReconversion test;
+  test.RunInChromium();
+  WrapsSelection bracket(test);
+  azookey::tsf::testing::SetTranslateBracketCharacterForTest(
+      [](WPARAM, LPARAM) -> std::optional<WCHAR> { return L':'; });
+  auto table = std::make_shared<azookey::core::BracketTable>();
+  table->pairs = {{U':', U';'}, {U'：', U'；'}};
+  azookey::core::BracketSettings settings;
+  settings.pairing.enabled = true;
+  settings.pairing.wrap_selection = true;
+  settings.table = table;
+  test.service.set_bracket_settings_for_test(settings);
+  for (const bool emoji : {false, true}) {
+    SCOPED_TRACE(emoji ? "emoji" : "bracket");
+    test.service.set_emoji_rewriter_for_test(emoji);
+    test.OpenCandidates();
+    EXPECT_TRUE(test.TestKey(VK_OEM_1));
+    EXPECT_EQ(test.context.composition == nullptr, emoji);
+  }
+  EXPECT_EQ(*test.text, L"今日は明日の天気");
+}
+
+// Settings that change once the mark is kept for the bracket start no input, nor
+// the emoji search, over it.
+TEST(ProofreadReconversionTest, SettingsChangedAfterTheMarkIsKeptStartNoInputOverIt) {
+  for (const bool emoji : {false, true}) {
+    SCOPED_TRACE(emoji ? "emoji search on" : "brackets off");
+    ProofreadReconversion test;
+    test.RunInChromium();
+    WrapsSelection bracket(test);
+    azookey::tsf::testing::SetTranslateBracketCharacterForTest(
+        [](WPARAM, LPARAM) -> std::optional<WCHAR> { return L':'; });
+    auto table = std::make_shared<azookey::core::BracketTable>();
+    table->pairs = {{U':', U';'}, {U'：', U'；'}};
+    azookey::core::BracketSettings settings;
+    settings.pairing.enabled = true;
+    settings.pairing.wrap_selection = true;
+    settings.table = table;
+    test.service.set_bracket_settings_for_test(settings);
+    test.service.set_emoji_rewriter_for_test(false);
+    ASSERT_EQ(test.Select(), SelectResult::Ok);
+    ASSERT_NE(test.context.composition, nullptr);
+    // The key's first session is the read that keeps the mark.
+    test.context.after_lock = [&] {
+      if (emoji) {
+        test.service.set_emoji_rewriter_for_test(true);
+      } else {
+        settings.pairing.enabled = false;
+        test.service.set_bracket_settings_for_test(settings);
+      }
+    };
+    EXPECT_TRUE(test.Key(VK_OEM_1));
+    EXPECT_FALSE(test.context.after_lock);
+    EXPECT_EQ(*test.text, emoji ? L"今日は:明日;の天気" : L"今日は明日の天気");
+    EXPECT_EQ(test.context.composition, nullptr);
+    EXPECT_EQ(test.context.compositions_started, 1);
+  }
+}
+
+// The kana table's 「 wraps too, on a layout that gives its key no bracket.
+TEST(ProofreadReconversionTest, KanaBracketWrapsTheMarkedRange) {
+  ProofreadReconversion test;
+  test.RunInChromium();
+  WrapsSelection bracket(test);
+  azookey::tsf::testing::SetTranslateBracketCharacterForTest(
+      [](WPARAM, LPARAM) -> std::optional<WCHAR> { return std::nullopt; });
+  test.service.set_input_style_for_test(azookey::tsf::TipInputStyle::KanaJis);
+  test.OpenCandidates();
+  KeyboardStateGuard keyboard_state;
+  keyboard_state.SetDown(VK_SHIFT, true);
+  constexpr LPARAM kBracketKey = 1 | (0x1B << 16);
+  BOOL tested = FALSE;
+  BOOL eaten = FALSE;
+  EXPECT_EQ(test.service.OnTestKeyDown(&test.context, VK_OEM_4, kBracketKey, &tested), S_OK);
+  EXPECT_EQ(test.service.OnKeyDown(&test.context, VK_OEM_4, kBracketKey, &eaten), S_OK);
+  EXPECT_TRUE(tested && eaten);
+  EXPECT_EQ(*test.text, L"今日は「明日」の天気");
+  EXPECT_EQ(test.context.composition, nullptr);
+  EXPECT_EQ(test.context.compositions_started, 1);
+}
+
+TEST(ProofreadReconversionTest, BracketOverAMarkedRangeLeavesNoneToTakeUp) {
+  ExpectNothingTakesUpTheRange({"marked wrap", true, VK_OEM_4, L"今日は「あした」の天気"});
 }
 
 // A range too long to wrap becomes the bracket alone, in its own place too.

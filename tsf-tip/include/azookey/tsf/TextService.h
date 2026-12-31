@@ -1501,6 +1501,9 @@ class TextService final : public ITfTextInputProcessorEx,
   // commit left without its window. shown_candidates_ and selected_candidate_idx_ keep
   // the selection until the reading changes, is committed or opens a window again.
   std::optional<std::string> closed_selection_reading_;
+  // Whether that selection may be learned. batch_learning_allowed_ is of the latest
+  // request, which may be for the next window.
+  bool closed_selection_learning_allowed_{true};
   std::vector<ipc::BatchConversionSegment> shown_batch_segments_;
   std::wstring shown_batch_notice_;  // UI thread only; fixed text, never Host body.
   std::vector<size_t> batch_segment_selections_;
@@ -2298,6 +2301,18 @@ class TextService final : public ITfTextInputProcessorEx,
   // The TIP, not core, holds a selection whose window has closed.
   bool ShowsClosedSelection() const;
   void DropClosedSelection();
+  // That selection, with the batch segments it is of, for a next window that may not open.
+  struct ClosedSelection {
+    std::string reading;
+    bool learning_allowed{true};
+    int selected{0};
+    std::vector<TipCandidate> shown;
+    std::vector<ipc::BatchConversionSegment> batch_segments;
+    std::vector<size_t> segment_selections;
+    size_t segment_cursor{0};
+  };
+  std::optional<ClosedSelection> KeptClosedSelection() const;
+  void RestoreClosedSelection(std::optional<ClosedSelection> kept);
   // The text a key that commits the reading as is writes instead of `reading`
   // (legacy-parity-spec section 2.3.1). `answered`: it is the answer for this
   // very reading, which is what learning may observe. `omit_reading`: its
@@ -2330,6 +2345,9 @@ class TextService final : public ITfTextInputProcessorEx,
   // batchRomajiConversion, unless the key is typed in kana input, which has no
   // romaji to accumulate (input-style-spec §6).
   bool BatchRomajiEnabled() const;
+  // The same for the input a symbol key joins: over a selection whose window has
+  // closed that is the next input, in the current style.
+  bool BatchRomajiTakesSymbol() const;
   // Whether the reading, the pending romaji or the batch romaji holds input.
   bool HasCompositionInput() const;
   // input-style-spec §2: the style the composition started with while one is

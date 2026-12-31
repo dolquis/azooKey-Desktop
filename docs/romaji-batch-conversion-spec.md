@@ -111,14 +111,24 @@ BatchConverting の Space は in-flight を `Cancel` してローカル候補で
 読み（かな）をそのまま確定する。応答が来ない Host を待ち続けて入力が止まることを防ぐためである。
 TIP が要求を取り消すために自分で接続を切った直後の再接続の間は、この例外に当たらない（同 §8.3）。
 
+候補の選択中に候補窓だけが閉じた後（`docs/legacy-parity-spec.md` §2.3.1）は、文節ごとの選択を残す。
+その間は、上の表と次の点が違う。
+
+- かな・英字・数字・記号・句読点は、バッファに足さず、選択を確定してから次の入力とする。
+  BatchConverting の間も同じとする。
+- BatchConverting の Esc は、in-flight を `Cancel` して選択を残す。BatchConverting でなければ、Esc は入力を破棄する。
+- Host が使えない間の BatchConverting の Enter は、読みではなく選択を確定する。
+- 選択を確定したときの学習の可否は、その候補を出した変換のものを使い、次の要求のものを使わない。
+
 `batchRomajiConversion == false` のときは従来どおり Composing / Previewing に
 遷移し、本状態は使われない。ライブ変換（M14）・予測（M15）は
 BatchAccumulating 中は抑制する。候補 UI をアプリが描く UI-less
 （`TF_TMF_UIELEMENTENABLEDONLY`）でも、打鍵ごとに問い合わせないことは変わらない。
 
 `QueryBatchConversion` は非同期のため、Space 直後は `Selecting` ではなく
-`BatchConverting`（応答待ち）に入る。応答前の追加打鍵 / Esc は in-flight を `Cancel`
-して `BatchAccumulating` に戻す（空の候補集合で `Selecting` に入らない）。
+`BatchConverting`（応答待ち）に入る。応答前の追加打鍵 / Esc / 別の context の push と、フォーカス喪失や英数モードへの
+切り替えによる確定をアプリが拒んだときは、in-flight を `Cancel` して `BatchAccumulating` に戻す
+（空の候補集合で `Selecting` に入らない）。
 
 ストリーミング拡張（同一 `request_id` への複数応答）は **M58-B 既定では採用しない
 （§6.3.5 で決定。将来の任意拡張）**。この拡張を採用した場合に限り `partial:true` の

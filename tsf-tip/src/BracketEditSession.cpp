@@ -319,6 +319,17 @@ core::EditContextHint BracketEditSession::ReadHint(ITfContext* context, TfClient
   return SUCCEEDED(hr) ? hint : core::EditContextHint{};
 }
 
+bool BracketEditSession::SelectionLeft(ITfContext* context, TfClientId client_id, ITfRange* range) {
+  bool left = false;
+  (void)RunSync(context, client_id, TF_ES_READ, [&](TfEditCookie cookie) {
+    ComPtr<ITfRange> selected;
+    const HRESULT hr = Selection(context, cookie, selected);
+    left = SUCCEEDED(hr) && !IsTipSelection(selected.Get(), range, cookie);
+    return hr;
+  });
+  return left;
+}
+
 HRESULT BracketEditSession::Apply(TextService& service, ITfContext* context, TfClientId client_id,
                                   core::BracketPairingAction action,
                                   const core::BracketSettings& settings, bool& applied) {
@@ -354,6 +365,21 @@ HRESULT BracketEditSession::Apply(TextService& service, ITfContext* context, TfC
     HRESULT hr = Selection(context, cookie, range);
     if (FAILED(hr)) return hr;
     const bool wrap = action.type == ActionType::kWrapSelection;
+    // A mark kept for this key takes the wrap in its own composition, which
+    // stood before this lock, or nothing at all (proofread-view-spec §2.6).
+    if (const auto kept = service.proofread_wrap_mark_) {
+      if (!wrap || kept->end_requested()) return S_FALSE;
+      return kept->Finish(cookie, [&](ITfRange* marked) {
+        const auto& text = service.proofread_mark_text_;
+        if (!IsTipSelection(range.Get(), marked, cookie) || !HoldsText(marked, text, cookie))
+          return TF_E_NOCONVERSION;
+        replacement = ReplacementFor(action, text);
+        const HRESULT write =
+            marked->SetText(cookie, 0, replacement.data(), static_cast<LONG>(replacement.size()));
+        applied = SUCCEEDED(write);
+        return write;
+      });
+    }
     if ((wrap ||
          (action.type == ActionType::kInsertLiteral && fresh.selection_collapsed != true)) &&
         IsTipSelection(range.Get(), service.proofread_selection_.Get(), cookie)) {

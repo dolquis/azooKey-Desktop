@@ -911,6 +911,16 @@ std::optional<char> CurrentNSeparatorCharacter(
   return '\'';
 }
 
+// The bracket key a press stands for. `kana` as for TextService::HandleBracketKey;
+// the table's 「 」 pair as romaji's [ ] would (input-style-spec §4.4).
+std::optional<WCHAR> BracketCharacter(WPARAM key, LPARAM key_data,
+                                      std::optional<std::string_view> kana) {
+  return !kana           ? CurrentBracketCharacter(key, key_data)
+         : *kana == "「" ? std::optional<WCHAR>(L'[')
+         : *kana == "」" ? std::optional<WCHAR>(L']')
+                         : std::nullopt;
+}
+
 char32_t BracketCodepoint(WCHAR raw, azookey::core::BracketInputMode mode) {
   if (mode == azookey::core::BracketInputMode::AlnumHalf) return raw;
   if (mode == azookey::core::BracketInputMode::AlnumFull) {
@@ -3222,6 +3232,12 @@ STDMETHODIMP TextService::OnSetThreadFocus() try {
   return E_FAIL;
 }
 
+bool TextService::PairsBracketsHere(const core::BracketSettings& settings) {
+  // M67 (app-profile-spec §13.5): the field outranks a profile's "on".
+  return settings.pairing.enabled && !InputScopeSuppressesBrackets() &&
+         core::BracketPairingEnabledForApp(settings, foreground_app_.Get(), WindowsAppNameEqual);
+}
+
 HRESULT TextService::HandleBracketKey(ITfContext* context, WPARAM key, LPARAM key_data, BOOL* eaten,
                                       bool test_only, bool& handled,
                                       std::optional<std::string_view> kana) {
@@ -3249,17 +3265,9 @@ HRESULT TextService::HandleBracketKey(ITfContext* context, WPARAM key, LPARAM ke
   }
   const auto settings = local_settings_.Snapshot();
   const bool alnum = settings.input_mode != core::BracketInputMode::Hiragana;
-  if (!settings.pairing.enabled) return S_OK;
-  // M67 (app-profile-spec §13.5): the field outranks a profile's "on".
-  if (InputScopeSuppressesBrackets()) return S_OK;
-  if (!core::BracketPairingEnabledForApp(settings, foreground_app_.Get(), WindowsAppNameEqual))
-    return S_OK;
+  if (!PairsBracketsHere(settings)) return S_OK;
   const bool enabled = !alnum || settings.pairing.enabled_in_alnum_mode;
-  // Input-style-spec §4.4: the table's 「 」 pair as romaji's [ ] would.
-  const auto raw = !kana           ? CurrentBracketCharacter(key, key_data)
-                   : *kana == "「" ? std::optional<WCHAR>(L'[')
-                   : *kana == "」" ? std::optional<WCHAR>(L']')
-                                   : std::nullopt;
+  const auto raw = BracketCharacter(key, key_data, kana);
   // DEV-1748: after a pending n the ' separates ん before it can open a quote pair.
   if (raw == L'\'' && !candidate_ui_.IsShowing() &&
       PendingNTakesApostrophe(romaji_, batch_raw_romaji_, batch_romaji_table_))
@@ -3503,7 +3511,7 @@ STDMETHODIMP TextService::OnTestKeyDown(ITfContext* context, WPARAM wParam, LPAR
   try {
     // DEV-2733: a key without a document switch ends the hold; it starts anew.
     if (HoldsShownFirstKey()) CommitHeldFirstKey();
-    EndAwaitedProofreadMarkBeforeKey(wParam);
+    EndAwaitedProofreadMarkBeforeKey(context, wParam, lParam);
     // TSF probes every key before OnKeyDown, and the probe tracks the key for
     // typo and undo learning. A held Enter commits first so that tracking, and
     // the eaten answer below, see the state after the commit (section 7.3).
@@ -3629,7 +3637,7 @@ STDMETHODIMP TextService::OnTestKeyDown(ITfContext* context, WPARAM wParam, LPAR
         *eaten = TRUE;
         return S_OK;
       }
-      ClearReconversionState();
+      ClearReconversionBeforeKey(context, wParam, lParam);
     }
     // Spec §3.7: decided before the map, where Idle's Space is a pass-through.
     if (InsertsFullWidthSpace(context, wParam, modifiers)) {
@@ -3875,6 +3883,21 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM l
       bracket_test_context_ == context && bracket_test_context_ && bracket_test_key_ == wParam;
   bracket_test_context_ = nullptr;
   const bool input_at_press = !final_punctuation_hold_ && ShowsInputOrCandidates();
+  // A mark kept for this key ends with it, on every return path, wrapped or not.
+  // Where the wrap ended it, this only lets go of it.
+  struct KeptMarkRecord {
+    TextService& service;
+    std::shared_ptr<TipRangeComposition> outer;
+    ~KeptMarkRecord() {
+      const auto kept = std::exchange(service.proofread_wrap_mark_, std::move(outer));
+      if (!kept || service.proofread_mark_ != kept) return;
+      try {
+        service.EndProofreadMark();
+      } catch (...) {
+        LogComBoundaryException("TextService::OnKeyDown", E_FAIL);
+      }
+    }
+  } kept_mark_record{*this, std::exchange(proofread_wrap_mark_, nullptr)};
   try {
     // DEV-2733: as in OnTestKeyDown, for a host that did not probe this key.
     if (HoldsShownFirstKey()) {
@@ -3882,7 +3905,11 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM l
       first_key_carry_record.had_input =
           !batch_raw_romaji_.empty() || !preedit_kana_.empty() || romaji_.HasPending();
     }
-    EndAwaitedProofreadMarkBeforeKey(wParam);
+    proofread_wrap_mark_ = EndAwaitedProofreadMarkBeforeKey(context, wParam, lParam);
+    if (LostProofreadWrapMark()) {
+      *eaten = TRUE;
+      return S_OK;
+    }
     // Section 7.3: another key ends the wait for the final request; the held
     // Enter commits the surface shown now, before this key is tracked (so a
     // Backspace right after it still finds the commit's undo window) and handled.
@@ -4154,7 +4181,11 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM l
         *eaten = TRUE;
         return S_OK;
       }
-      ClearReconversionState();
+      proofread_wrap_mark_ = ClearReconversionBeforeKey(context, wParam, lParam);
+      if (LostProofreadWrapMark()) {
+        *eaten = TRUE;
+        return S_OK;
+      }
     }
     // Before reconversion and the character-form cycle, which Convert and
     // NonConvert give up under convertKeysAction "imeOnOff" (spec §3.1.1).
@@ -11236,11 +11267,60 @@ void TextService::ReleaseProofreadRange() {
   DropProofreadLeftRange();
 }
 
-void TextService::EndAwaitedProofreadMarkBeforeKey(WPARAM key) {
-  if (!proofread_mark_ || reconversion_list_ || IsModifierOnlyKey(key)) return;
+std::shared_ptr<TipRangeComposition> TextService::EndAwaitedProofreadMarkBeforeKey(
+    ITfContext* context, WPARAM key, LPARAM key_data) {
+  if (!proofread_mark_ || reconversion_list_ || IsModifierOnlyKey(key)) return nullptr;
   // Convert asks for the candidates already on their way.
-  if (key == VK_CONVERT && CurrentKeyModifiers() == 0) return;
-  ClearReconversionState();
+  if (key == VK_CONVERT && CurrentKeyModifiers() == 0) return nullptr;
+  return ClearReconversionBeforeKey(context, key, key_data);
+}
+
+std::shared_ptr<TipRangeComposition> TextService::ClearReconversionBeforeKey(ITfContext* context,
+                                                                             WPARAM key,
+                                                                             LPARAM key_data) {
+  auto kept = proofread_mark_;
+  if (!WrapsProofreadMark(context, key, key_data)) kept.reset();
+  // The application may have ended or replaced it while the selection was read.
+  // The key is then still the wrap's, which finds no mark and writes nothing.
+  const bool stands = kept && proofread_mark_ == kept;
+  if (stands) pending_proofread_reconversion_.reset();
+  ClearReconversionState(/*keep_mark=*/stands);
+  return kept;
+}
+
+bool TextService::WrapsProofreadMark(ITfContext* context, WPARAM key, LPARAM key_data) {
+  // A mark still to end is waited for, not wrapped in.
+  if (!proofread_mark_ || !proofread_mark_->alive() || proofread_mark_->end_requested() ||
+      !SameComIdentity(proofread_mark_->context(), context))
+    return false;
+  const uint32_t modifiers = CurrentKeyModifiers();
+  if (!keyboard_open_ || alnum_mode_ || committing_ || HasSystemModifier(modifiers) ||
+      UnicodeInputActive() || HasCompositionInput())
+    return false;
+  // A space still to insert goes before the key, and would replace the range.
+  if (full_width_space_context_) return false;
+  const auto settings = local_settings_.Snapshot();
+  if (!settings.pairing.wrap_selection || !PairsBracketsHere(settings)) return false;
+  // As both key callbacks look the key up once the candidate list is closed.
+  const auto kana_key =
+      LookupKanaKey(key, key_data, modifiers, KanaInputStyleForKey(/*next_input=*/false));
+  const auto kana = kana_key ? std::optional(kana_key->kana) : std::nullopt;
+  // The emoji search goes before the brackets.
+  bool emoji = false;
+  BOOL eaten = FALSE;
+  (void)HandleEmojiKey(context, key, key_data, &eaten, /*test_only=*/true, emoji, kana);
+  const auto raw = BracketCharacter(key, key_data, kana);
+  if (emoji || !raw) return false;
+  core::EditContextHint selected;
+  selected.selection_collapsed = false;
+  if (core::EvaluateBracketInput(BracketCodepoint(*raw, settings.input_mode),
+                                 settings.input_mode != core::BracketInputMode::Hiragana, selected,
+                                 settings.pairing, settings.Table())
+          .type != core::BracketPairingActionType::kWrapSelection)
+    return false;
+  // Held here: what comes in before the lock may let go of the member.
+  const auto placed = proofread_selection_;
+  return !BracketEditSession::SelectionLeft(context, client_id_, placed.Get());
 }
 
 void TextService::QueueProofreadReconversion(uint64_t generation, ITfContext* context,

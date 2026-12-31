@@ -934,8 +934,9 @@ int main(int argc, char** argv) {
     std::cerr << std::endl;
   }
 
-  // Shared by the five loads below, so held files delay the start once
-  // (learning-data-management-spec section 11.1).
+  // Shared by the loads of the five stores, so held files delay the start once
+  // (learning-data-management-spec section 11.1). Only the typo load that waits
+  // for the pipe has its own.
   azookey::learning::TransientReadRetry load_retry;
   azookey::learning::LearningStore store(user_paths->learning_path);
   const bool learning_loaded = store.Load(&load_retry);
@@ -949,15 +950,20 @@ int main(int argc, char** argv) {
                      "user_dictionary_load", user_dict_loaded ? "ok" : "error");
 
   // M55 v2 store (typo-correction-learning-spec section 12.8): the load
-  // migrates the v1 store or rebuilds a corrupt file as it goes. The log
-  // carries the outcome and counts only, never a reading.
+  // migrates the v1 store or rebuilds a corrupt file as it goes. Another Host
+  // may be running until this one has the pipe, and may save the v2 file
+  // meanwhile, so a pipe Host does neither before that (DEV-2958).
   azookey::learning::TypoLearningStore typo_store(user_paths->typo_store_path);
-  const auto typo_load =
-      typo_store.Load(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(
-                                                std::chrono::system_clock::now().time_since_epoch())
-                                                .count()),
-                      &load_retry);
-  {
+  const auto load_typo_store = [&typo_store](azookey::learning::TransientReadRetry& retry) {
+    return typo_store.Load(
+        static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(
+                                  std::chrono::system_clock::now().time_since_epoch())
+                                  .count()),
+        &retry);
+  };
+  // The log carries the outcome and counts only, never a reading.
+  const auto log_typo_load = [&runtime_log](
+                                 const azookey::learning::TypoLearningLoadResult& typo_load) {
     using azookey::learning::TypoLearningLoadIssue;
     using azookey::learning::TypoLearningMode;
     const char* mode = typo_load.mode == TypoLearningMode::V2           ? "v2"
@@ -1016,7 +1022,11 @@ int main(int argc, char** argv) {
                        {"migrated_pairs", static_cast<uint64_t>(typo_load.migrated_pairs)},
                        {"v1_store_pending", typo_load.v1_store_pending}});
     }
-  }
+  };
+  // Empty until the load that waits for the pipe.
+  auto typo_load = pipe_mode ? typo_store.LoadWithoutWriting(&load_retry)
+                             : std::optional(load_typo_store(load_retry));
+  if (typo_load) log_typo_load(*typo_load);
 
   azookey::learning::AutoWordStore auto_word_store(user_paths->auto_word_store_path);
   const bool auto_word_store_loaded = auto_word_store.Load(&load_retry);
@@ -1085,7 +1095,7 @@ int main(int argc, char** argv) {
 #endif
   engine.SetTinyRerankerModelDirectories(std::move(tiny_user_models),
                                          std::move(tiny_bundled_models));
-  engine.SetTypoStore(&typo_store);
+  if (typo_load) engine.SetTypoStore(&typo_store);
   engine.SetAutoWordStore(&auto_word_store);
   engine.SetEnglishLearningStore(&english_store);
   // No distribution endpoint is configured until the release asset contract is approved.
@@ -1374,7 +1384,8 @@ int main(int argc, char** argv) {
   dconf.runtime_tier = "mock";
 #endif
   dconf.default_backend = default_backend;
-  dconf.typo_store_rebuilt = typo_load.rebuilt_from_corruption;
+  // A pipe Host rebuilds later, so its connections set this themselves.
+  dconf.typo_store_rebuilt = typo_load && typo_load->rebuilt_from_corruption;
   // Preserve the startup decision separately from the loaded backend and
   // the `auto` value that subsequently follows power changes.
   const auto& startup_selection = auto_backend.selection;
@@ -1593,14 +1604,33 @@ int main(int argc, char** argv) {
       pipe_name = azookey::ipc::DefaultPipeName();
     }
 
+    // Whoever comes first loads, and the others wait for it. Returns the outcome.
+    std::once_flag typo_load_finished;
+    const auto finish_typo_load = [&]() -> const azookey::learning::TypoLearningLoadResult& {
+      std::call_once(typo_load_finished, [&] {
+        if (typo_load) return;
+        // Set once the store is in use, so an exception never leaves it unused for good: before
+        // that the next caller loads again.
+        // The stores read since may have used up load_retry. A backup held for a moment would then
+        // be left out of a store made again from corruption for good.
+        azookey::learning::TransientReadRetry retry;
+        auto loaded = load_typo_store(retry);
+        engine.SetTypoStore(&typo_store);
+        typo_load = std::move(loaded);
+        log_typo_load(*typo_load);
+      });
+      return *typo_load;
+    };
     azookey::ipc::NamedPipeServer server;
     if (!server.Start(pipe_name, [&engine, &scheduler, &user_dict, &settings_store,
-                                  &auto_word_store, &runtime_log, dconf]() {
+                                  &auto_word_store, &runtime_log, &finish_typo_load, dconf]() {
           // A client may connect before Start returns here, and its commits save.
           engine.ReleaseLearningSaves();
-          auto d = std::make_shared<azookey::host::Dispatcher>(&engine, &scheduler, &user_dict,
-                                                               dconf, &settings_store,
-                                                               &auto_word_store, &runtime_log);
+          auto connection_config = dconf;
+          connection_config.typo_store_rebuilt = finish_typo_load().rebuilt_from_corruption;
+          auto d = std::make_shared<azookey::host::Dispatcher>(
+              &engine, &scheduler, &user_dict, std::move(connection_config), &settings_store,
+              &auto_word_store, &runtime_log);
           return [d](const azookey::ipc::Envelope& env) { return d->Dispatch(env); };
         })) {
       runtime_log.Log(azookey::logging::RuntimeLogLevel::Error, "pipe_listen_failed",
@@ -1617,6 +1647,7 @@ int main(int argc, char** argv) {
                     {{"result", SafeLogText("ok")}});
     std::cerr << "named pipe listening: " << pipe_name << std::endl;
     engine.ReleaseLearningSaves();
+    (void)finish_typo_load();
     save_pruned_auto_words();
     start_neologd_pack();
     start_english_backfill();

@@ -5,6 +5,7 @@
 #endif
 #define WIN32_LEAN_AND_MEAN
 #include <Windows.h>
+#include <winioctl.h>
 
 #include <algorithm>
 #include <atomic>
@@ -13,10 +14,12 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -27,7 +30,9 @@
 #include "azookey/ipc/Payloads.h"
 #include "azookey/learning/AutoWordStore.h"
 #include "azookey/learning/DpapiCrypto.h"
+#include "azookey/learning/FileLock.h"
 #include "azookey/learning/LearningStore.h"
+#include "azookey/learning/TypoLearningStore.h"
 #include "azookey/learning/UserDictionary.h"
 
 namespace {
@@ -256,8 +261,9 @@ class HostProcessTest : public ::testing::Test {
     return parsed && parsed->ok;
   }
 
+  // The Host may load the typo store before it takes the connection and answers it.
   bool ConnectLearningClient(azookey::ipc::NamedPipeClient* client) const {
-    if (!client->Connect(pipe_name_, 1000)) return false;
+    if (!client->Connect(pipe_name_, kProcessTimeoutMs)) return false;
     azookey::ipc::HandshakeRequest handshake;
     handshake.tip_version = "host-process-test";
     handshake.client_id = "host-process-test";
@@ -270,7 +276,7 @@ class HostProcessTest : public ::testing::Test {
     request.type = azookey::ipc::MessageType::Handshake;
     request.payload_json = azookey::ipc::BuildHandshakeRequest(handshake);
     if (!client->Send(request)) return false;
-    const auto response = client->ReceiveWithTimeout(2000);
+    const auto response = client->ReceiveWithTimeout(kProcessTimeoutMs);
     if (!response) return false;
     const auto parsed = azookey::ipc::ParseHandshakeResponse(response->payload_json);
     return parsed && parsed->accepted;
@@ -938,6 +944,21 @@ TEST_F(HostStartLogTest, ALearningFileWhoseStatusCannotBeReadIsAnError) {
   ExpectOutcome("english_learning_load", "error", "warn");
 }
 
+// The typo load that waits for the pipe is recorded too, once (DEV-2958).
+TEST_F(HostStartLogTest, TheTypoMigrationIsRecorded) {
+  std::ofstream(directory_.root / "data" / "typo_corrections.tsv", std::ios::binary)
+      << "# azookey-typo-correction-tsv escaped=1\nこんちには\tこんにちは\t3 1700000000\n";
+
+  ASSERT_TRUE(StartHost()) << "Host failed to listen (exit=" << host_.ExitCode() << ")";
+  azookey::ipc::NamedPipeClient client;
+  ASSERT_TRUE(ConnectLearningClient(&client));
+
+  ExpectOutcome("typo_store_load", "ok", "info");
+  const auto lines = EventLines("typo_store_load");
+  ASSERT_FALSE(lines.empty());
+  EXPECT_NE(lines[0].find("\"migrated_pairs\":1"), std::string::npos) << lines[0];
+}
+
 class HostAutoWordPruneTest : public HostStartLogTest {
  protected:
   std::filesystem::path AutoWordPath() const { return directory_.root / "data" / "auto_words.tsv"; }
@@ -1219,6 +1240,333 @@ TEST_F(HostM7LearningTest, AKilledHostKeepsWhatItSaved) {
   ASSERT_TRUE(host_.Terminate());
   EXPECT_EQ(SavedInV2(LearningPath()), kM7AndNew);
   EXPECT_EQ(SavedInV2(EnglishPath()), kM7AndNew);
+}
+
+// DEV-2958: Hosts that start while the typo v2 store has yet to be written, by the migration from
+// the v1 store or in the place of a corrupt file.
+class HostTypoStoreTest : public HostProcessTest {
+ protected:
+  using Pairs = std::vector<std::string>;
+
+  std::filesystem::path V1Path() const { return directory_.root / "data" / "typo_corrections.tsv"; }
+  std::filesystem::path V2Path() const { return directory_.root / "data" / "typo_learning.v2.db"; }
+  static std::filesystem::path Stored(const std::filesystem::path& path) {
+    return azookey::learning::EncryptedPathFor(path);
+  }
+
+  static uint64_t Now() {
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(
+                                     std::chrono::system_clock::now().time_since_epoch())
+                                     .count());
+  }
+
+  // A v1 store that is still plaintext. A load that migrates it encrypts it first.
+  bool WriteV1() const {
+    std::ofstream v1(V1Path(), std::ios::binary);
+    v1 << "# azookey-typo-correction-tsv escaped=1\nこんちには\tこんにちは\t3 " << Now() << "\n";
+    return v1.good();
+  }
+
+  bool WriteCorruptV2() const {
+    return azookey::learning::WriteProtectedText(V2Path(), "not a database",
+                                                 azookey::learning::DpapiCrypto());
+  }
+
+  static std::string ReadFile(const std::filesystem::path& path) {
+    std::ifstream file(path, std::ios::binary);
+    return {std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+  }
+
+  // The corrected readings that the next Host starts with.
+  Pairs LearnedAtTheNextStart() const {
+    azookey::learning::TypoLearningStore store(V1Path());
+    EXPECT_EQ(store.Load(Now()).mode, azookey::learning::TypoLearningMode::V2);
+    Pairs readings;
+    for (const auto& pair : store.ReadingPairs()) readings.push_back(pair.correct_reading);
+    std::sort(readings.begin(), readings.end());
+    return readings;
+  }
+
+  std::optional<azookey::ipc::QueryDiagnosticsPayload> Diagnostics(
+      azookey::ipc::NamedPipeClient* client) const {
+    azookey::ipc::Envelope request;
+    request.version = 1;
+    request.request_id = 3;
+    request.trace_id = "host-process";
+    request.type = azookey::ipc::MessageType::QueryDiagnostics;
+    request.payload_json = "{}";
+    if (!client->Send(request)) return std::nullopt;
+    const auto response = client->ReceiveWithTimeout(kProcessTimeoutMs);
+    if (!response) return std::nullopt;
+    return azookey::ipc::ParseQueryDiagnostics(response->payload_json);
+  }
+
+  // The Host saves the first observation as it takes it. That one has no reply, but the next
+  // request of the connection is answered after it.
+  bool ObserveTypo(azookey::ipc::NamedPipeClient* client) const {
+    azookey::ipc::ObserveTypoRequest typo;
+    typo.wrong_reading = "ありがとお";
+    typo.correct_reading = "ありがとう";
+    typo.secure = false;
+    typo.learning_allowed = true;
+    azookey::ipc::Envelope request;
+    request.version = 1;
+    request.request_id = 2;
+    request.trace_id = "host-process";
+    request.type = azookey::ipc::MessageType::ObserveTypo;
+    request.payload_json = azookey::ipc::BuildObserveTypoRequest(typo);
+    return client->Send(request) && Diagnostics(client).has_value();
+  }
+
+  const Pairs kV1{"こんにちは"};
+  const Pairs kV1AndNew{"ありがとう", "こんにちは"};
+};
+
+class HostTypoDuplicateTest : public HostTypoStoreTest,
+                              public ::testing::WithParamInterface<bool> {};
+
+INSTANTIATE_TEST_SUITE_P(Stores, HostTypoDuplicateTest, ::testing::Bool(),
+                         [](const auto& param) { return param.param ? "CorruptV2" : "NoV2"; });
+
+// A second Host finds the v2 store missing or corrupt, the first one saves what it learned there,
+// and then the second one finds the pipe taken and ends. What the first one saved stays.
+TEST_P(HostTypoDuplicateTest, AHostThatCannotServeKeepsTheStoreTheOtherOneSaved) {
+  ASSERT_TRUE(StartHost()) << "Host failed to listen (exit=" << host_.ExitCode() << ")";
+  azookey::ipc::NamedPipeClient client;
+  ASSERT_TRUE(ConnectLearningClient(&client));
+  ASSERT_TRUE(ObserveTypo(&client));
+  const auto saved = ReadFile(Stored(V2Path()));
+  ASSERT_FALSE(saved.empty());
+
+  // Back to the files before that save. While the test has the lock of the v2 file, nobody writes
+  // it, so a second Host that means to stops right before that.
+  ASSERT_TRUE(std::filesystem::remove(Stored(V2Path())));
+  if (GetParam()) ASSERT_TRUE(WriteCorruptV2());
+  ASSERT_TRUE(WriteV1());
+  auto lock = azookey::learning::AcquireExclusiveFileLockForPath(Stored(V2Path()));
+  ASSERT_TRUE(lock.has_value());
+  ChildProcess second;
+  ASSERT_TRUE(second.Start(host_executable_, CommonArgs(), CREATE_NO_WINDOW,
+                           directory_.root / "second.log"));
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(kProcessTimeoutMs);
+  while (second.Running() && !std::filesystem::exists(Stored(V1Path()))) {
+    ASSERT_LT(std::chrono::steady_clock::now(), deadline) << "the second Host did not get there";
+    Sleep(5);
+  }
+  // The save of the first Host lands here.
+  {
+    std::ofstream v2(Stored(V2Path()), std::ios::binary | std::ios::trunc);
+    v2 << saved;
+    ASSERT_TRUE(v2.good());
+  }
+  lock.reset();
+
+  ASSERT_EQ(second.Wait(), WAIT_OBJECT_0);
+  EXPECT_EQ(second.ExitCode(), 2u) << ReadLog(directory_.root / "second.log");
+  EXPECT_EQ(ReadFile(Stored(V2Path())), saved);
+  // It did not touch the v1 store nor copy the corrupt file either.
+  EXPECT_TRUE(std::filesystem::exists(V1Path()));
+  EXPECT_FALSE(std::filesystem::exists(Stored(V1Path())));
+  for (const auto& entry : std::filesystem::directory_iterator(V2Path().parent_path())) {
+    EXPECT_EQ(entry.path().filename().string().find(".corrupt-"), std::string::npos)
+        << entry.path().filename();
+  }
+  EXPECT_EQ(LearnedAtTheNextStart(), kV1AndNew);
+}
+
+struct TypoStart {
+  const char* name;
+  bool v1;
+  bool corrupt_v2;
+};
+
+void PrintTo(const TypoStart& start, std::ostream* output) { *output << start.name; }
+
+class HostTypoServingTest : public HostTypoStoreTest,
+                            public ::testing::WithParamInterface<TypoStart> {};
+
+INSTANTIATE_TEST_SUITE_P(Stores, HostTypoServingTest,
+                         ::testing::Values(TypoStart{"V1", true, false},
+                                           TypoStart{"CorruptV2", true, true},
+                                           TypoStart{"V2", false, false}),
+                         [](const auto& param) { return param.param.name; });
+
+// The Host that serves has the store ready, migrated or made again if need be, before it answers
+// anything, and learns on top of it.
+TEST_P(HostTypoServingTest, AHostThatServesLearnsOnTopOfWhatWasThere) {
+  const auto& start = GetParam();
+  ASSERT_TRUE(WriteV1());
+  if (!start.v1) ASSERT_EQ(LearnedAtTheNextStart(), kV1);  // Migrates it here.
+  if (start.corrupt_v2) ASSERT_TRUE(WriteCorruptV2());
+
+  ASSERT_TRUE(StartHost()) << "Host failed to listen (exit=" << host_.ExitCode() << ")";
+  azookey::ipc::NamedPipeClient client;
+  ASSERT_TRUE(ConnectLearningClient(&client));
+  EXPECT_TRUE(std::filesystem::exists(Stored(V2Path())));
+  EXPECT_FALSE(std::filesystem::exists(V1Path()));
+  EXPECT_FALSE(std::filesystem::exists(Stored(V1Path())));
+  const auto diagnostics = Diagnostics(&client);
+  ASSERT_TRUE(diagnostics.has_value());
+  EXPECT_EQ(diagnostics->typo_store_rebuilt, start.corrupt_v2);
+  ASSERT_TRUE(ObserveTypo(&client));
+  ASSERT_TRUE(host_.Terminate());
+  EXPECT_EQ(LearnedAtTheNextStart(), kV1AndNew);
+}
+
+// The migration does not wait for a client.
+TEST_F(HostTypoStoreTest, AHostThatServesMigratesWithoutAClient) {
+  ASSERT_TRUE(WriteV1());
+  // StartHost would connect.
+  ASSERT_TRUE(
+      host_.Start(host_executable_, CommonArgs(), CREATE_NO_WINDOW, directory_.root / "host.log"));
+  // The last step of the migration.
+  const auto backup = Stored(directory_.root / "data" / "typo_corrections.v1.tsv.bak");
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(kProcessTimeoutMs);
+  while (!std::filesystem::exists(backup)) {
+    ASSERT_TRUE(host_.Running());
+    ASSERT_LT(std::chrono::steady_clock::now(), deadline) << "the Host did not migrate";
+    Sleep(25);
+  }
+  EXPECT_TRUE(std::filesystem::exists(Stored(V2Path())));
+}
+
+// Holds a file, and lets go of it once a reader that was refused tries again. A batch oplock tells
+// of each attempt to open the data: the system keeps the attempt waiting for the holder's answer.
+class HeldUntilRetried {
+ public:
+  explicit HeldUntilRetried(const std::filesystem::path& path)
+      : file_(CreateFileW(path.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING,
+                          FILE_FLAG_OVERLAPPED, nullptr),
+              &CloseHandle) {}
+  ~HeldUntilRetried() { Release(); }
+  HeldUntilRetried(const HeldUntilRetried&) = delete;
+  HeldUntilRetried& operator=(const HeldUntilRetried&) = delete;
+
+  bool Watch() {
+    return file_.get() != INVALID_HANDLE_VALUE &&
+           watched_.Start(file_.get(), FSCTL_REQUEST_BATCH_OPLOCK);
+  }
+
+  // A refused attempt comes back at once as it meets the next watch. A reader that tries again
+  // waits 10 ms in between, which tells the two apart; a shorter gap only means to watch on.
+  bool ReleaseOnRetry() {
+    constexpr std::chrono::milliseconds kRetryGap(5);
+    using Clock = std::chrono::steady_clock;
+    const auto deadline = Clock::now() + std::chrono::milliseconds(kProcessTimeoutMs);
+    std::optional<Clock::time_point> watched_since;
+    while (Clock::now() < deadline && watched_.Finished(kProcessTimeoutMs)) {
+      if (watched_since && Clock::now() - *watched_since >= kRetryGap) {
+        Release();
+        return true;
+      }
+      // The answer that keeps the file open, so the attempt meets the share mode.
+      Request answer;
+      if (!answer.Start(file_.get(), FSCTL_OPLOCK_BREAK_ACK_NO_2) ||
+          !answer.Finished(kProcessTimeoutMs)) {
+        return false;
+      }
+      // Not granted while an attempt is on its way.
+      while (!Watch()) {
+        if (Clock::now() >= deadline) return false;
+        std::this_thread::yield();
+      }
+      watched_since = Clock::now();
+    }
+    return false;
+  }
+
+ private:
+  // One overlapped control request. The system writes to it until it ends.
+  class Request {
+   public:
+    Request() : event_(CreateEventW(nullptr, TRUE, FALSE, nullptr), &CloseHandle) {}
+    ~Request() { Cancel(); }
+    Request(const Request&) = delete;
+    Request& operator=(const Request&) = delete;
+
+    bool Start(HANDLE file, DWORD code) {
+      Cancel();
+      overlapped_ = {};
+      overlapped_.hEvent = event_.get();
+      pending_ = DeviceIoControl(file, code, nullptr, 0, nullptr, 0, nullptr, &overlapped_) ||
+                 GetLastError() == ERROR_IO_PENDING;
+      if (pending_) file_ = file;
+      return pending_;
+    }
+    bool Finished(DWORD timeout_ms) {
+      if (!pending_ || WaitForSingleObject(event_.get(), timeout_ms) != WAIT_OBJECT_0) return false;
+      pending_ = false;
+      DWORD bytes = 0;
+      return GetOverlappedResult(file_, &overlapped_, &bytes, FALSE);
+    }
+    void Cancel() {
+      if (!pending_) return;
+      pending_ = false;
+      CancelIoEx(file_, &overlapped_);
+      DWORD bytes = 0;
+      GetOverlappedResult(file_, &overlapped_, &bytes, TRUE);
+    }
+
+   private:
+    std::unique_ptr<void, decltype(&CloseHandle)> event_;
+    HANDLE file_ = nullptr;
+    OVERLAPPED overlapped_{};
+    bool pending_ = false;
+  };
+
+  void Release() {
+    watched_.Cancel();
+    if (file_.get() != INVALID_HANDLE_VALUE) file_.reset();
+  }
+
+  std::unique_ptr<void, decltype(&CloseHandle)> file_;
+  Request watched_;
+};
+
+// A corrupt v2 store is made again from the v1 backup even when that is held for a moment after
+// the other stores used up the time a start waits. An empty store made instead would hide the
+// backup from then on.
+TEST_F(HostTypoStoreTest, ARebuildWaitsForTheBackupAfterTheOtherStoresWaited) {
+  ASSERT_TRUE(WriteV1());
+  ASSERT_EQ(LearnedAtTheNextStart(), kV1);  // Migrates it here, which leaves the backup.
+  ASSERT_TRUE(WriteCorruptV2());
+  const auto english = directory_.root / "data" / "english_learning.v2.tsv.enc";
+  std::ofstream(english, std::ios::binary) << "held";
+  const std::unique_ptr<void, decltype(&CloseHandle)> english_holder(
+      CreateFileW(english.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
+                  nullptr),
+      &CloseHandle);
+  ASSERT_NE(english_holder.get(), INVALID_HANDLE_VALUE);
+  HeldUntilRetried backup(Stored(directory_.root / "data" / "typo_corrections.v1.tsv.bak"));
+  ASSERT_TRUE(backup.Watch());
+
+  ASSERT_TRUE(
+      host_.Start(host_executable_, CommonArgs(), CREATE_NO_WINDOW, directory_.root / "host.log"));
+  ASSERT_TRUE(backup.ReleaseOnRetry()) << "the Host gave the backup up";
+  azookey::ipc::NamedPipeClient client;
+  ASSERT_TRUE(ConnectLearningClient(&client));
+  const auto diagnostics = Diagnostics(&client);
+  ASSERT_TRUE(diagnostics.has_value());
+  EXPECT_TRUE(diagnostics->typo_store_rebuilt);
+  ASSERT_TRUE(host_.Terminate());
+  EXPECT_EQ(LearnedAtTheNextStart(), kV1);
+}
+
+// A stdio Host takes no pipe, so it migrates as it starts.
+TEST_F(HostTypoStoreTest, AStdioHostMigrates) {
+  ASSERT_TRUE(WriteV1());
+  const std::vector<std::wstring> args = {L"--data-root", directory_.root.wstring(),
+                                          L"--learning",  LearningPath().wstring(),
+                                          L"--user-dict", UserDictPath().wstring()};
+  // Its stdin is NUL, so it ends as soon as it reads.
+  ASSERT_TRUE(host_.Start(host_executable_, args, CREATE_NO_WINDOW, directory_.root / "host.log"));
+  ASSERT_EQ(host_.Wait(), WAIT_OBJECT_0);
+  EXPECT_EQ(host_.ExitCode(), 0u);
+  EXPECT_TRUE(std::filesystem::exists(Stored(V2Path())));
+  EXPECT_FALSE(std::filesystem::exists(Stored(V1Path())));
+  EXPECT_EQ(LearnedAtTheNextStart(), kV1);
 }
 
 TEST_F(HostProcessTest, CtrlCFlushesPendingLearning) {

@@ -1111,14 +1111,15 @@ bool TypoLearningStore::SettleV1Store(TypoLearningLoadResult& result) {
   return true;
 }
 
-TypoLearningLoadResult TypoLearningStore::Load(uint64_t now_epoch_sec, TransientReadRetry* retry) {
-  TypoLearningLoadResult result;
+TypoLearningStore::V2File TypoLearningStore::ReadV2(TypoLearningLoadResult& result,
+                                                    std::string& corruption,
+                                                    TransientReadRetry* retry) {
   v1_.reset();
   db_.reset();
   mode_ = TypoLearningMode::Blocked;
   if (!ConfigureSqlite()) {
     EnterBlocked(result, TypoLearningLoadIssue::SqliteUnavailable);
-    return result;
+    return V2File::Refused;
   }
 
   std::string text;
@@ -1126,30 +1127,77 @@ TypoLearningLoadResult TypoLearningStore::Load(uint64_t now_epoch_sec, Transient
   if (v2_state == FileState::Unreadable) {
     // Decision 2: neither v2 nor v1 is written.
     EnterBlocked(result, TypoLearningLoadIssue::V2Unreadable);
-    return result;
+    return V2File::Refused;
   }
-  if (v2_state == FileState::Missing) {
-    LoadWithoutV2(now_epoch_sec, result, retry);
-    return result;
-  }
+  if (v2_state == FileState::Missing) return V2File::Missing;
 
-  std::unique_ptr<Database> loaded;
-  std::string reason;
-  switch (Database::FromBytes(text, loaded, reason)) {
+  switch (Database::FromBytes(text, db_, corruption)) {
     case Database::OpenResult::Ok:
-      break;
+      return V2File::Loaded;
     case Database::OpenResult::TooNew:
       // Decision 4: written by a newer Host; never overwritten.
       EnterBlocked(result, TypoLearningLoadIssue::V2TooNew);
-      return result;
+      return V2File::Refused;
     case Database::OpenResult::Corrupt:
-      RecoverFromCorruption(now_epoch_sec, reason, result, retry);
-      return result;
+      return V2File::Corrupt;
     case Database::OpenResult::Failure:
-      EnterBlocked(result, TypoLearningLoadIssue::SqliteUnavailable);
+      break;
+  }
+  EnterBlocked(result, TypoLearningLoadIssue::SqliteUnavailable);
+  return V2File::Refused;
+}
+
+void TypoLearningStore::UseV2AsItIs(bool v1_store_unreadable, TypoLearningLoadResult& result,
+                                    TransientReadRetry* retry) {
+  if (v1_store_unreadable) {
+    result.v1_store_pending = true;
+    result.v1_side_unreadable = true;
+  } else {
+    // Only the backup is left on the v1 side; a reading-pair forget needs it.
+    std::string backup_text;
+    if (ReadState(paths_.v1_backup, *crypto_, backup_text, false, retry) == FileState::Unreadable) {
+      result.v1_side_unreadable = true;
+    }
+    SecureErase(backup_text);
+  }
+  EnterV2(result);
+}
+
+std::optional<TypoLearningLoadResult> TypoLearningStore::LoadWithoutWriting(
+    TransientReadRetry* retry) {
+  TypoLearningLoadResult result;
+  std::string corruption;
+  const auto v2 = ReadV2(result, corruption, retry);
+  if (v2 == V2File::Refused) return result;
+  if (v2 == V2File::Loaded && db_->Origin() != TypoStoreOrigin::None) {
+    // Not LoadV1Store, which encrypts a plaintext v1 store.
+    std::string text;
+    const auto v1_state = ReadState(paths_.v1_store, *crypto_, text, true, retry);
+    SecureErase(text);
+    if (v1_state != FileState::Present) {
+      UseV2AsItIs(v1_state == FileState::Unreadable, result, retry);
+      return result;
+    }
+  }
+  db_.reset();
+  return std::nullopt;
+}
+
+TypoLearningLoadResult TypoLearningStore::Load(uint64_t now_epoch_sec, TransientReadRetry* retry) {
+  TypoLearningLoadResult result;
+  std::string corruption;
+  switch (ReadV2(result, corruption, retry)) {
+    case V2File::Loaded:
+      break;
+    case V2File::Missing:
+      LoadWithoutV2(now_epoch_sec, result, retry);
+      return result;
+    case V2File::Corrupt:
+      RecoverFromCorruption(now_epoch_sec, corruption, result, retry);
+      return result;
+    case V2File::Refused:
       return result;
   }
-  db_ = std::move(loaded);
 
   if (db_->Origin() == TypoStoreOrigin::None) {
     RedoUnverifiedMigration(now_epoch_sec, result, retry);
@@ -1160,31 +1208,23 @@ TypoLearningLoadResult TypoLearningStore::Load(uint64_t now_epoch_sec, Transient
   // older Host since) is folded in by column-wise maximum, then moved aside.
   auto v1 = std::make_unique<TypoCorrectionStore>(paths_.v1_store, crypto_);
   const auto v1_state = LoadV1Store(paths_.v1_store, *crypto_, *v1, retry);
-  if (v1_state == FileState::Present) {
-    bool imported = db_->Exec("BEGIN");
-    auto v1_pairs = v1->All();
-    const ScopedEntryErase erase_pairs{v1_pairs};
-    for (const auto& pair : v1_pairs) {
-      imported = imported && db_->UpsertPair(pair.wrong_reading, pair.correct_reading,
-                                             pair.record.count, pair.record.last_updated_epoch_sec,
-                                             Database::PairMerge::ColumnMax);
-    }
-    imported = imported ? db_->Exec("COMMIT") : (db_->Exec("ROLLBACK"), false);
-    if (imported && WriteDatabase(true, now_epoch_sec)) {
-      SettleV1Store(result);
-    } else {
-      result.v1_store_pending = true;
-    }
-  } else if (v1_state == FileState::Unreadable) {
-    result.v1_store_pending = true;
-    result.v1_side_unreadable = true;
+  if (v1_state != FileState::Present) {
+    UseV2AsItIs(v1_state == FileState::Unreadable, result, retry);
+    return result;
+  }
+  bool imported = db_->Exec("BEGIN");
+  auto v1_pairs = v1->All();
+  const ScopedEntryErase erase_pairs{v1_pairs};
+  for (const auto& pair : v1_pairs) {
+    imported = imported &&
+               db_->UpsertPair(pair.wrong_reading, pair.correct_reading, pair.record.count,
+                               pair.record.last_updated_epoch_sec, Database::PairMerge::ColumnMax);
+  }
+  imported = imported ? db_->Exec("COMMIT") : (db_->Exec("ROLLBACK"), false);
+  if (imported && WriteDatabase(true, now_epoch_sec)) {
+    SettleV1Store(result);
   } else {
-    // Only the backup is left on the v1 side; a reading-pair forget needs it.
-    std::string backup_text;
-    if (ReadState(paths_.v1_backup, *crypto_, backup_text, false, retry) == FileState::Unreadable) {
-      result.v1_side_unreadable = true;
-    }
-    SecureErase(backup_text);
+    result.v1_store_pending = true;
   }
   EnterV2(result);
   return result;

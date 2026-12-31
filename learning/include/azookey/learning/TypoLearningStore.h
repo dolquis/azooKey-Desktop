@@ -180,6 +180,10 @@ class TypoLearningStore {
   // (TransientReadRetry); it covers the reads that choose the decision, not the
   // read-back of a migration nor the copy of a corrupt file.
   TypoLearningLoadResult Load(uint64_t now_epoch_sec, TransientReadRetry* retry = nullptr);
+  // The load of a Host that does not serve yet: another one may be running, so no file is written
+  // or moved. nullopt when that takes more than using the v2 store as it is (a missing, corrupt or
+  // unmarked v2, or a v1 store to fold in); the store then stays Blocked until Load.
+  std::optional<TypoLearningLoadResult> LoadWithoutWriting(TransientReadRetry* retry = nullptr);
   // Applies the retention limits and persists the store. Returns false when
   // the store is Blocked or the write fails. `removals`, when given, gets what
   // the limits took out, also when the write after them failed (the limits
@@ -308,6 +312,13 @@ class TypoLearningStore {
   // RewriteProtectedText uses it under the file lock only.
   mutable ProtectedWriteRecord last_v2_write_;
 
+  enum class V2File { Missing, Loaded, Corrupt, Refused };
+  // Reads the v2 file into db_, and writes nothing. Refused: the store is Blocked, as `result`
+  // tells. Corrupt: `corruption` gets the reason.
+  V2File ReadV2(TypoLearningLoadResult& result, std::string& corruption, TransientReadRetry* retry);
+  // Decisions 7 and 8 when there is no v1 store to fold in.
+  void UseV2AsItIs(bool v1_store_unreadable, TypoLearningLoadResult& result,
+                   TransientReadRetry* retry);
   void LoadWithoutV2(uint64_t now, TypoLearningLoadResult& result, TransientReadRetry* retry);
   void RecoverFromCorruption(uint64_t now, const std::string& reason,
                              TypoLearningLoadResult& result, TransientReadRetry* retry);

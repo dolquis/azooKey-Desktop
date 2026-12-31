@@ -30407,6 +30407,48 @@ TEST(TsfTipProofreadKeyTest, PressEndedWhileARetriedKeyRunsStaysEnded) {
   }
 }
 
+// A new press typed while a waiting key runs opens the view and stays held: the
+// key that retried the commit still runs after it, with its own older answer.
+TEST(TsfTipProofreadKeyTest, PressInsideARetriedKeyStaysHeldAfterTheRetry) {
+  ProofreadLaunchCount count;
+  DocumentPreeditHarness h;
+  TypeKanji(h, /*legacy=*/false);
+  h.context.reject_write = true;
+  PressForm(h, VK_F7);
+  ASSERT_TRUE(h.service.committing_);
+  ASSERT_TRUE(h.Press('A'));
+  ASSERT_TRUE(h.Press(VK_RETURN));
+  h.service.set_key_message_time_for_test(1000);
+  EXPECT_FALSE(SendCtrlShift(h, VK_SPACE).eaten);
+  ASSERT_EQ(h.ExternallyTerminate(L""), S_OK);
+  h.context.reject_write = false;
+  EndPressDuringWrite inner(
+      h,
+      [&h](azookey::tsf::TextService& service) {
+        BOOL eaten = TRUE;
+        EXPECT_EQ(service.OnKeyUp(&h.context, VK_SPACE, 0, &eaten), S_OK);
+        // The application ended the input, so the view may open.
+        EXPECT_EQ(h.ExternallyTerminate(), S_OK);
+        EXPECT_EQ(service.OnSetFocus(FALSE), S_OK);
+        h.service.set_key_message_time_for_test(1500);
+        EXPECT_TRUE(SendCtrlShift(h, VK_SPACE).eaten);
+        EXPECT_EQ(ProofreadLaunchCount::launches, 1);
+      },
+      "あ");
+  SendCtrlShift(h, VK_SPACE);
+  ASSERT_TRUE(inner.ran);
+  EXPECT_FALSE(h.service.committing_);
+  for (const uint32_t at : {2000u, 2033u}) {
+    h.service.set_key_message_time_for_test(at);
+    EXPECT_TRUE(SendCtrlShift(h, VK_SPACE).eaten);
+  }
+  EXPECT_EQ(count.launches, 1);
+  BOOL eaten = TRUE;
+  EXPECT_EQ(h.service.OnKeyUp(&h.context, VK_SPACE, 0, &eaten), S_OK);
+  EXPECT_TRUE(SendCtrlShift(h, VK_SPACE).eaten);
+  EXPECT_EQ(count.launches, 2);
+}
+
 // And while the key itself ends the input it was pressed in, on a host that
 // does not probe: before the answer (the held first key) or after it (Unicode).
 TEST(TsfTipProofreadKeyTest, PressEndedWhileItsOwnKeyRunsStaysEnded) {

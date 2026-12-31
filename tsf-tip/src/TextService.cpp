@@ -3717,7 +3717,7 @@ STDMETHODIMP TextService::OnTestKeyDown(ITfContext* context, WPARAM wParam, LPAR
                                           unicode_active, ResizesSegments());
     const auto composition_symbol =
         kana_key ? KanaPunctuationSymbol(kana_key->kana)
-                 : TypedCompositionSymbol(wParam, lParam, BatchRomajiEnabled());
+                 : TypedCompositionSymbol(wParam, lParam, BatchRomajiTakesSymbol());
     const auto decimal_digit =
         kana_key ? std::nullopt : TypedDecimalDigit(wParam, lParam, modifiers);
     core::RomajiKanaConverter input_romaji = romaji_;
@@ -4482,7 +4482,7 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM l
     // the reading as they are (kana_text).
     const auto composition_symbol =
         kana_key ? KanaPunctuationSymbol(kana_key->kana)
-                 : TypedCompositionSymbol(wParam, lParam, BatchRomajiEnabled());
+                 : TypedCompositionSymbol(wParam, lParam, BatchRomajiTakesSymbol());
     const auto decimal_digit =
         kana_key ? std::nullopt : TypedDecimalDigit(wParam, lParam, modifiers);
     const auto kana_text = composition_symbol ? std::nullopt : kana;
@@ -4849,14 +4849,23 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM l
         candidates_.clear();
         candidate_window_show_pending_ = false;
       }
-      {
-        ScopedTracePhase phase(active_key_trace_id_, logging::Phase::RomajiConvert);
-        preedit_kana_ += romaji_.Flush();
+      // The commit above may have ended a kana composition: the next one takes the
+      // current style, and in a romaji style the batch keeps the digit as typed.
+      if (BatchRomajiEnabled()) {
+        batch_raw_romaji_.push_back(*decimal_digit);
+        RefreshBatchPreeditSurface();
+        batch_query_in_progress_ = false;
+        CancelPendingQueriesForLifecycle();
+      } else {
+        {
+          ScopedTracePhase phase(active_key_trace_id_, logging::Phase::RomajiConvert);
+          preedit_kana_ += romaji_.Flush();
+        }
+        preedit_kana_.push_back(*decimal_digit);
       }
-      preedit_kana_.push_back(*decimal_digit);
       const HRESULT update_hr = request_preedit_update_or_restore_on_oom(rollback_state);
       if (FAILED(update_hr)) return update_hr;
-      PostQueryCandidates(context, CurrentPreeditSurface());
+      if (!BatchRomajiEnabled()) PostQueryCandidates(context, CurrentPreeditSurface());
       *eaten = TRUE;
 
     } else if (is_input && kana_text) {
@@ -14554,6 +14563,12 @@ void TextService::stop_ipc_worker_for_test() { StopIpcWorker(); }
 bool TextService::BatchRomajiEnabled() const {
   return batch_romaji_conversion_.load(std::memory_order_relaxed) &&
          !IsKanaInputStyle(InputStyleForKey());
+}
+
+bool TextService::BatchRomajiTakesSymbol() const {
+  if (!ShowsClosedSelection()) return BatchRomajiEnabled();
+  return batch_romaji_conversion_.load(std::memory_order_relaxed) &&
+         !IsKanaInputStyle(local_settings_.InputStyleSnapshot());
 }
 
 bool TextService::HasCompositionInput() const {

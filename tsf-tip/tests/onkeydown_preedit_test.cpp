@@ -29643,6 +29643,9 @@ TEST(TsfTipKanaInputTest, AStyleChangeAppliesToTheKeyTypedOverAClosedSelection) 
   OemCompositionTranslationGuard oem_translation;
   AsciiDecimalDigitTranslationGuard digits;
   constexpr JisKey kNumpadMinus{VK_SUBTRACT, 0x4A};
+  constexpr JisKey kNumpadPlus{VK_ADD, 0x4E};
+  constexpr JisKey kNumpad0{VK_NUMPAD0, 0x52};
+  constexpr JisKey kMinus{VK_OEM_MINUS, 0x0C};
   constexpr JisKey kK{'K', 0x25};
   constexpr JisKey kA{'A', 0x1E};
   struct Case {
@@ -29652,43 +29655,90 @@ TEST(TsfTipKanaInputTest, AStyleChangeAppliesToTheKeyTypedOverAClosedSelection) 
     bool custom_table;
     std::vector<JisKey> keys;
     const wchar_t* typed;
+    bool batch = false;
   };
   constexpr auto kKana = TipInputStyle::KanaJis;
   constexpr auto kRomaji = TipInputStyle::Default;
-  const Case cases[] = {{"digit", kKana, kRomaji, false, {kKanaWa, kK, kA}, L"0か"},
-                        {"digit, table", kKana, kRomaji, true, {kKanaWa, kK, kA}, L"0が"},
-                        {"numpad", kKana, kRomaji, false, {kNumpadMinus, kK, kA}, L"ーか"},
-                        {"numpad, table", kKana, kRomaji, true, {kNumpadMinus, kK, kA}, L"ーが"},
-                        {"mark", kKana, kRomaji, false, {kKanaNe, kK, kA}, L"、か"},
-                        {"letter", kKana, kRomaji, false, {kK, kA}, L"か"},
-                        {"kana on a digit key", kRomaji, kKana, false, {kKanaU, kKanaKa}, L"うか"},
-                        {"numpad to kana", kRomaji, kKana, false, {kNumpadMinus, kKanaKa}, L"ーか"},
-                        {"kana on a letter key", kRomaji, kKana, false, {kKanaKa}, L"か"},
-                        // Romaji leaves this key to the app: the probe has to read it as kana.
-                        {"kana on another key", kRomaji, kKana, false, {kKanaRo}, L"ろ"}};
+  const Case cases[] = {
+      {"digit", kKana, kRomaji, false, {kKanaWa, kK, kA}, L"0か"},
+      {"digit, table", kKana, kRomaji, true, {kKanaWa, kK, kA}, L"0が"},
+      {"numpad", kKana, kRomaji, false, {kNumpadMinus, kK, kA}, L"ーか"},
+      {"numpad, table", kKana, kRomaji, true, {kNumpadMinus, kK, kA}, L"ーが"},
+      {"mark", kKana, kRomaji, false, {kKanaNe, kK, kA}, L"、か"},
+      {"letter", kKana, kRomaji, false, {kK, kA}, L"か"},
+      {"kana on a digit key", kRomaji, kKana, false, {kKanaU, kKanaKa}, L"うか"},
+      {"numpad to kana", kRomaji, kKana, false, {kNumpadMinus, kKanaKa}, L"ーか"},
+      {"kana on a letter key", kRomaji, kKana, false, {kKanaKa}, L"か"},
+      // Romaji leaves this key to the app: the probe has to read it as kana.
+      {"kana on another key", kRomaji, kKana, false, {kKanaRo}, L"ろ"},
+      // batchRomajiConversion keeps the romaji of a romaji style only.
+      {"batch digit", kKana, kRomaji, false, {kKanaWa, kK, kA}, L"0か", true},
+      {"batch digit, table", kKana, kRomaji, true, {kKanaWa, kK, kA}, L"0が", true},
+      {"batch numpad digit", kKana, kRomaji, false, {kNumpad0, kK, kA}, L"0か", true},
+      {"batch numpad", kKana, kRomaji, false, {kNumpadMinus, kK, kA}, L"ーか", true},
+      {"batch symbol", kKana, kRomaji, false, {kNumpadPlus, kK, kA}, L"＋か", true},
+      {"batch table key", kKana, kRomaji, true, {kMinus, kK, kA}, L"ーが", true},
+      {"batch mark", kKana, kRomaji, false, {kKanaNe, kK, kA}, L"、か", true},
+      {"batch letter", kKana, kRomaji, false, {kK, kA}, L"か", true},
+      {"batch to kana, digit key", kRomaji, kKana, false, {kKanaU, kKanaKa}, L"うか", true},
+      {"batch to kana, numpad digit", kRomaji, kKana, false, {kNumpad0, kKanaKa}, L"0か", true},
+      {"batch to kana, numpad", kRomaji, kKana, false, {kNumpadMinus, kKanaKa}, L"ーか", true},
+      {"batch to kana, symbol", kRomaji, kKana, false, {kNumpadPlus, kKanaKa}, L"＋か", true},
+      {"batch to kana, another key", kRomaji, kKana, false, {kKanaRo, kKanaKa}, L"ろか", true},
+      {"batch to kana, yen", kRomaji, kKana, false, {kKanaChoon, kKanaKa}, L"ーか", true}};
   for (const Case& item : cases) {
     SCOPED_TRACE(item.name);
     DocumentPreeditHarness h;
     NoopContext other_context;
-    StartKana(h, /*legacy=*/true, item.before);
-    if (item.before == kKana)
-      ASSERT_TRUE(TypeKanaKey(h, kKanaKa));
-    else
-      TypeTypoRomaji(h, "KA");
-    ASSERT_TRUE(h.Press(VK_SPACE));
-    AnswerWindow(h);
-    ASSERT_EQ(h.service.OnPushContext(&other_context), S_OK);
-    ASSERT_FALSE(h.service.candidate_window_showing_for_test());
-    ASSERT_EQ(h.context.document->text, L"蚊");
+    std::wstring shown = L"蚊";
+    if (item.batch && item.before == kRomaji) {
+      shown = ShownBatch(ClosedBatch::Single);
+      ASSERT_NO_FATAL_FAILURE(CloseBatchWindowAlone(h, ClosedBatch::Single));
+    } else {
+      StartKana(h, /*legacy=*/true, item.before);
+      h.service.set_batch_romaji_options_for_test(item.batch);
+      if (item.before == kKana)
+        ASSERT_TRUE(TypeKanaKey(h, kKanaKa));
+      else
+        TypeTypoRomaji(h, "KA");
+      ASSERT_TRUE(h.Press(VK_SPACE));
+      AnswerWindow(h);
+      ASSERT_EQ(h.service.OnPushContext(&other_context), S_OK);
+      ASSERT_FALSE(h.service.candidate_window_showing_for_test());
+    }
+    ASSERT_EQ(h.context.document->text, shown);
     h.service.set_input_style_for_test(item.after);
     if (item.custom_table)
       h.service.set_romaji_table_for_test(
           azookey::core::CustomRomajiLoader::Parse("ka\tが\n-\tー\n").table);
     for (const JisKey key : item.keys) ASSERT_TRUE(TypeKanaKey(h, key));
-    EXPECT_EQ(h.context.document->text, std::wstring(L"蚊") + item.typed);
+    EXPECT_EQ(h.context.document->text, shown + item.typed);
     EXPECT_EQ(CompositionText(h), item.typed);
     EXPECT_EQ(ObservationCount(h), 1u);
   }
+}
+
+// The batch romaji has no ASCII for ¥ and leaves it to the app (tsf-deep-integration-spec
+// §3.5), also when the input a closed selection ends in is the first one in romaji.
+TEST(TsfTipKanaInputTest, AStyleChangeLeavesYenOverAClosedSelectionToTheApp) {
+  OemCompositionTranslationGuard oem_translation(&TranslateJisLayoutForTest);
+  constexpr JisKey kK{'K', 0x25};
+  constexpr JisKey kA{'A', 0x1E};
+  DocumentPreeditHarness h;
+  NoopContext other_context;
+  OpenKanaWindow(h, /*legacy=*/true);
+  h.service.set_batch_romaji_options_for_test(true);
+  ASSERT_EQ(h.service.OnPushContext(&other_context), S_OK);
+  ASSERT_FALSE(h.service.candidate_window_showing_for_test());
+  h.service.set_input_style_for_test(TipInputStyle::Default);
+  EXPECT_FALSE(TypeKanaKey(h, kKanaChoon));
+  EXPECT_EQ(h.context.document->text, L"蚊");
+  EXPECT_EQ(CompositionText(h), L"蚊");
+  EXPECT_EQ(ObservationCount(h), 0u);
+  for (const JisKey key : {kK, kA}) ASSERT_TRUE(TypeKanaKey(h, key));
+  EXPECT_EQ(h.context.document->text, L"蚊か");
+  EXPECT_EQ(CompositionText(h), L"か");
+  EXPECT_EQ(ObservationCount(h), 1u);
 }
 
 // punctuationConversion over the window commits the candidate and the mark in

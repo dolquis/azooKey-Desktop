@@ -2345,6 +2345,9 @@ class TextService final : public ITfTextInputProcessorEx,
   // batchRomajiConversion, unless the key is typed in kana input, which has no
   // romaji to accumulate (input-style-spec §6).
   bool BatchRomajiEnabled() const;
+  // The same for the input a symbol key joins: over a selection whose window has
+  // closed that is the next input, in the current style.
+  bool BatchRomajiTakesSymbol() const;
   // Whether the reading, the pending romaji or the batch romaji holds input.
   bool HasCompositionInput() const;
   // input-style-spec §2: the style the composition started with while one is

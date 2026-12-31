@@ -4133,6 +4133,65 @@ TEST(ProofreadReconversionTest, ColonThatStartsTheEmojiSearchEndsTheMark) {
   EXPECT_EQ(*test.text, L"今日は明日の天気");
 }
 
+// Settings that change once the mark is kept for the bracket start no input, nor
+// the emoji search, over it.
+TEST(ProofreadReconversionTest, SettingsChangedAfterTheMarkIsKeptStartNoInputOverIt) {
+  for (const bool emoji : {false, true}) {
+    SCOPED_TRACE(emoji ? "emoji search on" : "brackets off");
+    ProofreadReconversion test;
+    test.RunInChromium();
+    WrapsSelection bracket(test);
+    azookey::tsf::testing::SetTranslateBracketCharacterForTest(
+        [](WPARAM, LPARAM) -> std::optional<WCHAR> { return L':'; });
+    auto table = std::make_shared<azookey::core::BracketTable>();
+    table->pairs = {{U':', U';'}, {U'：', U'；'}};
+    azookey::core::BracketSettings settings;
+    settings.pairing.enabled = true;
+    settings.pairing.wrap_selection = true;
+    settings.table = table;
+    test.service.set_bracket_settings_for_test(settings);
+    test.service.set_emoji_rewriter_for_test(false);
+    ASSERT_EQ(test.Select(), SelectResult::Ok);
+    ASSERT_NE(test.context.composition, nullptr);
+    // The key's first session is the read that keeps the mark.
+    test.context.after_lock = [&] {
+      if (emoji) {
+        test.service.set_emoji_rewriter_for_test(true);
+      } else {
+        settings.pairing.enabled = false;
+        test.service.set_bracket_settings_for_test(settings);
+      }
+    };
+    EXPECT_TRUE(test.Key(VK_OEM_1));
+    EXPECT_FALSE(test.context.after_lock);
+    EXPECT_EQ(*test.text, emoji ? L"今日は:明日;の天気" : L"今日は明日の天気");
+    EXPECT_EQ(test.context.composition, nullptr);
+    EXPECT_EQ(test.context.compositions_started, 1);
+  }
+}
+
+// The kana table's 「 wraps too, on a layout that gives its key no bracket.
+TEST(ProofreadReconversionTest, KanaBracketWrapsTheMarkedRange) {
+  ProofreadReconversion test;
+  test.RunInChromium();
+  WrapsSelection bracket(test);
+  azookey::tsf::testing::SetTranslateBracketCharacterForTest(
+      [](WPARAM, LPARAM) -> std::optional<WCHAR> { return std::nullopt; });
+  test.service.set_input_style_for_test(azookey::tsf::TipInputStyle::KanaJis);
+  test.OpenCandidates();
+  KeyboardStateGuard keyboard_state;
+  keyboard_state.SetDown(VK_SHIFT, true);
+  constexpr LPARAM kBracketKey = 1 | (0x1B << 16);
+  BOOL tested = FALSE;
+  BOOL eaten = FALSE;
+  EXPECT_EQ(test.service.OnTestKeyDown(&test.context, VK_OEM_4, kBracketKey, &tested), S_OK);
+  EXPECT_EQ(test.service.OnKeyDown(&test.context, VK_OEM_4, kBracketKey, &eaten), S_OK);
+  EXPECT_TRUE(tested && eaten);
+  EXPECT_EQ(*test.text, L"今日は「明日」の天気");
+  EXPECT_EQ(test.context.composition, nullptr);
+  EXPECT_EQ(test.context.compositions_started, 1);
+}
+
 TEST(ProofreadReconversionTest, BracketOverAMarkedRangeLeavesNoneToTakeUp) {
   ExpectNothingTakesUpTheRange({"marked wrap", true, VK_OEM_4, L"今日は「あした」の天気"});
 }

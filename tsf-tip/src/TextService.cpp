@@ -4315,8 +4315,10 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM l
     const auto kana = kana_key ? std::optional(kana_key->kana) : std::nullopt;
     if (!HasSystemModifier(modifiers) && !UnicodeInputActive()) {
       bool emoji_handled = false;
-      const HRESULT emoji_hr =
-          HandleEmojiKey(context, wParam, lParam, eaten, false, emoji_handled, kana);
+      // A mark kept for the key was kept for a bracket, whatever is set since.
+      const HRESULT emoji_hr = proofread_wrap_mark_ ? S_OK
+                                                    : HandleEmojiKey(context, wParam, lParam, eaten,
+                                                                     false, emoji_handled, kana);
       if (emoji_handled) core_input_active_ = false;
       if (FAILED(emoji_hr) || emoji_handled) return emoji_hr;
       bool bracket_handled = false;
@@ -4328,6 +4330,12 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* context, WPARAM wParam, LPARAM l
         return bracket_hr == E_OUTOFMEMORY ? bracket_hr : S_OK;
       }
       if (FAILED(bracket_hr) || bracket_handled) return bracket_hr;
+    }
+    // The settings may have changed since the mark was kept for a bracket. No
+    // input starts over it: it ends here, and the key with it.
+    if (proofread_wrap_mark_) {
+      *eaten = TRUE;
+      return S_OK;
     }
 
     struct PreeditRollbackState {

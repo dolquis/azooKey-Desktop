@@ -255,6 +255,65 @@ class TestDocumentMgr final : public ITfDocumentMgr {
   ULONG refs_{1};
 };
 
+// What ActivateEx needs, and no more.
+class TestThreadMgr final : public ITfThreadMgr, public ITfKeystrokeMgr, public ITfSource {
+ public:
+  STDMETHODIMP QueryInterface(REFIID iid, void** out) override {
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    if (iid == IID_IUnknown || iid == IID_ITfThreadMgr)
+      *out = static_cast<ITfThreadMgr*>(this);
+    else if (iid == IID_ITfKeystrokeMgr)
+      *out = static_cast<ITfKeystrokeMgr*>(this);
+    else if (iid == IID_ITfSource)
+      *out = static_cast<ITfSource*>(this);
+    return *out ? S_OK : E_NOINTERFACE;
+  }
+  // Outlives the service that holds it.
+  STDMETHODIMP_(ULONG) AddRef() override { return 2; }
+  STDMETHODIMP_(ULONG) Release() override { return 1; }
+  STDMETHODIMP Activate(TfClientId*) override { return E_NOTIMPL; }
+  STDMETHODIMP Deactivate() override { return E_NOTIMPL; }
+  STDMETHODIMP CreateDocumentMgr(ITfDocumentMgr**) override { return E_NOTIMPL; }
+  STDMETHODIMP EnumDocumentMgrs(IEnumTfDocumentMgrs**) override { return E_NOTIMPL; }
+  STDMETHODIMP GetFocus(ITfDocumentMgr**) override { return E_NOTIMPL; }
+  STDMETHODIMP SetFocus(ITfDocumentMgr*) override { return E_NOTIMPL; }
+  STDMETHODIMP AssociateFocus(HWND, ITfDocumentMgr*, ITfDocumentMgr**) override {
+    return E_NOTIMPL;
+  }
+  STDMETHODIMP IsThreadFocus(BOOL*) override { return E_NOTIMPL; }
+  STDMETHODIMP GetFunctionProvider(REFCLSID, ITfFunctionProvider**) override { return E_NOTIMPL; }
+  STDMETHODIMP EnumFunctionProviders(IEnumTfFunctionProviders**) override { return E_NOTIMPL; }
+  STDMETHODIMP GetGlobalCompartment(ITfCompartmentMgr**) override { return E_NOTIMPL; }
+  STDMETHODIMP AdviseKeyEventSink(TfClientId, ITfKeyEventSink*, BOOL) override { return S_OK; }
+  STDMETHODIMP UnadviseKeyEventSink(TfClientId) override { return S_OK; }
+  STDMETHODIMP GetForeground(CLSID*) override { return E_NOTIMPL; }
+  STDMETHODIMP TestKeyDown(WPARAM, LPARAM, BOOL*) override { return E_NOTIMPL; }
+  STDMETHODIMP TestKeyUp(WPARAM, LPARAM, BOOL*) override { return E_NOTIMPL; }
+  STDMETHODIMP KeyDown(WPARAM, LPARAM, BOOL*) override { return E_NOTIMPL; }
+  STDMETHODIMP KeyUp(WPARAM, LPARAM, BOOL*) override { return E_NOTIMPL; }
+  STDMETHODIMP GetPreservedKey(ITfContext*, const TF_PRESERVEDKEY*, GUID*) override {
+    return E_NOTIMPL;
+  }
+  STDMETHODIMP IsPreservedKey(REFGUID, const TF_PRESERVEDKEY*, BOOL*) override { return E_NOTIMPL; }
+  STDMETHODIMP PreserveKey(TfClientId, REFGUID, const TF_PRESERVEDKEY*, const WCHAR*,
+                           ULONG) override {
+    return E_NOTIMPL;
+  }
+  STDMETHODIMP UnpreserveKey(REFGUID, const TF_PRESERVEDKEY*) override { return E_NOTIMPL; }
+  STDMETHODIMP SetPreservedKeyDescription(REFGUID, const WCHAR*, ULONG) override {
+    return E_NOTIMPL;
+  }
+  STDMETHODIMP GetPreservedKeyDescription(REFGUID, BSTR*) override { return E_NOTIMPL; }
+  STDMETHODIMP SimulatePreservedKey(ITfContext*, REFGUID, BOOL*) override { return E_NOTIMPL; }
+  STDMETHODIMP AdviseSink(REFIID, IUnknown*, DWORD* cookie) override {
+    if (!cookie) return E_POINTER;
+    *cookie = 1;
+    return S_OK;
+  }
+  STDMETHODIMP UnadviseSink(DWORD) override { return S_OK; }
+};
+
 class TestContext final : public ITfContext {
  public:
   explicit TestContext(std::shared_ptr<Document> document) : document_(std::move(document)) {}
@@ -554,6 +613,7 @@ class ProofreadHotkeyTest : public ::testing::Test {
   void SetUp() override {
     g_launch_parameters.clear();
     g_launches = 0;
+    document_mgr_.Attach(new TestDocumentMgr);
     azookey::tsf::testing::SetProofreadLaunchExecutorForTest(&LaunchHere);
     azookey::tsf::testing::SetSettingsLauncherForTest(L"C:\\azooKey\\azookey_settings.exe",
                                                       &CaptureLaunch);
@@ -632,6 +692,30 @@ class ProofreadHotkeyTest : public ::testing::Test {
     return eaten;
   }
 
+  // Ctrl+Shift with one key, to the probe or to the key alone.
+  BOOL Send(ITfContext* context, bool probe, WPARAM key = VK_SPACE) {
+    azookey::tsf::test::KeyboardStateGuard keyboard_state;
+    for (const int modifier : {VK_CONTROL, VK_SHIFT}) keyboard_state.SetDown(modifier, true);
+    keyboard_state.Reapply();
+    BOOL eaten = FALSE;
+    EXPECT_EQ(probe ? service_.OnTestKeyDown(context, key, 0, &eaten)
+                    : service_.OnKeyDown(context, key, 0, &eaten),
+              S_OK);
+    return eaten;
+  }
+
+  void KeyUp(ITfContext* context) {
+    BOOL eaten = TRUE;
+    EXPECT_EQ(service_.OnKeyUp(context, VK_SPACE, 0, &eaten), S_OK);
+  }
+
+  // The next key asks for an edit session before anything else, as one does
+  // after a field whose input scope could not be read. `during` runs in it.
+  void ReadScopeBeforeTheNextKey(TestContext& context, std::function<void()> during) {
+    service_.mark_input_scope_field_on_activation_for_test(document_mgr_.Get());
+    context.during_session = std::move(during);
+  }
+
   // A session keeps a reference to its context, so the contexts outlive the
   // service (members are destroyed in reverse order).
   TestContext& NewContext(std::shared_ptr<Document> document) {
@@ -640,6 +724,8 @@ class ProofreadHotkeyTest : public ::testing::Test {
 
   azookey::tsf::ScopedFocusClassificationForTest focus_{azookey::tsf::InputScopeClass::Normal};
   std::deque<TestContext> contexts_;
+  Microsoft::WRL::ComPtr<ITfDocumentMgr> document_mgr_;
+  TestThreadMgr thread_mgr_;
   azookey::tsf::TextService service_;
 };
 
@@ -944,10 +1030,20 @@ TEST_F(ProofreadHotkeyTest, PressEndedDuringItsOwnReadIsNotHeld) {
       [&] { EXPECT_EQ(service_.OnKillThreadFocus(), S_OK); },
       [&] { EXPECT_EQ(service_.OnSetFocus(FALSE), S_OK); },
       [&] { EXPECT_EQ(service_.OnSetFocus(other.Get(), nullptr), S_OK); },
-      [&] { EXPECT_EQ(service_.Deactivate(), S_OK); },
       [&] {
         BOOL eaten = TRUE;
         EXPECT_EQ(service_.OnKeyUp(&context, VK_SPACE, 0, &eaten), S_OK);
+      },
+      // Another key, typed while the application runs its messages (DEV-2957).
+      [&] {
+        BOOL eaten = TRUE;
+        EXPECT_EQ(service_.OnTestKeyDown(&context, VK_F9, 0, &eaten), S_OK);
+        EXPECT_FALSE(eaten);
+      },
+      [&] {
+        BOOL eaten = TRUE;
+        EXPECT_EQ(service_.OnKeyDown(&context, VK_F9, 0, &eaten), S_OK);
+        EXPECT_FALSE(eaten);
       }};
   int launches = 0;
   for (const auto& end : ends) {
@@ -960,6 +1056,138 @@ TEST_F(ProofreadHotkeyTest, PressEndedDuringItsOwnReadIsNotHeld) {
     EXPECT_TRUE(Hold(&context));
     EXPECT_TRUE(ran);
     EXPECT_EQ(g_launches, ++launches);
+    EXPECT_TRUE(Press(&context));
+    EXPECT_EQ(g_launches, ++launches);
+  }
+}
+
+// A TIP deactivated while its key reads the document serves no session and
+// starts no settings app (DEV-2957). The press ended with it.
+TEST_F(ProofreadHotkeyTest, DeactivatedDuringTheReadOpensNothing) {
+  auto& context = NewContext(MakeDocument(L"本文"));
+  context.selection = 0;
+  bool ran = false;
+  context.during_session = [&] {
+    ran = true;
+    EXPECT_EQ(service_.Deactivate(), S_OK);
+  };
+  EXPECT_TRUE(Hold(&context));
+  EXPECT_TRUE(ran);
+  EXPECT_FALSE(service_.proofread_session_active_for_test());
+  EXPECT_EQ(g_launches, 0);
+  EXPECT_TRUE(Press(&context));
+  EXPECT_TRUE(service_.proofread_session_active_for_test());
+  EXPECT_EQ(g_launches, 1);
+}
+
+// Activated again before the read returns, it still serves nothing of the
+// activation the key belonged to.
+TEST_F(ProofreadHotkeyTest, ReactivatedDuringTheReadOpensNothing) {
+  auto& context = NewContext(MakeDocument(L"本文"));
+  context.selection = 0;
+  ASSERT_EQ(service_.ActivateEx(&thread_mgr_, 1, 0), S_OK);
+  bool ran = false;
+  context.during_session = [&] {
+    ran = true;
+    EXPECT_EQ(service_.Deactivate(), S_OK);
+    EXPECT_EQ(service_.ActivateEx(&thread_mgr_, 1, 0), S_OK);
+  };
+  EXPECT_TRUE(Hold(&context));
+  EXPECT_TRUE(ran);
+  EXPECT_FALSE(service_.proofread_session_active_for_test());
+  EXPECT_EQ(g_launches, 0);
+  EXPECT_TRUE(Press(&context));
+  EXPECT_TRUE(service_.proofread_session_active_for_test());
+  EXPECT_EQ(g_launches, 1);
+  EXPECT_EQ(service_.Deactivate(), S_OK);
+}
+
+// A repeat whose edit session ends the press is still one of that press, in the
+// probe as in the key, though WPF leaves its key data like a new one's.
+TEST_F(ProofreadHotkeyTest, RepeatThatEndsThePressOpensNoOtherSession) {
+  auto& context = NewContext(MakeDocument(L"本文"));
+  context.selection = 0;
+  int launches = 0;
+  for (const bool released : {false, true}) {
+    for (const bool in_probe : {true, false}) {
+      SCOPED_TRACE(testing::Message() << "released " << released << " in probe " << in_probe);
+      service_.set_key_message_time_for_test(1000);
+      EXPECT_TRUE(Hold(&context));
+      EXPECT_EQ(g_launches, ++launches);
+      service_.set_key_message_time_for_test(1500);
+      bool ran = false;
+      ReadScopeBeforeTheNextKey(context, [&] {
+        ran = true;
+        if (released)
+          KeyUp(&context);
+        else
+          EXPECT_EQ(service_.OnKillThreadFocus(), S_OK);
+      });
+      if (in_probe) EXPECT_TRUE(Send(&context, /*probe=*/true));
+      EXPECT_EQ(ran, in_probe);
+      EXPECT_TRUE(Send(&context, /*probe=*/false));
+      EXPECT_TRUE(ran);
+      EXPECT_EQ(g_launches, launches);
+      if (in_probe && !released) {
+        // The key came after the end, so it is still down.
+        for (const uint32_t at : {2000u, 2033u}) {
+          service_.set_key_message_time_for_test(at);
+          EXPECT_TRUE(Hold(&context));
+        }
+        EXPECT_EQ(g_launches, launches);
+        KeyUp(&context);
+      }
+      service_.set_key_message_time_for_test(3000);
+      EXPECT_TRUE(Press(&context));
+      EXPECT_EQ(g_launches, ++launches);
+    }
+  }
+}
+
+// A press handled inside an edit session of another key stays held once that
+// key returns: the probe of an older press, or a key of its own.
+TEST_F(ProofreadHotkeyTest, PressInsideAnotherKeyStaysHeldAfterIt) {
+  auto& context = NewContext(MakeDocument(L"本文"));
+  context.selection = 0;
+  struct Outer {
+    WPARAM key;
+    bool probe;
+    bool delivered;  // The key after its probe.
+    bool released;   // Its key up came inside too.
+  };
+  int launches = 0;
+  for (const Outer& outer :
+       {Outer{VK_SPACE, true, false, true}, Outer{VK_SPACE, true, true, true},
+        Outer{VK_SPACE, true, false, false}, Outer{VK_SPACE, true, true, false},
+        Outer{VK_F9, true, false, false}, Outer{VK_F9, false, false, false}}) {
+    SCOPED_TRACE(testing::Message()
+                 << "key " << outer.key << " probe " << outer.probe << " delivered "
+                 << outer.delivered << " released " << outer.released);
+    service_.set_key_message_time_for_test(1000);
+    bool ran = false;
+    ReadScopeBeforeTheNextKey(context, [&] {
+      ran = true;
+      if (outer.released) KeyUp(&context);
+      EXPECT_EQ(service_.OnKillThreadFocus(), S_OK);
+      service_.set_key_message_time_for_test(1500);
+      for (const int modifier : {VK_CONTROL, VK_SHIFT}) {
+        BOOL eaten = TRUE;
+        EXPECT_EQ(service_.OnTestKeyDown(&context, modifier, 0, &eaten), S_OK);
+        EXPECT_FALSE(eaten);
+      }
+      EXPECT_TRUE(Hold(&context));
+      EXPECT_EQ(g_launches, launches + 1);
+    });
+    EXPECT_EQ(Send(&context, outer.probe, outer.key), outer.key == VK_SPACE);
+    ASSERT_TRUE(ran);
+    ++launches;
+    if (outer.delivered) EXPECT_TRUE(Send(&context, /*probe=*/false));
+    for (const uint32_t at : {2000u, 2033u}) {
+      service_.set_key_message_time_for_test(at);
+      EXPECT_TRUE(Hold(&context));
+    }
+    EXPECT_EQ(g_launches, launches);
+    KeyUp(&context);
     EXPECT_TRUE(Press(&context));
     EXPECT_EQ(g_launches, ++launches);
   }

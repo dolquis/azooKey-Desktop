@@ -1211,6 +1211,25 @@ class TextService final : public ITfTextInputProcessorEx,
   ProofreadPress proofread_press_{ProofreadPress::None};
   // Counts EndProofreadPress, so a key that was running then can tell.
   uint64_t proofread_press_ends_{0};
+  uint64_t proofread_press_releases_{0};  // Those by its own key up.
+  // The press as one key sees it. The key keeps its answer when the press ends
+  // while it runs, and then leaves proofread_press_ to what came after.
+  struct ProofreadPressKey {
+    uint64_t ends;  // The counts when the key came; others mean that it ended.
+    uint64_t releases;
+    ProofreadPress answer;
+  };
+  // The answer of a press that ended inside its own probe. The key itself, and
+  // another probe of the same message, still get it, but no later press does.
+  struct EndedProofreadProbe {
+    ProofreadPress answer;
+    bool released;
+    // Of the key's message, and of the last one the probe's sessions ran.
+    std::array<uint32_t, 2> message_times;
+  };
+  std::optional<EndedProofreadProbe> ended_proofread_probe_;
+  // The next OnKeyDown is the TIP's own call for a key typed before.
+  bool replaying_key_{false};
   // `kana`: the kana a key of the kana table types (input-style-spec §4.4).
   // Only 「 and 」 count as brackets then, never the layout's character.
   HRESULT HandleBracketKey(ITfContext* context, WPARAM key, LPARAM key_data, BOOL* eaten,
@@ -2464,7 +2483,7 @@ class TextService final : public ITfTextInputProcessorEx,
   HRESULT ReplayWindowWaitingKeys(ITfContext* context);
   void ReplayWindowWaitingKeysIfReady();
   HRESULT ReplayRetryWaitingKeys(ITfContext* context, WPARAM retry_key, LPARAM retry_key_data,
-                                 ProofreadPress proofread_press);
+                                 const ProofreadPressKey& proofread_key);
   HRESULT AdviseKeyboardOpenCompartment();
   HRESULT UnadviseKeyboardOpenCompartment();
   HRESULT AdviseFunctionProvider();
@@ -2610,15 +2629,20 @@ class TextService final : public ITfTextInputProcessorEx,
   bool ClaimsProofreadKey(ITfContext* context) const;
   // Whether this press or repeat of the key is the TIP's. One it leaves stays
   // the application's while it is held.
-  bool TakesProofreadKey(ITfContext* context, bool input_at_press);
-  // The key went up, the focus moved or the TIP was deactivated. Another key
-  // only resets the answer, as a waiting key replayed later must not end it.
-  void EndProofreadPress();
+  bool TakesProofreadKey(ITfContext* context, bool input_at_press, ProofreadPressKey& key);
+  void AnswerProofreadPress(ProofreadPressKey& key, ProofreadPress answer);
+  // The key went up, another key was typed, the focus moved or the TIP was
+  // deactivated. A key the TIP replays only resets the answer.
+  void EndProofreadPress(bool released = false);
+  // Called first for every key.
+  ProofreadPressKey BeginProofreadPressKey(WPARAM key, bool probe, bool replayed);
+  uint32_t KeyMessageTime() const noexcept;
   // Records the answer of a press that returned before TakesProofreadKey.
   void NoteProofreadPress(WPARAM key, ProofreadPress answer);
   ProofreadCapture CaptureProofreadDocument(ITfContext* context);
   // Replaces any session: captures the document, serves it on a new session
   // pipe and asks for the settings app, which another thread starts on it.
+  // Does nothing more once the TIP is deactivated while the document is read.
   void StartProofreadSession(ITfContext* context);
   // `reason` is a fixed word for the log.
   void EndProofreadSession(std::string_view reason);

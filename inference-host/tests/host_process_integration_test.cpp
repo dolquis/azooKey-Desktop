@@ -1347,6 +1347,13 @@ TEST_P(HostTypoDuplicateTest, AHostThatCannotServeKeepsTheStoreTheOtherOneSaved)
   ASSERT_EQ(second.Wait(), WAIT_OBJECT_0);
   EXPECT_EQ(second.ExitCode(), 2u) << ReadLog(directory_.root / "second.log");
   EXPECT_EQ(ReadFile(Stored(V2Path())), saved);
+  // It did not touch the v1 store nor copy the corrupt file either.
+  EXPECT_TRUE(std::filesystem::exists(V1Path()));
+  EXPECT_FALSE(std::filesystem::exists(Stored(V1Path())));
+  for (const auto& entry : std::filesystem::directory_iterator(V2Path().parent_path())) {
+    EXPECT_EQ(entry.path().filename().string().find(".corrupt-"), std::string::npos)
+        << entry.path().filename();
+  }
   EXPECT_EQ(LearnedAtTheNextStart(), kV1AndNew);
 }
 

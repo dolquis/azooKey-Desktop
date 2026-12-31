@@ -3317,7 +3317,7 @@ HRESULT TextService::HandleBracketKey(ITfContext* context, WPARAM key, LPARAM ke
       if (FAILED(commit) || committing_) return commit == E_OUTOFMEMORY ? commit : S_OK;
     }
     // A mark that ends here leaves a caret, which the hint must see.
-    if (settings.pairing.wrap_selection) (void)AwaitsProofreadMarkEnd(context);
+    (void)AwaitsProofreadMarkEnd(context);
     const auto hint = BracketEditSession::ReadHint(context, client_id_);
     const auto action =
         core::EvaluateBracketInput(codepoint, alnum, hint, settings.pairing, settings.Table());
@@ -5588,7 +5588,7 @@ STDMETHODIMP TextService::OnPopContext(ITfContext* pic) try {
   if (pic && proofread_context_ && SameComIdentity(pic, proofread_context_.Get()))
     EndProofreadSession("context_pop");
   // No lock comes from a context that is gone, and a mark kept for a retry
-  // would leave every later select without one, and hold every wrap back.
+  // would leave every later select without one, and hold every bracket over a placed range back.
   for (auto* held : {&proofread_mark_, &proofread_mark_ending_})
     if (pic && *held && SameComIdentity(pic, (*held)->context())) held->reset();
   if (pic && proofread_selection_) {

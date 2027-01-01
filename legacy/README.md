@@ -1,8 +1,8 @@
 # Legacy macOS Implementation (Unmaintained)
 
-このディレクトリには、本リポジトリで以前開発されていた **macOS 版 azooKey** のソース・ビルド資産が保全されています。
+このディレクトリには、派生元の [azooKey/azooKey-Desktop](https://github.com/azooKey/azooKey-Desktop)（**macOS 版 azooKey**）から引き継いだソース・ビルド資産を、参照用に残しています。
 
-2026 年 5 月、プロジェクトは Windows 向け実装に方針転換しました。macOS 向けのコードは履歴と参照のためにここへ退避されており、**現在は保守されていません**。バグ修正・機能追加・依存パッケージの更新は行われない予定です。
+本リポジトリは Windows 版を独立して開発する非公式の派生プロジェクトで、2026 年 5 月に macOS 向けのコードをここへ移しました。**本リポジトリでは保守しません**。バグ修正・機能追加・依存パッケージの更新は行いません。macOS 版の開発は本家で続いているので、利用や報告は本家のリポジトリを参照してください。
 
 ## 含まれるもの
 
@@ -32,9 +32,9 @@ cd legacy
 
 `azooKeyMac.xcodeproj` を Xcode で開き、Signing & Capabilities で Team を Personal Team に変更したうえで、リポジトリ内のバンドル ID (`dev.ensan.inputmethod.azooKeyMac` など) を自身の Apple ID 由来のプレフィックスへ置換してください。
 
-## 関連フォーク
+## 関連プロジェクト
 
-- [azooKey on macOS（本リポジトリの過去状態を継承する形のフォーク先候補）](https://github.com/ensan-hcl/azooKey)
+- [azooKey on macOS（本リポジトリの派生元）](https://github.com/azooKey/azooKey-Desktop)
 - [fcitx5-hazkey](https://github.com/7ka-Hiira/fcitx5-hazkey)
 - [azoo-key-skkserv](https://github.com/gitusp/azoo-key-skkserv)
 

@@ -1,10 +1,12 @@
 # azooKey on Windows
 
-[azooKey](https://github.com/ensan-hcl/azooKey) の Windows 版（実験的実装）です。高精度なニューラルかな漢字変換エンジン「Zenzai」を搭載した、オープンソースの日本語入力システムを目指して開発しています。
+[azooKey](https://github.com/ensan-hcl/azooKey) の非公式の Windows 版（実験的実装）です。高精度なニューラルかな漢字変換エンジン「Zenzai」を搭載した、オープンソースの日本語入力システムを目指して開発しています。
 
 **現在開発中の MVP のため、動作は一切保証できません。**
 
-> 本リポジトリは元々 macOS 向けに開発されていましたが、Windows 移植に方針転換しました。macOS 向けのソース・ビルド資産は `legacy/` 配下に保全されていますが、現在は保守されていません。詳細は [`legacy/README.md`](./legacy/README.md) を参照してください。
+> 本リポジトリは、[azooKey/azooKey-Desktop](https://github.com/azooKey/azooKey-Desktop)（macOS 版）から派生した**非公式の Windows 版**です。本家の開発チームとは独立して開発しています。不具合の報告や質問は、本家ではなく[このリポジトリの Issue](https://github.com/dolquis/azooKey-Desktop/issues) へお願いします。
+>
+> 派生元の macOS 向けのソース・ビルド資産は、参照用として `legacy/` 配下に残しています。本リポジトリでは保守しません。詳細は [`legacy/README.md`](./legacy/README.md) を参照してください。
 
 ## アーキテクチャ
 
